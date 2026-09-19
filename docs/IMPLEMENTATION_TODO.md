@@ -172,7 +172,12 @@ Status: `[~]`
   asynchronous typed CM client.
 - [~] Map EResult, SteamID, session ID, cell ID, instance ID, and heartbeat fields into a typed
   logon result; session-controller state integration and live validation remain.
-- [ ] Implement reconnect and safe logon replay without duplicating requests.
+- [~] Implement reconnect and safe logon replay without duplicating requests. The anonymous session
+  provider now exposes a real reconnect: it abandons pending correlation with a typed
+  `PendingDisposition`, closes the dead link, re-runs candidate discovery and connect, repeats
+  `ClientHello` plus anonymous logon, and republishes state. It never re-sends an operation by itself,
+  and `Session::reconnect` reports a protocol-neutral `ReconnectOutcome`. Account-provider reconnect
+  after refresh-token re-logon, heartbeat-driven automatic reconnection, and live evidence remain.
 - [~] Implement account login without plaintext password persistence. Modern RSA-encrypted
   credential authentication, bounded polling, and access-token CM handoff are implemented behind a
   host-owned password provider; live account evidence and durable token policy remain.

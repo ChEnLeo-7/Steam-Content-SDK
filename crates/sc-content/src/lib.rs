@@ -15,7 +15,8 @@ pub use sc_runtime::{
 use sc_runtime::{CapabilityReport as RuntimeCapabilityReport, Engine};
 pub use sc_session::{
     AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
-    ConnectionState, HeartbeatDecision, PendingFailure, SecretText, SessionError, SessionEvent,
+    ConnectionState, HeartbeatDecision, PendingFailure, SecretText, ServiceCapability,
+    SessionError, SessionEvent,
 };
 pub use sc_types::{
     AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, WorkshopId,
@@ -735,6 +736,7 @@ pub enum SessionCapability {
     AccountLogin,
     ChallengeResponse,
     Logout,
+    Reconnect,
 }
 
 /// One session operation and its current availability.
@@ -918,6 +920,18 @@ pub trait SessionProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SessionError>>;
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>>;
 
+    /// Re-establishes the physical connection and session after a connection loss.
+    ///
+    /// The default reports an unsupported operation. An implementation must abandon pending request
+    /// correlation explicitly and must never re-send an operation by itself.
+    fn reconnect<'a>(&'a self) -> BoxFuture<'a, Result<ReconnectOutcome, SessionError>> {
+        Box::pin(async {
+            Err(SessionError::UnsupportedSchema {
+                capability: ServiceCapability("reconnect".to_owned()),
+            })
+        })
+    }
+
     /// Returns a bounded, secret-free protocol snapshot when the provider can report one.
     ///
     /// The default is `None` so existing providers remain valid. Implementations must not block,
@@ -925,6 +939,15 @@ pub trait SessionProvider: Send + Sync {
     fn metrics(&self) -> Option<SessionMetrics> {
         None
     }
+}
+
+/// A protocol-neutral summary of what a reconnect abandoned.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReconnectOutcome {
+    /// Pending requests the caller had marked safe to re-issue.
+    pub replayable_requests: usize,
+    /// Pending requests abandoned without a response.
+    pub abandoned_requests: usize,
 }
 
 /// A bounded, secret-free snapshot of session and protocol health.
@@ -1032,6 +1055,18 @@ impl Session {
             ContentError::unsupported("session logout", Capability::SessionControlPlane)
         })?;
         provider.logout().await.map_err(ContentError::Session)
+    }
+
+    /// Re-establishes the provider-owned connection and session after a connection loss.
+    ///
+    /// The reported outcome summarizes abandoned pending work. Reconnecting never re-sends an
+    /// operation; the caller re-issues what it marked safe.
+    pub async fn reconnect(&self) -> Result<ReconnectOutcome, ContentError> {
+        self.require(SessionCapability::Reconnect, "session reconnect")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session reconnect", Capability::SessionControlPlane)
+        })?;
+        provider.reconnect().await.map_err(ContentError::Session)
     }
 
     fn require(
@@ -2023,6 +2058,123 @@ mod tests {
                 session.metrics(),
                 Err(ContentError::Unsupported { .. })
             ));
+            // The same applies to reconnect: a provider that cannot re-establish a session must not
+            // pretend that it did.
+            assert!(matches!(
+                session.reconnect().await,
+                Err(ContentError::Unsupported { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn anonymous_session_reconnects_and_reports_abandoned_work() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    // ClientHello
+                    let mut prefix = [0_u8; 8];
+                    stream.read_exact(&mut prefix).await.unwrap();
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    assert_eq!(request.emsg.value(), message_ids::CLIENT_HELLO);
+
+                    // ClientLogon
+                    let mut prefix = [0_u8; 8];
+                    stream.read_exact(&mut prefix).await.unwrap();
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    let MessageHeader::Protobuf { fields, .. } = request.header else {
+                        panic!("expected protobuf logon request")
+                    };
+                    assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+
+                    let body = ProtoClientLogonResponse {
+                        eresult: Some(1),
+                        heartbeat_seconds: Some(30),
+                        cell_id: Some(7),
+                        ..ProtoClientLogonResponse::default()
+                    }
+                    .encode(config.proto_limits)
+                    .unwrap();
+                    let response = encode_protobuf_message_with_header(
+                        EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                        &ProtoHeaderFields {
+                            target_job: fields.source_job,
+                            source_job: WireJobId::new(99),
+                            ..ProtoHeaderFields::default()
+                        },
+                        &body,
+                        config.message_limits,
+                    )
+                    .unwrap();
+                    let response = encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                    stream.write_all(&response).await.unwrap();
+                }
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AnonymousSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    1,
+                    16,
+                )
+                .unwrap(),
+            );
+            let engine =
+                ContentEngine::new(ContentEngineOptions::default().with_session_provider(provider))
+                    .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+
+            session.login(LoginRequest::Anonymous).await.unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            let outcome = session.reconnect().await.unwrap();
+            assert_eq!(outcome.replayable_requests, 0);
+            assert_eq!(outcome.abandoned_requests, 0);
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            server.await.unwrap();
         });
     }
 

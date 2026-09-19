@@ -1,6 +1,6 @@
 use crate::{
-    BoxFuture, ChallengeResponse, LoginRequest, SessionCapability, SessionCapabilityDescriptor,
-    SessionCapabilityReport, SessionProvider,
+    BoxFuture, ChallengeResponse, LoginRequest, ReconnectOutcome, SessionCapability,
+    SessionCapabilityDescriptor, SessionCapabilityReport, SessionProvider,
 };
 use sc_protocol::{
     AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError, CmClientConfig,
@@ -100,6 +100,80 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
     fn map_client_error(_error: AsyncCmClientError) -> SessionError {
         SessionError::AdapterFailure
     }
+
+    /// Re-establishes the physical CM connection and repeats the anonymous logon.
+    ///
+    /// The method abandons every pending request first and reports how they were classified. It never
+    /// re-sends a request: per-message idempotency is a caller decision, so the caller re-issues the
+    /// operations it marked safe.
+    pub async fn reconnect(&self) -> Result<ReconnectOutcome, SessionError> {
+        let _operation = self.operation.lock().await;
+        let mut client = self.client.lock().await;
+        let disposition = client.abandon_pending();
+        client.close();
+        self.transition(ConnectionState::Disconnected);
+        self.transition(ConnectionState::Connecting);
+
+        let mut discovery = self.discovery.lock().await;
+        if let Err(error) = client
+            .connect_with_discovery_at(
+                &mut discovery,
+                self.connect_policy,
+                self.started_at.elapsed(),
+            )
+            .await
+        {
+            drop(discovery);
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_connect_error(error));
+        }
+        drop(discovery);
+        self.complete_anonymous_logon(&mut client).await?;
+        Ok(ReconnectOutcome {
+            replayable_requests: disposition.replayable.len(),
+            abandoned_requests: disposition.other_pending,
+        })
+    }
+
+    /// Sends `ClientHello` and completes the anonymous logon on a connected client.
+    async fn complete_anonymous_logon(
+        &self,
+        client: &mut AsyncCmClient<C>,
+    ) -> Result<(), SessionError> {
+        self.transition(ConnectionState::Connected);
+        self.transition(ConnectionState::Authenticating);
+        if let Err(error) = client.send_client_hello(self.protocol_version).await {
+            client.close();
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_client_error(error));
+        }
+        match client.anonymous_logon(self.protocol_version).await {
+            Ok(result) if result.is_success() => {
+                if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
+                    let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
+                    let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
+                    client
+                        .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy {
+                            interval,
+                            timeout,
+                        })
+                        .map_err(Self::map_client_error)?;
+                }
+                self.transition(ConnectionState::Authenticated);
+                Ok(())
+            }
+            Ok(_) => {
+                client.close();
+                self.transition(ConnectionState::Disconnected);
+                Err(SessionError::AdapterFailure)
+            }
+            Err(error) => {
+                client.close();
+                self.transition(ConnectionState::Disconnected);
+                Err(Self::map_client_error(error))
+            }
+        }
+    }
 }
 
 impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C> {
@@ -128,6 +202,10 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
                 },
                 SessionCapabilityDescriptor {
                     capability: SessionCapability::Logout,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Reconnect,
                     available: true,
                 },
             ],
@@ -182,40 +260,13 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
                 self.transition(ConnectionState::Disconnected);
                 return Err(Self::map_connect_error(error));
             }
-            self.transition(ConnectionState::Connected);
-            self.transition(ConnectionState::Authenticating);
-            if let Err(error) = client.send_client_hello(self.protocol_version).await {
-                client.close();
-                self.transition(ConnectionState::Disconnected);
-                return Err(Self::map_client_error(error));
-            }
-            match client.anonymous_logon(self.protocol_version).await {
-                Ok(result) if result.is_success() => {
-                    if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
-                        let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
-                        let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
-                        client
-                            .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy {
-                                interval,
-                                timeout,
-                            })
-                            .map_err(Self::map_client_error)?;
-                    }
-                    self.transition(ConnectionState::Authenticated);
-                    Ok(())
-                }
-                Ok(_) => {
-                    client.close();
-                    self.transition(ConnectionState::Disconnected);
-                    Err(SessionError::AdapterFailure)
-                }
-                Err(error) => {
-                    client.close();
-                    self.transition(ConnectionState::Disconnected);
-                    Err(Self::map_client_error(error))
-                }
-            }
+            drop(discovery);
+            self.complete_anonymous_logon(&mut client).await
         })
+    }
+
+    fn reconnect<'a>(&'a self) -> BoxFuture<'a, Result<ReconnectOutcome, SessionError>> {
+        Box::pin(async move { AnonymousSessionProvider::reconnect(self).await })
     }
 
     fn respond_to_challenge<'a>(

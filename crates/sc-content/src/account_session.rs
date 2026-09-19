@@ -795,6 +795,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     capability: SessionCapability::Logout,
                     available: true,
                 },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Reconnect,
+                    available: false,
+                },
             ],
         }
     }
