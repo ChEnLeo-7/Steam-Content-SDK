@@ -409,7 +409,12 @@ Status: `[~]`
   validation, tri-state capability report, idempotent shutdown). Each states which input is synthetic.
   Login, account data, and content resolution still need the live providers before an example could
   demonstrate them honestly.
-- [ ] Add API versioning before stable bindings.
+- [x] Add API versioning before stable bindings. `ApplicationApiVersion` carries a major/minor
+  contract version with major-version compatibility, `ApplicationContract::for_version` refuses an
+  incompatible peer and names both versions, and the published command and event tables are the
+  surface a binding may rely on. Tests assert the tables are unique, sorted, and well-formed, that
+  every representative command and event variant is published, and that an incompatible major is
+  refused. `APPLICATION_API_VERSION` stays as the major for existing callers.
 - [~] Define the stable business API vocabulary for both graphical frontends: versioned command names,
   event families, platform-port boundaries, and secret-redaction rules are implemented in `sc-content`;
   composition-root construction and port validation are implemented; serialization, ABI compatibility,

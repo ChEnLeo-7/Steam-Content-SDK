@@ -6,6 +6,7 @@
 
 mod account_session;
 mod anonymous_session;
+mod api_version;
 mod device_identity;
 mod host_ports;
 
@@ -47,6 +48,7 @@ pub use account_session::{
     ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
+pub use api_version::{ApplicationApiVersion, ApplicationContract};
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use host_ports::{
     HostPortError, HostProxyPolicy, HostTrustRoots, MAX_TRUST_ROOTS, MAX_TRUST_ROOT_BYTES,
@@ -56,7 +58,10 @@ pub use sc_protocol::CmClientCounters;
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Version of the platform-neutral WallHub application-service contract.
+/// Major version of the platform-neutral WallHub application-service contract.
+///
+/// [`ApplicationApiVersion::CURRENT`] is the structured form, and
+/// [`ApplicationContract::for_version`] refuses an incompatible peer.
 pub const APPLICATION_API_VERSION: u32 = 1;
 
 /// Operating-system capabilities supplied around, never implemented inside, the Steam core.

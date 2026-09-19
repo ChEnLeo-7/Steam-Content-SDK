@@ -261,6 +261,12 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- The stable business API is now versioned before any binding is declared stable. `ApplicationApiVersion`
+  carries a major/minor contract version with major-version compatibility, `ApplicationContract
+  ::for_version` refuses an incompatible peer and names both versions, and the published command and
+  event tables are the surface a binding may rely on. Tests assert the tables are unique, sorted, and
+  well-formed, that every representative command and event variant is published, and that a different
+  major is refused; `APPLICATION_API_VERSION` remains the major for existing callers.
 - Platform ports are now promises with material rather than labels. `HostTrustRoots` validates an
   explicit DER bundle (non-empty, per-root and total bounds, no duplicates) and reports only counts and
   sizes; a `TrustRoots` port declared without that material is refused at engine construction, and a
@@ -452,7 +458,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 378 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 382 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
