@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Protocol metrics are now available without secrets. `CmClientCounters` reports payload, envelope,
+  message, and adapter byte counts plus the last bounded failure stage; `SessionProvider::metrics`
+  exposes a non-blocking `SessionMetrics` snapshot from the anonymous and account providers, and
+  `Session::metrics` surfaces it at the application boundary. A provider that cannot report metrics
+  stays explicitly unsupported instead of fabricating a snapshot, and the live harness prints a
+  redacted `SC_SESSION_METRICS` line. No endpoint, URL, payload, credential, token, or session secret
+  is included.
 - `sc-proto` now carries field-level wire vectors instead of relying only on round trips, which
   cannot catch a symmetric encode/decode defect. `ContentManifestPayload.FileMapping` and its nested
   `ChunkData` pin exact bytes for varint widths, fixed32 little-endian encoding, nested length
@@ -316,7 +323,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 330 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 331 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

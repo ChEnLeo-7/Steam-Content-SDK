@@ -141,6 +141,17 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Reports state and protocol counters without blocking the live session.
+    ///
+    /// A non-blocking read keeps a metrics call from perturbing or serializing protocol work. If the
+    /// client is busy, the state is still reported with `counters: None`.
+    fn metrics(&self) -> Option<crate::SessionMetrics> {
+        Some(crate::SessionMetrics {
+            state: self.state(),
+            counters: self.client.try_lock().ok().map(|client| client.counters()),
+        })
+    }
+
     fn events(&self) -> EventReceiver<SessionEvent> {
         self.events.subscribe()
     }

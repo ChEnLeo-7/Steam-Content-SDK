@@ -146,7 +146,12 @@ Status: `[~]`
   replay of specifically idempotent requests remains.
 - [~] Add bounded typed legacy EMsg classification and unified-service legacy method dispatch;
   complete generated EMsg/service coverage remains deferred with the generator policy.
-- [ ] Add protocol metrics without secrets, URLs, raw payloads, or credentials.
+- [x] Add protocol metrics without secrets, URLs, raw payloads, or credentials. `CmClientCounters`
+  carries payload/envelope/message/adapter byte counts and the last bounded failure stage;
+  `SessionProvider::metrics` exposes a non-blocking `SessionMetrics` snapshot (state plus optional
+  counters) from the anonymous and account providers, `Session::metrics` surfaces it at the
+  application boundary, providers that cannot report it stay explicitly unsupported, and the live
+  harness prints a redacted `SC_SESSION_METRICS` line.
 
 Exit gate: local transport fixtures prove connect, send, fragmented receive, heartbeat, timeout,
 cancellation, reconnect, encrypted Steam3 framing, and bounded failure behavior. The current local

@@ -711,6 +711,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             );
         }
     }
+    if let Some(metrics) = provider.metrics() {
+        println!(
+            "SC_SESSION_METRICS state={:?} counters={:?}",
+            metrics.state, metrics.counters
+        );
+    }
     let logout_result = provider.logout().await;
     logout_result.map_err(|_| "account logout failed")?;
     println!(

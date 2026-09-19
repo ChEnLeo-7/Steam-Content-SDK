@@ -44,6 +44,7 @@ pub use account_session::{
     ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
+pub use sc_protocol::CmClientCounters;
 
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -916,6 +917,31 @@ pub trait SessionProvider: Send + Sync {
         response: ChallengeResponse,
     ) -> BoxFuture<'a, Result<(), SessionError>>;
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>>;
+
+    /// Returns a bounded, secret-free protocol snapshot when the provider can report one.
+    ///
+    /// The default is `None` so existing providers remain valid. Implementations must not block,
+    /// retain payloads, or expose endpoints, credentials, tokens, or URLs.
+    fn metrics(&self) -> Option<SessionMetrics> {
+        None
+    }
+}
+
+/// A bounded, secret-free snapshot of session and protocol health.
+///
+/// `counters` is `None` when another operation currently owns the protocol client. A metrics read
+/// is best effort and never blocks, perturbs, or replays live work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionMetrics {
+    pub state: SessionState,
+    pub counters: Option<sc_protocol::CmClientCounters>,
+}
+
+impl SessionMetrics {
+    /// Returns whether this snapshot carries protocol counters.
+    pub const fn has_counters(&self) -> bool {
+        self.counters.is_some()
+    }
 }
 
 /// A session facade over the configured provider, or explicit unsupported behavior when absent.
@@ -957,6 +983,17 @@ impl Session {
             .map(|provider| provider.events())
             .ok_or_else(|| {
                 ContentError::unsupported("session events", Capability::SessionControlPlane)
+            })
+    }
+
+    /// Returns a bounded, secret-free session metrics snapshot when the provider can report one.
+    pub fn metrics(&self) -> Result<SessionMetrics, ContentError> {
+        self.require(SessionCapability::State, "session metrics")?;
+        self.provider
+            .as_ref()
+            .and_then(|provider| provider.metrics())
+            .ok_or_else(|| {
+                ContentError::unsupported("session metrics", Capability::SessionControlPlane)
             })
     }
 
@@ -1975,6 +2012,64 @@ mod tests {
                 provider.challenge_answers.lock().unwrap().as_slice(),
                 ["12345"]
             );
+            // A provider that does not report metrics keeps the operation explicitly unsupported
+            // instead of fabricating a snapshot.
+            assert!(matches!(
+                session.metrics(),
+                Err(ContentError::Unsupported { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn rust_owned_anonymous_provider_reports_secret_free_session_metrics() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                AsyncTcpChannel, AsyncTcpChannelConfig, CmClientConfig, CmDiscovery, CmEndpoint,
+                CmTransport, DiscoveryCandidate, DiscoveryConnectPolicy,
+            };
+
+            let endpoint = CmEndpoint::new("127.0.0.1", 1, CmTransport::Tcp).unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AnonymousSessionProvider::new(
+                    channel,
+                    CmClientConfig::default(),
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    1,
+                    16,
+                )
+                .unwrap(),
+            );
+            let engine =
+                ContentEngine::new(ContentEngineOptions::default().with_session_provider(provider))
+                    .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+
+            let metrics = session.metrics().unwrap();
+            assert_eq!(metrics.state, SessionState::Disconnected);
+            let counters = metrics.counters.expect("idle client reports counters");
+            assert_eq!(counters.sent_payload_bytes, 0);
+            assert_eq!(counters.received_bytes, 0);
+            assert_eq!(counters.completed_envelopes, 0);
+            assert_eq!(counters.decoded_emsgs, 0);
+            // The built-in TCP adapter reports adapter-level byte counters, so an idle channel
+            // reports `Some(0)` rather than `None`.
+            assert_eq!(counters.channel_bytes_received, Some(0));
+            assert_eq!(counters.last_failure_stage, None);
+            assert!(metrics.has_counters());
+
+            let rendered = format!("{metrics:?}");
+            for forbidden in ["password", "token", "secret", "refresh", "http"] {
+                assert!(
+                    !rendered.to_lowercase().contains(forbidden),
+                    "metrics must not leak {forbidden}: {rendered}"
+                );
+            }
         });
     }
 
