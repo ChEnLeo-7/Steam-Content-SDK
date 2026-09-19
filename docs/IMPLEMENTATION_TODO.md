@@ -142,8 +142,14 @@ Status: `[~]`
   TCP/WSS candidates, reject malformed endpoints, and deduplicate candidates. Candidate-level
   monotonic cooldown is implemented with bounded recovery and success reset. System trust-store and
   proxy adapters, protocol probing, and controlled live runtime evidence remain open.
-- [~] Add heartbeat negotiation, timeout, explicit reconnect, and safe no-replay policy; automatic
-  replay of specifically idempotent requests remains.
+- [~] Add heartbeat negotiation, timeout, explicit reconnect, and safe no-replay policy. The safe
+  default is in place end to end: `sc-session` retains only explicitly replayable requests across a
+  disconnect, and the async CM client now carries a caller-supplied `ReplaySafety`, records only
+  `Idempotent` request identities (no payload bytes), drops the identity when the response arrives,
+  and returns a typed `PendingDisposition` from `abandon_pending` that separates replayable from
+  abandoned requests. Nothing is ever re-sent automatically, because per-message idempotency is a
+  reviewed caller decision, not a protocol-layer guess. Physical reconnect plus re-logon wiring in the
+  session providers remains.
 - [~] Add bounded typed legacy EMsg classification and unified-service legacy method dispatch;
   complete generated EMsg/service coverage remains deferred with the generator policy.
 - [x] Add protocol metrics without secrets, URLs, raw payloads, or credentials. `CmClientCounters`

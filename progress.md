@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Replay safety is now an explicit caller decision instead of an implicit guess. The async CM client
+  accepts a `ReplaySafety` per request; only an explicitly `Idempotent` request is recorded, only as a
+  request identity (never a payload, endpoint, token, or credential), and the identity is dropped as
+  soon as its response arrives. `PendingDisposition` from `abandon_pending` separates still-replayable
+  requests from requests that were abandoned without a response, and nothing is ever re-sent
+  automatically, because per-message idempotency is a reviewed decision rather than a protocol-layer
+  assumption. Physical reconnect plus re-logon wiring in the session providers remains open.
 - Partial multi-file publication is now explicit instead of implied. Each file publication is
   individually atomic, but the file set is not one transaction, so a commit that stops part-way now
   returns a typed `DownloadError::PartialCommit { published_files, total_files, cause }` rather than a
@@ -351,7 +358,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 339 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 340 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

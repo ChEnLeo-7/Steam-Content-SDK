@@ -16,9 +16,50 @@ use super::{
     UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
+
+/// Whether a caller permits a request to be re-issued after a connection loss.
+///
+/// The protocol layer never decides this per message number: only the caller knows whether an
+/// operation is safe to repeat. The default is [`ReplaySafety::Never`], so a request that does not
+/// explicitly opt in can never be replayed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplaySafety {
+    /// The request must not be re-issued after a connection loss.
+    Never,
+    /// The operation is idempotent and may be re-issued by the caller after re-logon.
+    Idempotent,
+}
+
+impl ReplaySafety {
+    /// Returns whether the request may be re-issued.
+    pub const fn is_replayable(self) -> bool {
+        matches!(self, Self::Idempotent)
+    }
+}
+
+/// How pending requests were classified when a physical connection was abandoned.
+///
+/// Only request identities are reported. Payloads, endpoints, credentials, and tokens are never
+/// included, and retaining a request here does not re-send it: the caller re-issues idempotent
+/// operations after re-logon on purpose.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PendingDisposition {
+    /// Pending requests the caller explicitly marked as idempotent, in ascending request order.
+    pub replayable: Vec<RequestId>,
+    /// Pending requests that were abandoned without a response and must not be retried blindly.
+    pub other_pending: usize,
+}
+
+impl PendingDisposition {
+    /// Returns whether anything was pending.
+    pub fn is_empty(&self) -> bool {
+        self.replayable.is_empty() && self.other_pending == 0
+    }
+}
 
 /// Errors raised by the asynchronous typed CM client.
 #[non_exhaustive]
@@ -359,14 +400,20 @@ impl Drop for PendingRequestGuard<'_> {
 struct ClientOperationGuard<'a, C: AsyncCmChannel> {
     link: &'a mut AsyncTcpLink<C>,
     router: &'a mut MessageRouter,
+    replayable_ids: &'a mut BTreeSet<RequestId>,
     armed: bool,
 }
 
 impl<'a, C: AsyncCmChannel> ClientOperationGuard<'a, C> {
-    fn new(link: &'a mut AsyncTcpLink<C>, router: &'a mut MessageRouter) -> Self {
+    fn new(
+        link: &'a mut AsyncTcpLink<C>,
+        router: &'a mut MessageRouter,
+        replayable_ids: &'a mut BTreeSet<RequestId>,
+    ) -> Self {
         Self {
             link,
             router,
+            replayable_ids,
             armed: true,
         }
     }
@@ -379,6 +426,14 @@ impl<'a, C: AsyncCmChannel> ClientOperationGuard<'a, C> {
         self.router
     }
 
+    /// Drops the replay identity of a request that just completed, so it is never reported as
+    /// replayable after its response arrived.
+    fn forget_completed(&mut self, outcome: &RouteOutcome) {
+        if let RouteOutcome::Completed { request_id, .. } = outcome {
+            self.replayable_ids.remove(request_id);
+        }
+    }
+
     fn disarm(mut self) {
         self.armed = false;
     }
@@ -389,6 +444,7 @@ impl<C: AsyncCmChannel> Drop for ClientOperationGuard<'_, C> {
         if self.armed {
             self.link.close();
             self.router.clear_pending();
+            self.replayable_ids.clear();
         }
     }
 }
@@ -505,6 +561,8 @@ pub struct AsyncCmClient<C = AsyncTcpChannel> {
     decoded_emsgs: u64,
     last_decoded_emsg: Option<u32>,
     last_failure_stage: Option<&'static str>,
+    /// Pending requests the caller explicitly marked as safe to re-issue after a connection loss.
+    replayable_ids: BTreeSet<RequestId>,
 }
 
 const MAX_PICS_PRODUCT_INFO_PAGES: u32 = 256;
@@ -582,6 +640,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             decoded_emsgs: 0,
             last_decoded_emsg: None,
             last_failure_stage: None,
+            replayable_ids: BTreeSet::new(),
         })
     }
 
@@ -631,6 +690,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
 
     pub async fn connect(&mut self, endpoint: &CmEndpoint) -> Result<(), AsyncCmClientError> {
         self.router.clear_pending();
+        self.replayable_ids.clear();
         self.link.connect(endpoint).await?;
         self.reset_heartbeat();
         Ok(())
@@ -771,14 +831,37 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub fn close(&mut self) {
         self.link.close();
         self.router.clear_pending();
+        self.replayable_ids.clear();
     }
 
     pub async fn send_typed_request(
         &mut self,
         message: &TypedMessage,
     ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
-        self.send_typed_request_with_header(message, ProtoHeaderFields::default())
-            .await
+        self.send_typed_request_with_header_and_replay(
+            message,
+            ProtoHeaderFields::default(),
+            ReplaySafety::Never,
+        )
+        .await
+    }
+
+    /// Sends a typed request and records whether the caller permits re-issuing it later.
+    ///
+    /// Only an explicit [`ReplaySafety::Idempotent`] request is recorded, and only after the payload
+    /// reached the link. Recording never changes the wire bytes and never re-sends anything by
+    /// itself; [`AsyncCmClient::abandon_pending`] hands the identities back to the caller.
+    pub async fn send_typed_request_with_replay(
+        &mut self,
+        message: &TypedMessage,
+        safety: ReplaySafety,
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        self.send_typed_request_with_header_and_replay(
+            message,
+            ProtoHeaderFields::default(),
+            safety,
+        )
+        .await
     }
 
     /// Sends a basic-header legacy request with a bounded body.
@@ -825,7 +908,18 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn send_typed_request_with_header(
         &mut self,
         message: &TypedMessage,
+        fields: ProtoHeaderFields,
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        self.send_typed_request_with_header_and_replay(message, fields, ReplaySafety::Never)
+            .await
+    }
+
+    /// Sends a typed request with caller-selected header fields and an explicit replay decision.
+    pub async fn send_typed_request_with_header_and_replay(
+        &mut self,
+        message: &TypedMessage,
         mut fields: ProtoHeaderFields,
+        safety: ReplaySafety,
     ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
         let (emsg_value, body) = super::encode_proto_body(message, self.config.proto_limits)?;
         let emsg = EMsg::new(emsg_value);
@@ -839,7 +933,32 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         self.link.send_payload(&payload).await?;
         self.last_sent = Instant::now();
         pending.disarm();
+        if safety.is_replayable() {
+            // Recorded only after the payload reached the link, so a failed send never leaves a
+            // replay identity behind.
+            self.replayable_ids.insert(request_id);
+        }
         Ok((request_id, job))
+    }
+
+    /// Returns the pending requests the caller marked as safe to re-issue, in ascending order.
+    pub fn replayable_requests(&self) -> Vec<RequestId> {
+        self.replayable_ids.iter().copied().collect()
+    }
+
+    /// Abandons every pending request and reports how they were classified.
+    ///
+    /// Correlation state is cleared, so a caller that wants to continue must re-issue idempotent
+    /// operations itself after re-logon. This method never re-sends anything and never retains
+    /// payload bytes, endpoints, or secrets.
+    pub fn abandon_pending(&mut self) -> PendingDisposition {
+        let replayable = self.replayable_ids.iter().copied().collect::<Vec<_>>();
+        self.replayable_ids.clear();
+        let dropped = self.router.clear_pending();
+        PendingDisposition {
+            other_pending: dropped.saturating_sub(replayable.len()),
+            replayable,
+        }
     }
 
     async fn send_protobuf_request_with_header(
@@ -877,7 +996,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             ClientHeartbeat { send_reply },
             self.config.message_limits,
         )?;
-        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        let mut operation =
+            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -919,7 +1039,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &body,
             self.config.message_limits,
         )?;
-        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        let mut operation =
+            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -940,7 +1061,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &body,
             self.config.message_limits,
         )?;
-        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        let mut operation =
+            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -1797,7 +1919,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn receive_typed(
         &mut self,
     ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
-        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        let mut operation =
+            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
         let payloads = match operation.link().receive_payloads().await {
             Ok(payloads) => payloads,
             Err(error) => {
@@ -1859,6 +1982,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     return Err(error.into());
                 }
             };
+            operation.forget_completed(&routed);
             if let RouteOutcome::Heartbeat {
                 source_job,
                 body: ClientHeartbeat { send_reply: true },
@@ -1914,6 +2038,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                             return Err(error.into());
                         }
                     };
+                    operation.forget_completed(&child_routed);
                     if let RouteOutcome::Heartbeat {
                         source_job,
                         body: ClientHeartbeat { send_reply: true },
@@ -1955,6 +2080,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.router.clear_pending();
+                self.replayable_ids.clear();
                 Err(error.into())
             }
         }
@@ -1963,6 +2089,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     /// Gracefully shuts down the physical channel and drops all pending request correlation.
     pub async fn shutdown(&mut self) -> Result<(), AsyncCmClientError> {
         self.router.clear_pending();
+        self.replayable_ids.clear();
         self.link.shutdown().await.map_err(Into::into)
     }
 
@@ -2740,6 +2867,107 @@ mod tests {
         assert_eq!(result.heartbeat_seconds, Some(30));
         assert_eq!(result.legacy_out_of_game_heartbeat_seconds, Some(60));
         assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_classifies_replayable_and_abandoned_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut first_job = None;
+            for index in 0..2 {
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf request")
+                };
+                if index == 0 {
+                    first_job = Some(fields.source_job);
+                }
+            }
+
+            // Answer only the first request; the second stays pending.
+            let body = ProtoClientGetDepotDecryptionKeyResponse {
+                eresult: Some(1),
+                depot_id: Some(20),
+                depot_encryption_key: Some(vec![7; 32]),
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: first_job.expect("first request job"),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let request = || {
+            TypedMessage::ClientGetDepotDecryptionKey(ProtoClientGetDepotDecryptionKey {
+                depot_id: Some(20),
+                app_id: Some(10),
+            })
+        };
+        let (idempotent, _) = client
+            .send_typed_request_with_replay(&request(), ReplaySafety::Idempotent)
+            .await
+            .unwrap();
+        let (ordinary, _) = client
+            .send_typed_request_with_replay(&request(), ReplaySafety::Never)
+            .await
+            .unwrap();
+        assert_ne!(idempotent, ordinary);
+        // Only the explicitly idempotent request is recorded; nothing is re-sent.
+        assert_eq!(client.replayable_requests(), vec![idempotent]);
+        assert_eq!(client.pending_len(), 2);
+
+        // A completed request is no longer replayable, and the other one is not silently retried.
+        let received = client.receive_typed().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(matches!(
+            received[0].routed,
+            RouteOutcome::Completed { request_id, .. } if request_id == idempotent
+        ));
+
+        let disposition = client.abandon_pending();
+        assert_eq!(disposition.replayable, Vec::<RequestId>::new());
+        assert_eq!(disposition.other_pending, 1);
+        assert!(!disposition.is_empty());
+        assert_eq!(client.pending_len(), 0);
+
+        // Abandoning twice reports nothing further.
+        let second = client.abandon_pending();
+        assert!(second.is_empty());
+
         server.await.unwrap();
     }
 
