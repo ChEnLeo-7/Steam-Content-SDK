@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Restart reconciliation now judges durable staging by its journal instead of by age. `DownloadEngine
+  ::reconcile` retains staging covered by a valid checkpoint journal, removes a stale journal that has
+  nothing staged, and removes staging with no usable journal as an orphan, while never touching
+  published destinations. The typed `ReconciliationReport` reports retained files, retained chunk
+  records, discarded staging, and whether the journal was dropped, and a resumed run after
+  reconciliation still avoids re-fetching committed chunks. Durable task persistence so a restart can
+  enumerate resumable tasks remains open.
 - The anonymous session provider can now reconnect for real. `reconnect` abandons pending correlation
   through the typed `PendingDisposition`, closes the dead link, re-runs candidate discovery and
   connect, repeats `ClientHello` plus anonymous logon, and republishes session state; `Session`
@@ -365,7 +372,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 341 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 344 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

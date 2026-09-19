@@ -800,6 +800,105 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
     ) -> Result<StagingCleanupReport, DownloadError> {
         self.storage.cleanup_staging(policy).map_err(Into::into)
     }
+
+    /// Reconciles one planned download against the durable state left by a previous process.
+    ///
+    /// Staging exists to be resumed, so it must be judged by whether a valid checkpoint journal
+    /// still covers it rather than by age alone:
+    ///
+    /// - a valid journal plus staged files is resumable and is retained;
+    /// - a valid journal with nothing staged is stale and is removed so the next run starts clean;
+    /// - staging with no valid journal (a deleted task, a replaced manifest, or a corrupted
+    ///   journal) is an orphan and is removed.
+    ///
+    /// Published destination files are never touched.
+    pub fn reconcile(
+        &self,
+        request: &DownloadRequest,
+    ) -> Result<ReconciliationReport, DownloadError> {
+        let mut report = ReconciliationReport::default();
+        let mut staging = Vec::new();
+        for (index, _) in request.plan.manifest.files.iter().enumerate() {
+            let index = u32::try_from(index).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            let path = request.staging_for(index)?;
+            if self.storage.staging_exists(&path)? {
+                staging.push(path);
+            }
+        }
+
+        let journal = if request.checkpoint_path.exists() {
+            match CheckpointJournal::open(
+                &request.checkpoint_path,
+                request.plan.manifest.app_id,
+                request.plan.manifest.depot_id,
+                request.plan.manifest.manifest_id,
+            ) {
+                Ok((_, replay)) => Some(replay),
+                Err(error) if journal_is_unusable(&error) => {
+                    CheckpointJournal::remove(&request.checkpoint_path)?;
+                    report.discarded_journal = true;
+                    None
+                }
+                Err(error) => return Err(DownloadError::Storage(error)),
+            }
+        } else {
+            None
+        };
+
+        match journal {
+            Some(replay) if !staging.is_empty() => {
+                report.resumable_files = u32::try_from(staging.len()).unwrap_or(u32::MAX);
+                report.resumable_chunks = u32::try_from(replay.records.len()).unwrap_or(u32::MAX);
+            }
+            Some(_) => {
+                CheckpointJournal::remove(&request.checkpoint_path)?;
+                report.discarded_journal = true;
+            }
+            None => {
+                for path in staging {
+                    self.storage.remove(&path)?;
+                    report.discarded_staging_files =
+                        report.discarded_staging_files.saturating_add(1);
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Returns whether a journal error means the journal can no longer be trusted.
+fn journal_is_unusable(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::InvalidCheckpoint(_)
+            | StorageError::CheckpointIdentityMismatch
+            | StorageError::RecordTooLarge(_)
+    )
+}
+
+/// What a restart reconciliation found for one planned download.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReconciliationReport {
+    /// Staging files retained because a valid checkpoint journal still covers them.
+    pub resumable_files: u32,
+    /// Durable chunk records the retained journal replays.
+    pub resumable_chunks: u32,
+    /// Orphan staging files removed because no valid journal covers them.
+    pub discarded_staging_files: u32,
+    /// Whether the checkpoint journal itself was removed as stale or unusable.
+    pub discarded_journal: bool,
+}
+
+impl ReconciliationReport {
+    /// Returns whether the download can be resumed without re-downloading committed chunks.
+    pub const fn is_resumable(&self) -> bool {
+        self.resumable_files != 0
+    }
+
+    /// Returns whether reconciliation changed any durable state.
+    pub const fn changed_state(&self) -> bool {
+        self.discarded_staging_files != 0 || self.discarded_journal
+    }
 }
 
 fn throughput_sample(
@@ -1378,6 +1477,120 @@ mod tests {
         assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reconciliation_removes_orphan_staging_without_a_journal() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let probe = storage.clone();
+        let (manifest, _) = fixture();
+        let request = request(&root, manifest);
+
+        // A staging file left behind with no checkpoint journal is an orphan. Staging lives in the
+        // provider's private staging area, so it is created through the storage boundary.
+        let staging = request.staging_for(0).unwrap();
+        {
+            let mut sink = storage.open_staging(&staging, 7).unwrap();
+            sink.write_at(0, b"partial").unwrap();
+            sink.sync().unwrap();
+        }
+        assert!(probe.staging_exists(&staging).unwrap());
+
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let report = engine.reconcile(&request).unwrap();
+        assert_eq!(report.discarded_staging_files, 1);
+        assert!(!report.discarded_journal);
+        assert!(!report.is_resumable());
+        assert!(report.changed_state());
+        assert!(!probe.staging_exists(&staging).unwrap());
+        assert!(!request.checkpoint_path.exists());
+
+        // Reconciling again is a no-op.
+        let second = engine.reconcile(&request).unwrap();
+        assert_eq!(second, ReconciliationReport::default());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reconciliation_keeps_staging_covered_by_a_valid_journal() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let mut source = ProcessLikeInterruptSource {
+            source,
+            control: control.clone(),
+            boundary: 1,
+            fetches: 0,
+            interrupted: false,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let interrupted = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+        assert!(request.checkpoint_path.exists());
+
+        let report = engine.reconcile(&request).unwrap();
+        assert!(report.is_resumable());
+        assert!(report.resumable_files >= 1);
+        assert!(report.resumable_chunks >= 1);
+        assert!(!report.changed_state());
+        assert!(request.checkpoint_path.exists());
+
+        // The retained state still resumes without re-fetching the committed chunk.
+        control.resume();
+        let resumed = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(resumed.outcome, DownloadOutcome::Completed);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reconciliation_drops_a_stale_journal_with_nothing_staged() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        // Complete the download so staging is published and the journal is removed.
+        let completed = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert!(!request.checkpoint_path.exists());
+
+        // A journal that survives a restart with nothing staged can no longer be resumed.
+        let manifest = request.plan.manifest.clone();
+        let key = request.plan.order[0];
+        let chunk = &manifest.files[key.file_index as usize].chunks[key.chunk_index as usize];
+        let (mut journal, _) = CheckpointJournal::open(
+            &request.checkpoint_path,
+            manifest.app_id,
+            manifest.depot_id,
+            manifest.manifest_id,
+        )
+        .unwrap();
+        journal
+            .append(CheckpointRecord {
+                identity: checkpoint_identity(&manifest, key, chunk),
+                committed_bytes: chunk.uncompressed_size,
+            })
+            .unwrap();
+        drop(journal);
+
+        let report = engine.reconcile(&request).unwrap();
+        assert!(report.discarded_journal);
+        assert_eq!(report.discarded_staging_files, 0);
+        assert!(!report.is_resumable());
+        assert!(!request.checkpoint_path.exists());
+        // The published destination survives reconciliation.
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

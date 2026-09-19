@@ -315,7 +315,15 @@ Status: `[~]`
 - [ ] Replace provider seams with Rust-owned session/control/CDN/download/storage/stream composition.
 - [ ] Implement durable real-content cache index and eviction.
 - [ ] Implement asynchronous concurrent downloads with bounded fairness and cancellation.
-- [ ] Implement task persistence, restart reconciliation, and orphan staging cleanup.
+- [x] Implement restart reconciliation and orphan staging cleanup.
+  `DownloadEngine::reconcile` judges durable staging by whether a valid checkpoint journal still
+  covers it instead of by age alone: a valid journal with staged files stays resumable, a valid
+  journal with nothing staged is removed so the next run starts clean, and staging with no usable
+  journal (deleted task, replaced manifest, corrupted journal) is removed as an orphan. Published
+  destination files are never touched, and the typed `ReconciliationReport` reports retained and
+  discarded state.
+- [ ] Implement durable task persistence so a restart can enumerate resumable tasks without the caller
+  re-supplying every request.
 - [x] Implement complete/partial multi-file publication policy. Each file publication is individually
   atomic; the file set is not one transaction, and a mid-commit failure is reported as a typed
   `PartialCommit` with published/total counts so the partial state is visible rather than implied.
