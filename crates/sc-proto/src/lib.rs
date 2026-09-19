@@ -4172,4 +4172,224 @@ mod tests {
             Err(ProtoError::TooManyRepeatedItems { .. })
         ));
     }
+
+    // Field-level wire vectors. Round-trip tests cannot catch a symmetric encode/decode defect, so
+    // these pin the exact bytes of `ContentManifestPayload.FileMapping.ChunkData` and
+    // `ContentManifestPayload.FileMapping`: field keys, varint widths, fixed32 little-endian
+    // encoding, nested length prefixes, repeated-record ordering, and explicit-presence semantics.
+
+    /// `ChunkData`: sha=1 bytes, crc=2 fixed32, offset=3 varint, cb_original=4 varint,
+    /// cb_compressed=5 varint. `300` is a two-byte varint (`0xAC 0x02`).
+    fn complete_chunk_vector() -> (ManifestChunk, Vec<u8>) {
+        (
+            ManifestChunk {
+                sha: Some(vec![0xAA, 0xBB]),
+                crc: Some(0x0102_0304),
+                offset: Some(300),
+                size_original: Some(1),
+                size_compressed: Some(0),
+            },
+            vec![
+                0x0A, 0x02, 0xAA, 0xBB, // field 1, length-delimited
+                0x15, 0x04, 0x03, 0x02, 0x01, // field 2, fixed32 little-endian
+                0x18, 0xAC, 0x02, // field 3, varint 300
+                0x20, 0x01, // field 4, varint 1
+                0x28, 0x00, // field 5, explicit varint 0
+            ],
+        )
+    }
+
+    #[test]
+    fn manifest_chunk_field_level_wire_vector_is_exact() {
+        let (chunk, expected) = complete_chunk_vector();
+        let encoded = chunk.encode(limits()).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(ManifestChunk::decode(&expected, limits()).unwrap(), chunk);
+    }
+
+    #[test]
+    fn manifest_chunk_wire_vector_is_field_order_independent() {
+        let (chunk, expected) = complete_chunk_vector();
+        let mut reordered = Vec::new();
+        // Emit each field as an independent record in a different order. Each payload excludes the
+        // key byte, which the loop writes separately.
+        for (key, payload) in [
+            (0x18_u8, &expected[10..12]),
+            (0x0A, &expected[1..4]),
+            (0x28, &expected[15..16]),
+            (0x15, &expected[5..9]),
+            (0x20, &expected[13..14]),
+        ] {
+            reordered.push(key);
+            reordered.extend_from_slice(payload);
+        }
+        assert_eq!(reordered.len(), expected.len());
+        assert_ne!(reordered, expected);
+        assert_eq!(ManifestChunk::decode(&reordered, limits()).unwrap(), chunk);
+    }
+
+    #[test]
+    fn manifest_fields_treat_absent_and_explicit_zero_differently() {
+        // An absent optional field writes nothing.
+        assert!(ManifestChunk::default()
+            .encode(limits())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ManifestChunk::decode(&[], limits()).unwrap(),
+            ManifestChunk::default()
+        );
+
+        // An explicitly present zero still writes its tag and value.
+        let explicit_zero = ManifestChunk {
+            crc: Some(0),
+            ..ManifestChunk::default()
+        };
+        assert_eq!(
+            explicit_zero.encode(limits()).unwrap(),
+            vec![0x15, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            ManifestChunk::decode(&[0x15, 0x00, 0x00, 0x00, 0x00], limits()).unwrap(),
+            explicit_zero
+        );
+
+        // The same numeric value costs different byte counts in a varint and a fixed32 field.
+        let fixed = ManifestChunk {
+            crc: Some(300),
+            ..ManifestChunk::default()
+        };
+        assert_eq!(
+            fixed.encode(limits()).unwrap(),
+            vec![0x15, 0x2C, 0x01, 0x00, 0x00]
+        );
+        let varint = ManifestChunk {
+            size_original: Some(300),
+            ..ManifestChunk::default()
+        };
+        assert_eq!(varint.encode(limits()).unwrap(), vec![0x20, 0xAC, 0x02]);
+    }
+
+    #[test]
+    fn manifest_nested_and_repeated_fields_are_length_delimited_in_order() {
+        let (first, _) = complete_chunk_vector();
+        let second = ManifestChunk {
+            sha: Some(vec![0xCC]),
+            crc: Some(9),
+            offset: Some(1),
+            size_original: Some(2),
+            size_compressed: Some(3),
+        };
+        let file = ManifestFile {
+            filename: Some("a".to_owned()),
+            size: Some(7),
+            chunks: vec![first.clone(), second],
+            ..ManifestFile::default()
+        };
+        let encoded = file.encode(limits()).unwrap();
+
+        let mut reader = Reader::new(&encoded, limits()).unwrap();
+        let filename = reader.next().unwrap().unwrap();
+        assert_eq!((filename.number, filename.wire_type), (1, 2));
+        assert_eq!(filename.value, b"a");
+
+        let size = reader.next().unwrap().unwrap();
+        assert_eq!((size.number, size.wire_type), (2, 0));
+        assert_eq!(size.value, &[0x07]);
+
+        // Repeated nested messages are separate length-delimited records, in insertion order.
+        for expected_sha in [0xAA_u8, 0xCC] {
+            let record = reader.next().unwrap().unwrap();
+            assert_eq!((record.number, record.wire_type), (6, 2));
+            assert_eq!(record.value[0], 0x0A);
+            assert_eq!(record.value[2], expected_sha);
+            assert_eq!(
+                ManifestChunk::decode(record.value, limits()).unwrap(),
+                if expected_sha == 0xAA {
+                    first.clone()
+                } else {
+                    ManifestChunk {
+                        sha: Some(vec![0xCC]),
+                        crc: Some(9),
+                        offset: Some(1),
+                        size_original: Some(2),
+                        size_compressed: Some(3),
+                    }
+                }
+            );
+        }
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(ManifestFile::decode(&encoded, limits()).unwrap(), file);
+    }
+
+    #[test]
+    fn wire_type_mismatches_are_rejected_per_field() {
+        // Field 2 is fixed32 on the wire; sending it as a varint is rejected.
+        assert_eq!(
+            ManifestChunk::decode(&[0x10, 0x2C], limits()),
+            Err(ProtoError::WrongWireType {
+                field: 2,
+                expected: 5,
+                actual: 0,
+            })
+        );
+        // Field 3 is a varint; sending it as length-delimited is rejected.
+        assert_eq!(
+            ManifestChunk::decode(&[0x1A, 0x01, 0x00], limits()),
+            Err(ProtoError::WrongWireType {
+                field: 3,
+                expected: 0,
+                actual: 2,
+            })
+        );
+        // Field 1 is length-delimited; sending it as a fixed64 is rejected.
+        assert_eq!(
+            ManifestChunk::decode(&[0x09, 0, 0, 0, 0, 0, 0, 0, 0], limits()),
+            Err(ProtoError::WrongWireType {
+                field: 1,
+                expected: 2,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_wire_input_is_rejected_with_a_typed_reason() {
+        // A zero field key is not a valid tag.
+        assert_eq!(
+            ManifestChunk::decode(&[0x00], limits()),
+            Err(ProtoError::InvalidFieldKey)
+        );
+        // Group wire types 3 and 4, and the unassigned types 6 and 7, are unsupported.
+        for (byte, wire_type) in [(0x0B_u8, 3_u8), (0x0C, 4), (0x0E, 6), (0x0F, 7)] {
+            assert_eq!(
+                ManifestChunk::decode(&[byte], limits()),
+                Err(ProtoError::UnsupportedWireType {
+                    field: 1,
+                    wire_type,
+                })
+            );
+        }
+        // A varint that never terminates inside ten bytes overflows.
+        assert_eq!(
+            ManifestChunk::decode(
+                &[0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02],
+                limits()
+            ),
+            Err(ProtoError::VarintOverflow)
+        );
+        // A length prefix that claims more bytes than remain is truncated.
+        assert_eq!(
+            ManifestChunk::decode(&[0x0A, 0x05, 0xAA], limits()),
+            Err(ProtoError::Truncated {
+                needed: 7,
+                available: 3,
+            })
+        );
+        // A truncated fixed32 payload is also rejected.
+        assert!(matches!(
+            ManifestChunk::decode(&[0x15, 0x01, 0x02], limits()),
+            Err(ProtoError::Truncated { .. })
+        ));
+    }
 }

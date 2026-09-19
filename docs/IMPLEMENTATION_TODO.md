@@ -96,8 +96,11 @@ Status: `[~]`
 - [~] Generate CM/login/content-manifest Rust metadata output from the locked inputs. Complete typed
   message codecs remain deferred.
 - [x] Add generated-output drift checking and a reviewable update command.
-- [ ] Add field-level vectors for defaults, fixed-width values, nesting, repeated fields, and malformed
-  wire data.
+- [x] Add field-level vectors for defaults, fixed-width values, nesting, repeated fields, and malformed
+  wire data. `ContentManifestPayload.FileMapping` and its `ChunkData` pin exact bytes: varint widths,
+  fixed32 little-endian encoding, nested length prefixes, repeated-record ordering, field-order
+  independence, absent-versus-explicit-zero presence, per-field wire-type mismatch rejection, group
+  and unassigned wire-type rejection, varint overflow, and truncated length/fixed payloads.
 
 Exit gate: a clean offline checkout regenerates byte-identical output and generated types pass typed
 conformance tests.

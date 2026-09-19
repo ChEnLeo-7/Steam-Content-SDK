@@ -261,6 +261,12 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- `sc-proto` now carries field-level wire vectors instead of relying only on round trips, which
+  cannot catch a symmetric encode/decode defect. `ContentManifestPayload.FileMapping` and its nested
+  `ChunkData` pin exact bytes for varint widths, fixed32 little-endian encoding, nested length
+  prefixes, repeated-record ordering, and explicit-presence semantics, plus typed rejection of
+  per-field wire-type mismatches, group and unassigned wire types, varint overflow, and truncated
+  length or fixed payloads.
 - `sc-services` content access now reports typed missing-material failures instead of one generic
   refusal. `ContentAccessFailure` separates a missing package entitlement, a missing package license,
   a missing Depot Key, a missing Manifest Request Code, a missing content-directory entry, and missing
@@ -310,7 +316,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 324 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 330 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
