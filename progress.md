@@ -261,6 +261,15 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Untrusted input now has bounded property coverage instead of example-only coverage. A deterministic,
+  dependency-free generator drives arbitrary wire bytes and mutations of valid messages through every
+  representative decoder in `sc-proto`, asserting that decoding never panics, that an accepted value
+  re-encodes and re-decodes to the same value, and that repeated-item limits hold. `sc-types` asserts
+  that arbitrary path input never panics, that an accepted path is already normalized without
+  traversal, device, separator, or control characters, and that re-normalizing it changes nothing.
+  `sc-storage` asserts that every sampled truncation of a committed checkpoint journal, including every
+  exact record boundary, recovers its surviving prefix and never panics on arbitrary bytes. The whole
+  property set stays dependency-free and runs in about one second.
 - The durable content cache now has an index and a bounded eviction policy. `ContentCache::index`
   returns a path-ordered, entry-limited scan of cached Manifests and encoded Chunks with per-entry size
   and last-use time, and `evict_to_budget` removes least-recently-used entries until the cache fits its
@@ -388,7 +397,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 353 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 358 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

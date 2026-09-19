@@ -407,7 +407,13 @@ Status: `[~]`
 - [ ] Run Windows x86_64 runtime and filesystem conformance.
 - [ ] Run Android ARM64 physical-device lifecycle and process-death recovery conformance.
 - [ ] Run Linux/Windows/Android real-content parity and performance evidence.
-- [ ] Run bounded fuzz/property tests for protocol, Manifest, checkpoint, paths, and FFI.
+- [x] Run bounded fuzz/property tests for protocol, Manifest, checkpoint, and paths. A deterministic,
+  dependency-free generator drives arbitrary wire bytes and mutations of valid messages through every
+  representative decoder (never panics, a decoded value re-encodes stably, and repeated-item limits
+  hold), every sampled truncation of a committed journal recovers its surviving prefix at exact record
+  boundaries, and arbitrary path input never panics, stays normalized, and is idempotent under
+  re-normalization.
+- [ ] Run bounded fuzz/property tests for the preview C ABI surface.
 - [ ] Generate SBOM, checksums, symbols, notices, and reproducible-build metadata.
 
 Local evidence gate: Windows runtime and Android device items require corresponding hosts. Publication

@@ -4392,4 +4392,167 @@ mod tests {
             Err(ProtoError::Truncated { .. })
         ));
     }
+
+    // Bounded, dependency-free property tests. The generator is a deterministic xorshift so a failure
+    // is reproducible from the fixed seed, and the iteration counts stay small enough for the
+    // canonical check. The contract under test is "never panic, never exceed a limit, and never lose
+    // information that decoding accepted".
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next_u64() % bound
+            }
+        }
+
+        fn next_byte(&mut self) -> u8 {
+            u8::try_from(self.next_u64() >> 24).unwrap_or(0)
+        }
+    }
+
+    /// Decodes `bytes` with every representative decoder and asserts the shared invariants.
+    fn decode_all(bytes: &[u8]) {
+        let limits = limits();
+        macro_rules! check {
+            ($type:ty) => {
+                if let Ok(value) = <$type>::decode(bytes, limits) {
+                    let encoded = value
+                        .encode(limits)
+                        .expect("an accepted message must re-encode");
+                    let redecoded = <$type>::decode(&encoded, limits)
+                        .expect("a re-encoded message must decode");
+                    assert_eq!(redecoded, value, "encode/decode must be stable");
+                }
+            };
+        }
+        check!(ClientLogon);
+        check!(ClientLogonResponse);
+        check!(ClientLicenseList);
+        check!(PicsProductInfoRequest);
+        check!(PicsProductInfoResponse);
+        check!(ClientServiceMethodLegacy);
+        check!(GetServersForSteamPipeResponse);
+        check!(MultiMessage);
+        check!(ManifestChunk);
+        check!(ManifestFile);
+        check!(ContentManifestPayload);
+        check!(ContentManifestMetadata);
+        check!(ContentManifestSignature);
+    }
+
+    #[test]
+    fn arbitrary_wire_bytes_never_panic_and_round_trip_stably() {
+        let mut rng = FuzzRng::new(0x5eed_1234_9abc_def0);
+        let limits = limits();
+        for _ in 0..3_000 {
+            let length = usize::try_from(rng.below(72)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(length);
+            for _ in 0..length {
+                bytes.push(rng.next_byte());
+            }
+            decode_all(&bytes);
+
+            // A payload that decodes must respect the repeated-item limit.
+            if let Ok(list) = ClientLicenseList::decode(&bytes, limits) {
+                assert!(
+                    u64::try_from(list.licenses.len()).unwrap_or(u64::MAX)
+                        <= u64::from(limits.max_repeated_items)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mutated_valid_messages_never_panic_and_round_trip_stably() {
+        let limits = limits();
+        let seeds = [
+            ClientHello::new(1).encode(limits).unwrap(),
+            ClientLogon {
+                protocol_version: Some(65_581),
+                client_package_version: Some(1),
+                client_language: Some("english".to_owned()),
+                ..ClientLogon::default()
+            }
+            .encode(limits)
+            .unwrap(),
+            ManifestChunk {
+                sha: Some(vec![0xAB; 20]),
+                crc: Some(0x0102_0304),
+                offset: Some(4096),
+                size_original: Some(1024),
+                size_compressed: Some(512),
+            }
+            .encode(limits)
+            .unwrap(),
+            ContentManifestSignature {
+                signature: Some(vec![0x5A; 128]),
+            }
+            .encode(limits)
+            .unwrap(),
+        ];
+
+        let mut rng = FuzzRng::new(0xd15e_a5e5_0bad_f00d);
+        for seed in seeds {
+            for _ in 0..600 {
+                let mut bytes = seed.clone();
+                match rng.below(3) {
+                    // Flip a bit in place.
+                    0 => {
+                        let index =
+                            usize::try_from(rng.below(u64::try_from(bytes.len()).unwrap_or(1)))
+                                .unwrap_or(0);
+                        let bit = u8::try_from(rng.below(8)).unwrap_or(0);
+                        if let Some(byte) = bytes.get_mut(index) {
+                            *byte ^= 1 << bit;
+                        }
+                    }
+                    // Truncate.
+                    1 => {
+                        let keep =
+                            usize::try_from(rng.below(u64::try_from(bytes.len()).unwrap_or(1)))
+                                .unwrap_or(0);
+                        bytes.truncate(keep);
+                    }
+                    // Append arbitrary trailing bytes.
+                    _ => {
+                        let extra = usize::try_from(rng.below(9)).unwrap_or(0);
+                        for _ in 0..extra {
+                            bytes.push(rng.next_byte());
+                        }
+                    }
+                }
+                decode_all(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_inputs_are_rejected_before_decoding_work() {
+        let limits = ProtoLimits {
+            max_message_bytes: 16,
+            ..limits()
+        };
+        let bytes = vec![0x0A_u8; 64];
+        assert!(matches!(
+            ManifestFile::decode(&bytes, limits),
+            Err(ProtoError::FieldTooLarge { .. })
+        ));
+    }
 }

@@ -721,4 +721,90 @@ mod tests {
         assert!(error.retry.is_automatic());
         assert_eq!(error.code.as_str(), "network_timeout");
     }
+
+    // Bounded, dependency-free property test over untrusted path input. Steam filenames arrive from
+    // a Manifest, so the contract is "never panic, and anything accepted is already normalized and
+    // stays normalized".
+
+    struct PathRng(u64);
+
+    impl PathRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next_u64() % bound
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_path_input_never_panics_and_stays_normalized() {
+        const POOL: [char; 24] = [
+            'a', 'b', 'Z', '0', '9', '/', '\\', ':', '.', ' ', '-', '_', 'é', '中', '\u{0}',
+            '\u{1}', '\u{7f}', '*', '?', '"', '<', '>', '|', '\t',
+        ];
+        const PREFIXES: [&str; 8] = ["", "/", "//", "C:", "C:\\", "../", "CON", "COM1"];
+
+        let mut rng = PathRng::new(0x9e37_79b9_7f4a_7c15);
+        let mut accepted = 0_u32;
+        for _ in 0..4_000 {
+            let prefix = PREFIXES[usize::try_from(rng.below(PREFIXES.len() as u64)).unwrap_or(0)];
+            let length = usize::try_from(rng.below(20)).unwrap_or(0);
+            let mut text = String::from(prefix);
+            for _ in 0..length {
+                text.push(POOL[usize::try_from(rng.below(POOL.len() as u64)).unwrap_or(0)]);
+            }
+
+            let Ok(path) = RelativePath::new(text.clone()) else {
+                continue;
+            };
+            accepted += 1;
+            let normalized = path.as_str();
+            assert!(!normalized.is_empty(), "accepted path {text:?} is empty");
+            assert!(
+                !normalized.starts_with('/'),
+                "accepted path {text:?} is absolute"
+            );
+            for component in normalized.split('/') {
+                assert!(
+                    !component.is_empty() && component != "." && component != "..",
+                    "accepted path {text:?} keeps an unsafe component"
+                );
+            }
+            for forbidden in ['\\', ':', '*', '?', '"', '<', '>', '|'] {
+                assert!(
+                    !normalized.contains(forbidden),
+                    "accepted path {text:?} keeps {forbidden:?}"
+                );
+            }
+            assert!(
+                !normalized.chars().any(char::is_control),
+                "accepted path {text:?} keeps a control character"
+            );
+            // Normalization is idempotent, so the accepted form is already stable.
+            assert_eq!(
+                RelativePath::new(normalized),
+                Ok(path),
+                "normalizing {text:?} again changed it"
+            );
+        }
+        assert!(
+            accepted > 0,
+            "the generator must accept at least one path to be meaningful"
+        );
+    }
 }

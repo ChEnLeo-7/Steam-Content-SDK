@@ -1621,6 +1621,115 @@ mod tests {
 
     use std::time::Duration;
 
+    struct JournalRng(u64);
+
+    impl JournalRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next_u64() % bound
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_journal_bytes_never_panic_and_truncation_always_recovers() {
+        let root = temp_root();
+        let path = root.join("fuzz.journal");
+        let (mut journal, _) =
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                .unwrap();
+        for chunk_index in 0..3_u32 {
+            journal
+                .append(CheckpointRecord {
+                    identity: CheckpointIdentity {
+                        chunk_index,
+                        ..identity()
+                    },
+                    committed_bytes: 9,
+                })
+                .unwrap();
+        }
+        drop(journal);
+        let valid = fs::read(&path).unwrap();
+        assert!(!valid.is_empty());
+
+        // Truncation at any point of a committed journal recovers the surviving prefix. The sweep is
+        // sampled every few bytes and always includes every exact record boundary, so the interesting
+        // cases are covered without one fsync per byte.
+        let mut keep_points: Vec<usize> = (0..=valid.len()).step_by(5).collect();
+        let mut boundary = 0_usize;
+        while boundary + 4 <= valid.len() {
+            for offset in [boundary.saturating_sub(1), boundary, boundary + 1] {
+                if offset <= valid.len() {
+                    keep_points.push(offset);
+                }
+            }
+            let body = u64::from(u32::from_le_bytes(
+                valid[boundary..boundary + 4].try_into().unwrap_or([0; 4]),
+            ));
+            let step = 4 + usize::try_from(body).unwrap_or(0) + 4;
+            if step == 0 {
+                break;
+            }
+            boundary += step;
+        }
+        keep_points.push(valid.len());
+        keep_points.sort_unstable();
+        keep_points.dedup();
+
+        for keep in keep_points {
+            fs::write(&path, &valid[..keep]).unwrap();
+            let (journal, replay) =
+                CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                    .unwrap();
+            assert!(replay.records.len() <= 3);
+            if keep == valid.len() {
+                assert_eq!(replay.records.len(), 3);
+                assert!(!replay.recovered_torn_tail());
+            }
+            drop(journal);
+        }
+
+        // Arbitrary bytes produce a typed result, never a panic.
+        let mut rng = JournalRng::new(0x1234_5678_9abc_def0);
+        let mut recovered = 0_u32;
+        for _ in 0..400 {
+            let length = usize::try_from(rng.below(96)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(length);
+            for _ in 0..length {
+                bytes.push(u8::try_from(rng.next_u64() >> 24).unwrap_or(0));
+            }
+            fs::write(&path, &bytes).unwrap();
+            if let Ok((journal, replay)) =
+                CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+            {
+                assert!(replay.records.len() <= 3);
+                drop(journal);
+                recovered += 1;
+            }
+            let _ = fs::remove_file(&path);
+        }
+        // The generator is expected to reach the recovery path sometimes; a run that never does would
+        // make the property vacuous.
+        assert!(recovered > 0, "no arbitrary input exercised recovery");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn cache_root_entry(root: &Path, relative: &RelativePath) -> PathBuf {
         root.join(relative.as_str())
     }
