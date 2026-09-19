@@ -369,8 +369,15 @@ Status: `[~]`
   close event per handle, and runs the engine-owned provider close hook only after every child has
   stopped. Per-task completion is still awaited through the task handle rather than a global barrier.
 - [ ] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock.
-- [ ] Add high-level Rust examples for login, account data, content resolution, download, resume, and
-  Range reads.
+- [~] Add high-level Rust examples for login, account data, content resolution, download, resume, and
+  Range reads. Runnable, network-free examples now cover the parts that exist offline:
+  `sc-download/examples/resume_after_interruption.rs` (plan, interrupt, durable task record,
+  reconciliation, resume without refetching a committed chunk, atomic publication),
+  `sc-stream/examples/range_reads.rs` (chunk-spanning reads, bounded cache reuse, seek generations,
+  out-of-bounds rejection, close), and `sc-content/examples/engine_lifecycle.rs` (platform-port
+  validation, tri-state capability report, idempotent shutdown). Each states which input is synthetic.
+  Login, account data, and content resolution still need the live providers before an example could
+  demonstrate them honestly.
 - [ ] Add API versioning before stable bindings.
 - [~] Define the stable business API vocabulary for both graphical frontends: versioned command names,
   event families, platform-port boundaries, and secret-redaction rules are implemented in `sc-content`;

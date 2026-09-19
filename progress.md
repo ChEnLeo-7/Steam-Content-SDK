@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Runnable, network-free examples now cover the working Rust surface. `resume_after_interruption`
+  walks a two-file plan through interruption, a durable task record, reconciliation, a resume that
+  never refetches the committed chunk, and atomic publication; `range_reads` shows chunk-spanning
+  reads, cache reuse under a one-chunk budget, seek generations, out-of-bounds rejection, and close;
+  `engine_lifecycle` shows platform-port validation, the tri-state capability report, and idempotent
+  shutdown. Each example states explicitly which input is synthetic, and the canonical check compiles
+  and lints them. Login, account data, and content resolution still need the live providers before an
+  example could demonstrate them honestly.
 - Untrusted input now has bounded property coverage instead of example-only coverage. A deterministic,
   dependency-free generator drives arbitrary wire bytes and mutations of valid messages through every
   representative decoder in `sc-proto`, asserting that decoding never panics, that an accepted value
