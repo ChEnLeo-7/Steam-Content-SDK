@@ -626,6 +626,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             event_capacity: 64,
             machine_id: Some(sc_protocol::synthetic_machine_id(b"sc-auth-live-machine")),
             cell_id: Some(211),
+            heartbeat_policy: None,
         },
         password_provider,
     )?;

@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Heartbeat maintenance is host-scheduled rather than a hidden background task. `Session::maintain`
+  sends a due heartbeat or reports a timeout, and re-establishes the session only when the caller opts
+  in with `AutoReconnectPolicy::Enabled`; `AccountSessionConfig::heartbeat_policy` lets a host impose
+  its own interval instead of accepting the one Steam suggests. Scheduling stays with the
+  `BackgroundLifecycle` platform port, so the engine keeps its deterministic shutdown and no task is
+  spawned behind the host's back. A loopback test drives the whole path: a due heartbeat is sent, a
+  timeout is reported while the session is left intact, and opting in reconnects from the retained
+  token.
 - The stable business API is now versioned before any binding is declared stable. `ApplicationApiVersion`
   carries a major/minor contract version with major-version compatibility, `ApplicationContract
   ::for_version` refuses an incompatible peer and names both versions, and the published command and
@@ -458,7 +466,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 382 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 383 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

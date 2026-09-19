@@ -179,7 +179,10 @@ Status: `[~]`
   and `Session::reconnect` reports a protocol-neutral `ReconnectOutcome`. The account provider now
   reconnects too: after a password login it retains the refresh token in memory only, so a reconnect
   re-runs `ClientHello` plus the access-token logon without a password prompt, and a rejected logon
-  clears the token. Heartbeat-driven automatic reconnection and live evidence remain.
+  clears the token. Heartbeat maintenance is now a host-scheduled step too: `AccountSessionProvider
+  ::maintain` sends a due heartbeat or reports a timeout, and only re-establishes the session when the
+  caller passes `AutoReconnectPolicy::Enabled`, so scheduling stays with the `BackgroundLifecycle`
+  platform port instead of a hidden task. Live evidence remains.
 - [~] Implement account login without plaintext password persistence. Modern RSA-encrypted
   credential authentication, bounded polling, and access-token CM handoff are implemented behind a
   host-owned password provider; live account evidence and durable token policy remain.

@@ -802,6 +802,8 @@ pub enum SessionCapability {
     Reconnect,
     /// Restore a session from a host-retained refresh token without a password prompt.
     SessionRestore,
+    /// Perform host-scheduled heartbeat and reconnect maintenance.
+    Maintenance,
 }
 
 /// One session operation and its current availability.
@@ -997,6 +999,20 @@ pub trait SessionProvider: Send + Sync {
         })
     }
 
+    /// Performs one host-scheduled maintenance step.
+    ///
+    /// The default reports an unsupported operation. Scheduling belongs to the host.
+    fn maintain<'a>(
+        &'a self,
+        _policy: AutoReconnectPolicy,
+    ) -> BoxFuture<'a, Result<SessionMaintenance, SessionError>> {
+        Box::pin(async {
+            Err(SessionError::UnsupportedSchema {
+                capability: ServiceCapability("session_maintenance".to_owned()),
+            })
+        })
+    }
+
     /// Restores a provider session from a host-retained token.
     ///
     /// The default reports an unsupported operation. The token must stay in memory only; a durable
@@ -1020,6 +1036,31 @@ pub trait SessionProvider: Send + Sync {
     fn metrics(&self) -> Option<SessionMetrics> {
         None
     }
+}
+
+/// Whether a heartbeat timeout may re-establish a session automatically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutoReconnectPolicy {
+    /// Report the timeout and let the host decide.
+    Disabled,
+    /// Re-establish the session from the retained token after a timeout.
+    Enabled,
+}
+
+/// What one host-scheduled session maintenance step did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionMaintenance {
+    /// Nothing was due.
+    Idle,
+    /// A due heartbeat was sent.
+    HeartbeatSent,
+    /// The connection timed out and automatic reconnection was not requested.
+    TimedOut,
+    /// The connection timed out and the session was re-established.
+    Reconnected {
+        replayable_requests: usize,
+        abandoned_requests: usize,
+    },
 }
 
 /// A protocol-neutral summary of what a reconnect abandoned.
@@ -1136,6 +1177,21 @@ impl Session {
             ContentError::unsupported("session logout", Capability::SessionControlPlane)
         })?;
         provider.logout().await.map_err(ContentError::Session)
+    }
+
+    /// Performs one host-scheduled maintenance step on the provider session.
+    pub async fn maintain(
+        &self,
+        policy: AutoReconnectPolicy,
+    ) -> Result<SessionMaintenance, ContentError> {
+        self.require(SessionCapability::Maintenance, "session maintenance")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session maintenance", Capability::SessionControlPlane)
+        })?;
+        provider
+            .maintain(policy)
+            .await
+            .map_err(ContentError::Session)
     }
 
     /// Restores a provider-owned session from a host-retained refresh token.
@@ -2271,6 +2327,7 @@ mod tests {
                         event_capacity: 16,
                         machine_id: None,
                         cell_id: Some(211),
+                        heartbeat_policy: None,
                     },
                     Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
                         "unused-password".to_owned(),
@@ -2418,6 +2475,7 @@ mod tests {
                         event_capacity: 16,
                         machine_id: None,
                         cell_id: Some(211),
+                        heartbeat_policy: None,
                     },
                     Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
                         "unused-password".to_owned(),
@@ -2466,6 +2524,164 @@ mod tests {
                 }))
             ));
 
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn session_maintenance_sends_a_due_heartbeat_and_recovers_from_a_timeout() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncHeartbeatPolicy, AsyncTcpChannel,
+                AsyncTcpChannelConfig, CmClientConfig, CmDiscovery, CmEndpoint, CmTransport,
+                DiscoveryCandidate, DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader,
+                ProtoClientLogon, ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage,
+                WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // The restore and the timeout-driven reconnect each perform one logon exchange.
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    for expected_emsg in [message_ids::CLIENT_HELLO, message_ids::CLIENT_LOGON] {
+                        let mut prefix = [0_u8; 8];
+                        stream.read_exact(&mut prefix).await.unwrap();
+                        let payload_len =
+                            usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                                .unwrap();
+                        let mut payload = vec![0_u8; payload_len];
+                        stream.read_exact(&mut payload).await.unwrap();
+                        let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                        let payload =
+                            decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                        let request = decode_message(
+                            payload,
+                            LegacyHeaderKind::Basic,
+                            config.message_limits,
+                        )
+                        .unwrap();
+                        assert_eq!(request.emsg.value(), expected_emsg);
+                        if expected_emsg == message_ids::CLIENT_HELLO {
+                            continue;
+                        }
+                        let MessageHeader::Protobuf { fields, .. } = request.header else {
+                            panic!("expected protobuf logon request")
+                        };
+                        assert!(ProtoClientLogon::decode(request.body, config.proto_limits).is_ok());
+                        let body = ProtoClientLogonResponse {
+                            eresult: Some(1),
+                            heartbeat_seconds: Some(30),
+                            cell_id: Some(211),
+                            ..ProtoClientLogonResponse::default()
+                        }
+                        .encode(config.proto_limits)
+                        .unwrap();
+                        let response = encode_protobuf_message_with_header(
+                            EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                            &ProtoHeaderFields {
+                                target_job: fields.source_job,
+                                source_job: WireJobId::new(99),
+                                ..ProtoHeaderFields::default()
+                            },
+                            &body,
+                            config.message_limits,
+                        )
+                        .unwrap();
+                        let response =
+                            encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                        stream.write_all(&response).await.unwrap();
+                    }
+                    // Drain anything else (the heartbeat) until the client closes this connection.
+                    let mut buffer = [0_u8; 1024];
+                    while let Ok(read) = stream.read(&mut buffer).await {
+                        if read == 0 {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                        // A host-chosen policy overrides the interval Steam suggests, and keeps this
+                        // test bounded in time without sleeping for Steam's own heartbeat interval.
+                        heartbeat_policy: Some(AsyncHeartbeatPolicy {
+                            interval: Duration::from_millis(5),
+                            timeout: Duration::from_millis(100),
+                        }),
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::clone(&provider) as Arc<dyn SessionProvider>),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+            assert!(session
+                .capabilities()
+                .unwrap()
+                .supports(SessionCapability::Maintenance));
+
+            session
+                .restore_session("account-name", SecretText::new("refresh-token".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // Past the interval a heartbeat is due; sending it satisfies the policy.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                session.maintain(AutoReconnectPolicy::Disabled).await.unwrap(),
+                SessionMaintenance::HeartbeatSent
+            );
+
+            // Past the timeout the decision is reported, and a host that did not opt in keeps control
+            // of the session instead of being silently reconnected.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                session.maintain(AutoReconnectPolicy::Disabled).await.unwrap(),
+                SessionMaintenance::TimedOut
+            );
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // Opting in re-establishes the session from the retained token.
+            let recovered = session.maintain(AutoReconnectPolicy::Enabled).await.unwrap();
+            assert!(
+                matches!(recovered, SessionMaintenance::Reconnected { .. }),
+                "expected a reconnect, got {recovered:?}"
+            );
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+            // The heartbeat policy survived the reconnect.
+            assert_eq!(provider.metrics().unwrap().state, SessionState::Authenticated);
+
+            session.logout().await.unwrap();
             server.await.unwrap();
         });
     }

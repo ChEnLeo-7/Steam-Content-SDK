@@ -1,13 +1,13 @@
 use crate::{
-    BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability, SessionCapabilityDescriptor,
-    SessionCapabilityReport, SessionProvider,
+    AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
+    SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
 };
 use sc_protocol::{
     encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
-    AuthSessionGuardType, AuthTokenPlatformType, AuthenticationDeviceDetails,
-    BeginAuthSessionViaCredentialsRequest, CmClientConfig, CmClientCounters, CmDiscovery,
-    DiscoveryConnectPolicy, PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
-    ProtoSecretString, SessionPersistence,
+    AsyncHeartbeatDecision, AuthSessionGuardType, AuthTokenPlatformType,
+    AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest, CmClientConfig,
+    CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
+    PollAuthSessionStatusRequest, ProtoSecretString, SessionPersistence,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -44,6 +44,9 @@ pub struct AccountSessionConfig {
     pub event_capacity: usize,
     pub machine_id: Option<Vec<u8>>,
     pub cell_id: Option<u32>,
+    /// Host-chosen heartbeat policy. When set it overrides the interval Steam suggests in the logon
+    /// response, so a host with its own liveness policy is not forced to accept the remote value.
+    pub heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
 }
 
 /// Redacted PICS metadata returned by one authenticated App probe.
@@ -207,6 +210,8 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// An in-memory restorable session. It is never written to durable storage; a host secure store
     /// is a separate adapter, and `SecretText` zeroizes its bytes when the value is dropped.
     session_token: AsyncMutex<Option<RestorableSession>>,
+    /// Host-chosen heartbeat policy, applied after every successful logon.
+    heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
 }
 
 /// A refresh token retained in memory so a connection loss or an app restart can re-logon without
@@ -246,6 +251,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             pending: AsyncMutex::new(None),
             password_provider,
             session_token: AsyncMutex::new(None),
+            heartbeat_policy: session_config.heartbeat_policy,
         })
     }
 
@@ -489,6 +495,12 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         client: &mut AsyncCmClient<C>,
         result: sc_protocol::AnonymousLogonResult,
     ) -> Result<(), SessionError> {
+        if let Some(policy) = self.heartbeat_policy {
+            client
+                .set_heartbeat_policy(policy)
+                .map_err(Self::map_client_error)?;
+            return Ok(());
+        }
         if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
             let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
             let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
@@ -828,6 +840,46 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .await
     }
 
+    /// Performs one host-scheduled maintenance step.
+    ///
+    /// Scheduling belongs to the host through the `BackgroundLifecycle` platform port; the core only
+    /// decides what is due. A due heartbeat is sent, and a heartbeat timeout is reported as
+    /// [`SessionMaintenance::TimedOut`] unless the caller opts in to automatic reconnection, because
+    /// silently reconnecting can hide a network or policy problem. Reconnection reuses the retained
+    /// refresh token and never re-sends an operation.
+    pub async fn maintain(
+        &self,
+        policy: AutoReconnectPolicy,
+    ) -> Result<SessionMaintenance, SessionError> {
+        let decision = self.client.lock().await.heartbeat_decision();
+        match decision {
+            AsyncHeartbeatDecision::Idle => Ok(SessionMaintenance::Idle),
+            AsyncHeartbeatDecision::Send => {
+                let _operation = self.operation.lock().await;
+                let mut client = self.client.lock().await;
+                // Re-check under the operation lock so a concurrent logon or logout wins the race.
+                if client.heartbeat_decision() != AsyncHeartbeatDecision::Send {
+                    return Ok(SessionMaintenance::Idle);
+                }
+                client
+                    .send_heartbeat(true)
+                    .await
+                    .map_err(Self::map_client_error)?;
+                Ok(SessionMaintenance::HeartbeatSent)
+            }
+            AsyncHeartbeatDecision::TimedOut => {
+                if policy == AutoReconnectPolicy::Disabled {
+                    return Ok(SessionMaintenance::TimedOut);
+                }
+                let outcome = self.reconnect().await?;
+                Ok(SessionMaintenance::Reconnected {
+                    replayable_requests: outcome.replayable_requests,
+                    abandoned_requests: outcome.abandoned_requests,
+                })
+            }
+        }
+    }
+
     /// Re-establishes the session after a connection loss using the retained refresh token.
     ///
     /// Pending request correlation is abandoned with a typed disposition and reported to the caller.
@@ -983,6 +1035,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     capability: SessionCapability::SessionRestore,
                     available: true,
                 },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Maintenance,
+                    available: true,
+                },
             ],
         }
     }
@@ -996,6 +1052,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
 
     fn reconnect<'a>(&'a self) -> BoxFuture<'a, Result<ReconnectOutcome, SessionError>> {
         Box::pin(async move { AccountSessionProvider::reconnect(self).await })
+    }
+
+    fn maintain<'a>(
+        &'a self,
+        policy: AutoReconnectPolicy,
+    ) -> BoxFuture<'a, Result<SessionMaintenance, SessionError>> {
+        Box::pin(async move { AccountSessionProvider::maintain(self, policy).await })
     }
 
     fn restore_session<'a>(
@@ -1511,6 +1574,7 @@ mod tests {
                 event_capacity: 16,
                 machine_id: None,
                 cell_id: None,
+                heartbeat_policy: None,
             },
             Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
                 "synthetic-not-a-secret".to_owned(),

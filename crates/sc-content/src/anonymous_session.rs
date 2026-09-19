@@ -212,6 +212,10 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
                     capability: SessionCapability::SessionRestore,
                     available: false,
                 },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Maintenance,
+                    available: false,
+                },
             ],
         }
     }
