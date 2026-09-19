@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Account sessions can be restored and reconnected without a password prompt. A password login now
+  retains the refresh token in memory only, `Session::restore_session` re-establishes a session from a
+  host-retained token behind a `SessionRestore` capability, and `AccountSessionProvider::reconnect`
+  abandons pending correlation and repeats `ClientHello` plus the access-token logon. The token is
+  never written to durable storage, is redacted from provider diagnostics, and is dropped and zeroized
+  on logout or a rejected logon, after which a reconnect reports a typed authentication failure
+  instead of silently succeeding. Cross-restart persistence, remote revocation, and live evidence
+  remain open.
 - The preview C ABI now has bounded property coverage. Arbitrary handle tokens outside any live range
   are swept through every handle-taking entry point and must produce a typed status rather than a
   panic, the error-message copy is verified against every buffer capacity with canaries so a one-byte
@@ -412,7 +420,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 361 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 362 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

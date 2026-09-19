@@ -176,16 +176,21 @@ Status: `[~]`
   provider now exposes a real reconnect: it abandons pending correlation with a typed
   `PendingDisposition`, closes the dead link, re-runs candidate discovery and connect, repeats
   `ClientHello` plus anonymous logon, and republishes state. It never re-sends an operation by itself,
-  and `Session::reconnect` reports a protocol-neutral `ReconnectOutcome`. Account-provider reconnect
-  after refresh-token re-logon, heartbeat-driven automatic reconnection, and live evidence remain.
+  and `Session::reconnect` reports a protocol-neutral `ReconnectOutcome`. The account provider now
+  reconnects too: after a password login it retains the refresh token in memory only, so a reconnect
+  re-runs `ClientHello` plus the access-token logon without a password prompt, and a rejected logon
+  clears the token. Heartbeat-driven automatic reconnection and live evidence remain.
 - [~] Implement account login without plaintext password persistence. Modern RSA-encrypted
   credential authentication, bounded polling, and access-token CM handoff are implemented behind a
   host-owned password provider; live account evidence and durable token policy remain.
 - [~] Implement typed email/mobile Guard and device-confirmation behavior. Typed email/mobile challenge
   events and code submission are implemented; device confirmation is surfaced and polled but does not
   pretend to complete a mobile approval; QR remains open.
-- [~] Implement logout and local authentication-session cleanup. Refresh Token restore, secure-store
-  persistence, and explicit remote revocation remain.
+- [~] Implement logout and local authentication-session cleanup. `Session::restore_session` restores a
+  session from a host-retained refresh token through `SessionCapability::SessionRestore`, and the
+  provider drops and zeroizes the token on logout or a rejected logon; the token is never written to
+  durable storage. A platform secure-store adapter for durable persistence, cross-restart restore, and
+  explicit remote revocation remain.
 - [ ] Implement Android Keystore, Windows Credential Manager, and Linux Secret Service adapters.
 - [ ] Implement device identity providers and redaction tests.
 - [ ] Add account switching, expired/revoked token, reconnect, and logout tests.

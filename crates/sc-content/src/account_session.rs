@@ -1,5 +1,5 @@
 use crate::{
-    BoxFuture, LoginRequest, SessionCapability, SessionCapabilityDescriptor,
+    BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability, SessionCapabilityDescriptor,
     SessionCapabilityReport, SessionProvider,
 };
 use sc_protocol::{
@@ -7,7 +7,7 @@ use sc_protocol::{
     AuthSessionGuardType, AuthTokenPlatformType, AuthenticationDeviceDetails,
     BeginAuthSessionViaCredentialsRequest, CmClientConfig, CmClientCounters, CmDiscovery,
     DiscoveryConnectPolicy, PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
-    SessionPersistence,
+    ProtoSecretString, SessionPersistence,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -204,6 +204,16 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     operation: AsyncMutex<()>,
     pending: AsyncMutex<Option<PendingAuthentication>>,
     password_provider: Arc<P>,
+    /// An in-memory restorable session. It is never written to durable storage; a host secure store
+    /// is a separate adapter, and `SecretText` zeroizes its bytes when the value is dropped.
+    session_token: AsyncMutex<Option<RestorableSession>>,
+}
+
+/// A refresh token retained in memory so a connection loss or an app restart can re-logon without
+/// asking for the password again.
+struct RestorableSession {
+    account_name: String,
+    token: SecretText,
 }
 
 impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvider<C, P> {
@@ -235,6 +245,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             operation: AsyncMutex::new(()),
             pending: AsyncMutex::new(None),
             password_provider,
+            session_token: AsyncMutex::new(None),
         })
     }
 
@@ -427,6 +438,8 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                 pending.client_id = new_client_id;
             }
             if let Some(refresh_token) = cm_logon_token(&response) {
+                // Retain the token for a password-free restore before it is consumed by the logon.
+                let retained = SecretText::new(refresh_token.expose_secret().to_owned());
                 let result = client
                     .access_token_logon(
                         &pending.account_name,
@@ -448,6 +461,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                     });
                 }
                 self.configure_heartbeat(client, result)?;
+                *self.session_token.lock().await = Some(RestorableSession {
+                    account_name: pending.account_name.clone(),
+                    token: retained,
+                });
                 *self.pending.lock().await = None;
                 self.transition(ConnectionState::Authenticated);
                 return Ok(());
@@ -765,6 +782,164 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
     }
 }
 
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
+    AccountSessionProvider<C, P>
+{
+    /// Restores a session from a refresh token retained by the host, without a password prompt.
+    ///
+    /// The token stays in memory: this call never writes it to durable storage, and the provider
+    /// drops and zeroizes it on logout or on a rejected logon.
+    pub async fn restore_session(
+        &self,
+        account_name: &str,
+        token: SecretText,
+    ) -> Result<(), SessionError> {
+        if account_name.is_empty() || token.expose_secret().is_empty() {
+            return Err(authentication_failure(
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::InvalidInput,
+                None,
+            ));
+        }
+        let _operation = self.operation.lock().await;
+        let mut client = self.client.lock().await;
+        *self.session_token.lock().await = None;
+        self.transition(ConnectionState::Connecting);
+        let mut discovery = self.discovery.lock().await;
+        if let Err(error) = client
+            .connect_with_discovery_at(
+                &mut discovery,
+                self.connect_policy,
+                self.started_at.elapsed(),
+            )
+            .await
+        {
+            drop(discovery);
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_connect_error(error));
+        }
+        drop(discovery);
+        self.complete_token_logon(&mut client, account_name, token)
+            .await
+    }
+
+    /// Re-establishes the session after a connection loss using the retained refresh token.
+    ///
+    /// Pending request correlation is abandoned with a typed disposition and reported to the caller.
+    /// Nothing is re-sent automatically. Without a retained token this reports an authentication
+    /// failure, because only the caller can obtain a new one.
+    pub async fn reconnect(&self) -> Result<ReconnectOutcome, SessionError> {
+        let _operation = self.operation.lock().await;
+        let mut client = self.client.lock().await;
+        let disposition = client.abandon_pending();
+        client.close();
+        self.transition(ConnectionState::Disconnected);
+
+        let stored = self
+            .session_token
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| (session.account_name.clone(), session.token.clone()));
+        let Some((account_name, token)) = stored else {
+            return Err(authentication_failure(
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::InvalidInput,
+                None,
+            ));
+        };
+
+        self.transition(ConnectionState::Connecting);
+        let mut discovery = self.discovery.lock().await;
+        if let Err(error) = client
+            .connect_with_discovery_at(
+                &mut discovery,
+                self.connect_policy,
+                self.started_at.elapsed(),
+            )
+            .await
+        {
+            drop(discovery);
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_connect_error(error));
+        }
+        drop(discovery);
+        self.complete_token_logon(&mut client, &account_name, token)
+            .await?;
+        Ok(ReconnectOutcome {
+            replayable_requests: disposition.replayable.len(),
+            abandoned_requests: disposition.other_pending,
+        })
+    }
+
+    /// Sends `ClientHello` and completes an access-token logon on a connected client.
+    async fn complete_token_logon(
+        &self,
+        client: &mut AsyncCmClient<C>,
+        account_name: &str,
+        token: SecretText,
+    ) -> Result<(), SessionError> {
+        self.transition(ConnectionState::Connected);
+        self.transition(ConnectionState::Authenticating);
+        if let Err(error) = client.send_client_hello(self.protocol_version).await {
+            client.close();
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_client_error(error));
+        }
+        let result = client
+            .access_token_logon(
+                account_name,
+                ProtoSecretString::new(token.expose_secret()),
+                None,
+                self.cell_id,
+                self.machine_id.clone(),
+                self.protocol_version,
+            )
+            .await;
+        match result {
+            Ok(value) if value.is_success() => {
+                self.configure_heartbeat(client, value)?;
+                *self.session_token.lock().await = Some(RestorableSession {
+                    account_name: account_name.to_owned(),
+                    token,
+                });
+                self.transition(ConnectionState::Authenticated);
+                Ok(())
+            }
+            Ok(value) => {
+                client.close();
+                self.transition(ConnectionState::Disconnected);
+                Err(authentication_failure(
+                    AuthenticationFailureStage::AccessTokenLogon,
+                    AuthenticationFailureCause::RemoteResult,
+                    Some(value.eresult),
+                ))
+            }
+            Err(error) => {
+                client.close();
+                self.transition(ConnectionState::Disconnected);
+                Err(map_auth_client_error(
+                    AuthenticationFailureStage::AccessTokenLogon,
+                    error,
+                ))
+            }
+        }
+    }
+}
+
+/// Builds a credential-safe authentication failure.
+fn authentication_failure(
+    stage: AuthenticationFailureStage,
+    cause: AuthenticationFailureCause,
+    result: Option<i32>,
+) -> SessionError {
+    SessionError::AuthenticationFailure {
+        stage,
+        cause,
+        result,
+    }
+}
+
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> SessionProvider
     for AccountSessionProvider<C, P>
 {
@@ -797,7 +972,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 },
                 SessionCapabilityDescriptor {
                     capability: SessionCapability::Reconnect,
-                    available: false,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::SessionRestore,
+                    available: true,
                 },
             ],
         }
@@ -808,6 +987,20 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reconnect<'a>(&'a self) -> BoxFuture<'a, Result<ReconnectOutcome, SessionError>> {
+        Box::pin(async move { AccountSessionProvider::reconnect(self).await })
+    }
+
+    fn restore_session<'a>(
+        &'a self,
+        account_name: &'a str,
+        token: SecretText,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(
+            async move { AccountSessionProvider::restore_session(self, account_name, token).await },
+        )
     }
 
     /// Reports state and protocol counters without blocking the live session.
@@ -894,6 +1087,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             let _operation = self.operation.lock().await;
+            // A logout must not leave a restorable token behind.
+            *self.session_token.lock().await = None;
             let mut client = self.client.lock().await;
             let result = client.shutdown().await;
             client.close();

@@ -737,6 +737,8 @@ pub enum SessionCapability {
     ChallengeResponse,
     Logout,
     Reconnect,
+    /// Restore a session from a host-retained refresh token without a password prompt.
+    SessionRestore,
 }
 
 /// One session operation and its current availability.
@@ -932,6 +934,22 @@ pub trait SessionProvider: Send + Sync {
         })
     }
 
+    /// Restores a provider session from a host-retained token.
+    ///
+    /// The default reports an unsupported operation. The token must stay in memory only; a durable
+    /// secure store is a platform adapter, not part of the core.
+    fn restore_session<'a>(
+        &'a self,
+        _account_name: &'a str,
+        _token: SecretText,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async {
+            Err(SessionError::UnsupportedSchema {
+                capability: ServiceCapability("session_restore".to_owned()),
+            })
+        })
+    }
+
     /// Returns a bounded, secret-free protocol snapshot when the provider can report one.
     ///
     /// The default is `None` so existing providers remain valid. Implementations must not block,
@@ -1055,6 +1073,22 @@ impl Session {
             ContentError::unsupported("session logout", Capability::SessionControlPlane)
         })?;
         provider.logout().await.map_err(ContentError::Session)
+    }
+
+    /// Restores a provider-owned session from a host-retained refresh token.
+    pub async fn restore_session(
+        &self,
+        account_name: &str,
+        token: SecretText,
+    ) -> Result<(), ContentError> {
+        self.require(SessionCapability::SessionRestore, "session restore")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session restore", Capability::SessionControlPlane)
+        })?;
+        provider
+            .restore_session(account_name, token)
+            .await
+            .map_err(ContentError::Session)
     }
 
     /// Re-establishes the provider-owned connection and session after a connection loss.
@@ -2064,6 +2098,153 @@ mod tests {
                 session.reconnect().await,
                 Err(ContentError::Unsupported { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn account_session_restores_and_reconnects_with_a_retained_token() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader, ProtoClientLogon,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // A restore and a reconnect each perform one ClientHello plus one token logon.
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut prefix = [0_u8; 8];
+                    stream.read_exact(&mut prefix).await.unwrap();
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    assert_eq!(request.emsg.value(), message_ids::CLIENT_HELLO);
+
+                    let mut prefix = [0_u8; 8];
+                    stream.read_exact(&mut prefix).await.unwrap();
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    let MessageHeader::Protobuf { fields, .. } = request.header else {
+                        panic!("expected protobuf logon request")
+                    };
+                    assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+                    let logon =
+                        ProtoClientLogon::decode(request.body, config.proto_limits).unwrap();
+                    assert_eq!(
+                        logon
+                            .access_token
+                            .as_ref()
+                            .map(|token| token.expose_secret()),
+                        Some("refresh-token")
+                    );
+
+                    let body = ProtoClientLogonResponse {
+                        eresult: Some(1),
+                        heartbeat_seconds: Some(30),
+                        cell_id: Some(211),
+                        ..ProtoClientLogonResponse::default()
+                    }
+                    .encode(config.proto_limits)
+                    .unwrap();
+                    let response = encode_protobuf_message_with_header(
+                        EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                        &ProtoHeaderFields {
+                            target_job: fields.source_job,
+                            source_job: WireJobId::new(99),
+                            ..ProtoHeaderFields::default()
+                        },
+                        &body,
+                        config.message_limits,
+                    )
+                    .unwrap();
+                    let response = encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                    stream.write_all(&response).await.unwrap();
+                }
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(provider.clone()),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+
+            // Restore uses the retained token, never the password provider.
+            session
+                .restore_session("account-name", SecretText::new("refresh-token".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // A reconnect repeats the token logon without a password prompt.
+            let outcome = session.reconnect().await.unwrap();
+            assert_eq!(outcome.replayable_requests, 0);
+            assert_eq!(outcome.abandoned_requests, 0);
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // Neither the provider nor its metrics ever render the token.
+            let rendered = format!("{provider:?}");
+            assert!(!rendered.contains("refresh-token"));
+            assert!(!rendered.contains("unused-password"));
+
+            // Logout clears the retained token, so a later reconnect cannot silently succeed.
+            session.logout().await.unwrap();
+            assert!(matches!(
+                session.reconnect().await,
+                Err(ContentError::Session(
+                    SessionError::AuthenticationFailure { .. }
+                ))
+            ));
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
+
+            server.await.unwrap();
         });
     }
 
