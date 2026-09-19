@@ -261,6 +261,15 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Download scheduling is now fair and bounded instead of strictly file-by-file. `SchedulePolicy` and
+  `DownloadSchedule` produce a deterministic round-robin order across a plan's files, so every file
+  progresses and a small file finishes in the first round instead of waiting behind the largest one,
+  and they expose the `max_in_flight` budget an executor must honor; a zero budget or a schedule that
+  does not cover exactly the plan's chunks is refused. `DownloadEngine::run_with_schedule` executes the
+  order with unchanged journal, cancellation, and pause semantics, and a test proves the fetch
+  sequence follows the schedule while the published bytes stay byte-identical. The asynchronous
+  executor that actually keeps several chunks in flight remains open against the exclusive chunk-source
+  seam.
 - Host adapters for credentials and device identity now exist behind the existing seams.
   `MemoryCredentialStore` implements `CredentialStore` with validated account names and redacted
   diagnostics, and is explicitly process-lifetime-only rather than durable; the three platform secure
@@ -428,7 +437,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 367 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 372 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

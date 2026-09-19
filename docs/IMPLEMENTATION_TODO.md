@@ -335,7 +335,15 @@ Status: `[~]`
   byte budget. A validated read refreshes an entry's recency, a pass already within budget changes
   nothing, the scan limit is enforced with a typed error instead of unbounded memory, and eviction
   never follows a symlink or touches staging, published content, or checkpoint state.
-- [ ] Implement asynchronous concurrent downloads with bounded fairness and cancellation.
+- [~] Implement asynchronous concurrent downloads with bounded fairness and cancellation. The
+  fairness half is implemented: `SchedulePolicy` and `DownloadSchedule` build a deterministic
+  round-robin order across files so every file progresses and small files finish early, expose the
+  `max_in_flight` budget an executor must honor, and refuse zero budgets or a schedule that does not
+  cover exactly the plan's chunks. `DownloadEngine::run_with_schedule` executes that order with
+  unchanged durability semantics, cancellation, and pause behavior, and a test proves the fetch
+  sequence follows the schedule while the published bytes stay identical. The asynchronous executor
+  that actually keeps `max_in_flight` chunks in flight remains open, because the chunk source seam is
+  exclusive and a real CDN source must first supply a shared read boundary.
 - [x] Implement restart reconciliation and orphan staging cleanup.
   `DownloadEngine::reconcile` judges durable staging by whether a valid checkpoint journal still
   covers it instead of by age alone: a valid journal with staged files stays resumable, a valid

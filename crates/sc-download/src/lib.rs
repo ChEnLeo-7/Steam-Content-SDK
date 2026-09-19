@@ -5,10 +5,12 @@
 //! written at its manifest offset, synchronized, and then recorded in a Manifest-bound journal.
 
 mod registry;
+mod scheduler;
 
 pub use registry::{
     DownloadTaskRecord, TaskRegistry, TaskRegistryError, TaskRegistryLimits, TaskRegistryLoad,
 };
+pub use scheduler::{DownloadSchedule, SchedulePolicy};
 
 use sc_depot::{decode_chunk, DecodeLimits, DepotError};
 use sc_storage::{
@@ -502,6 +504,34 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         source: &mut C,
         control: &TaskControl,
     ) -> Result<DownloadResult, DownloadError> {
+        let order = request.plan.order().to_vec();
+        self.run_with_order(request, source, control, &order)
+    }
+
+    /// Runs a request in an explicit chunk order while keeping the same durability semantics.
+    ///
+    /// The order only changes which chunk is fetched next. Committed work is still recorded in the
+    /// journal before it is reported, so a schedule can never commit more than an interrupted run
+    /// had already durably written.
+    pub fn run_with_schedule<C: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut C,
+        control: &TaskControl,
+        schedule: &DownloadSchedule,
+    ) -> Result<DownloadResult, DownloadError> {
+        schedule.validate_for(&request.plan)?;
+        let order = schedule.order();
+        self.run_with_order(request, source, control, &order)
+    }
+
+    fn run_with_order<C: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut C,
+        control: &TaskControl,
+        order: &[ChunkKey],
+    ) -> Result<DownloadResult, DownloadError> {
         let task_number = NEXT_TASK_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 value.checked_add(1)
@@ -543,7 +573,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 file_index: record.identity.file_index,
                 chunk_index: record.identity.chunk_index,
             };
-            if request.plan.order.contains(&key) {
+            if order.contains(&key) {
                 durable.insert(key, record);
             }
         }
@@ -599,7 +629,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         let throughput_started = self.clock.now_micros();
         let throughput_committed_base = telemetry.committed_bytes;
 
-        for key in &request.plan.order {
+        for key in order {
             if control.is_cancelled() {
                 return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
             }
@@ -1536,6 +1566,80 @@ mod tests {
         assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scheduled_execution_follows_the_schedule_and_publishes_identical_bytes() {
+        struct RecordingSource {
+            inner: InMemoryChunkSource,
+            fetched: Vec<ChunkId>,
+        }
+
+        impl ChunkSource for RecordingSource {
+            fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+                self.fetched.push(chunk.id);
+                self.inner.fetch(chunk)
+            }
+        }
+
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let download = request(&root, manifest);
+        let schedule = download.plan.schedule(SchedulePolicy::default()).unwrap();
+
+        let ids_for = |keys: &[ChunkKey]| -> Vec<ChunkId> {
+            keys.iter()
+                .map(|key| {
+                    download.plan.manifest().files[key.file_index as usize].chunks
+                        [key.chunk_index as usize]
+                        .id
+                })
+                .collect()
+        };
+        let planned = ids_for(download.plan.order());
+        let scheduled = ids_for(&schedule.order());
+        // The fixture's first file holds two chunks, so a fair schedule really does reorder work.
+        assert_ne!(scheduled, planned);
+
+        let mut source = RecordingSource {
+            inner: source,
+            fetched: Vec::new(),
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let result = engine
+            .run_with_schedule(&download, &mut source, &TaskControl::default(), &schedule)
+            .unwrap();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(source.fetched, scheduled);
+        // Scheduling only changes the order: the published result is byte-identical.
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        assert_eq!(
+            fs::read(root.join("output/nested/two.txt")).unwrap(),
+            b"charlie"
+        );
+        assert!(!download.checkpoint_path.exists());
+
+        // A schedule that does not describe this plan is refused before any work starts.
+        let (other_manifest, _) = fixture_with_extra_chunk();
+        let other = request(&root, other_manifest);
+        assert!(matches!(
+            engine.run_with_schedule(&other, &mut source, &TaskControl::default(), &schedule),
+            Err(DownloadError::PlanInvalid(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn fixture_with_extra_chunk() -> (DepotManifest, InMemoryChunkSource) {
+        let (mut manifest, source) = fixture();
+        let extra = b"delta";
+        manifest.files[0].chunks.push(chunk(4, 11, extra));
+        manifest.files[0].size += u64::try_from(extra.len()).unwrap();
+        (manifest, source)
     }
 
     #[test]
