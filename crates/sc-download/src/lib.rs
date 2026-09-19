@@ -1,0 +1,2075 @@
+//! A synchronous, restartable local download engine.
+//!
+//! The engine accepts already-addressed encoded chunks from an injected [`ChunkSource`].  Network
+//! protocol, authentication, and CDN policy remain outside this crate.  Each decoded chunk is
+//! written at its manifest offset, synchronized, and then recorded in a Manifest-bound journal.
+
+use sc_depot::{decode_chunk, DecodeLimits, DepotError};
+use sc_storage::{
+    CheckpointIdentity, CheckpointJournal, CheckpointRecord, RandomAccessSink, RandomAccessSource,
+    StagingCleanupPolicy, StagingCleanupReport, StagingPreflight, StorageError, StorageProvider,
+};
+use sc_types::{
+    ChunkId, DepotManifest, ErrorCode, ManifestChunk, ManifestFile, RelativePath, SdkError,
+    TaskEvent, TaskId, TaskProgress, TaskState,
+};
+use sha1::{Digest, Sha1};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
+
+static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A location within a manifest file.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChunkKey {
+    pub file_index: u32,
+    pub chunk_index: u32,
+}
+
+/// A validated manifest execution plan.
+#[derive(Clone, Debug)]
+pub struct DownloadPlan {
+    manifest: DepotManifest,
+    order: Vec<ChunkKey>,
+    total_bytes: u64,
+}
+
+impl DownloadPlan {
+    /// Validates manifest layouts and creates the manifest-order plan.
+    pub fn new(manifest: DepotManifest) -> Result<Self, DownloadError> {
+        let mut order = Vec::new();
+        let mut total_bytes = 0_u64;
+        for (file_index, file) in manifest.files.iter().enumerate() {
+            let file_index = u32::try_from(file_index)
+                .map_err(|_| DownloadError::PlanInvalid("manifest has too many files"))?;
+            let mut expected_offset = 0_u64;
+            for (chunk_index, chunk) in file.chunks.iter().enumerate() {
+                let chunk_index = u32::try_from(chunk_index)
+                    .map_err(|_| DownloadError::PlanInvalid("file has too many chunks"))?;
+                if chunk.compressed_size == 0 || chunk.uncompressed_size == 0 {
+                    return Err(DownloadError::PlanInvalid("chunk size is zero"));
+                }
+                let end = chunk
+                    .offset
+                    .checked_add(chunk.uncompressed_size)
+                    .ok_or(DownloadError::ArithmeticOverflow)?;
+                if chunk.offset != expected_offset || end > file.size {
+                    return Err(DownloadError::PlanInvalid("chunk layout is not contiguous"));
+                }
+                expected_offset = end;
+                order.push(ChunkKey {
+                    file_index,
+                    chunk_index,
+                });
+            }
+            if expected_offset != file.size {
+                return Err(DownloadError::PlanInvalid(
+                    "file layout does not cover file",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(file.size)
+                .ok_or(DownloadError::ArithmeticOverflow)?;
+        }
+        Ok(Self {
+            manifest,
+            order,
+            total_bytes,
+        })
+    }
+
+    /// Returns the manifest used by this plan.
+    pub fn manifest(&self) -> &DepotManifest {
+        &self.manifest
+    }
+
+    /// Returns the checked total decoded length.
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Returns a conservative preflight reservation for complete staging output.
+    ///
+    /// The reservation intentionally does not discount final files or resumable staging because
+    /// neither has been validated when preflight runs.
+    pub const fn required_staging_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Returns the order in which chunks will be requested.
+    pub fn order(&self) -> &[ChunkKey] {
+        &self.order
+    }
+
+    /// Replaces manifest order with a validated permutation, useful for priority schedulers.
+    pub fn with_chunk_order(mut self, order: Vec<ChunkKey>) -> Result<Self, DownloadError> {
+        if order.len() != self.order.len() {
+            return Err(DownloadError::PlanInvalid(
+                "chunk order has the wrong length",
+            ));
+        }
+        let expected: BTreeSet<_> = self.order.iter().copied().collect();
+        let actual: BTreeSet<_> = order.iter().copied().collect();
+        if expected != actual {
+            return Err(DownloadError::PlanInvalid(
+                "chunk order is not a permutation",
+            ));
+        }
+        self.order = order;
+        Ok(self)
+    }
+}
+
+/// A download destination and its durable recovery journal.
+#[derive(Clone, Debug)]
+pub struct DownloadRequest {
+    pub plan: DownloadPlan,
+    pub destination: RelativePath,
+    pub checkpoint_path: PathBuf,
+    decode_key: Option<[u8; 32]>,
+    expected_file_hashes: BTreeMap<RelativePath, [u8; 20]>,
+}
+
+impl DownloadRequest {
+    /// Creates a request rooted at a safe relative destination directory.
+    pub fn new(
+        plan: DownloadPlan,
+        destination: impl AsRef<str>,
+        checkpoint_path: impl Into<PathBuf>,
+    ) -> Result<Self, DownloadError> {
+        let destination = RelativePath::new(destination.as_ref())
+            .map_err(|_| DownloadError::PlanInvalid("destination path is unsafe"))?;
+        Ok(Self {
+            plan,
+            destination,
+            checkpoint_path: checkpoint_path.into(),
+            decode_key: None,
+            expected_file_hashes: BTreeMap::new(),
+        })
+    }
+
+    /// Supplies an ephemeral AES-256 key for encrypted chunk payloads.
+    ///
+    /// The key is used only during this process and is never written to the checkpoint journal.
+    pub fn with_decode_key(mut self, key: [u8; 32]) -> Self {
+        self.decode_key = Some(key);
+        self
+    }
+
+    /// Adds an expected SHA-1 for a manifest-relative file.
+    pub fn with_file_sha1(
+        mut self,
+        path: impl AsRef<str>,
+        expected: [u8; 20],
+    ) -> Result<Self, DownloadError> {
+        let path = RelativePath::new(path.as_ref())
+            .map_err(|_| DownloadError::PlanInvalid("expected hash path is unsafe"))?;
+        if !self
+            .plan
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.path == path)
+        {
+            return Err(DownloadError::PlanInvalid(
+                "expected hash path is not in manifest",
+            ));
+        }
+        self.expected_file_hashes.insert(path, expected);
+        Ok(self)
+    }
+
+    fn destination_for(&self, file: &ManifestFile) -> Result<RelativePath, DownloadError> {
+        let path = format!("{}/{}", self.destination.as_str(), file.path.as_str());
+        RelativePath::new(path)
+            .map_err(|_| DownloadError::PlanInvalid("destination path is unsafe"))
+    }
+
+    fn staging_for(&self, file_index: u32) -> Result<RelativePath, DownloadError> {
+        let path = format!(
+            "{}/.sc-{}-{}.part",
+            self.destination.as_str(),
+            self.plan.manifest.manifest_id,
+            file_index
+        );
+        RelativePath::new(path).map_err(|_| DownloadError::PlanInvalid("staging path is unsafe"))
+    }
+}
+
+/// A source of encoded payloads.  It is deliberately independent of transport and protocol.
+pub trait ChunkSource {
+    /// Fetches one encoded payload for the supplied manifest metadata.
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError>;
+
+    /// Fetches a payload with transport accounting when the source can provide it.
+    fn fetch_with_telemetry(&mut self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        Ok(ChunkFetch {
+            payload: self.fetch(chunk)?,
+            retry_count: 0,
+            duplicate_bytes: 0,
+        })
+    }
+}
+
+/// One fetched payload and source-observed retry traffic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkFetch {
+    pub payload: Vec<u8>,
+    pub retry_count: u64,
+    pub duplicate_bytes: u64,
+}
+
+/// An owned local chunk source for deterministic tests and offline callers.
+#[derive(Clone, Debug, Default)]
+pub struct InMemoryChunkSource {
+    payloads: BTreeMap<ChunkId, Vec<u8>>,
+    fetches: BTreeMap<ChunkId, u64>,
+}
+
+impl InMemoryChunkSource {
+    /// Creates an empty source.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces an encoded payload.
+    pub fn insert(&mut self, id: ChunkId, payload: impl Into<Vec<u8>>) {
+        self.payloads.insert(id, payload.into());
+    }
+
+    /// Returns how many times a chunk has been requested.
+    pub fn fetch_count(&self, id: ChunkId) -> u64 {
+        self.fetches.get(&id).copied().unwrap_or(0)
+    }
+}
+
+impl ChunkSource for InMemoryChunkSource {
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        let count = self.fetches.entry(chunk.id).or_insert(0);
+        *count = count
+            .checked_add(1)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+        self.payloads
+            .get(&chunk.id)
+            .cloned()
+            .ok_or(DownloadError::MissingChunk(chunk.id))
+    }
+}
+
+/// Independent limits for the three bounded data stages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageBudgets {
+    pub max_network_buffer_bytes: u64,
+    pub max_decode_buffer_bytes: u64,
+    pub max_write_buffer_bytes: u64,
+}
+
+impl Default for StageBudgets {
+    fn default() -> Self {
+        Self {
+            max_network_buffer_bytes: 64 * 1024 * 1024,
+            max_decode_buffer_bytes: 256 * 1024 * 1024,
+            max_write_buffer_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// Engine configuration for bounded decoding and staging.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DownloadConfig {
+    pub budgets: StageBudgets,
+    pub decode_limits: DecodeLimits,
+}
+
+/// Thread-safe boundary controls for a synchronous run.
+#[derive(Clone, Debug, Default)]
+pub struct TaskControl {
+    inner: Arc<TaskControlInner>,
+}
+
+#[derive(Debug, Default)]
+struct TaskControlInner {
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl TaskControl {
+    /// Requests a pause at the next durable chunk boundary.
+    pub fn pause(&self) {
+        self.inner.paused.store(true, Ordering::Release);
+    }
+
+    /// Clears a prior pause request.
+    pub fn resume(&self) {
+        self.inner.paused.store(false, Ordering::Release);
+        self.inner.cancelled.store(false, Ordering::Release);
+    }
+
+    /// Requests cancellation.  Durable checkpoints remain available for a later resume.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns whether pausing was requested.
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::Acquire)
+    }
+}
+
+/// Monotonic time used for deterministic synchronous telemetry.
+pub trait Clock {
+    /// Returns elapsed monotonic microseconds in an arbitrary process-local epoch.
+    fn now_micros(&self) -> u64;
+}
+
+/// The default process-local monotonic clock.
+#[derive(Clone, Debug)]
+pub struct SystemClock {
+    started: Instant,
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_micros(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Observations for one bounded synchronous pipeline stage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StageTelemetry {
+    pub operations: u64,
+    pub queued: u64,
+    pub peak_queued: u64,
+    pub active: u64,
+    pub peak_active: u64,
+    pub wait_micros: u64,
+    pub duration_micros: u64,
+}
+
+impl StageTelemetry {
+    fn observe<T>(
+        &mut self,
+        clock: &impl Clock,
+        operation: impl FnOnce() -> Result<T, DownloadError>,
+    ) -> Result<T, DownloadError> {
+        self.operations = checked_add(self.operations, 1)?;
+        let started = clock.now_micros();
+        self.active = checked_add(self.active, 1)?;
+        self.peak_active = self.peak_active.max(self.active);
+        let result = operation();
+        let finished = clock.now_micros();
+        self.active = self
+            .active
+            .checked_sub(1)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+        let elapsed = finished
+            .checked_sub(started)
+            .ok_or(DownloadError::ClockNotMonotonic)?;
+        self.duration_micros = checked_add(self.duration_micros, elapsed)?;
+        result
+    }
+}
+
+/// Cumulative byte rates sampled at a durable Chunk boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThroughputSample {
+    pub elapsed_micros: u64,
+    pub network_bytes_per_second: u64,
+    pub decoded_bytes_per_second: u64,
+    pub written_bytes_per_second: u64,
+    pub committed_bytes_per_second: u64,
+}
+
+/// Observable bounded-stage counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DownloadTelemetry {
+    pub network_bytes: u64,
+    pub decoded_bytes: u64,
+    pub written_bytes: u64,
+    pub committed_bytes: u64,
+    pub duplicate_bytes: u64,
+    pub retry_count: u64,
+    pub network_peak_bytes: u64,
+    pub decode_peak_bytes: u64,
+    pub write_peak_bytes: u64,
+    pub network: StageTelemetry,
+    pub decode: StageTelemetry,
+    pub write: StageTelemetry,
+    pub checkpoint: StageTelemetry,
+    pub throughput_samples: Vec<ThroughputSample>,
+    pub staging_preflight: Option<StagingPreflight>,
+    pub checkpoint_count: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+/// The result of a run, including all typed events emitted during that run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadResult {
+    pub task: DownloadTask,
+    pub outcome: DownloadOutcome,
+    pub telemetry: DownloadTelemetry,
+}
+
+/// A terminal outcome that is not an engine error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+/// A task snapshot and its typed event history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadTask {
+    pub id: TaskId,
+    pub state: TaskState,
+    pub progress: TaskProgress,
+    pub events: Vec<TaskEvent>,
+}
+
+impl DownloadTask {
+    /// Returns the task's event history.
+    pub fn events(&self) -> &[TaskEvent] {
+        &self.events
+    }
+}
+
+/// A synchronous download engine over an injected storage provider.
+pub struct DownloadEngine<S, C = SystemClock> {
+    storage: S,
+    config: DownloadConfig,
+    clock: C,
+}
+
+impl<S> DownloadEngine<S, SystemClock> {
+    /// Creates an engine with independent network/decode/write budgets.
+    pub fn new(storage: S, config: DownloadConfig) -> Self {
+        Self {
+            storage,
+            config,
+            clock: SystemClock::default(),
+        }
+    }
+}
+
+impl<S, C> DownloadEngine<S, C> {
+    /// Creates an engine with an injected monotonic clock.
+    pub fn with_clock(storage: S, config: DownloadConfig, clock: C) -> Self {
+        Self {
+            storage,
+            config,
+            clock,
+        }
+    }
+
+    /// Returns the configured storage provider.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+}
+
+impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
+    /// Runs a request synchronously until completion, pause, cancellation, or failure.
+    pub fn run<C: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut C,
+        control: &TaskControl,
+    ) -> Result<DownloadResult, DownloadError> {
+        let task_number = NEXT_TASK_ID
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| DownloadError::ArithmeticOverflow)?;
+        let task_id = TaskId::new(task_number);
+        let mut task = DownloadTask {
+            id: task_id,
+            state: TaskState::Queued,
+            progress: TaskProgress::new(Some(request.plan.total_bytes())),
+            events: vec![TaskEvent::TaskCreated { task_id }],
+        };
+        let mut telemetry = DownloadTelemetry {
+            staging_preflight: Some(
+                self.storage
+                    .preflight_staging(request.plan.required_staging_bytes())?,
+            ),
+            ..DownloadTelemetry::default()
+        };
+        phase(&mut task, TaskState::Resolving);
+        task.events.push(TaskEvent::ManifestResolved {
+            manifest_id: request.plan.manifest.manifest_id,
+        });
+
+        let (mut journal, records) = CheckpointJournal::open(
+            &request.checkpoint_path,
+            request.plan.manifest.app_id,
+            request.plan.manifest.depot_id,
+            request.plan.manifest.manifest_id,
+        )?;
+        let mut durable = BTreeMap::new();
+        for record in records {
+            let key = ChunkKey {
+                file_index: record.identity.file_index,
+                chunk_index: record.identity.chunk_index,
+            };
+            if request.plan.order.contains(&key) {
+                durable.insert(key, record);
+            }
+        }
+
+        let mut sinks: Vec<Option<S::Sink>> = (0..request.plan.manifest.files.len())
+            .map(|_| None)
+            .collect();
+        let mut published = vec![false; request.plan.manifest.files.len()];
+        for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
+            let file_index =
+                u32::try_from(file_index).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            let staging = request.staging_for(file_index)?;
+            let destination = request.destination_for(file)?;
+            if self.storage.staging_exists(&staging)? {
+                sinks[file_index as usize] = Some(self.storage.open_staging(&staging, file.size)?);
+            } else {
+                match self.storage.open_source(&destination) {
+                    Ok(mut existing) => {
+                        if verify_file_source(
+                            &mut existing,
+                            file,
+                            request.expected_file_hashes.get(&file.path),
+                            &self.config.budgets,
+                        )? {
+                            published[file_index as usize] = true;
+                            add_progress(&mut task.progress.committed_bytes, file.size)?;
+                            add_progress(&mut task.progress.decoded_bytes, file.size)?;
+                            add_progress(&mut task.progress.cache_bytes, file.size)?;
+                            add_progress(&mut telemetry.committed_bytes, file.size)?;
+                            telemetry.cache_hits = checked_add(telemetry.cache_hits, 1)?;
+                        } else {
+                            telemetry.cache_misses = checked_add(telemetry.cache_misses, 1)?;
+                            sinks[file_index as usize] =
+                                Some(self.storage.open_staging(&staging, file.size)?);
+                        }
+                    }
+                    Err(StorageError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        telemetry.cache_misses = checked_add(telemetry.cache_misses, 1)?;
+                        sinks[file_index as usize] =
+                            Some(self.storage.open_staging(&staging, file.size)?);
+                    }
+                    Err(error) => return Err(DownloadError::Storage(error)),
+                }
+            }
+        }
+
+        phase(&mut task, TaskState::Downloading);
+        if task.progress.committed_bytes != 0 {
+            task.events.push(TaskEvent::Resumed);
+        }
+        let throughput_started = self.clock.now_micros();
+        let throughput_committed_base = telemetry.committed_bytes;
+
+        for key in &request.plan.order {
+            if control.is_cancelled() {
+                return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
+            }
+            if control.is_paused() {
+                return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+            }
+            let file = &request.plan.manifest.files[key.file_index as usize];
+            if published[key.file_index as usize] {
+                continue;
+            }
+            let chunk = &file.chunks[key.chunk_index as usize];
+            if checkpoint_is_valid(
+                durable.get(key),
+                request,
+                *key,
+                chunk,
+                &self.config.budgets,
+                sinks[key.file_index as usize]
+                    .as_mut()
+                    .ok_or(DownloadError::PlanInvalid("missing staging sink"))?,
+            )? {
+                add_progress(&mut task.progress.committed_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut task.progress.decoded_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut task.progress.cache_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut telemetry.committed_bytes, chunk.uncompressed_size)?;
+                telemetry.cache_hits = checked_add(telemetry.cache_hits, 1)?;
+                continue;
+            }
+            telemetry.cache_misses = checked_add(telemetry.cache_misses, 1)?;
+            ensure_budget(
+                "network",
+                chunk.compressed_size,
+                self.config.budgets.max_network_buffer_bytes,
+            )?;
+            ensure_budget(
+                "decode",
+                chunk.uncompressed_size,
+                self.config.budgets.max_decode_buffer_bytes,
+            )?;
+            ensure_budget(
+                "write",
+                chunk.uncompressed_size,
+                self.config.budgets.max_write_buffer_bytes,
+            )?;
+            let fetched = telemetry
+                .network
+                .observe(&self.clock, || source.fetch_with_telemetry(chunk))?;
+            telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
+            telemetry.duplicate_bytes =
+                checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
+            task.progress.duplicate_bytes =
+                checked_add(task.progress.duplicate_bytes, fetched.duplicate_bytes)?;
+            let payload = fetched.payload;
+            let network_length =
+                u64::try_from(payload.len()).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            let total_network_length = checked_add(network_length, fetched.duplicate_bytes)?;
+            telemetry.network_peak_bytes = telemetry.network_peak_bytes.max(network_length);
+            ensure_budget(
+                "network",
+                network_length,
+                self.config.budgets.max_network_buffer_bytes,
+            )?;
+            add_progress(&mut telemetry.network_bytes, total_network_length)?;
+            add_progress(&mut task.progress.network_bytes, total_network_length)?;
+            let decoded = telemetry.decode.observe(&self.clock, || {
+                decode_chunk(
+                    &payload,
+                    chunk,
+                    request.decode_key.as_ref(),
+                    self.config.decode_limits,
+                )
+                .map_err(DownloadError::from)
+            })?;
+            let decoded_length =
+                u64::try_from(decoded.len()).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            telemetry.decode_peak_bytes = telemetry.decode_peak_bytes.max(decoded_length);
+            ensure_budget(
+                "decode",
+                decoded_length,
+                self.config.budgets.max_decode_buffer_bytes,
+            )?;
+            telemetry.write_peak_bytes = telemetry.write_peak_bytes.max(decoded_length);
+            ensure_budget(
+                "write",
+                decoded_length,
+                self.config.budgets.max_write_buffer_bytes,
+            )?;
+            let sink = sinks[key.file_index as usize]
+                .as_mut()
+                .ok_or(DownloadError::PlanInvalid("missing staging sink"))?;
+            telemetry.write.observe(&self.clock, || {
+                sink.write_at(chunk.offset, &decoded)?;
+                sink.sync()?;
+                Ok(())
+            })?;
+            add_progress(&mut telemetry.decoded_bytes, decoded_length)?;
+            add_progress(&mut task.progress.decoded_bytes, decoded_length)?;
+            add_progress(&mut telemetry.written_bytes, decoded_length)?;
+            add_progress(&mut task.progress.written_bytes, decoded_length)?;
+            let record = CheckpointRecord {
+                identity: checkpoint_identity(&request.plan.manifest, *key, chunk),
+                committed_bytes: chunk.uncompressed_size,
+            };
+            telemetry.checkpoint.observe(&self.clock, || {
+                journal.append(record)?;
+                Ok(())
+            })?;
+            durable.insert(*key, record);
+            add_progress(&mut telemetry.committed_bytes, decoded_length)?;
+            add_progress(&mut task.progress.committed_bytes, decoded_length)?;
+            telemetry.checkpoint_count = checked_add(telemetry.checkpoint_count, 1)?;
+            telemetry.throughput_samples.push(throughput_sample(
+                throughput_started,
+                self.clock.now_micros(),
+                throughput_committed_base,
+                &telemetry,
+            )?);
+            task.events.push(TaskEvent::ChunkProgress {
+                chunk_id: chunk.id,
+                progress: task.progress,
+            });
+            task.events.push(TaskEvent::CheckpointCommitted {
+                committed_bytes: task.progress.committed_bytes,
+            });
+        }
+
+        phase(&mut task, TaskState::Verifying);
+        for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
+            if published[file_index] {
+                continue;
+            }
+            let sink = sinks[file_index]
+                .as_mut()
+                .ok_or(DownloadError::PlanInvalid("missing staging sink"))?;
+            verify_file_sink(
+                sink,
+                file,
+                request.expected_file_hashes.get(&file.path),
+                &self.config.budgets,
+            )?;
+        }
+
+        if control.is_cancelled() {
+            return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
+        }
+        if control.is_paused() {
+            return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+        }
+        drop(sinks);
+        phase(&mut task, TaskState::Committing);
+        for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
+            if published[file_index] {
+                continue;
+            }
+            let file_index =
+                u32::try_from(file_index).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            self.storage.publish(
+                &request.staging_for(file_index)?,
+                &request.destination_for(file)?,
+            )?;
+        }
+        drop(journal);
+        CheckpointJournal::remove(&request.checkpoint_path)?;
+        phase(&mut task, TaskState::Completed);
+        task.events.push(TaskEvent::Completed);
+        Ok(DownloadResult {
+            task,
+            outcome: DownloadOutcome::Completed,
+            telemetry,
+        })
+    }
+
+    /// Removes this request's resumable staging files and journal.
+    pub fn cleanup(&self, request: &DownloadRequest) -> Result<(), DownloadError> {
+        for (index, _) in request.plan.manifest.files.iter().enumerate() {
+            let index = u32::try_from(index).map_err(|_| DownloadError::ArithmeticOverflow)?;
+            self.storage.remove(&request.staging_for(index)?)?;
+        }
+        CheckpointJournal::remove(&request.checkpoint_path)?;
+        Ok(())
+    }
+
+    /// Removes old files from SDK-private staging without touching published destinations.
+    pub fn cleanup_abandoned(
+        &self,
+        policy: StagingCleanupPolicy,
+    ) -> Result<StagingCleanupReport, DownloadError> {
+        self.storage.cleanup_staging(policy).map_err(Into::into)
+    }
+}
+
+fn throughput_sample(
+    started: u64,
+    finished: u64,
+    committed_base: u64,
+    telemetry: &DownloadTelemetry,
+) -> Result<ThroughputSample, DownloadError> {
+    let elapsed_micros = finished
+        .checked_sub(started)
+        .ok_or(DownloadError::ClockNotMonotonic)?;
+    let committed_bytes = telemetry
+        .committed_bytes
+        .checked_sub(committed_base)
+        .ok_or(DownloadError::ArithmeticOverflow)?;
+    Ok(ThroughputSample {
+        elapsed_micros,
+        network_bytes_per_second: byte_rate(telemetry.network_bytes, elapsed_micros)?,
+        decoded_bytes_per_second: byte_rate(telemetry.decoded_bytes, elapsed_micros)?,
+        written_bytes_per_second: byte_rate(telemetry.written_bytes, elapsed_micros)?,
+        committed_bytes_per_second: byte_rate(committed_bytes, elapsed_micros)?,
+    })
+}
+
+fn byte_rate(bytes: u64, elapsed_micros: u64) -> Result<u64, DownloadError> {
+    if elapsed_micros == 0 {
+        return Ok(0);
+    }
+    let rate = u128::from(bytes)
+        .checked_mul(1_000_000)
+        .ok_or(DownloadError::ArithmeticOverflow)?
+        / u128::from(elapsed_micros);
+    u64::try_from(rate).map_err(|_| DownloadError::ArithmeticOverflow)
+}
+
+fn checkpoint_identity(
+    manifest: &DepotManifest,
+    key: ChunkKey,
+    chunk: &ManifestChunk,
+) -> CheckpointIdentity {
+    CheckpointIdentity {
+        app_id: manifest.app_id,
+        depot_id: manifest.depot_id,
+        manifest_id: manifest.manifest_id,
+        file_index: key.file_index,
+        chunk_index: key.chunk_index,
+        chunk_id: chunk.id,
+        offset: chunk.offset,
+        compressed_size: chunk.compressed_size,
+        uncompressed_size: chunk.uncompressed_size,
+        checksum: chunk.checksum,
+    }
+}
+
+fn checkpoint_is_valid<S: RandomAccessSink>(
+    record: Option<&CheckpointRecord>,
+    request: &DownloadRequest,
+    key: ChunkKey,
+    chunk: &ManifestChunk,
+    budgets: &StageBudgets,
+    sink: &mut S,
+) -> Result<bool, DownloadError> {
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    if record.identity != checkpoint_identity(&request.plan.manifest, key, chunk)
+        || record.committed_bytes != chunk.uncompressed_size
+    {
+        return Ok(false);
+    }
+    ensure_budget(
+        "decode",
+        chunk.uncompressed_size,
+        budgets.max_decode_buffer_bytes,
+    )?;
+    let length =
+        usize::try_from(chunk.uncompressed_size).map_err(|_| DownloadError::ArithmeticOverflow)?;
+    let mut bytes = vec![0_u8; length];
+    read_exact_sink(sink, chunk.offset, &mut bytes)?;
+    if sc_depot::adler32_checksum(&bytes) != chunk.checksum {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn verify_file_source(
+    source: &mut impl RandomAccessSource,
+    file: &ManifestFile,
+    expected_hash: Option<&[u8; 20]>,
+    budgets: &StageBudgets,
+) -> Result<bool, DownloadError> {
+    if source.len()? != file.size {
+        return Ok(false);
+    }
+    let mut hasher = Sha1::new();
+    for chunk in &file.chunks {
+        ensure_budget(
+            "decode",
+            chunk.uncompressed_size,
+            budgets.max_decode_buffer_bytes,
+        )?;
+        let length = usize::try_from(chunk.uncompressed_size)
+            .map_err(|_| DownloadError::ArithmeticOverflow)?;
+        let mut bytes = vec![0_u8; length];
+        read_exact_source(source, chunk.offset, &mut bytes)?;
+        if sc_depot::adler32_checksum(&bytes) != chunk.checksum {
+            return Ok(false);
+        }
+        hasher.update(&bytes);
+    }
+    let actual: [u8; 20] = hasher.finalize().into();
+    if let Some(expected) = expected_hash {
+        if expected != &actual {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn verify_file_sink<S: RandomAccessSink>(
+    sink: &mut S,
+    file: &ManifestFile,
+    expected_hash: Option<&[u8; 20]>,
+    budgets: &StageBudgets,
+) -> Result<(), DownloadError> {
+    if sink.len()? != file.size {
+        return Err(DownloadError::LengthMismatch {
+            path: file.path.clone(),
+            expected: file.size,
+            actual: sink.len()?,
+        });
+    }
+    let mut hasher = Sha1::new();
+    for chunk in &file.chunks {
+        ensure_budget(
+            "decode",
+            chunk.uncompressed_size,
+            budgets.max_decode_buffer_bytes,
+        )?;
+        let length = usize::try_from(chunk.uncompressed_size)
+            .map_err(|_| DownloadError::ArithmeticOverflow)?;
+        let mut bytes = vec![0_u8; length];
+        read_exact_sink(sink, chunk.offset, &mut bytes)?;
+        let actual_checksum = sc_depot::adler32_checksum(&bytes);
+        if actual_checksum != chunk.checksum {
+            return Err(DownloadError::ChecksumMismatch {
+                chunk_id: chunk.id,
+                expected: chunk.checksum,
+                actual: actual_checksum,
+            });
+        }
+        hasher.update(&bytes);
+    }
+    let actual: [u8; 20] = hasher.finalize().into();
+    if let Some(expected) = expected_hash {
+        if expected != &actual {
+            return Err(DownloadError::HashMismatch {
+                path: file.path.clone(),
+                expected: *expected,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_sink<S: RandomAccessSink>(
+    sink: &mut S,
+    offset: u64,
+    bytes: &mut [u8],
+) -> Result<(), DownloadError> {
+    let mut read = 0_usize;
+    while read < bytes.len() {
+        let read_offset = offset
+            .checked_add(u64::try_from(read).map_err(|_| DownloadError::ArithmeticOverflow)?)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+        let count = sink.read_at(read_offset, &mut bytes[read..])?;
+        if count == 0 {
+            return Err(DownloadError::LengthMismatch {
+                path: RelativePath::new("staging").expect("literal path is safe"),
+                expected: u64::try_from(bytes.len())
+                    .map_err(|_| DownloadError::ArithmeticOverflow)?,
+                actual: u64::try_from(read).map_err(|_| DownloadError::ArithmeticOverflow)?,
+            });
+        }
+        read = read
+            .checked_add(count)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+    }
+    Ok(())
+}
+
+fn read_exact_source<S: RandomAccessSource>(
+    source: &mut S,
+    offset: u64,
+    bytes: &mut [u8],
+) -> Result<(), DownloadError> {
+    let mut read = 0_usize;
+    while read < bytes.len() {
+        let read_offset = offset
+            .checked_add(u64::try_from(read).map_err(|_| DownloadError::ArithmeticOverflow)?)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+        let count = source.read_at(read_offset, &mut bytes[read..])?;
+        if count == 0 {
+            return Err(DownloadError::PlanInvalid("file is shorter than manifest"));
+        }
+        read = read
+            .checked_add(count)
+            .ok_or(DownloadError::ArithmeticOverflow)?;
+    }
+    Ok(())
+}
+
+fn ensure_budget(stage: &'static str, requested: u64, limit: u64) -> Result<(), DownloadError> {
+    if requested > limit {
+        return Err(DownloadError::BudgetExceeded {
+            stage,
+            requested,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn phase(task: &mut DownloadTask, state: TaskState) {
+    task.state = state;
+    task.events.push(TaskEvent::PhaseChanged { state });
+}
+
+fn finish_control(
+    mut task: DownloadTask,
+    telemetry: DownloadTelemetry,
+    outcome: DownloadOutcome,
+) -> DownloadResult {
+    task.state = match outcome {
+        DownloadOutcome::Paused => TaskState::Paused,
+        DownloadOutcome::Cancelled => TaskState::Cancelled,
+        DownloadOutcome::Completed => TaskState::Completed,
+    };
+    task.events
+        .push(TaskEvent::PhaseChanged { state: task.state });
+    match outcome {
+        DownloadOutcome::Paused => task.events.push(TaskEvent::Paused),
+        DownloadOutcome::Cancelled => task.events.push(TaskEvent::Cancelled),
+        DownloadOutcome::Completed => task.events.push(TaskEvent::Completed),
+    }
+    DownloadResult {
+        task,
+        outcome,
+        telemetry,
+    }
+}
+
+fn add_progress(value: &mut u64, amount: u64) -> Result<(), DownloadError> {
+    *value = value
+        .checked_add(amount)
+        .ok_or(DownloadError::ArithmeticOverflow)?;
+    Ok(())
+}
+
+fn checked_add(left: u64, right: u64) -> Result<u64, DownloadError> {
+    left.checked_add(right)
+        .ok_or(DownloadError::ArithmeticOverflow)
+}
+
+/// Download-specific failures.  No variant carries payload bytes or credentials.
+#[derive(Debug)]
+pub enum DownloadError {
+    Storage(StorageError),
+    Decode(DepotError),
+    Source(String),
+    MissingChunk(ChunkId),
+    PlanInvalid(&'static str),
+    ArithmeticOverflow,
+    ClockNotMonotonic,
+    BudgetExceeded {
+        stage: &'static str,
+        requested: u64,
+        limit: u64,
+    },
+    LengthMismatch {
+        path: RelativePath,
+        expected: u64,
+        actual: u64,
+    },
+    ChecksumMismatch {
+        chunk_id: ChunkId,
+        expected: u32,
+        actual: u32,
+    },
+    HashMismatch {
+        path: RelativePath,
+        expected: [u8; 20],
+        actual: [u8; 20],
+    },
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(error) => error.fmt(formatter),
+            Self::Decode(error) => error.fmt(formatter),
+            Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
+            Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
+            Self::PlanInvalid(reason) => write!(formatter, "invalid download plan: {reason}"),
+            Self::ArithmeticOverflow => formatter.write_str("download arithmetic overflowed"),
+            Self::ClockNotMonotonic => formatter.write_str("download clock is not monotonic"),
+            Self::BudgetExceeded {
+                stage,
+                requested,
+                limit,
+            } => {
+                write!(
+                    formatter,
+                    "{stage} stage request {requested} exceeds budget {limit}"
+                )
+            }
+            Self::LengthMismatch {
+                path,
+                expected,
+                actual,
+            } => {
+                write!(
+                    formatter,
+                    "file {path} has length {actual}, expected {expected}"
+                )
+            }
+            Self::ChecksumMismatch {
+                chunk_id,
+                expected,
+                actual,
+            } => {
+                write!(
+                    formatter,
+                    "chunk {chunk_id} checksum {actual:#x}, expected {expected:#x}"
+                )
+            }
+            Self::HashMismatch { path, .. } => write!(formatter, "file {path} hash does not match"),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+impl From<StorageError> for DownloadError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<DepotError> for DownloadError {
+    fn from(error: DepotError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+impl DownloadError {
+    /// Maps the failure to the stable shared error family.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Storage(StorageError::CheckpointIdentityMismatch)
+            | Self::Storage(StorageError::InvalidCheckpoint(_)) => ErrorCode::CheckpointInvalid,
+            Self::Storage(StorageError::StorageFull { .. }) => ErrorCode::StorageFull,
+            Self::Storage(_) | Self::LengthMismatch { .. } => ErrorCode::StorageUnavailable,
+            Self::Decode(_) | Self::ChecksumMismatch { .. } | Self::HashMismatch { .. } => {
+                ErrorCode::ContentCorrupted
+            }
+            Self::BudgetExceeded { .. } => ErrorCode::LimitExceeded,
+            Self::PlanInvalid(_) | Self::ArithmeticOverflow | Self::ClockNotMonotonic => {
+                ErrorCode::InvalidInput
+            }
+            Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
+        }
+    }
+
+    /// Produces the shared sanitized error value.
+    pub fn sdk_error(&self) -> SdkError {
+        SdkError::new(self.code(), self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_depot::adler32_checksum;
+    use sc_storage::{AvailableSpace, FileSink, FileSource, FileStorage};
+    use sc_types::{AppId, ChunkCompression, DepotId, ManifestId};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEST_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+    fn root() -> PathBuf {
+        let suffix = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("sc-download-test-{}-{suffix}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    fn chunk(id: u8, offset: u64, data: &[u8]) -> ManifestChunk {
+        ManifestChunk {
+            id: ChunkId::from_bytes([id; 20]),
+            offset,
+            compressed_size: u64::try_from(data.len()).unwrap(),
+            uncompressed_size: u64::try_from(data.len()).unwrap(),
+            checksum: adler32_checksum(data),
+            compression: ChunkCompression::Stored,
+        }
+    }
+
+    fn fixture() -> (DepotManifest, InMemoryChunkSource) {
+        let first = b"alpha";
+        let second = b"bravo!";
+        let third = b"charlie";
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![
+                ManifestFile {
+                    path: RelativePath::new("one.txt").unwrap(),
+                    size: 11,
+                    flags: 0,
+                    chunks: vec![chunk(1, 0, first), chunk(2, 5, second)],
+                },
+                ManifestFile {
+                    path: RelativePath::new("nested/two.txt").unwrap(),
+                    size: 7,
+                    flags: 0,
+                    chunks: vec![chunk(3, 0, third)],
+                },
+            ],
+        );
+        let mut source = InMemoryChunkSource::new();
+        source.insert(ChunkId::from_bytes([1; 20]), first);
+        source.insert(ChunkId::from_bytes([2; 20]), second);
+        source.insert(ChunkId::from_bytes([3; 20]), third);
+        (manifest, source)
+    }
+
+    fn request(root: &Path, manifest: DepotManifest) -> DownloadRequest {
+        DownloadRequest::new(
+            DownloadPlan::new(manifest).unwrap(),
+            "output",
+            root.join("checkpoint.journal"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn multi_file_out_of_order_download_is_atomic_and_verified() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, mut source) = fixture();
+        let plan = DownloadPlan::new(manifest)
+            .unwrap()
+            .with_chunk_order(vec![
+                ChunkKey {
+                    file_index: 1,
+                    chunk_index: 0,
+                },
+                ChunkKey {
+                    file_index: 0,
+                    chunk_index: 1,
+                },
+                ChunkKey {
+                    file_index: 0,
+                    chunk_index: 0,
+                },
+            ])
+            .unwrap();
+        let request =
+            DownloadRequest::new(plan, "output", root.join("checkpoint.journal")).unwrap();
+        let result = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        assert_eq!(
+            fs::read(root.join("output/nested/two.txt")).unwrap(),
+            b"charlie"
+        );
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        assert!(!root.join("checkpoint.journal").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[derive(Debug)]
+    struct ControlSource {
+        source: InMemoryChunkSource,
+        control: TaskControl,
+        triggered: bool,
+        cancel: bool,
+    }
+
+    impl ChunkSource for ControlSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let payload = self.source.fetch(chunk)?;
+            if !self.triggered {
+                self.triggered = true;
+                if self.cancel {
+                    self.control.cancel();
+                } else {
+                    self.control.pause();
+                }
+            }
+            Ok(payload)
+        }
+    }
+
+    #[derive(Debug)]
+    struct CdnFailureOnceSource {
+        source: InMemoryChunkSource,
+        failure_id: ChunkId,
+        failed: bool,
+    }
+
+    impl ChunkSource for CdnFailureOnceSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            if chunk.id == self.failure_id && !self.failed {
+                self.failed = true;
+                return Err(DownloadError::Source(
+                    "synthetic retryable CDN failure".to_owned(),
+                ));
+            }
+            self.source.fetch(chunk)
+        }
+    }
+
+    #[derive(Debug)]
+    struct PayloadFaultSource {
+        source: InMemoryChunkSource,
+        fault_id: ChunkId,
+        payload: Vec<u8>,
+    }
+
+    impl ChunkSource for PayloadFaultSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let payload = self.source.fetch(chunk)?;
+            if chunk.id == self.fault_id {
+                Ok(self.payload.clone())
+            } else {
+                Ok(payload)
+            }
+        }
+    }
+
+    /// Requests cancellation only after a selected chunk has crossed its durable boundary.
+    #[derive(Debug)]
+    struct ProcessLikeInterruptSource {
+        source: InMemoryChunkSource,
+        control: TaskControl,
+        boundary: usize,
+        fetches: usize,
+        interrupted: bool,
+    }
+
+    impl ChunkSource for ProcessLikeInterruptSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let payload = self.source.fetch(chunk)?;
+            self.fetches += 1;
+            if self.fetches == self.boundary && !self.interrupted {
+                self.interrupted = true;
+                self.control.cancel();
+            }
+            Ok(payload)
+        }
+    }
+
+    struct PartialReadStorage {
+        inner: FileStorage,
+        max_read: usize,
+    }
+
+    impl PartialReadStorage {
+        fn new(root: &Path, max_read: usize) -> Self {
+            assert!(max_read > 0);
+            Self {
+                inner: FileStorage::new(root).unwrap(),
+                max_read,
+            }
+        }
+    }
+
+    struct PartialReadSource {
+        inner: FileSource,
+        max_read: usize,
+    }
+
+    impl RandomAccessSource for PartialReadSource {
+        fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+            let length = buffer.len().min(self.max_read);
+            self.inner.read_at(offset, &mut buffer[..length])
+        }
+
+        fn len(&mut self) -> Result<u64, StorageError> {
+            self.inner.len()
+        }
+    }
+
+    struct PartialReadSink {
+        inner: FileSink,
+        max_read: usize,
+    }
+
+    impl RandomAccessSink for PartialReadSink {
+        fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+            let length = buffer.len().min(self.max_read);
+            self.inner.read_at(offset, &mut buffer[..length])
+        }
+
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+            self.inner.write_at(offset, bytes)
+        }
+
+        fn sync(&mut self) -> Result<(), StorageError> {
+            self.inner.sync()
+        }
+
+        fn len(&mut self) -> Result<u64, StorageError> {
+            self.inner.len()
+        }
+    }
+
+    impl StorageProvider for PartialReadStorage {
+        type Source = PartialReadSource;
+        type Sink = PartialReadSink;
+
+        fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError> {
+            self.inner.open_source(path).map(|inner| PartialReadSource {
+                inner,
+                max_read: self.max_read,
+            })
+        }
+
+        fn open_staging(
+            &self,
+            path: &RelativePath,
+            length: u64,
+        ) -> Result<Self::Sink, StorageError> {
+            self.inner
+                .open_staging(path, length)
+                .map(|inner| PartialReadSink {
+                    inner,
+                    max_read: self.max_read,
+                })
+        }
+
+        fn staging_exists(&self, path: &RelativePath) -> Result<bool, StorageError> {
+            self.inner.staging_exists(path)
+        }
+
+        fn publish(
+            &self,
+            staging: &RelativePath,
+            destination: &RelativePath,
+        ) -> Result<(), StorageError> {
+            self.inner.publish(staging, destination)
+        }
+
+        fn remove(&self, path: &RelativePath) -> Result<(), StorageError> {
+            self.inner.remove(path)
+        }
+
+        fn cleanup_staging(
+            &self,
+            policy: StagingCleanupPolicy,
+        ) -> Result<StagingCleanupReport, StorageError> {
+            self.inner.cleanup_staging(policy)
+        }
+    }
+
+    struct CapacityStorage {
+        inner: FileStorage,
+        available: AvailableSpace,
+        staging_opens: Arc<AtomicUsize>,
+    }
+
+    impl StorageProvider for CapacityStorage {
+        type Source = FileSource;
+        type Sink = FileSink;
+
+        fn available_staging_space(&self) -> Result<AvailableSpace, StorageError> {
+            Ok(self.available)
+        }
+
+        fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError> {
+            self.inner.open_source(path)
+        }
+
+        fn open_staging(
+            &self,
+            path: &RelativePath,
+            length: u64,
+        ) -> Result<Self::Sink, StorageError> {
+            self.staging_opens.fetch_add(1, Ordering::Relaxed);
+            self.inner.open_staging(path, length)
+        }
+
+        fn staging_exists(&self, path: &RelativePath) -> Result<bool, StorageError> {
+            self.inner.staging_exists(path)
+        }
+
+        fn publish(
+            &self,
+            staging: &RelativePath,
+            destination: &RelativePath,
+        ) -> Result<(), StorageError> {
+            self.inner.publish(staging, destination)
+        }
+
+        fn remove(&self, path: &RelativePath) -> Result<(), StorageError> {
+            self.inner.remove(path)
+        }
+
+        fn cleanup_staging(
+            &self,
+            policy: StagingCleanupPolicy,
+        ) -> Result<StagingCleanupReport, StorageError> {
+            self.inner.cleanup_staging(policy)
+        }
+    }
+
+    #[derive(Clone)]
+    struct StepClock {
+        now: Arc<AtomicU64>,
+        step_micros: u64,
+    }
+
+    impl Clock for StepClock {
+        fn now_micros(&self) -> u64 {
+            self.now.fetch_add(self.step_micros, Ordering::Relaxed)
+        }
+    }
+
+    struct AccountedSource {
+        source: InMemoryChunkSource,
+    }
+
+    impl ChunkSource for AccountedSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            self.source.fetch(chunk)
+        }
+
+        fn fetch_with_telemetry(
+            &mut self,
+            chunk: &ManifestChunk,
+        ) -> Result<ChunkFetch, DownloadError> {
+            Ok(ChunkFetch {
+                payload: self.source.fetch(chunk)?,
+                retry_count: 2,
+                duplicate_bytes: 3,
+            })
+        }
+    }
+
+    #[test]
+    fn preflight_maps_storage_full_and_creates_no_download_artifacts() {
+        let root = root();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let storage = CapacityStorage {
+            inner: FileStorage::new(&root).unwrap(),
+            available: AvailableSpace::Known(17),
+            staging_opens: Arc::clone(&opens),
+        };
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap_err();
+
+        assert!(matches!(
+            &error,
+            DownloadError::Storage(StorageError::StorageFull {
+                required: 18,
+                available: 17
+            })
+        ));
+        assert_eq!(error.code(), ErrorCode::StorageFull);
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        assert!(!request.checkpoint_path.exists());
+        assert!(!root.join("output/one.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unknown_space_is_explicit_and_does_not_block_the_download() {
+        let root = root();
+        let storage = CapacityStorage {
+            inner: FileStorage::new(&root).unwrap(),
+            available: AvailableSpace::Unknown,
+            staging_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+
+        let result = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+
+        assert_eq!(
+            result.telemetry.staging_preflight,
+            Some(StagingPreflight {
+                required_bytes: 18,
+                available_space: AvailableSpace::Unknown,
+            })
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_and_source_accounting_use_checked_arithmetic() {
+        let huge_file = |path: &str, id: u8| ManifestFile {
+            path: RelativePath::new(path).unwrap(),
+            size: u64::MAX,
+            flags: 0,
+            chunks: vec![ManifestChunk {
+                id: ChunkId::from_bytes([id; 20]),
+                offset: 0,
+                compressed_size: 1,
+                uncompressed_size: u64::MAX,
+                checksum: 0,
+                compression: ChunkCompression::Stored,
+            }],
+        };
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![huge_file("one", 1), huge_file("two", 2)],
+        );
+        assert!(matches!(
+            DownloadPlan::new(manifest),
+            Err(DownloadError::ArithmeticOverflow)
+        ));
+
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let source = AccountedSource { source };
+        struct OverflowSource(AccountedSource);
+        impl ChunkSource for OverflowSource {
+            fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+                self.0.fetch(chunk)
+            }
+
+            fn fetch_with_telemetry(
+                &mut self,
+                chunk: &ManifestChunk,
+            ) -> Result<ChunkFetch, DownloadError> {
+                Ok(ChunkFetch {
+                    payload: self.0.source.fetch(chunk)?,
+                    retry_count: 0,
+                    duplicate_bytes: u64::MAX,
+                })
+            }
+        }
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(
+                &request,
+                &mut OverflowSource(source),
+                &TaskControl::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, DownloadError::ArithmeticOverflow));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn synchronous_telemetry_reports_observed_stage_and_throughput_values() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let mut source = AccountedSource { source };
+        let clock = StepClock {
+            now: Arc::new(AtomicU64::new(0)),
+            step_micros: 100_000,
+        };
+
+        let result = DownloadEngine::with_clock(storage, DownloadConfig::default(), clock)
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+
+        for stage in [
+            result.telemetry.network,
+            result.telemetry.decode,
+            result.telemetry.write,
+            result.telemetry.checkpoint,
+        ] {
+            assert_eq!(stage.operations, 3);
+            assert_eq!(stage.queued, 0);
+            assert_eq!(stage.active, 0);
+            assert_eq!(stage.peak_queued, 0);
+            assert_eq!(stage.peak_active, 1);
+            assert_eq!(stage.wait_micros, 0);
+            assert_eq!(stage.duration_micros, 300_000);
+        }
+        assert_eq!(result.telemetry.retry_count, 6);
+        assert_eq!(result.telemetry.duplicate_bytes, 9);
+        assert_eq!(result.telemetry.network_bytes, 27);
+        assert_eq!(result.telemetry.decoded_bytes, 18);
+        assert_eq!(result.telemetry.written_bytes, 18);
+        assert_eq!(result.telemetry.committed_bytes, 18);
+        assert_eq!(result.telemetry.throughput_samples.len(), 3);
+        for sample in &result.telemetry.throughput_samples {
+            assert!(sample.elapsed_micros > 0);
+            assert!(sample.network_bytes_per_second > 0);
+            assert!(sample.decoded_bytes_per_second > 0);
+            assert!(sample.written_bytes_per_second > 0);
+            assert!(sample.committed_bytes_per_second > 0);
+            assert!(sample.network_bytes_per_second >= sample.decoded_bytes_per_second);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn abandoned_cleanup_keeps_final_files_and_respects_cutoff() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let staging = RelativePath::new("abandoned.part").unwrap();
+        storage.open_staging(&staging, 2).unwrap();
+        fs::write(root.join("final.bin"), b"ok").unwrap();
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let retained = engine
+            .cleanup_abandoned(StagingCleanupPolicy {
+                modified_before: UNIX_EPOCH,
+            })
+            .unwrap();
+        assert_eq!(retained.removed_files, 0);
+        assert!(engine.storage().staging_exists(&staging).unwrap());
+
+        let removed = engine
+            .cleanup_abandoned(StagingCleanupPolicy {
+                modified_before: SystemTime::now(),
+            })
+            .unwrap();
+        assert_eq!(removed.removed_files, 1);
+        assert_eq!(removed.removed_bytes, 2);
+        assert_eq!(fs::read(root.join("final.bin")).unwrap(), b"ok");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pause_and_resume_skip_durable_chunks() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let control = TaskControl::default();
+        let mut controlled = ControlSource {
+            source,
+            control: control.clone(),
+            triggered: false,
+            cancel: false,
+        };
+        let paused = engine.run(&request, &mut controlled, &control).unwrap();
+        assert_eq!(paused.outcome, DownloadOutcome::Paused);
+        assert_eq!(
+            controlled.source.fetch_count(ChunkId::from_bytes([1; 20])),
+            1
+        );
+        control.resume();
+        let completed = engine.run(&request, &mut controlled, &control).unwrap();
+        assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            controlled.source.fetch_count(ChunkId::from_bytes([1; 20])),
+            1
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancellation_preserves_committed_resume_state() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let control = TaskControl::default();
+        let mut controlled = ControlSource {
+            source,
+            control: control.clone(),
+            triggered: false,
+            cancel: true,
+        };
+        let cancelled = engine.run(&request, &mut controlled, &control).unwrap();
+        assert_eq!(cancelled.outcome, DownloadOutcome::Cancelled);
+        control.resume();
+        let completed = engine.run(&request, &mut controlled, &control).unwrap();
+        assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            controlled.source.fetch_count(ChunkId::from_bytes([1; 20])),
+            1
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retryable_cdn_source_failure_resumes_after_the_durable_prefix() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let failed_id = ChunkId::from_bytes([2; 20]);
+        let mut source = CdnFailureOnceSource {
+            source,
+            failure_id: failed_id,
+            failed: false,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let error = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CdnUnavailable);
+        let sdk_error = error.sdk_error();
+        assert!(sdk_error.is_retryable());
+        assert_eq!(
+            sdk_error.retry_advice(),
+            sc_types::RetryAdvice::AfterDelay { delay_ms: 1_000 }
+        );
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        assert!(request.checkpoint_path.exists());
+
+        let result = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        assert_eq!(source.source.fetch_count(failed_id), 1);
+        assert!(!request.checkpoint_path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zero_and_truncated_payloads_are_non_retryable_content_failures() {
+        for (payload, actual) in [(Vec::new(), 0_u64), (b"alph".to_vec(), 4_u64)] {
+            let root = root();
+            let storage = FileStorage::new(&root).unwrap();
+            let (manifest, source) = fixture();
+            let request = request(&root, manifest);
+            let first_id = ChunkId::from_bytes([1; 20]);
+            let mut source = PayloadFaultSource {
+                source,
+                fault_id: first_id,
+                payload,
+            };
+
+            let error = DownloadEngine::new(storage, DownloadConfig::default())
+                .run(&request, &mut source, &TaskControl::default())
+                .unwrap_err();
+            assert!(matches!(
+                &error,
+                DownloadError::Decode(DepotError::CompressedSizeMismatch {
+                    expected: 5,
+                    actual: value
+                }) if *value == actual
+            ));
+            assert_eq!(error.code(), ErrorCode::ContentCorrupted);
+            assert!(!error.sdk_error().is_retryable());
+            assert_eq!(source.source.fetch_count(first_id), 1);
+            assert!(!root.join("output/one.txt").exists());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn corrupt_checkpoint_is_rejected_before_restart_and_cleanup_allows_a_fresh_run() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let mut source = ProcessLikeInterruptSource {
+            source,
+            control: control.clone(),
+            boundary: 1,
+            fetches: 0,
+            interrupted: false,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let interrupted = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+        let mut journal = fs::read(&request.checkpoint_path).unwrap();
+        *journal.last_mut().unwrap() ^= 1;
+        fs::write(&request.checkpoint_path, journal).unwrap();
+        control.resume();
+
+        let error = engine.run(&request, &mut source, &control).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CheckpointInvalid);
+        assert!(matches!(
+            error,
+            DownloadError::Storage(StorageError::InvalidCheckpoint("record checksum mismatch"))
+        ));
+
+        engine.cleanup(&request).unwrap();
+        let restarted = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(restarted.outcome, DownloadOutcome::Completed);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 2);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn partial_random_access_reads_are_reassembled_for_staging_and_cache_validation() {
+        let root = root();
+        let storage = PartialReadStorage::new(&root, 1);
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let first = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+        assert_eq!(first.outcome, DownloadOutcome::Completed);
+        assert_eq!(first.telemetry.cache_misses, 5);
+
+        let storage = PartialReadStorage::new(&root, 1);
+        let cached_engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let cached = cached_engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+        assert_eq!(cached.outcome, DownloadOutcome::Completed);
+        assert_eq!(cached.telemetry.cache_hits, 2);
+        assert_eq!(cached.telemetry.cache_misses, 0);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restart_after_every_durable_chunk_boundary_skips_committed_chunks() {
+        let (manifest, _) = fixture();
+        let plan = DownloadPlan::new(manifest.clone()).unwrap();
+        for boundary in 1..=plan.order().len() {
+            let root = root();
+            let storage = FileStorage::new(&root).unwrap();
+            let (manifest, source) = fixture();
+            let request = request(&root, manifest);
+            let control = TaskControl::default();
+            let mut source = ProcessLikeInterruptSource {
+                source,
+                control: control.clone(),
+                boundary,
+                fetches: 0,
+                interrupted: false,
+            };
+            let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+            let interrupted = engine.run(&request, &mut source, &control).unwrap();
+            assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+            assert_eq!(
+                interrupted.telemetry.checkpoint_count,
+                u64::try_from(boundary).unwrap()
+            );
+            control.resume();
+            let completed = engine.run(&request, &mut source, &control).unwrap();
+            assert_eq!(completed.outcome, DownloadOutcome::Completed);
+            assert_eq!(
+                completed.telemetry.cache_hits,
+                u64::try_from(boundary).unwrap()
+            );
+            assert_eq!(
+                completed.telemetry.cache_misses,
+                u64::try_from(plan.order().len() - boundary).unwrap()
+            );
+            for key in plan.order() {
+                let chunk = &request.plan.manifest.files[key.file_index as usize].chunks
+                    [key.chunk_index as usize];
+                assert_eq!(source.source.fetch_count(chunk.id), 1);
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn wrong_checksum_and_length_are_rejected() {
+        let first_root = root();
+        let storage = FileStorage::new(&first_root).unwrap();
+        let (mut manifest, mut source) = fixture();
+        manifest.files[0].chunks[0].checksum ^= 1;
+        let first_request = request(&first_root, manifest);
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&first_request, &mut source, &TaskControl::default())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DownloadError::Decode(DepotError::ChecksumMismatch { .. })
+        ));
+        let _ = fs::remove_dir_all(first_root);
+
+        let root2 = root();
+        let storage = FileStorage::new(&root2).unwrap();
+        let (manifest, mut source) = fixture();
+        source.insert(ChunkId::from_bytes([1; 20]), b"wrong!");
+        let second_request = request(&root2, manifest);
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&second_request, &mut source, &TaskControl::default())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DownloadError::Decode(DepotError::CompressedSizeMismatch { .. })
+        ));
+        let _ = fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn budgets_report_peaks_and_reject_oversized_stages() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, mut source) = fixture();
+        let config = DownloadConfig {
+            budgets: StageBudgets {
+                max_network_buffer_bytes: 7,
+                max_decode_buffer_bytes: 7,
+                max_write_buffer_bytes: 7,
+            },
+            ..DownloadConfig::default()
+        };
+        let request = request(&root, manifest);
+        let result = DownloadEngine::new(storage, config)
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert!(result.telemetry.network_peak_bytes <= 7);
+        assert!(result.telemetry.decode_peak_bytes <= 7);
+        assert!(result.telemetry.write_peak_bytes <= 7);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn final_file_hash_and_budget_error_are_deterministic() {
+        let first_root = root();
+        let storage = FileStorage::new(&first_root).unwrap();
+        let (manifest, mut source) = fixture();
+        let first_request = request(&first_root, manifest)
+            .with_file_sha1("one.txt", [0x11; 20])
+            .unwrap();
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .run(&first_request, &mut source, &TaskControl::default())
+            .unwrap_err();
+        assert!(matches!(error, DownloadError::HashMismatch { .. }));
+        let _ = fs::remove_dir_all(first_root);
+
+        let second_root = root();
+        let storage = FileStorage::new(&second_root).unwrap();
+        let (manifest, mut source) = fixture();
+        let second_request = request(&second_root, manifest);
+        let config = DownloadConfig {
+            budgets: StageBudgets {
+                max_network_buffer_bytes: 5,
+                ..StageBudgets::default()
+            },
+            ..DownloadConfig::default()
+        };
+        let error = DownloadEngine::new(storage, config)
+            .run(&second_request, &mut source, &TaskControl::default())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DownloadError::BudgetExceeded {
+                stage: "network",
+                requested: 6,
+                limit: 5
+            }
+        ));
+        let _ = fs::remove_dir_all(second_root);
+    }
+
+    #[test]
+    fn sha1_matches_standard_vector() {
+        let actual: [u8; 20] = Sha1::digest(b"abc").into();
+        assert_eq!(
+            actual,
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+    }
+}

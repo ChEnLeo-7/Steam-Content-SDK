@@ -1,0 +1,19 @@
+[package]
+name = "sc-content"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+sc-protocol.workspace = true
+sc-runtime.workspace = true
+sc-session.workspace = true
+sc-types.workspace = true
+sc-workshop.workspace = true
+tokio.workspace = true
+
+[lib]
+path = "src/lib.rs"

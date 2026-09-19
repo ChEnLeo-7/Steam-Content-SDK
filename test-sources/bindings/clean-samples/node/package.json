@@ -1,0 +1,8 @@
+{
+  "name": "sc-clean-node-consumer",
+  "private": true,
+  "type": "commonjs",
+  "dependencies": {
+    "@sc/steam-content": "file:../../../../bindings/node"
+  }
+}

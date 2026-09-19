@@ -1,0 +1,1688 @@
+//! Credential-safe CDN requests over injected and concrete HTTPS clients.
+//!
+//! This crate owns strict URL construction, bounded response collection, deterministic endpoint
+//! failover, one-shot authorization refresh, and a concrete verification-enabled HTTPS boundary.
+//! It does not discover access material or decide entitlement.
+
+#![forbid(unsafe_code)]
+
+mod http;
+
+pub use http::{HttpClientConfigError, TlsHttpClient, TlsHttpClientConfig};
+
+use sc_download::{ChunkSource, DownloadError};
+use sc_transport::{
+    BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass, RetryFailure,
+    TimeoutPolicy,
+};
+use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId};
+use std::fmt;
+use std::net::IpAddr;
+
+/// An owned secret whose formatting implementations never expose its value.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps an externally supplied non-empty secret after rejecting header injection bytes.
+    pub fn new(value: impl Into<String>) -> Result<Self, CdnError> {
+        let value = value.into();
+        if value.is_empty()
+            || value
+                .bytes()
+                .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+        {
+            return Err(CdnError::InvalidAccessMaterial(
+                "invalid authorization token",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Exposes the value only to the trusted transport or refresh adapter that must use it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret([REDACTED])")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+/// A validated HTTPS CDN endpoint supplied by an external discovery provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CdnCandidate {
+    id: String,
+    host: String,
+    path_prefix: String,
+    rank: u32,
+}
+
+impl CdnCandidate {
+    /// Validates a sanitized candidate identifier, DNS host, and optional path prefix.
+    pub fn new(
+        id: impl Into<String>,
+        host: impl Into<String>,
+        path_prefix: impl Into<String>,
+        rank: u32,
+    ) -> Result<Self, CdnError> {
+        let id = id.into();
+        let host = host.into();
+        let path_prefix = path_prefix.into();
+        if !valid_label(&id, 64) {
+            return Err(CdnError::InvalidCandidate("invalid candidate identifier"));
+        }
+        if !valid_host(&host) {
+            return Err(CdnError::InvalidCandidate("invalid CDN host"));
+        }
+        if !valid_path_prefix(&path_prefix) {
+            return Err(CdnError::InvalidCandidate("invalid CDN path prefix"));
+        }
+        Ok(Self {
+            id,
+            host: host.to_ascii_lowercase(),
+            path_prefix: path_prefix.trim_matches('/').to_owned(),
+            rank,
+        })
+    }
+
+    /// Returns the sanitized identifier used in telemetry and errors.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the validated host without credentials, scheme, port, or path.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns the validated relative path prefix.
+    pub fn path_prefix(&self) -> &str {
+        &self.path_prefix
+    }
+}
+
+fn valid_label(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    !host.is_empty()
+        && host.len() <= 253
+        && host.parse::<IpAddr>().is_err()
+        && lower != "localhost"
+        && !lower.ends_with(".localhost")
+        && !lower.ends_with(".local")
+        && !lower.ends_with(".internal")
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn valid_path_prefix(prefix: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    !prefix.contains("//")
+        && prefix.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                })
+        })
+}
+
+/// Complete externally supplied material required for depot CDN access.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CandidateAuthorization {
+    candidate_id: String,
+    authorization: Option<Secret>,
+    expiration_time: Option<u32>,
+}
+
+impl CandidateAuthorization {
+    /// Creates authorization bound to one sanitized CDN candidate identifier.
+    pub fn new(
+        candidate_id: impl Into<String>,
+        authorization: Option<Secret>,
+        expiration_time: Option<u32>,
+    ) -> Result<Self, CdnError> {
+        let candidate_id = candidate_id.into();
+        if !valid_label(&candidate_id, 64) {
+            return Err(CdnError::InvalidAccessMaterial(
+                "invalid candidate authorization identifier",
+            ));
+        }
+        match (&authorization, expiration_time) {
+            (Some(_), Some(0)) | (Some(_), None) | (None, Some(_)) => {
+                return Err(CdnError::InvalidAccessMaterial(
+                    "candidate authorization and expiration must agree",
+                ));
+            }
+            _ => {}
+        }
+        Ok(Self {
+            candidate_id,
+            authorization,
+            expiration_time,
+        })
+    }
+
+    /// Returns the sanitized candidate identifier.
+    pub fn candidate_id(&self) -> &str {
+        &self.candidate_id
+    }
+
+    /// Returns the authorization secret for trusted transport code.
+    pub fn authorization(&self) -> Option<&Secret> {
+        self.authorization.as_ref()
+    }
+
+    /// Returns the CM-provided expiration time, if this record is authenticated.
+    pub const fn expiration_time(&self) -> Option<u32> {
+        self.expiration_time
+    }
+}
+
+impl fmt::Debug for CandidateAuthorization {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CandidateAuthorization")
+            .field("candidate_id", &self.candidate_id)
+            .field("authorization", &self.authorization)
+            .field("expiration_time", &self.expiration_time)
+            .finish()
+    }
+}
+
+/// Complete externally supplied material required for depot CDN access.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DepotAccess {
+    /// Application owning the depot.
+    pub app_id: AppId,
+    /// Depot to access.
+    pub depot_id: DepotId,
+    /// Manifest to request.
+    pub manifest_id: ManifestId,
+    /// Ephemeral depot decryption key.
+    pub depot_key: [u8; 32],
+    /// Caller-obtained manifest request code.
+    pub manifest_request_code: u64,
+    /// Sanitized CDN candidates in discovery order.
+    pub candidates: Vec<CdnCandidate>,
+    /// Authorization records bound one-to-one to the CDN candidates.
+    pub candidate_authorizations: Vec<CandidateAuthorization>,
+}
+
+impl fmt::Debug for DepotAccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DepotAccess")
+            .field("app_id", &self.app_id)
+            .field("depot_id", &self.depot_id)
+            .field("manifest_id", &self.manifest_id)
+            .field("depot_key", &"[REDACTED]")
+            .field("manifest_request_code", &"[REDACTED]")
+            .field("candidates", &self.candidates)
+            .field("candidate_authorizations", &self.candidate_authorizations)
+            .finish()
+    }
+}
+
+impl DepotAccess {
+    /// Validates non-zero identities and requires at least one unique endpoint.
+    pub fn validate(&self) -> Result<(), CdnError> {
+        if self.app_id.is_zero()
+            || self.depot_id.is_zero()
+            || self.manifest_id.is_zero()
+            || self.manifest_request_code == 0
+        {
+            return Err(CdnError::InvalidAccessMaterial(
+                "depot access identities and request code must be non-zero",
+            ));
+        }
+        if self.candidates.is_empty() {
+            return Err(CdnError::InvalidAccessMaterial(
+                "at least one CDN candidate is required",
+            ));
+        }
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            if self.candidates[..index]
+                .iter()
+                .any(|existing| existing.id == candidate.id)
+            {
+                return Err(CdnError::InvalidAccessMaterial(
+                    "CDN candidate identifiers must be unique",
+                ));
+            }
+        }
+        let authorization_count = u64::try_from(self.candidate_authorizations.len())
+            .map_err(|_| CdnError::ArithmeticOverflow)?;
+        let candidate_count =
+            u64::try_from(self.candidates.len()).map_err(|_| CdnError::ArithmeticOverflow)?;
+        if authorization_count != candidate_count {
+            return Err(CdnError::InvalidAccessMaterial(
+                "every CDN candidate requires exactly one authorization record",
+            ));
+        }
+        for (index, authorization) in self.candidate_authorizations.iter().enumerate() {
+            if self.candidate_authorizations[..index]
+                .iter()
+                .any(|existing| existing.candidate_id == authorization.candidate_id)
+            {
+                return Err(CdnError::InvalidAccessMaterial(
+                    "candidate authorization identifiers must be unique",
+                ));
+            }
+            if !self
+                .candidates
+                .iter()
+                .any(|candidate| candidate.id == authorization.candidate_id)
+            {
+                return Err(CdnError::InvalidAccessMaterial(
+                    "candidate authorization references an unknown candidate",
+                ));
+            }
+        }
+        for candidate in &self.candidates {
+            if !self
+                .candidate_authorizations
+                .iter()
+                .any(|authorization| authorization.candidate_id == candidate.id)
+            {
+                return Err(CdnError::InvalidAccessMaterial(
+                    "candidate authorization is missing",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn authorization_for(&self, candidate_id: &str) -> Option<&CandidateAuthorization> {
+        self.candidate_authorizations
+            .iter()
+            .find(|authorization| authorization.candidate_id == candidate_id)
+    }
+
+    fn replace_authorization(
+        &mut self,
+        candidate_id: &str,
+        authorization: CandidateAuthorization,
+    ) -> Result<(), CdnError> {
+        if authorization.candidate_id != candidate_id {
+            return Err(CdnError::InvalidAccessMaterial(
+                "refreshed authorization crossed candidate boundary",
+            ));
+        }
+        let record = self
+            .candidate_authorizations
+            .iter_mut()
+            .find(|record| record.candidate_id == candidate_id)
+            .ok_or(CdnError::InvalidAccessMaterial(
+                "refreshed authorization references an unknown candidate",
+            ))?;
+        *record = authorization;
+        Ok(())
+    }
+}
+
+/// A manifest or chunk fetch operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CdnRequest {
+    /// Fetch the access material's manifest.
+    Manifest,
+    /// Fetch one encoded depot chunk with an expected wire length.
+    Chunk { id: ChunkId, expected_length: u64 },
+}
+
+/// An inclusive byte range for an HTTP `Range` request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ByteRange {
+    /// Creates a non-empty inclusive range.
+    pub const fn new(start: u64, end: u64) -> Result<Self, CdnError> {
+        if start > end {
+            return Err(CdnError::InvalidRange);
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Returns the checked number of bytes represented by this range.
+    pub fn len(self) -> Result<u64, CdnError> {
+        let length = self
+            .end
+            .checked_sub(self.start)
+            .ok_or(CdnError::ArithmeticOverflow)?;
+        length.checked_add(1).ok_or(CdnError::ArithmeticOverflow)
+    }
+
+    /// Returns whether this range contains no bytes.
+    pub const fn is_empty(self) -> bool {
+        self.start > self.end
+    }
+}
+
+impl CdnRequest {
+    fn expected_length(self) -> Option<u64> {
+        match self {
+            Self::Manifest => None,
+            Self::Chunk {
+                expected_length, ..
+            } => Some(expected_length),
+        }
+    }
+}
+
+/// Host-selected proxy behavior. The CDN layer never reads process environment variables itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProxyPolicy {
+    /// Connect without a proxy.
+    Direct,
+    /// Let the injected client use platform proxy discovery.
+    System,
+    /// Use a caller-defined opaque proxy profile, resolved by the injected client.
+    Profile(String),
+}
+
+/// Trust configuration supplied to every injected request.
+pub trait TrustProvider {
+    /// Returns a sanitized stable profile identifier understood by the injected client.
+    fn profile_id(&self) -> &str;
+}
+
+/// A complete request passed to the host HTTP implementation.
+#[derive(Clone, Eq, PartialEq)]
+pub struct HttpRequest {
+    /// Strictly constructed HTTPS URL. Authorization is never embedded here.
+    pub url: String,
+    /// Authorization header, if required.
+    pub authorization: Option<Secret>,
+    /// Host proxy policy.
+    pub proxy: ProxyPolicy,
+    /// Sanitized trust profile identifier.
+    pub trust_profile: String,
+    /// Phase-specific deadlines calculated by `sc-transport`.
+    pub deadlines: RequestDeadlines,
+    /// Exact response limits the injected client must use when constructing its response.
+    pub body_limits: BodyLimits,
+    /// Optional inclusive byte range for a chunk request.
+    pub range: Option<ByteRange>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpRequest")
+            .field("url", &"[REDACTED HTTPS URL]")
+            .field("authorization", &self.authorization)
+            .field("proxy", &self.proxy)
+            .field("trust_profile", &self.trust_profile)
+            .field("deadlines", &self.deadlines)
+            .field("body_limits", &self.body_limits)
+            .field("range", &self.range)
+            .finish()
+    }
+}
+
+/// Typed failures from an injected HTTP implementation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpError {
+    /// DNS or socket connection exceeded its phase budget.
+    ConnectTimeout,
+    /// Response headers exceeded their phase budget.
+    HeadersTimeout,
+    /// First body byte exceeded its phase budget.
+    FirstByteTimeout,
+    /// Body transfer stopped making progress.
+    NoProgressTimeout,
+    /// The computed total deadline elapsed.
+    TotalDeadlineExceeded,
+    /// Connection ended unexpectedly.
+    ConnectionClosed,
+    /// Connection was reset.
+    ConnectionReset,
+    /// Proxy setup or forwarding failed.
+    ProxyFailure,
+    /// Request was cancelled.
+    Cancelled,
+    /// Other sanitized transport failure.
+    Other,
+}
+
+/// HTTP response body type returned by an injected client.
+pub type HttpResponse<B> = Response<B>;
+
+/// Runtime-agnostic HTTP execution boundary.
+pub trait HttpClient {
+    /// Stream type used for response bodies.
+    type Body: ByteSource;
+
+    /// Performs one HTTPS GET using the supplied policy and phase deadlines.
+    fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError>;
+}
+
+/// Caller callback used to replace expired authorization material.
+pub trait AuthorizationRefresher {
+    /// Returns a replacement token. Errors must already be sanitized.
+    fn refresh(
+        &mut self,
+        access: &DepotAccess,
+        candidate_id: &str,
+    ) -> Result<Option<CandidateAuthorization>, CdnError>;
+}
+
+/// A no-op refresher for public depots or callers that cannot refresh authorization.
+#[derive(Debug, Default)]
+pub struct NoAuthorizationRefresh;
+
+impl AuthorizationRefresher for NoAuthorizationRefresh {
+    fn refresh(
+        &mut self,
+        _access: &DepotAccess,
+        _candidate_id: &str,
+    ) -> Result<Option<CandidateAuthorization>, CdnError> {
+        Ok(None)
+    }
+}
+
+/// Sanitized telemetry for completed and failed requests.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CdnTelemetry {
+    /// Number of HTTP attempts.
+    pub attempts: u64,
+    /// Number of successful operations.
+    pub successes: u64,
+    /// Number of candidate failovers.
+    pub failovers: u64,
+    /// Number of authorization refresh callbacks.
+    pub authorization_refreshes: u64,
+    /// Validated body bytes returned to callers.
+    pub received_bytes: u64,
+    /// Current requests across all candidates.
+    pub active_requests: u64,
+    /// Highest concurrent active request count observed.
+    pub peak_active_requests: u64,
+    /// Sanitized candidate identifier used by the latest successful operation.
+    pub last_successful_candidate: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CandidateState {
+    candidate: CdnCandidate,
+    failures: u32,
+    active: u64,
+}
+
+/// Configuration for bounded CDN operations.
+#[derive(Clone, Debug)]
+pub struct CdnConfig {
+    /// Response metadata and retained-body bounds.
+    pub body_limits: BodyLimits,
+    /// Phase timeout policy.
+    pub timeouts: TimeoutPolicy,
+    /// Host proxy policy.
+    pub proxy: ProxyPolicy,
+    /// Observed throughput used to derive total request deadlines.
+    pub observed_throughput_bytes_per_second: u64,
+    /// Requests chunks with `Range: bytes=0-(length-1)` and requires a matching `206` response.
+    pub use_chunk_ranges: bool,
+}
+
+impl Default for CdnConfig {
+    fn default() -> Self {
+        Self {
+            body_limits: BodyLimits::default(),
+            timeouts: TimeoutPolicy::default(),
+            proxy: ProxyPolicy::System,
+            observed_throughput_bytes_per_second: 0,
+            use_chunk_ranges: true,
+        }
+    }
+}
+
+/// Credential-safe CDN client over host-provided HTTP, trust, and token refresh implementations.
+pub struct CdnClient<H, T, A> {
+    http: H,
+    trust: T,
+    refresher: A,
+    access: DepotAccess,
+    candidates: Vec<CandidateState>,
+    config: CdnConfig,
+    telemetry: CdnTelemetry,
+}
+
+impl<H, T, A> CdnClient<H, T, A> {
+    /// Creates a client after validating all externally supplied material and policy identifiers.
+    pub fn new(
+        http: H,
+        trust: T,
+        refresher: A,
+        access: DepotAccess,
+        config: CdnConfig,
+    ) -> Result<Self, CdnError>
+    where
+        T: TrustProvider,
+    {
+        access.validate()?;
+        if !valid_label(trust.profile_id(), 64) {
+            return Err(CdnError::InvalidPolicy("invalid trust profile identifier"));
+        }
+        if let ProxyPolicy::Profile(profile) = &config.proxy {
+            if !valid_label(profile, 64) {
+                return Err(CdnError::InvalidPolicy("invalid proxy profile identifier"));
+            }
+        }
+        let candidates = access
+            .candidates
+            .iter()
+            .cloned()
+            .map(|candidate| CandidateState {
+                candidate,
+                failures: 0,
+                active: 0,
+            })
+            .collect();
+        Ok(Self {
+            http,
+            trust,
+            refresher,
+            access,
+            candidates,
+            config,
+            telemetry: CdnTelemetry::default(),
+        })
+    }
+
+    /// Returns the externally supplied depot material. Secret fields remain redacted when formatted.
+    pub fn access(&self) -> &DepotAccess {
+        &self.access
+    }
+
+    /// Returns current sanitized telemetry.
+    pub fn telemetry(&self) -> &CdnTelemetry {
+        &self.telemetry
+    }
+
+    /// Returns active load for a sanitized candidate identifier.
+    pub fn candidate_active_requests(&self, id: &str) -> Option<u64> {
+        self.candidates
+            .iter()
+            .find(|state| state.candidate.id == id)
+            .map(|state| state.active)
+    }
+
+    /// Fetches and validates the configured manifest.
+    pub fn fetch_manifest(&mut self) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+        T: TrustProvider,
+        A: AuthorizationRefresher,
+    {
+        self.fetch(CdnRequest::Manifest)
+    }
+
+    /// Fetches one encoded chunk and validates its expected compressed length.
+    pub fn fetch_chunk(&mut self, id: ChunkId, expected_length: u64) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+        T: TrustProvider,
+        A: AuthorizationRefresher,
+    {
+        self.fetch(CdnRequest::Chunk {
+            id,
+            expected_length,
+        })
+    }
+
+    fn fetch(&mut self, resource: CdnRequest) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+        T: TrustProvider,
+        A: AuthorizationRefresher,
+    {
+        let mut refreshed = false;
+        let mut attempted = vec![false; self.candidates.len()];
+        let mut last_failure = None;
+        loop {
+            let Some(index) = self.select_candidate(&attempted) else {
+                return Err(last_failure.unwrap_or(CdnError::NoCandidateAvailable));
+            };
+            attempted[index] = true;
+            match self.attempt(index, resource) {
+                Ok(bytes) => {
+                    self.candidates[index].failures = 0;
+                    self.telemetry.successes = checked_add(self.telemetry.successes, 1)?;
+                    self.telemetry.received_bytes = checked_add(
+                        self.telemetry.received_bytes,
+                        u64::try_from(bytes.len()).map_err(|_| CdnError::ArithmeticOverflow)?,
+                    )?;
+                    self.telemetry.last_successful_candidate =
+                        Some(self.candidates[index].candidate.id.clone());
+                    return Ok(bytes);
+                }
+                Err(CdnError::Unauthorized { .. }) if !refreshed => {
+                    refreshed = true;
+                    self.telemetry.authorization_refreshes =
+                        checked_add(self.telemetry.authorization_refreshes, 1)?;
+                    let candidate_id = self.candidates[index].candidate.id.clone();
+                    let Some(authorization) =
+                        self.refresher.refresh(&self.access, &candidate_id)?
+                    else {
+                        return Err(CdnError::Unauthorized {
+                            candidate: candidate_id,
+                        });
+                    };
+                    self.access
+                        .replace_authorization(&candidate_id, authorization)?;
+                    attempted[index] = false;
+                }
+                Err(error) if error.retry_class() == Some(RetryClass::FailoverCandidate) => {
+                    self.candidates[index].failures = self.candidates[index]
+                        .failures
+                        .checked_add(1)
+                        .ok_or(CdnError::ArithmeticOverflow)?;
+                    self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
+                    last_failure = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn select_candidate(&self, attempted: &[bool]) -> Option<usize> {
+        (0..self.candidates.len())
+            .filter(|index| !attempted[*index])
+            .min_by_key(|index| {
+                let state = &self.candidates[*index];
+                (state.active, state.failures, state.candidate.rank, *index)
+            })
+    }
+
+    fn attempt(&mut self, index: usize, resource: CdnRequest) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+        T: TrustProvider,
+    {
+        let url = build_url(&self.candidates[index].candidate, &self.access, resource)?;
+        let expected = resource.expected_length();
+        let deadline_size = expected.unwrap_or(self.config.body_limits.max_body_bytes);
+        let deadlines = self
+            .config
+            .timeouts
+            .deadlines_for(
+                deadline_size,
+                self.config.observed_throughput_bytes_per_second,
+            )
+            .ok_or(CdnError::ArithmeticOverflow)?;
+        let request = HttpRequest {
+            url,
+            authorization: self
+                .access
+                .authorization_for(&self.candidates[index].candidate.id)
+                .and_then(|authorization| authorization.authorization().cloned()),
+            proxy: self.config.proxy.clone(),
+            trust_profile: self.trust.profile_id().to_owned(),
+            deadlines,
+            body_limits: self.config.body_limits,
+            range: match resource {
+                CdnRequest::Chunk {
+                    expected_length, ..
+                } if self.config.use_chunk_ranges => Some(ByteRange::new(
+                    0,
+                    expected_length
+                        .checked_sub(1)
+                        .ok_or(CdnError::InvalidRange)?,
+                )?),
+                _ => None,
+            },
+        };
+        self.begin_request(index)?;
+        let result = self.attempt_active(index, &request, expected);
+        let end_result = self.end_request(index);
+        self.telemetry.attempts = checked_add(self.telemetry.attempts, 1)?;
+        end_result?;
+        result
+    }
+
+    fn attempt_active(
+        &mut self,
+        index: usize,
+        request: &HttpRequest,
+        expected: Option<u64>,
+    ) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+    {
+        let result = self.http.get(request);
+        let response = result.map_err(|error| self.map_http_error(index, error))?;
+        let status = response.status();
+        if status == 401 || status == 403 {
+            return Err(CdnError::Unauthorized {
+                candidate: self.candidates[index].candidate.id.clone(),
+            });
+        }
+        if !(200..=299).contains(&status) {
+            let failure =
+                RetryFailure::from_status(status).unwrap_or(RetryFailure::InvalidResponse);
+            return Err(CdnError::HttpStatus {
+                candidate: self.candidates[index].candidate.id.clone(),
+                status,
+                failure,
+            });
+        }
+        if let Some(range) = request.range {
+            if status != 206 || !valid_content_range(response.headers(), range) {
+                return Err(CdnError::InvalidRangeResponse {
+                    candidate: self.candidates[index].candidate.id.clone(),
+                });
+            }
+        }
+        collect_response(response, expected, self.config.body_limits).map_err(|error| {
+            CdnError::InvalidResponse {
+                candidate: self.candidates[index].candidate.id.clone(),
+                error,
+            }
+        })
+    }
+
+    fn begin_request(&mut self, index: usize) -> Result<(), CdnError> {
+        let candidate_active = checked_add(self.candidates[index].active, 1)?;
+        let total_active = checked_add(self.telemetry.active_requests, 1)?;
+        self.candidates[index].active = candidate_active;
+        self.telemetry.active_requests = total_active;
+        self.telemetry.peak_active_requests = self
+            .telemetry
+            .peak_active_requests
+            .max(self.telemetry.active_requests);
+        Ok(())
+    }
+
+    fn end_request(&mut self, index: usize) -> Result<(), CdnError> {
+        let candidate_active = self.candidates[index]
+            .active
+            .checked_sub(1)
+            .ok_or(CdnError::ArithmeticOverflow)?;
+        let total_active = self
+            .telemetry
+            .active_requests
+            .checked_sub(1)
+            .ok_or(CdnError::ArithmeticOverflow)?;
+        self.candidates[index].active = candidate_active;
+        self.telemetry.active_requests = total_active;
+        Ok(())
+    }
+
+    fn map_http_error(&self, index: usize, error: HttpError) -> CdnError {
+        let candidate = self.candidates[index].candidate.id.clone();
+        match error {
+            HttpError::ProxyFailure => CdnError::Proxy { candidate },
+            HttpError::Cancelled => CdnError::Cancelled { candidate },
+            HttpError::Other => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::InvalidResponse,
+            },
+            HttpError::ConnectTimeout => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::ConnectTimeout,
+            },
+            HttpError::HeadersTimeout => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::HeadersTimeout,
+            },
+            HttpError::FirstByteTimeout => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::FirstByteTimeout,
+            },
+            HttpError::NoProgressTimeout => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::NoProgressTimeout,
+            },
+            HttpError::TotalDeadlineExceeded => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::TotalDeadlineExceeded,
+            },
+            HttpError::ConnectionClosed => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::ConnectionClosed,
+            },
+            HttpError::ConnectionReset => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::ConnectionReset,
+            },
+        }
+    }
+}
+
+fn checked_add(left: u64, right: u64) -> Result<u64, CdnError> {
+    left.checked_add(right).ok_or(CdnError::ArithmeticOverflow)
+}
+
+fn build_url(
+    candidate: &CdnCandidate,
+    access: &DepotAccess,
+    request: CdnRequest,
+) -> Result<String, CdnError> {
+    let leaf = match request {
+        CdnRequest::Manifest => format!(
+            "depot/{}/manifest/{}/5/{}",
+            access.depot_id, access.manifest_id, access.manifest_request_code
+        ),
+        CdnRequest::Chunk { id, .. } => format!("depot/{}/chunk/{id}", access.depot_id),
+    };
+    let path = if candidate.path_prefix.is_empty() {
+        leaf
+    } else {
+        format!("{}/{leaf}", candidate.path_prefix)
+    };
+    if !valid_path_prefix(&path) {
+        return Err(CdnError::InvalidCandidate(
+            "constructed CDN path is invalid",
+        ));
+    }
+    Ok(format!("https://{}/{path}", candidate.host))
+}
+
+fn collect_response<B: ByteSource>(
+    response: HttpResponse<B>,
+    expected_length: Option<u64>,
+    limits: BodyLimits,
+) -> Result<Vec<u8>, ResponseError> {
+    let header_count =
+        u64::try_from(response.headers().len()).map_err(|_| ResponseError::ArithmeticOverflow)?;
+    if header_count > u64::from(limits.max_headers) {
+        return Err(ResponseError::TooManyHeaders {
+            count: header_count,
+            limit: u64::from(limits.max_headers),
+        });
+    }
+    for header in response.headers() {
+        let name_length =
+            u64::try_from(header.name().len()).map_err(|_| ResponseError::ArithmeticOverflow)?;
+        if name_length > u64::from(limits.max_header_name_bytes) {
+            return Err(ResponseError::HeaderNameTooLarge {
+                actual: name_length,
+                limit: u64::from(limits.max_header_name_bytes),
+            });
+        }
+        let value_length =
+            u64::try_from(header.value().len()).map_err(|_| ResponseError::ArithmeticOverflow)?;
+        if value_length > u64::from(limits.max_header_value_bytes) {
+            return Err(ResponseError::HeaderValueTooLarge {
+                actual: value_length,
+                limit: u64::from(limits.max_header_value_bytes),
+            });
+        }
+    }
+    let mut body = response.into_body();
+    if let Some(expected) = expected_length {
+        if expected > limits.max_body_bytes {
+            return Err(ResponseError::BodyTooLarge {
+                declared: expected,
+                limit: limits.max_body_bytes,
+            });
+        }
+    }
+    if let (Some(expected), Some(declared)) = (expected_length, body.declared_length()) {
+        if expected != declared {
+            return Err(ResponseError::BodyTruncated {
+                received: declared,
+                expected,
+            });
+        }
+    }
+    let allocation_limit = expected_length
+        .or(body.declared_length())
+        .unwrap_or(0)
+        .min(limits.max_body_bytes);
+    let capacity =
+        usize::try_from(allocation_limit).map_err(|_| ResponseError::ArithmeticOverflow)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| ResponseError::BodyTooLarge {
+            declared: allocation_limit,
+            limit: limits.max_body_bytes,
+        })?;
+    while let Some(chunk) = body.read_chunk()? {
+        let chunk_len =
+            u64::try_from(chunk.len()).map_err(|_| ResponseError::ArithmeticOverflow)?;
+        if chunk_len > limits.max_chunk_bytes {
+            return Err(ResponseError::ChunkTooLarge {
+                actual: chunk_len,
+                limit: limits.max_chunk_bytes,
+            });
+        }
+        let next = u64::try_from(output.len())
+            .map_err(|_| ResponseError::ArithmeticOverflow)?
+            .checked_add(chunk_len)
+            .ok_or(ResponseError::ArithmeticOverflow)?;
+        if next > limits.max_body_bytes {
+            return Err(ResponseError::BodyTooLarge {
+                declared: next,
+                limit: limits.max_body_bytes,
+            });
+        }
+        output
+            .try_reserve(chunk.len())
+            .map_err(|_| ResponseError::BodyTooLarge {
+                declared: next,
+                limit: limits.max_body_bytes,
+            })?;
+        output.extend_from_slice(&chunk);
+    }
+    if let Some(expected) = expected_length {
+        let actual = u64::try_from(output.len()).map_err(|_| ResponseError::ArithmeticOverflow)?;
+        if actual != expected {
+            return Err(ResponseError::BodyTruncated {
+                received: actual,
+                expected,
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn valid_content_range(headers: &[sc_transport::Header], expected: ByteRange) -> bool {
+    let mut matching = headers
+        .iter()
+        .filter(|header| header.name().eq_ignore_ascii_case("content-range"));
+    let Some(header) = matching.next() else {
+        return false;
+    };
+    if matching.next().is_some() {
+        return false;
+    }
+    let Some(value) = header.value().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range, total)) = value.split_once('/') else {
+        return false;
+    };
+    let Some((start, end)) = range.split_once('-') else {
+        return false;
+    };
+    let Ok(start) = start.parse::<u64>() else {
+        return false;
+    };
+    let Ok(end) = end.parse::<u64>() else {
+        return false;
+    };
+    let Ok(total) = total.parse::<u64>() else {
+        return false;
+    };
+    start == expected.start && end == expected.end && total > end
+}
+
+/// Sanitized CDN failures. Variants contain only typed values and candidate identifiers.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CdnError {
+    /// Caller-supplied depot material is invalid.
+    InvalidAccessMaterial(&'static str),
+    /// Caller-supplied candidate metadata is unsafe.
+    InvalidCandidate(&'static str),
+    /// Caller-supplied proxy or trust policy is invalid.
+    InvalidPolicy(&'static str),
+    /// A requested range is empty or otherwise invalid.
+    InvalidRange,
+    /// No candidate remains for the operation.
+    NoCandidateAvailable,
+    /// Authorization was rejected after at most one refresh.
+    Unauthorized { candidate: String },
+    /// A non-success status was returned.
+    HttpStatus {
+        candidate: String,
+        status: u16,
+        failure: RetryFailure,
+    },
+    /// The host transport failed.
+    Transport {
+        candidate: String,
+        failure: RetryFailure,
+    },
+    /// Proxy processing failed.
+    Proxy { candidate: String },
+    /// Request was cancelled.
+    Cancelled { candidate: String },
+    /// Response metadata or body violated bounds or expected length.
+    InvalidResponse {
+        candidate: String,
+        error: ResponseError,
+    },
+    /// A ranged response did not contain the requested byte interval.
+    InvalidRangeResponse { candidate: String },
+    /// Checked arithmetic failed.
+    ArithmeticOverflow,
+    /// The injected refresh callback returned a sanitized failure.
+    AuthorizationRefreshFailed,
+}
+
+impl CdnError {
+    fn retry_class(&self) -> Option<RetryClass> {
+        match self {
+            Self::Transport { failure, .. } | Self::HttpStatus { failure, .. } => {
+                Some(failure.class())
+            }
+            Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
+            Self::Unauthorized { .. } => Some(RetryClass::RequiresCallerAction),
+            Self::InvalidResponse { .. } => Some(RetryClass::Permanent),
+            Self::InvalidRangeResponse { .. } => Some(RetryClass::Permanent),
+            Self::InvalidAccessMaterial(_)
+            | Self::InvalidCandidate(_)
+            | Self::InvalidPolicy(_)
+            | Self::InvalidRange
+            | Self::NoCandidateAvailable
+            | Self::Cancelled { .. }
+            | Self::ArithmeticOverflow
+            | Self::AuthorizationRefreshFailed => None,
+        }
+    }
+}
+
+impl fmt::Display for CdnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAccessMaterial(reason) => {
+                write!(formatter, "invalid depot access: {reason}")
+            }
+            Self::InvalidCandidate(reason) => write!(formatter, "invalid CDN candidate: {reason}"),
+            Self::InvalidPolicy(reason) => write!(formatter, "invalid CDN policy: {reason}"),
+            Self::InvalidRange => formatter.write_str("CDN byte range is invalid"),
+            Self::NoCandidateAvailable => formatter.write_str("no CDN candidate is available"),
+            Self::Unauthorized { candidate } => {
+                write!(
+                    formatter,
+                    "CDN candidate {candidate} rejected authorization"
+                )
+            }
+            Self::HttpStatus {
+                candidate, status, ..
+            } => write!(
+                formatter,
+                "CDN candidate {candidate} returned HTTP status {status}"
+            ),
+            Self::Transport { candidate, failure } => {
+                write!(
+                    formatter,
+                    "CDN candidate {candidate} transport failed: {failure:?}"
+                )
+            }
+            Self::Proxy { candidate } => {
+                write!(formatter, "CDN candidate {candidate} proxy failed")
+            }
+            Self::Cancelled { candidate } => {
+                write!(formatter, "CDN candidate {candidate} request was cancelled")
+            }
+            Self::InvalidResponse { candidate, error } => {
+                write!(
+                    formatter,
+                    "CDN candidate {candidate} response was invalid: {error}"
+                )
+            }
+            Self::InvalidRangeResponse { candidate } => write!(
+                formatter,
+                "CDN candidate {candidate} returned an invalid ranged response"
+            ),
+            Self::ArithmeticOverflow => formatter.write_str("CDN arithmetic overflowed"),
+            Self::AuthorizationRefreshFailed => {
+                formatter.write_str("CDN authorization refresh failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CdnError {}
+
+impl<H, T, A> ChunkSource for CdnClient<H, T, A>
+where
+    H: HttpClient,
+    T: TrustProvider,
+    A: AuthorizationRefresher,
+{
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        self.fetch_chunk(chunk.id, chunk.compressed_size)
+            .map_err(|error| DownloadError::Source(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_transport::{Header, InMemoryByteSource};
+    use sc_types::ChunkCompression;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    type FakeOutcome = Result<(u16, Option<u64>, Vec<Vec<u8>>), HttpError>;
+
+    #[derive(Debug)]
+    struct Trust;
+
+    impl TrustProvider for Trust {
+        fn profile_id(&self) -> &str {
+            "system-trust"
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeClient {
+        outcomes: VecDeque<FakeOutcome>,
+        requests: Vec<HttpRequest>,
+        include_range_header: bool,
+    }
+
+    impl FakeClient {
+        fn new(outcomes: impl IntoIterator<Item = FakeOutcome>) -> Self {
+            Self {
+                outcomes: outcomes.into_iter().collect(),
+                requests: Vec::new(),
+                include_range_header: false,
+            }
+        }
+
+        fn with_range_header(mut self) -> Self {
+            self.include_range_header = true;
+            self
+        }
+    }
+
+    impl HttpClient for FakeClient {
+        type Body = InMemoryByteSource;
+
+        fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
+            self.requests.push(request.clone());
+            let (status, length, chunks) =
+                self.outcomes.pop_front().expect("fake outcome").clone()?;
+            let headers = if self.include_range_header {
+                request
+                    .range
+                    .map(|range| {
+                        vec![Header::new(
+                            "Content-Range",
+                            format!("bytes {}-{}/{}", range.start, range.end, range.end + 1),
+                        )
+                        .unwrap()]
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Response::new(
+                status,
+                headers,
+                InMemoryByteSource::new(chunks),
+                length,
+                request.body_limits,
+            )
+            .map_err(|_| HttpError::Other)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Refresher {
+        calls: u64,
+        token: Option<Secret>,
+    }
+
+    impl AuthorizationRefresher for Refresher {
+        fn refresh(
+            &mut self,
+            _access: &DepotAccess,
+            candidate_id: &str,
+        ) -> Result<Option<CandidateAuthorization>, CdnError> {
+            self.calls = self
+                .calls
+                .checked_add(1)
+                .ok_or(CdnError::ArithmeticOverflow)?;
+            self.token
+                .clone()
+                .map(|token| CandidateAuthorization::new(candidate_id, Some(token), Some(2000)))
+                .transpose()
+        }
+    }
+
+    fn access(candidates: Vec<CdnCandidate>) -> DepotAccess {
+        let candidate_authorizations = candidates
+            .iter()
+            .map(|candidate| {
+                CandidateAuthorization::new(
+                    candidate.id(),
+                    Some(Secret::new("initial-token").unwrap()),
+                    Some(1000),
+                )
+                .unwrap()
+            })
+            .collect();
+        DepotAccess {
+            app_id: AppId::new(10),
+            depot_id: DepotId::new(20),
+            manifest_id: ManifestId::new(30),
+            depot_key: [7; 32],
+            manifest_request_code: 40,
+            candidates,
+            candidate_authorizations,
+        }
+    }
+
+    fn candidate(id: &str, host: &str, rank: u32) -> CdnCandidate {
+        CdnCandidate::new(id, host, "cache/root", rank).unwrap()
+    }
+
+    fn config(max_body_bytes: u64) -> CdnConfig {
+        CdnConfig {
+            body_limits: BodyLimits {
+                max_body_bytes,
+                max_chunk_bytes: max_body_bytes,
+                ..BodyLimits::default()
+            },
+            timeouts: TimeoutPolicy {
+                connect: Duration::from_secs(1),
+                headers: Duration::from_secs(2),
+                first_byte: Duration::from_secs(3),
+                no_progress: Duration::from_secs(4),
+                total_base: Duration::from_secs(5),
+                minimum_throughput_bytes_per_second: 2,
+                total_slack: Duration::from_secs(6),
+            },
+            proxy: ProxyPolicy::Profile("corp-proxy".to_owned()),
+            observed_throughput_bytes_per_second: 2,
+            use_chunk_ranges: false,
+        }
+    }
+
+    #[test]
+    fn validates_candidates_and_constructs_https_lowercase_chunk_urls() {
+        for host in [
+            "http://cdn.example",
+            "cdn.example:443",
+            "user@cdn.example",
+            "cdn.example/path",
+            "cdn..example",
+            "-cdn.example",
+            "127.0.0.1",
+            "169.254.169.254",
+            "localhost",
+            "service.localhost",
+            "service.local",
+            "service.internal",
+        ] {
+            assert!(matches!(
+                CdnCandidate::new("edge", host, "", 0),
+                Err(CdnError::InvalidCandidate(_))
+            ));
+        }
+        for prefix in ["../escape", "safe//bad", "safe?token=value"] {
+            assert!(matches!(
+                CdnCandidate::new("edge", "cdn.example", prefix, 0),
+                Err(CdnError::InvalidCandidate(_))
+            ));
+        }
+
+        let http = FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "CDN.Example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        let id = ChunkId::from_bytes([0xAB; 20]);
+        assert_eq!(client.fetch_chunk(id, 2).unwrap(), b"ok");
+        assert_eq!(
+            client.http.requests[0].url,
+            format!("https://cdn.example/cache/root/depot/20/chunk/{id}")
+        );
+        assert!(!client.http.requests[0].url.contains("AB"));
+    }
+
+    #[test]
+    fn secrets_are_redacted_from_formatting_requests_and_errors() {
+        let secret = Secret::new("never-print-this").unwrap();
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert_eq!(format!("{secret:?}"), "Secret([REDACTED])");
+        assert!(
+            !format!("{:?}", access(vec![candidate("edge", "cdn.example", 0)]))
+                .contains("initial-token")
+        );
+        let access_debug = format!("{:?}", access(vec![candidate("edge", "cdn.example", 0)]));
+        assert!(!access_debug.contains("7, 7"));
+        assert!(!access_debug.contains("40"));
+
+        let http = FakeClient::new([Ok((500, Some(0), Vec::new()))]);
+        let mut material = access(vec![candidate("edge", "cdn.example", 0)]);
+        material.candidate_authorizations[0] =
+            CandidateAuthorization::new("edge", Some(secret), Some(1000)).unwrap();
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        let error = client.fetch_manifest().unwrap_err();
+        assert!(!error.to_string().contains("never-print-this"));
+        assert!(!format!("{error:?}").contains("never-print-this"));
+        assert!(!client.http.requests[0].url.contains("never-print-this"));
+        assert!(!format!("{:?}", client.http.requests[0]).contains("/manifest/"));
+    }
+
+    #[test]
+    fn unauthorized_refreshes_once_and_retries_with_replacement_token() {
+        let http = FakeClient::new([
+            Ok((401, Some(0), Vec::new())),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+        ]);
+        let refresher = Refresher {
+            calls: 0,
+            token: Some(Secret::new("replacement-token").unwrap()),
+        };
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            refresher,
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert_eq!(client.refresher.calls, 1);
+        assert_eq!(client.telemetry.authorization_refreshes, 1);
+        assert_eq!(client.http.requests.len(), 2);
+        assert_eq!(
+            client.http.requests[1]
+                .authorization
+                .as_ref()
+                .map(Secret::expose),
+            Some("replacement-token")
+        );
+
+        let http = FakeClient::new([
+            Ok((401, Some(0), Vec::new())),
+            Ok((401, Some(0), Vec::new())),
+        ]);
+        let refresher = Refresher {
+            calls: 0,
+            token: Some(Secret::new("still-invalid").unwrap()),
+        };
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            refresher,
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.fetch_manifest(),
+            Err(CdnError::Unauthorized { .. })
+        ));
+        assert_eq!(client.refresher.calls, 1);
+        assert_eq!(client.http.requests.len(), 2);
+    }
+
+    #[test]
+    fn retryable_failure_fails_over_and_health_changes_next_selection() {
+        let http = FakeClient::new([
+            Err(HttpError::ConnectionReset),
+            Ok((200, Some(2), vec![b"ok".to_vec()])),
+            Ok((200, Some(2), vec![b"hi".to_vec()])),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+        let id = ChunkId::from_bytes([1; 20]);
+        assert_eq!(client.fetch_chunk(id, 2).unwrap(), b"ok");
+        assert!(client.http.requests[0].url.contains("one.example"));
+        assert!(client.http.requests[1].url.contains("two.example"));
+        assert_eq!(client.fetch_chunk(id, 2).unwrap(), b"hi");
+        assert!(client.http.requests[2].url.contains("two.example"));
+        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(
+            client.telemetry.last_successful_candidate.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn failover_uses_the_authorization_bound_to_each_candidate() {
+        let http = FakeClient::new([
+            Err(HttpError::ConnectionReset),
+            Ok((200, Some(2), vec![b"ok".to_vec()])),
+        ]);
+        let candidates = vec![
+            candidate("first", "one.example", 0),
+            candidate("second", "two.example", 1),
+        ];
+        let mut material = access(candidates);
+        material.candidate_authorizations = vec![
+            CandidateAuthorization::new(
+                "first",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "second",
+                Some(Secret::new("token-two").unwrap()),
+                Some(200),
+            )
+            .unwrap(),
+        ];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        assert_eq!(
+            client.fetch_chunk(ChunkId::from_bytes([5; 20]), 2).unwrap(),
+            b"ok"
+        );
+        assert_eq!(
+            client.http.requests[0]
+                .authorization
+                .as_ref()
+                .map(Secret::expose),
+            Some("token-one")
+        );
+        assert_eq!(
+            client.http.requests[1]
+                .authorization
+                .as_ref()
+                .map(Secret::expose),
+            Some("token-two")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_candidate_authorization_mappings() {
+        let candidates = vec![candidate("edge", "cdn.example", 0)];
+        let mut material = access(candidates);
+        material.candidate_authorizations = vec![CandidateAuthorization::new(
+            "other",
+            Some(Secret::new("token").unwrap()),
+            Some(100),
+        )
+        .unwrap()];
+        assert!(matches!(
+            CdnClient::new(
+                FakeClient::new([]),
+                Trust,
+                Refresher::default(),
+                material,
+                config(8),
+            ),
+            Err(CdnError::InvalidAccessMaterial(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_declared_actual_and_configured_length_violations() {
+        let id = ChunkId::from_bytes([2; 20]);
+        let http = FakeClient::new([Ok((200, Some(3), vec![b"abc".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.fetch_chunk(id, 4),
+            Err(CdnError::InvalidResponse { .. })
+        ));
+
+        let http = FakeClient::new([Ok((200, None, vec![b"abc".to_vec(), b"def".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(5),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.fetch_manifest(),
+            Err(CdnError::InvalidResponse {
+                error: ResponseError::BodyTooLarge { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn balances_load_counters_and_propagates_transport_policy() {
+        let http = FakeClient::new([Err(HttpError::ConnectionClosed)]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        let error = client
+            .fetch_chunk(ChunkId::from_bytes([3; 20]), 4)
+            .unwrap_err();
+        assert!(matches!(error, CdnError::Transport { .. }));
+        assert_eq!(client.telemetry.active_requests, 0);
+        assert_eq!(client.telemetry.peak_active_requests, 1);
+        assert_eq!(client.candidate_active_requests("edge"), Some(0));
+        let request = &client.http.requests[0];
+        assert_eq!(request.proxy, ProxyPolicy::Profile("corp-proxy".to_owned()));
+        assert_eq!(request.trust_profile, "system-trust");
+        assert_eq!(
+            request.deadlines,
+            RequestDeadlines {
+                connect: Duration::from_secs(1),
+                headers: Duration::from_secs(3),
+                first_byte: Duration::from_secs(6),
+                no_progress: Duration::from_secs(4),
+                total: Duration::from_secs(13),
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_source_adapter_returns_encoded_payload_and_sanitized_failure() {
+        let http = FakeClient::new([Ok((200, Some(3), vec![b"raw".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        let chunk = ManifestChunk {
+            id: ChunkId::from_bytes([4; 20]),
+            offset: 0,
+            compressed_size: 3,
+            uncompressed_size: 3,
+            checksum: 0,
+            compression: ChunkCompression::Stored,
+        };
+        assert_eq!(ChunkSource::fetch(&mut client, &chunk).unwrap(), b"raw");
+
+        let http = FakeClient::new([Ok((404, Some(0), Vec::new()))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        let error = ChunkSource::fetch(&mut client, &chunk).unwrap_err();
+        assert!(matches!(error, DownloadError::Source(_)));
+        assert!(!error.to_string().contains("initial-token"));
+    }
+
+    #[test]
+    fn ranged_chunks_require_a_matching_partial_response() {
+        let http = FakeClient::new([Ok((206, Some(3), vec![b"raw".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            CdnConfig {
+                use_chunk_ranges: true,
+                ..config(8)
+            },
+        )
+        .unwrap();
+        client.http.outcomes[0] = Ok((206, Some(3), vec![b"raw".to_vec()]));
+        assert!(matches!(
+            client.fetch_chunk(ChunkId::from_bytes([6; 20]), 3),
+            Err(CdnError::InvalidRangeResponse { .. })
+        ));
+
+        let http = FakeClient::new([Ok((206, Some(3), vec![b"raw".to_vec()]))]).with_range_header();
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            CdnConfig {
+                use_chunk_ranges: true,
+                ..config(8)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            client.fetch_chunk(ChunkId::from_bytes([6; 20]), 3).unwrap(),
+            b"raw"
+        );
+        assert_eq!(client.http.requests[0].range, ByteRange::new(0, 2).ok());
+    }
+}

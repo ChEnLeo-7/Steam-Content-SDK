@@ -1,0 +1,85 @@
+{
+  "formatVersion": 1,
+  "generator": {
+    "name": "sc-schema-codegen",
+    "version": 1,
+    "entrypoint": "tools/schema/generate.js",
+    "sha256": "42b627b74a1d7afa5df3b966aec3724200ff46addae440331e2377046b76c3cd",
+    "node": "24.18.0",
+    "rustfmt": "rustfmt 1.9.0-stable (88d9e12ae1 2026-08-18)",
+    "runtime": "sc-proto-bounded-codec-v1"
+  },
+  "units": [
+    {
+      "schemaPath": "steam/steammessages_clientserver_login.proto",
+      "messages": [
+        "CMsgClientHello",
+        "CMsgClientLogon",
+        "CMsgClientLogonResponse",
+        "CMsgClientHeartBeat",
+        "CMsgClientLoggedOff"
+      ]
+    },
+    {
+      "schemaPath": "steam/steammessages_auth.steamclient.proto",
+      "messages": [
+        "CAuthentication_GetPasswordRSAPublicKey_Request",
+        "CAuthentication_GetPasswordRSAPublicKey_Response",
+        "CAuthentication_DeviceDetails",
+        "CAuthentication_AllowedConfirmation",
+        "CAuthentication_BeginAuthSessionViaCredentials_Request",
+        "CAuthentication_BeginAuthSessionViaCredentials_Response",
+        "CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request",
+        "CAuthentication_UpdateAuthSessionWithSteamGuardCode_Response",
+        "CAuthentication_PollAuthSessionStatus_Request",
+        "CAuthentication_PollAuthSessionStatus_Response"
+      ]
+    },
+    {
+      "schemaPath": "steam/steammessages_clientserver_2.proto",
+      "messages": [
+        "CMsgClientGetDepotDecryptionKey",
+        "CMsgClientGetDepotDecryptionKeyResponse"
+      ]
+    },
+    {
+      "schemaPath": "steam/steammessages_contentsystem.steamclient.proto",
+      "messages": [
+        "CContentServerDirectory_ServerInfo",
+        "CContentServerDirectory_GetServersForSteamPipe_Request",
+        "CContentServerDirectory_GetServersForSteamPipe_Response",
+        "CContentServerDirectory_GetManifestRequestCode_Request",
+        "CContentServerDirectory_GetManifestRequestCode_Response",
+        "CContentServerDirectory_GetCDNAuthToken_Request",
+        "CContentServerDirectory_GetCDNAuthToken_Response"
+      ]
+    },
+    {
+      "schemaPath": "steam/steammessages_clientserver_appinfo.proto",
+      "messages": [
+        "CMsgClientPICSAccessTokenRequest",
+        "CMsgClientPICSAccessTokenResponse",
+        "CMsgClientPICSProductInfoRequest",
+        "CMsgClientPICSProductInfoResponse"
+      ]
+    },
+    {
+      "schemaPath": "steam/content_manifest.proto",
+      "messages": [
+        "ContentManifestPayload",
+        "ContentManifestMetadata",
+        "ContentManifestSignature"
+      ]
+    },
+    {
+      "schemaPath": "steam/steammessages_clientserver.proto",
+      "messages": [
+        "CMsgClientLicenseList"
+      ]
+    }
+  ],
+  "output": {
+    "path": "crates/sc-proto/src/generated/authentication.rs",
+    "sha256": "2f382b20eee79b20e23d85da6566dc6c2330998c45a4094a73cb6e23ffd0fe4e"
+  }
+}

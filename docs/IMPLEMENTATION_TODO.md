@@ -1,0 +1,401 @@
+# Steam Content SDK Implementation TODO
+
+This is the authoritative dependency-ordered queue for the first self-owned Steam content core.
+The queue is intended to survive unattended development sessions. An item is complete only when its
+exit criteria and verification evidence are recorded in `progress.md`. Compilation alone does not
+close a runtime, platform, or product evidence item.
+
+The confirmed execution contract is
+[`ADR 0020`](adr/0020-live-development-and-wallhub-integration-contract.md). All later work must
+follow its WallHub scope, Linux-then-Android platform order, local credential input, bounded live-test
+envelope, isolated test roots, Android remote-build rule, compatibility seams, and explicit old-backend
+deletion gate.
+
+The end-state architecture and the separate Android/Webview migration boundaries are defined in
+[`UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](UNIFIED_WALLHUB_BACKEND_ROADMAP.md). Completion means one Rust
+Steam backend plus thin platform adapters, not two long-lived WallHub backend implementations.
+ADR 0016 is the authoritative topology decision.
+
+## Product Goal Gates
+
+- [x] Record the authoritative topology: two graphical frontends, one Rust application service, one
+  stable business API, and small platform adapters.
+- [ ] **Core gate:** one Rust composition root owns live session, Workshop, authorization, Depot,
+  download, recovery, shared cache, and Range stream behavior.
+- [ ] **API gate:** stable versioned commands, events, errors, task/stream handles, and capability
+  states are equivalent across Rust, Kotlin, Node, C#, and C/C++.
+- [ ] **Adapter gate:** Android and desktop code implement only approved OS/UI ports.
+- [ ] **Deletion gate:** kSteam, SteamKit2, DepotDownloader, and duplicated Kotlin/Node/local-Rust
+  Steam backends are removed after parity evidence.
+
+At the start of every work cycle:
+
+1. Read `README.md`, `progress.md`, `AGENTS.md`, this file, and relevant ADRs.
+2. Select the first unchecked dependency-ready item whose evidence can be produced in the current
+   environment.
+3. Implement one narrow vertical slice with bounded tests.
+4. Run the focused check, then `./scripts/check.sh` and relevant repository checks.
+5. Update this file and `progress.md` with exact evidence and blockers.
+
+## Development Tracks
+
+The queue has two independent tracks:
+
+- **Local development:** compile, test, use synthetic fixtures, run controlled live smoke tests with
+  the developer's own or explicitly authorized account, and validate on available devices. Formal
+  legal, license, vulnerability, and publication review is not a prerequisite for this track.
+- **Release:** publish source, generated Schema, binaries, packages, or support claims only after the
+  corresponding provenance, license, security, terms, privacy, trademark, and runtime evidence review.
+
+Items requiring an unavailable host, device, account, or permitted real content remain unverified until
+that input is available. They do not block unrelated local development. Credentials, signed URLs, raw
+captures, proprietary content, and sensitive diagnostics must never enter the repository.
+
+## Status
+
+- `[x]` complete with repository evidence;
+- `[~]` partially complete; remaining work is listed in the phase;
+- `[ ]` not complete;
+- `[blocked]` waiting for an external prerequisite.
+
+## Phase 0: Governance And Reproducibility
+
+Status: `[~]`
+
+- [x] Pin Rust toolchain, MSRV, lockfile, formatting, tests, Clippy, secret scan, and CI checks.
+- [x] Record Apache-2.0 intent for self-authored code and keep release review open.
+- [x] Record clean-room/reference policy and the owner-approved public schema route.
+- [x] Lock the initial SteamTracking schema closure by exact commit, path, hash, and imports.
+- [x] Keep fetched inputs under ignored `target/schema-inputs/`.
+- [x] Add deterministic local and CI verification scripts.
+- [ ] **Release gate:** complete vulnerability audit and formal dependency/license approval.
+- [ ] **Release gate:** complete Steam terms, schema extraction, privacy, trademark, fixture, and
+  publication review.
+
+Exit gate: every release claim has security, license, provenance, terms, and runtime evidence.
+
+## Phase 1: Protocol Schema And Types
+
+Status: `[~]`
+
+- [x] Add the independent `sc-proto` module.
+- [x] Add bounded interim Rust codecs for CM bootstrap and content manifest messages.
+- [x] Add secret redaction, bounded varints, field limits, repeated-item limits, and unknown-field
+  handling.
+- [x] Add bounded `CMsgMulti` parsing and nested typed-message expansion.
+- [x] Add exact schema import-closure and hash-drift verification.
+- [ ] Select and pin protobuf runtime and unknown-field retention policy for complete generated types.
+- [~] Select an offline-available deterministic compiler/generator and pin tool hashes. The bounded
+  metadata generator, Node/rustfmt lock, and output hash are pinned; exact Rust compiler policy and
+  complete runtime coverage remain open.
+- [x] Implement the independent Rust generator and reviewable update command.
+- [~] Generate CM/login/content-manifest Rust metadata output from the locked inputs. Complete typed
+  message codecs remain deferred.
+- [x] Add generated-output drift checking and a reviewable update command.
+- [ ] Add field-level vectors for defaults, fixed-width values, nesting, repeated fields, and malformed
+  wire data.
+
+Exit gate: a clean offline checkout regenerates byte-identical output and generated types pass typed
+conformance tests.
+
+## Phase 2: CM Transport And Runtime
+
+Status: `[~]`
+
+- [x] Implement bounded VT01 TCP framing and incremental decoding.
+- [x] Implement legacy/basic/extended/protobuf header parsing and routing fields.
+- [x] Implement bounded WebSocket frames and host-owned WebSocket link.
+- [x] Implement standard-library plaintext TCP channel with address and timeout limits.
+- [x] Implement synchronous typed `CmClient`, Job IDs, rollback, response routing, and `CMsgMulti`.
+- [x] Add asynchronous TCP channel ownership and cancellation using Tokio.
+- [x] Add bounded async envelope receive loop and EOF/timeout/cancellation behavior.
+- [x] Add a local TLS-over-TCP channel with an explicit non-empty root store, hostname/certificate
+  verification, bounded handshake/read/write timeouts, and cancellation-safe teardown. This closes
+  only the synthetic loopback transport slice; system trust-store integration and live CM validation
+  remain separate gates.
+- [x] Add a direct bounded HTTP/1.1 WSS adapter over the verified TLS channel, including fresh
+  cryptographic nonces/masks, strict upgrade validation, Ping/Pong/Close handling, binary CM message
+  mapping, buffered-tail handling, and loopback TLS integration tests. System trust-store, proxy,
+  platform DNS policy, and live CM validation remain separate gates.
+- [x] Harden direct WSS failure semantics so frame/envelope/protocol errors discard the physical
+  connection, Close stops same-batch message delivery, pending bytes are cleared, and public read
+  buffers have a fixed hard upper bound.
+- [x] Validate peer Close status/reason payloads and complete the graceful peer-initiated Close echo.
+- [x] Add bounded asynchronous connection failover over caller-provided CM candidates, including
+  candidate health updates, typed connection-failure classification, total-attempt bounds, and
+  cancellation-safe teardown. This does not discover candidates from Steam.
+- [x] Add the explicit Steam3 encrypted TCP channel: bounded legacy channel-encryption handshake,
+  public-universe RSA-OAEP-SHA1 session exchange, AES-256/CBC/HMAC-SHA1 payload filtering, and
+  fragmented fake-server conformance. Live CM interoperability remains a separate gate.
+- [x] Add bounded gzip `CMsgMulti` expansion and route unsolicited/uncorrelated anonymous logon
+  responses from real CM multi-message envelopes.
+- [~] Add live Steam CM candidate discovery and candidate cooldown/backoff. The fixed public
+  `GetCMList` request, bounded response parser, explicit-root HTTPS executor, success TTL, failure
+  backoff, and invalidation state are implemented. They validate HTTP/body/result limits, separate
+  TCP/WSS candidates, reject malformed endpoints, and deduplicate candidates. Candidate-level
+  monotonic cooldown is implemented with bounded recovery and success reset. System trust-store and
+  proxy adapters, protocol probing, and controlled live runtime evidence remain open.
+- [~] Add heartbeat negotiation, timeout, explicit reconnect, and safe no-replay policy; automatic
+  replay of specifically idempotent requests remains.
+- [~] Add bounded typed legacy EMsg classification and unified-service legacy method dispatch;
+  complete generated EMsg/service coverage remains deferred with the generator policy.
+- [ ] Add protocol metrics without secrets, URLs, raw payloads, or credentials.
+
+Exit gate: local transport fixtures prove connect, send, fragmented receive, heartbeat, timeout,
+cancellation, reconnect, encrypted Steam3 framing, and bounded failure behavior. The current local
+evidence includes plaintext, TLS-over-TCP, direct WSS, and Steam3 loopback tests; it does not prove live
+Steam connectivity.
+
+## Phase 3: Steam Session And Authentication
+
+Status: `[~]`
+
+- [x] Implement the bounded anonymous CM logon request/response slice using `sc-proto` and the
+  asynchronous typed CM client.
+- [~] Map EResult, SteamID, session ID, cell ID, instance ID, and heartbeat fields into a typed
+  logon result; session-controller state integration and live validation remain.
+- [ ] Implement reconnect and safe logon replay without duplicating requests.
+- [~] Implement account login without plaintext password persistence. Modern RSA-encrypted
+  credential authentication, bounded polling, and access-token CM handoff are implemented behind a
+  host-owned password provider; live account evidence and durable token policy remain.
+- [~] Implement typed email/mobile Guard and device-confirmation behavior. Typed email/mobile challenge
+  events and code submission are implemented; device confirmation is surfaced and polled but does not
+  pretend to complete a mobile approval; QR remains open.
+- [~] Implement logout and local authentication-session cleanup. Refresh Token restore, secure-store
+  persistence, and explicit remote revocation remain.
+- [ ] Implement Android Keystore, Windows Credential Manager, and Linux Secret Service adapters.
+- [ ] Implement device identity providers and redaction tests.
+- [ ] Add account switching, expired/revoked token, reconnect, and logout tests.
+
+Local live-smoke gate: use an account owned by or explicitly authorized to the developer, keep all
+credentials and raw responses outside the repository, and rate-limit the test. Release support remains
+a separate review gate.
+
+Exit gate: account authentication is typed, secure-store aware, redacted, and covered by permitted
+live smoke evidence plus sanitized fixtures.
+
+## Phase 4: Account And License Services
+
+Status: `[~]`
+
+- [ ] Implement typed service registration, request construction, and response dispatch.
+- [ ] Implement account profile/persona data.
+- [~] Implement owned apps/packages and license list retrieval. The pinned license-list codec,
+  legacy `ClientGetLicenses` request, correlated protobuf response, bounded deduplication, and
+  package-entitlement gate are implemented; complete account/ownership/playtime services remain.
+- [ ] Implement game ownership and playtime data required by WallHub.
+- [ ] Normalize EResult, authorization, rate-limit, and retry errors.
+- [ ] Add bounded pagination and response-size limits.
+- [ ] Add cache freshness and invalidation without persisting secrets.
+- [ ] Add sanitized response fixtures and cross-platform mapping tests.
+
+Exit gate: WallHub can query required account/license data through one Rust interface without raw
+Steam protobuf handling.
+
+## Phase 5: Content Control Plane
+
+Status: `[~]`
+
+- [~] Implement PICS product information requests and responses. The bounded legacy PICS access-token
+  request/response slice uses EMsg 8905/8906, and ProductInfo uses EMsg 8903/8904 with nested
+  App/Package entries and opaque bounded buffers. Job-correlated `CMsgMulti` ProductInfo children are
+  now expanded and routed through a regression-tested waiter. The waiter retains the Job across
+  `response_pending` pages, aggregates results under page/byte/item bounds, and has loopback coverage
+  for a pending page inside `CMsgMulti` followed by a terminal page. Children without a target Job
+  inherit the outer Multi Job for routing; product-specific buffer interpretation and live evidence
+  remain.
+- [~] Implement package/license authorization resolution. Content access now requires an explicit
+  package identity and verifies it against the authenticated license list; App-to-package mapping,
+  complete PICS entitlement interpretation, and live evidence remain.
+- [~] Implement Depot Key requests and response validation. The authenticated correlated CM request,
+  exact Depot identity check, success `EResult` check, 32-byte key check, and secret-safe formatting
+  are implemented; composition behind `ContentAccessProvider` and permitted live evidence remain.
+- [~] Implement Manifest Request Code requests and response validation. The typed
+  `ContentServerDirectory.GetManifestRequestCode#1` call and non-zero response validation are
+  implemented; grant composition and live evidence remain.
+- [~] Implement Content Directory lookup and identity validation. The typed bounded
+  `GetServersForSteamPipe#1` response slice is implemented; server-to-CDN candidate policy and live
+  directory evidence remain.
+- [~] Implement CDN authorization/token parsing and expiration policy. The typed
+  `GetCDNAuthToken#1` call, secret-safe token type, and non-zero expiry validation are implemented;
+  expiry refresh and grant composition remain.
+- [~] Connect candidate selection, retries, load accounting, and token refresh to the live provider.
+  Candidate selection now retains all eligible HTTPS hosts, binds one authorization record and CM
+  expiration to each host, and performs candidate-scoped reactive refresh; proactive expiry policy,
+  concrete live HTTP, and live evidence remain.
+- [~] Replace synthetic content access injection with Rust-owned provider composition. An async
+  `AsyncContentAccessClient`/`AsyncContentAccessResolver` now composes License entitlement, Depot
+  Key, Manifest Code, Content Directory, and per-host CDN authorization into a validated grant;
+  proactive token expiry, failover policy refinement, and live evidence remain.
+- [ ] Add typed missing-license/key/code/depot/CDN-auth errors.
+- [ ] Add sanitized control-plane fixtures and replay tests.
+
+Local live-smoke gate: use only content the developer is entitled to test and keep access material
+outside the repository. Synthetic tests prove validation but not live-content support. Release and
+redistribution review remains separate.
+
+Exit gate: App/Depot/Manifest resolves to a validated `ContentAccessGrant` without host code assembling
+Steam-specific secrets.
+
+## Phase 6: Real Manifest And CDN Data Plane
+
+Status: `[~]`
+
+- [x] Keep synthetic SCMF explicitly separate from live Steam Manifest handling.
+- [~] Add bounded real `ContentManifestPayload`, metadata, and signature message types. The known
+  protobuf sections and a bounded intermediate validator are implemented; generated message coverage
+  remains; the confirmed raw envelope is parsed through the same bounded seam.
+- [~] Implement real Steam Manifest envelope, signature, metadata, and filename decryption handling.
+  The confirmed raw protobuf envelope markers, little-endian section lengths, ordering, end marker,
+  and strict bounds are implemented; CDN ZIP extraction, signature verification, and filename
+  decryption remain.
+- [~] Validate depot/manifest identity against the control-plane grant. The known metadata/payload
+  sections now validate an explicit control-plane App identity plus metadata Depot/Manifest identity;
+  downloaded-envelope integration remains.
+- [x] Implement concrete bounded HTTPS CDN client with explicit-root TLS, request trust-profile
+  metadata, phase deadlines, Content-Length/chunked decoding, and loopback certificate tests.
+- [ ] Implement signed/request URL construction with secret-safe diagnostics.
+- [x] Implement inclusive chunk range requests, `206 Content-Range` validation, content-length
+  checks, status handling, and retry classes through the injected and loopback HTTP boundaries.
+- [ ] Connect real chunk metadata to decrypt/decompress/checksum verification.
+- [x] Persist bounded Manifest and encoded Chunk cache entries with versioned identity/checksum
+  records, atomic replacement, and corruption recovery.
+- [ ] Handle checkpoint torn tails, Windows atomic replacement, and multi-file consistency.
+- [ ] Add permitted real-content download and restart evidence.
+- [ ] Add Linux, Windows, and Android ARM64 byte-identical output evidence.
+
+Exit gate: one permitted real Depot completes download, verification, interruption, restart, and atomic
+publication on every claimed P0 platform.
+
+## Phase 7: Download Recovery And Range Product Core
+
+Status: `[~]`
+
+- [x] Implement local planning, stage budgets, checkpoints, cancellation, pause/resume, verification,
+  and synthetic fault recovery.
+- [x] Implement bounded Range reads, cache, prefetch, seek generation, and stale-work cancellation.
+- [ ] Replace provider seams with Rust-owned session/control/CDN/download/storage/stream composition.
+- [ ] Implement durable real-content cache index and eviction.
+- [ ] Implement asynchronous concurrent downloads with bounded fairness and cancellation.
+- [ ] Implement task persistence, restart reconciliation, and orphan staging cleanup.
+- [ ] Implement complete/partial multi-file publication policy.
+- [ ] Add real-content rebuffer, seek, cancellation, and cache reuse tests.
+- [ ] Implement Media3, Windows, and Linux player adapters outside the core.
+
+Exit gate: one `ContentEngine` owns the complete content lifecycle and exposes stable download and
+Range APIs independent of transport.
+
+## Phase 8: Rust Composition Root And High-Level API
+
+Status: `[~]`
+
+- [x] Establish `sc-runtime` and `sc-content` lifecycle/provider seams.
+- [~] Add Rust-owned composition of real session, control plane, CDN, download, storage, and stream.
+  The versioned application command/event vocabulary, platform-port report, and an anonymous CM
+  session provider now compose discovery, CM logon, typed state events, heartbeat configuration, and
+  logout through the high-level `ContentEngine`. `ContentEngineOptions` can construct this provider
+  internally and reject incomplete required platform ports before any network action; real
+  account/control/data-plane providers remain.
+- [ ] Report implemented/configured/blocked capabilities distinctly.
+- [ ] Add structured session, authorization, download, recovery, cache, and stream events.
+- [ ] Add cancellation and shutdown ordering across all child tasks.
+- [ ] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock.
+- [ ] Add high-level Rust examples for login, account data, content resolution, download, resume, and
+  Range reads.
+- [ ] Add API versioning before stable bindings.
+- [~] Define the stable business API vocabulary for both graphical frontends: versioned command names,
+  event families, platform-port boundaries, and secret-redaction rules are implemented in `sc-content`;
+  composition-root construction and port validation are implemented; serialization, ABI compatibility,
+  and generated binding surfaces remain.
+
+Exit gate: application code uses only high-level Rust APIs and does not depend on transport/schema
+details.
+
+## Phase 9: Workshop Services
+
+Status: `[~]`
+
+- [x] Establish provider-backed details/search/comments/author/personal/subscribe/favorite seams,
+  pagination validation, degradation reporting, and redacted errors.
+- [ ] Implement live typed Workshop dispatch.
+- [ ] Implement details, search, comments, author, personal content, subscription, and favorite
+  operations through the real account session.
+- [ ] Add source/field availability, authorization, rate-limit, and retry semantics.
+- [ ] Add sanitized response fixtures and permitted live Workshop smoke tests.
+
+Exit gate: WallHub browse, detail, personal library, subscription, favorite, and download flows use
+one high-level interface.
+
+## Phase 10: Bindings And Platform Conformance
+
+Status: `[~]`
+
+- [x] Build preview C ABI, C/C++ RAII, C# SafeHandle, Node N-API, and Android JNI/AAR boundaries.
+- [ ] Write the stable C ABI ADR after real Rust APIs are proven.
+- [ ] Define version negotiation, ownership, thread safety, events, and buffers.
+- [ ] Package supported NuGet, npm, AAR/Maven, and C/C++ artifacts.
+- [ ] Run clean consumer installation/build/runtime tests for every supported package.
+- [ ] Run Windows x86_64 runtime and filesystem conformance.
+- [ ] Run Android ARM64 physical-device lifecycle and process-death recovery conformance.
+- [ ] Run Linux/Windows/Android real-content parity and performance evidence.
+- [ ] Run bounded fuzz/property tests for protocol, Manifest, checkpoint, paths, and FFI.
+- [ ] Generate SBOM, checksums, symbols, notices, and reproducible-build metadata.
+
+Local evidence gate: Windows runtime and Android device items require corresponding hosts. Publication
+and third-party support additionally require formal legal, security, license, and supply-chain review.
+
+Exit gate: every support claim has runtime evidence rather than cross-compilation evidence alone.
+
+## Phase 11: WallHub Integration And Release
+
+Status: `[ ]`
+
+- [ ] Integrate an opt-in SDK backend into WallHub Android.
+- [ ] Add Android SDK adapters for the existing session, Workshop, content gateway, download, and
+  stream repository contracts without changing Compose UI behavior.
+- [ ] Remove Android download-layer references to concrete `KSteamSessionRepository`, kSteam
+  `SteamClient`, raw Depot Keys, CDN tokens, and signed URLs.
+- [ ] Keep Android WorkManager, Room, Media3, Keystore, SAF/export, notifications, MPKG conversion,
+  and ETC2 as thin product/platform adapters.
+- [ ] Integrate the SDK into WallHub Webview through one Node `SteamContentCore` adapter behind the
+  existing service-composition seams while preserving `/api/*` contracts.
+- [ ] Map SDK task/event/stream semantics to the existing Webview queue and HTTP Range DTOs.
+- [ ] Run A/B parity tests against existing backends.
+- [ ] Compare final file trees/hashes, state transitions, errors, speed, memory, first byte/frame,
+  seek, cancellation, process restart, network change, and resume behavior.
+- [ ] Migrate both products in dependency order: download data plane, Range stream, session/auth,
+  Workshop, then account services.
+- [ ] Keep rollback adapters until production evidence is stable.
+- [ ] Delete Android kSteam, patched-kSteam build flow, and duplicated Kotlin/`wallhub-rust` Steam
+  content code after parity; retain only non-Steam product adapters such as ETC2 when still needed.
+- [ ] Delete Webview SteamKit2/DepotDownloader child processes, source patches, query/stream workers,
+  stderr classification, duplicated recovery/cache logic, and .NET runtime dependency after parity.
+- [ ] Verify both WallHub products consume the same Rust composition root and neither platform owns
+  independent Steam protocol or Depot behavior.
+- [ ] Publish API reference, examples, migration guide, changelog, and capability matrix.
+- [ ] Complete security, privacy, legal, dependency, schema, fixture, trademark, and supply-chain
+  review.
+- [ ] Remove duplicate WallHub implementations only after parity verification.
+- [ ] Publish v1.0 only after all release gates pass.
+
+Exit gate: WallHub runs on every claimed platform and the public support matrix exactly matches runtime
+evidence. Android and Webview retain their GUIs and thin adapters but share one Rust Steam backend.
+
+## Release Gates And Local Inputs
+
+The following are release gates or optional local inputs, not a blanket prohibition on local work:
+
+- owner-authorized Steam account and permitted real content;
+- formal Steam terms, schema extraction, fixture, privacy, trademark, license, and publication review
+  (release-only);
+- reachable Windows runtime host;
+- exactly one connected Android ARM64 device;
+- approved offline WSS and protobuf-generator dependencies under the repository policy (technical
+  prerequisites for those local slices);
+- formal vulnerability and dependency/license audit evidence (release-only);
+- WallHub repositories and migration test environments.
+
+Until optional local inputs are supplied, unattended development continues on deterministic local
+protocol, async transport, parser, recovery, composition, binding, documentation, and fault-harness
+work. When a live input is supplied, its result can be recorded as local evidence without changing the
+release status.

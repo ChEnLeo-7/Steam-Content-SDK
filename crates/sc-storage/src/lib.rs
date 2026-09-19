@@ -1,0 +1,1347 @@
+//! Synchronous, durable storage primitives for the content data plane.
+//!
+//! The filesystem implementation keeps staging and checkpoints private to a store root.  It does
+//! not follow symlinks while resolving a relative path, and publication is a rename within that
+//! root after every staged file has been verified and synchronized.
+
+use sc_types::{AppId, ChunkId, DepotId, ManifestId, RelativePath};
+use sha1::{Digest, Sha1};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+/// The version of the durable Manifest/Chunk cache entry format.
+pub const CONTENT_CACHE_FORMAT_VERSION: u16 = 1;
+const CONTENT_CACHE_MAGIC: [u8; 4] = *b"SCC1";
+const CONTENT_CACHE_HEADER_BYTES: usize = 80;
+const CONTENT_CACHE_KIND_MANIFEST: u8 = 1;
+const CONTENT_CACHE_KIND_CHUNK: u8 = 2;
+static NEXT_CACHE_STAGING_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The format version for checkpoint journal records.
+pub const CHECKPOINT_FORMAT_VERSION: u16 = 1;
+const JOURNAL_MAGIC: [u8; 4] = *b"SCJ1";
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+/// Storage failures with sanitized context.
+#[derive(Debug)]
+pub enum StorageError {
+    Io(io::Error),
+    UnsafePath,
+    InvalidCheckpoint(&'static str),
+    InvalidCache(&'static str),
+    CheckpointIdentityMismatch,
+    RecordTooLarge(u64),
+    ArithmeticOverflow,
+    StorageFull { required: u64, available: u64 },
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "storage I/O failed: {error}"),
+            Self::UnsafePath => formatter.write_str("storage path is unsafe"),
+            Self::InvalidCheckpoint(reason) => write!(formatter, "invalid checkpoint: {reason}"),
+            Self::InvalidCache(reason) => write!(formatter, "invalid content cache: {reason}"),
+            Self::CheckpointIdentityMismatch => formatter.write_str("checkpoint identity mismatch"),
+            Self::RecordTooLarge(size) => {
+                write!(formatter, "checkpoint record is too large: {size}")
+            }
+            Self::ArithmeticOverflow => formatter.write_str("storage arithmetic overflowed"),
+            Self::StorageFull {
+                required,
+                available,
+            } => write!(
+                formatter,
+                "storage is full: {required} staging bytes required, {available} available"
+            ),
+            Self::Unsupported(operation) => {
+                write!(formatter, "storage operation is unsupported: {operation}")
+            }
+        }
+    }
+}
+
+/// Capacity reported by a storage provider for its private staging area.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AvailableSpace {
+    Known(u64),
+    Unknown,
+}
+
+/// The result of checking capacity before creating any staging artifacts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagingPreflight {
+    pub required_bytes: u64,
+    pub available_space: AvailableSpace,
+}
+
+/// Selects abandoned files by their last modification time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagingCleanupPolicy {
+    pub modified_before: SystemTime,
+}
+
+/// Effects of one cleanup pass over the private SDK staging tree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StagingCleanupReport {
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<io::Error> for StorageError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// A random-access byte source.
+pub trait RandomAccessSource {
+    /// Reads up to `buffer.len()` bytes from `offset`, returning the number read.
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError>;
+    /// Returns the source's logical length.
+    fn len(&mut self) -> Result<u64, StorageError>;
+    /// Returns whether the source is empty.
+    fn is_empty(&mut self) -> Result<bool, StorageError> {
+        Ok(self.len()? == 0)
+    }
+}
+
+/// A random-access byte sink with an explicit durability boundary.
+pub trait RandomAccessSink {
+    /// Reads up to `buffer.len()` bytes at `offset` from the staged output.
+    fn read_at(&mut self, _offset: u64, _buffer: &mut [u8]) -> Result<usize, StorageError> {
+        Err(StorageError::Unsupported("staged reads"))
+    }
+    /// Writes all bytes at `offset` without changing the caller's buffer.
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Flushes bytes and metadata so a subsequent checkpoint may report them as committed.
+    fn sync(&mut self) -> Result<(), StorageError>;
+    /// Returns the current logical length.
+    fn len(&mut self) -> Result<u64, StorageError>;
+    /// Returns whether the sink is empty.
+    fn is_empty(&mut self) -> Result<bool, StorageError> {
+        Ok(self.len()? == 0)
+    }
+}
+
+/// A provider for private staging and final files.
+pub trait StorageProvider {
+    type Source: RandomAccessSource;
+    type Sink: RandomAccessSink;
+
+    /// Reports capacity available to the private staging area.
+    fn available_staging_space(&self) -> Result<AvailableSpace, StorageError> {
+        Ok(AvailableSpace::Unknown)
+    }
+    /// Checks staging capacity without creating or changing any storage artifacts.
+    fn preflight_staging(&self, required_bytes: u64) -> Result<StagingPreflight, StorageError> {
+        let available_space = self.available_staging_space()?;
+        if let AvailableSpace::Known(available) = available_space {
+            if available < required_bytes {
+                return Err(StorageError::StorageFull {
+                    required: required_bytes,
+                    available,
+                });
+            }
+        }
+        Ok(StagingPreflight {
+            required_bytes,
+            available_space,
+        })
+    }
+
+    /// Opens a random-access source, rejecting unsafe paths.
+    fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError>;
+    /// Opens or creates a private random-access staging sink.
+    fn open_staging(&self, path: &RelativePath, length: u64) -> Result<Self::Sink, StorageError>;
+    /// Reports whether a staging file exists without following a symlink.
+    fn staging_exists(&self, _path: &RelativePath) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+    /// Publishes a completed staging file atomically under the destination path.
+    fn publish(
+        &self,
+        staging: &RelativePath,
+        destination: &RelativePath,
+    ) -> Result<(), StorageError>;
+    /// Removes an abandoned staging file if it exists.
+    fn remove(&self, path: &RelativePath) -> Result<(), StorageError>;
+    /// Removes abandoned files selected by `policy` from private SDK staging only.
+    fn cleanup_staging(
+        &self,
+        policy: StagingCleanupPolicy,
+    ) -> Result<StagingCleanupReport, StorageError>;
+}
+
+/// A filesystem-backed provider whose root is the app-private storage area.
+#[derive(Clone, Debug)]
+pub struct FileStorage {
+    root: PathBuf,
+    staging: PathBuf,
+}
+
+/// The default atomic staging/publishing file store.
+pub type AtomicFileStore = FileStorage;
+
+impl FileStorage {
+    /// Creates a provider and its private root/staging directories.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let root = root.into();
+        reject_symlink_components(&root)?;
+        let staging = root.join(".sc-staging");
+        match fs::symlink_metadata(&staging) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+                return Err(StorageError::UnsafePath)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&staging)?,
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        Ok(Self { root, staging })
+    }
+
+    /// Returns the provider root, for diagnostics and tests.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Removes one published file after re-validating its path and symlink state.
+    pub fn remove_published(&self, path: &RelativePath) -> Result<(), StorageError> {
+        let path = self.checked_path(path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
+            {
+                Err(StorageError::UnsafePath)
+            }
+            Ok(_) => {
+                fs::remove_file(path)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    fn checked_path(&self, path: &RelativePath) -> Result<PathBuf, StorageError> {
+        let relative = Path::new(path.as_str());
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        }) {
+            return Err(StorageError::UnsafePath);
+        }
+        for ancestor in relative.ancestors().skip(1) {
+            let candidate = self.root.join(ancestor);
+            if candidate.is_symlink() {
+                return Err(StorageError::UnsafePath);
+            }
+        }
+        Ok(self.root.join(relative))
+    }
+
+    fn checked_staging_path(&self, path: &RelativePath) -> Result<PathBuf, StorageError> {
+        let relative = Path::new(path.as_str());
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        }) {
+            return Err(StorageError::UnsafePath);
+        }
+        let path = self.staging.join(relative);
+        if !path.starts_with(&self.staging)
+            || path
+                .ancestors()
+                .take_while(|candidate| candidate.starts_with(&self.staging))
+                .any(|candidate| candidate.is_symlink())
+        {
+            return Err(StorageError::UnsafePath);
+        }
+        Ok(path)
+    }
+
+    fn ensure_parent(&self, path: &Path) -> Result<(), StorageError> {
+        if let Some(parent) = path.parent() {
+            if parent
+                .ancestors()
+                .take_while(|candidate| candidate.starts_with(&self.root))
+                .any(|candidate| candidate.is_symlink())
+            {
+                return Err(StorageError::UnsafePath);
+            }
+            fs::create_dir_all(parent)?;
+        }
+        Ok(())
+    }
+}
+
+/// Identity of one durable Manifest cache entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManifestCacheKey {
+    pub app_id: AppId,
+    pub depot_id: DepotId,
+    pub manifest_id: ManifestId,
+}
+
+/// Identity of one durable encoded Chunk cache entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkCacheKey {
+    pub app_id: AppId,
+    pub depot_id: DepotId,
+    pub manifest_id: ManifestId,
+    pub chunk_id: ChunkId,
+}
+
+/// A bounded, atomically replaced cache for validated Manifest bytes and encoded Chunk bytes.
+///
+/// Cache entries are integrity-checked storage artifacts, not authenticity or authorization
+/// evidence. Secrets and access material must never be passed to this type.
+#[derive(Clone, Debug)]
+pub struct ContentCache {
+    storage: FileStorage,
+    max_entry_bytes: u64,
+}
+
+impl ContentCache {
+    /// Creates a cache rooted at an application-private directory.
+    pub fn new(root: impl Into<PathBuf>, max_entry_bytes: u64) -> Result<Self, StorageError> {
+        if max_entry_bytes == 0 {
+            return Err(StorageError::InvalidCache("entry limit must be non-zero"));
+        }
+        Ok(Self {
+            storage: FileStorage::new(root)?,
+            max_entry_bytes,
+        })
+    }
+
+    /// Returns one cached Manifest, or `None` when it is absent or corrupt.
+    pub fn load_manifest(&self, key: ManifestCacheKey) -> Result<Option<Vec<u8>>, StorageError> {
+        self.load(
+            &manifest_cache_path(key)?,
+            CONTENT_CACHE_KIND_MANIFEST,
+            key.app_id,
+            key.depot_id,
+            key.manifest_id,
+            ChunkId::zero(),
+        )
+    }
+
+    /// Atomically replaces one cached Manifest after writing and syncing a private staging file.
+    pub fn store_manifest(&self, key: ManifestCacheKey, bytes: &[u8]) -> Result<(), StorageError> {
+        self.store(
+            &manifest_cache_path(key)?,
+            CONTENT_CACHE_KIND_MANIFEST,
+            key.app_id,
+            key.depot_id,
+            key.manifest_id,
+            ChunkId::zero(),
+            bytes,
+        )
+    }
+
+    /// Returns one cached encoded Chunk, or `None` when it is absent or corrupt.
+    pub fn load_chunk(&self, key: ChunkCacheKey) -> Result<Option<Vec<u8>>, StorageError> {
+        self.load(
+            &chunk_cache_path(key)?,
+            CONTENT_CACHE_KIND_CHUNK,
+            key.app_id,
+            key.depot_id,
+            key.manifest_id,
+            key.chunk_id,
+        )
+    }
+
+    /// Atomically replaces one cached encoded Chunk after bounded validation.
+    pub fn store_chunk(&self, key: ChunkCacheKey, bytes: &[u8]) -> Result<(), StorageError> {
+        self.store(
+            &chunk_cache_path(key)?,
+            CONTENT_CACHE_KIND_CHUNK,
+            key.app_id,
+            key.depot_id,
+            key.manifest_id,
+            key.chunk_id,
+            bytes,
+        )
+    }
+
+    fn load(
+        &self,
+        path: &RelativePath,
+        kind: u8,
+        app_id: AppId,
+        depot_id: DepotId,
+        manifest_id: ManifestId,
+        chunk_id: ChunkId,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut source = match self.storage.open_source(path) {
+            Ok(source) => source,
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        let length = source.len()?;
+        let max_file_length = u64::try_from(CONTENT_CACHE_HEADER_BYTES)
+            .map_err(|_| StorageError::ArithmeticOverflow)?
+            .checked_add(self.max_entry_bytes)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        if length < u64::try_from(CONTENT_CACHE_HEADER_BYTES).unwrap_or(u64::MAX)
+            || length > max_file_length
+        {
+            self.storage.remove_published(path)?;
+            return Ok(None);
+        }
+        let bytes = read_source(&mut source, length)?;
+        match decode_cache_entry(
+            &bytes,
+            kind,
+            app_id,
+            depot_id,
+            manifest_id,
+            chunk_id,
+            self.max_entry_bytes,
+        ) {
+            Ok(payload) => Ok(Some(payload)),
+            Err(_) => {
+                self.storage.remove_published(path)?;
+                Ok(None)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &self,
+        destination: &RelativePath,
+        kind: u8,
+        app_id: AppId,
+        depot_id: DepotId,
+        manifest_id: ManifestId,
+        chunk_id: ChunkId,
+        payload: &[u8],
+    ) -> Result<(), StorageError> {
+        let encoded = encode_cache_entry(
+            kind,
+            app_id,
+            depot_id,
+            manifest_id,
+            chunk_id,
+            payload,
+            self.max_entry_bytes,
+        )?;
+        let staging = RelativePath::new(format!(
+            "cache-entry-{}-{}.tmp",
+            std::process::id(),
+            NEXT_CACHE_STAGING_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+        .map_err(|_| StorageError::UnsafePath)?;
+        let result = (|| {
+            let mut sink = self.storage.open_staging(
+                &staging,
+                u64::try_from(encoded.len()).map_err(|_| StorageError::ArithmeticOverflow)?,
+            )?;
+            sink.write_at(0, &encoded)?;
+            sink.sync()?;
+            self.storage.publish(&staging, destination)
+        })();
+        if result.is_err() {
+            let _ = self.storage.remove(&staging);
+        }
+        result
+    }
+}
+
+fn manifest_cache_path(key: ManifestCacheKey) -> Result<RelativePath, StorageError> {
+    RelativePath::new(format!(
+        "manifests/{}/{}/{}.manifest",
+        key.app_id, key.depot_id, key.manifest_id
+    ))
+    .map_err(|_| StorageError::UnsafePath)
+}
+
+fn chunk_cache_path(key: ChunkCacheKey) -> Result<RelativePath, StorageError> {
+    RelativePath::new(format!(
+        "chunks/{}/{}/{}/{}.chunk",
+        key.app_id, key.depot_id, key.manifest_id, key.chunk_id
+    ))
+    .map_err(|_| StorageError::UnsafePath)
+}
+
+fn encode_cache_entry(
+    kind: u8,
+    app_id: AppId,
+    depot_id: DepotId,
+    manifest_id: ManifestId,
+    chunk_id: ChunkId,
+    payload: &[u8],
+    max_entry_bytes: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let payload_length =
+        u64::try_from(payload.len()).map_err(|_| StorageError::ArithmeticOverflow)?;
+    if payload_length > max_entry_bytes {
+        return Err(StorageError::InvalidCache("entry exceeds configured limit"));
+    }
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(
+            CONTENT_CACHE_HEADER_BYTES
+                .checked_add(payload.len())
+                .ok_or(StorageError::ArithmeticOverflow)?,
+        )
+        .map_err(|_| StorageError::InvalidCache("cache entry allocation failed"))?;
+    encoded.extend_from_slice(&CONTENT_CACHE_MAGIC);
+    encoded.extend_from_slice(&CONTENT_CACHE_FORMAT_VERSION.to_le_bytes());
+    encoded.push(kind);
+    encoded.push(0);
+    encoded.extend_from_slice(&app_id.get().to_le_bytes());
+    encoded.extend_from_slice(&depot_id.get().to_le_bytes());
+    encoded.extend_from_slice(&manifest_id.get().to_le_bytes());
+    encoded.extend_from_slice(chunk_id.as_bytes());
+    encoded.extend_from_slice(&payload_length.to_le_bytes());
+    encoded.extend_from_slice(&Sha1::digest(payload));
+    encoded.extend_from_slice(payload);
+    Ok(encoded)
+}
+
+fn decode_cache_entry(
+    encoded: &[u8],
+    expected_kind: u8,
+    app_id: AppId,
+    depot_id: DepotId,
+    manifest_id: ManifestId,
+    chunk_id: ChunkId,
+    max_entry_bytes: u64,
+) -> Result<Vec<u8>, StorageError> {
+    if encoded.len() < CONTENT_CACHE_HEADER_BYTES || encoded[..4] != CONTENT_CACHE_MAGIC {
+        return Err(StorageError::InvalidCache("header mismatch"));
+    }
+    if u16::from_le_bytes([encoded[4], encoded[5]]) != CONTENT_CACHE_FORMAT_VERSION
+        || encoded[6] != expected_kind
+        || encoded[7] != 0
+    {
+        return Err(StorageError::InvalidCache("version or kind mismatch"));
+    }
+    let read_u64 = |offset: usize| -> Result<u64, StorageError> {
+        let end = offset
+            .checked_add(8)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        let bytes = encoded
+            .get(offset..end)
+            .ok_or(StorageError::InvalidCache("header truncated"))?;
+        Ok(u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| StorageError::InvalidCache("header field"))?,
+        ))
+    };
+    if read_u64(8)? != app_id.get()
+        || read_u64(16)? != depot_id.get()
+        || read_u64(24)? != manifest_id.get()
+    {
+        return Err(StorageError::InvalidCache("identity mismatch"));
+    }
+    if encoded.get(32..52) != Some(chunk_id.as_bytes()) {
+        return Err(StorageError::InvalidCache("chunk identity mismatch"));
+    }
+    let payload_length = read_u64(52)?;
+    if payload_length > max_entry_bytes {
+        return Err(StorageError::InvalidCache(
+            "payload exceeds configured limit",
+        ));
+    }
+    let payload_length_usize =
+        usize::try_from(payload_length).map_err(|_| StorageError::ArithmeticOverflow)?;
+    let payload_end = CONTENT_CACHE_HEADER_BYTES
+        .checked_add(payload_length_usize)
+        .ok_or(StorageError::ArithmeticOverflow)?;
+    if payload_end != encoded.len() {
+        return Err(StorageError::InvalidCache("payload length mismatch"));
+    }
+    let payload = encoded[CONTENT_CACHE_HEADER_BYTES..].to_vec();
+    if encoded[60..80] != Sha1::digest(&payload)[..] {
+        return Err(StorageError::InvalidCache("payload checksum mismatch"));
+    }
+    Ok(payload)
+}
+
+fn read_source<S: RandomAccessSource>(
+    source: &mut S,
+    length: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let length_usize = usize::try_from(length).map_err(|_| StorageError::ArithmeticOverflow)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(length_usize)
+        .map_err(|_| StorageError::InvalidCache("cache entry allocation failed"))?;
+    output.resize(length_usize, 0);
+    let mut offset = 0_u64;
+    while offset < length {
+        let offset_usize = usize::try_from(offset).map_err(|_| StorageError::ArithmeticOverflow)?;
+        let count = source.read_at(offset, &mut output[offset_usize..])?;
+        if count == 0 {
+            return Err(StorageError::InvalidCache("cache entry truncated"));
+        }
+        offset = offset
+            .checked_add(u64::try_from(count).map_err(|_| StorageError::ArithmeticOverflow)?)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+    }
+    Ok(output)
+}
+
+impl StorageProvider for FileStorage {
+    type Source = FileSource;
+    type Sink = FileSink;
+
+    fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError> {
+        let path = self.checked_path(path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(StorageError::UnsafePath);
+        }
+        Ok(FileSource {
+            file: File::open(path)?,
+        })
+    }
+
+    fn open_staging(&self, path: &RelativePath, length: u64) -> Result<Self::Sink, StorageError> {
+        let path = self.checked_staging_path(path)?;
+        self.ensure_parent(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StorageError::UnsafePath)
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(StorageError::UnsafePath)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.set_len(length)?;
+        Ok(FileSink { file, length })
+    }
+
+    fn publish(
+        &self,
+        staging: &RelativePath,
+        destination: &RelativePath,
+    ) -> Result<(), StorageError> {
+        let source = self.checked_staging_path(staging)?;
+        if !source.exists() || !fs::symlink_metadata(&source)?.file_type().is_file() {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "staging file does not exist",
+            )));
+        }
+        let destination = self.checked_path(destination)?;
+        self.ensure_parent(&destination)?;
+        if destination.exists() {
+            let metadata = fs::symlink_metadata(&destination)?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(StorageError::UnsafePath);
+            }
+        }
+        match fs::rename(&source, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Unix rename replaces atomically; Windows needs this fallback for an existing
+                // destination because the standard library has no portable replace operation.
+                fs::remove_file(&destination)?;
+                fs::rename(source, &destination)?;
+            }
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        sync_directory(destination.parent())?;
+        Ok(())
+    }
+
+    fn staging_exists(&self, path: &RelativePath) -> Result<bool, StorageError> {
+        let path = self.checked_staging_path(path)?;
+        Ok(path.is_file())
+    }
+
+    fn remove(&self, path: &RelativePath) -> Result<(), StorageError> {
+        let path = self.checked_staging_path(path)?;
+        if path.exists() {
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(StorageError::UnsafePath);
+            }
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_staging(
+        &self,
+        policy: StagingCleanupPolicy,
+    ) -> Result<StagingCleanupReport, StorageError> {
+        clean_tree(&self.staging, policy)
+    }
+}
+
+fn clean_tree(
+    path: &Path,
+    policy: StagingCleanupPolicy,
+) -> Result<StagingCleanupReport, StorageError> {
+    let mut report = StagingCleanupReport::default();
+    for entry in fs::read_dir(path)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.file_type().is_dir() {
+            let child = clean_tree(&path, policy)?;
+            report.removed_files = report
+                .removed_files
+                .checked_add(child.removed_files)
+                .ok_or(StorageError::ArithmeticOverflow)?;
+            report.removed_bytes = report
+                .removed_bytes
+                .checked_add(child.removed_bytes)
+                .ok_or(StorageError::ArithmeticOverflow)?;
+            match fs::remove_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(StorageError::Io(error)),
+            }
+        } else if metadata.file_type().is_file() && metadata.modified()? <= policy.modified_before {
+            let length = metadata.len();
+            fs::remove_file(path)?;
+            report.removed_files = report
+                .removed_files
+                .checked_add(1)
+                .ok_or(StorageError::ArithmeticOverflow)?;
+            report.removed_bytes = report
+                .removed_bytes
+                .checked_add(length)
+                .ok_or(StorageError::ArithmeticOverflow)?;
+        }
+    }
+    Ok(report)
+}
+
+/// A random-access filesystem source.
+pub struct FileSource {
+    file: File,
+}
+
+impl RandomAccessSource for FileSource {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        Ok(self.file.read(buffer)?)
+    }
+
+    fn len(&mut self) -> Result<u64, StorageError> {
+        Ok(self.file.metadata()?.len())
+    }
+}
+
+/// A random-access filesystem sink.
+pub struct FileSink {
+    file: File,
+    length: u64,
+}
+
+impl RandomAccessSink for FileSink {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        Ok(self.file.read(buffer)?)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let byte_length =
+            u64::try_from(bytes.len()).map_err(|_| StorageError::ArithmeticOverflow)?;
+        let end = offset
+            .checked_add(byte_length)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        if end > self.length {
+            return Err(StorageError::InvalidCheckpoint(
+                "write exceeds staging length",
+            ));
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn len(&mut self) -> Result<u64, StorageError> {
+        Ok(self.length)
+    }
+}
+
+fn sync_directory(path: Option<&Path>) -> Result<(), StorageError> {
+    if let Some(path) = path {
+        if let Ok(directory) = File::open(path) {
+            directory.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// Identity of one manifest-bound chunk checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointIdentity {
+    pub app_id: AppId,
+    pub depot_id: DepotId,
+    pub manifest_id: ManifestId,
+    pub file_index: u32,
+    pub chunk_index: u32,
+    pub chunk_id: ChunkId,
+    pub offset: u64,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub checksum: u32,
+}
+
+/// A durable committed checkpoint journal entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointRecord {
+    pub identity: CheckpointIdentity,
+    pub committed_bytes: u64,
+}
+
+/// A versioned append-only checkpoint journal.
+pub struct CheckpointJournal {
+    file: File,
+    identity: (AppId, DepotId, ManifestId),
+}
+
+impl CheckpointJournal {
+    /// Opens a journal and replays only valid records for the supplied manifest identity.
+    pub fn open(
+        path: impl AsRef<Path>,
+        app_id: AppId,
+        depot_id: DepotId,
+        manifest_id: ManifestId,
+    ) -> Result<(Self, Vec<CheckpointRecord>), StorageError> {
+        let path = path.as_ref();
+        reject_symlink_components(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        let records = replay(&mut file, app_id, depot_id, manifest_id)?;
+        Ok((
+            Self {
+                file,
+                identity: (app_id, depot_id, manifest_id),
+            },
+            records,
+        ))
+    }
+
+    /// Appends one record, flushes it, and crosses the journal durability boundary.
+    pub fn append(&mut self, record: CheckpointRecord) -> Result<(), StorageError> {
+        let identity = record.identity;
+        if (identity.app_id, identity.depot_id, identity.manifest_id) != self.identity {
+            return Err(StorageError::CheckpointIdentityMismatch);
+        }
+        if record.committed_bytes != identity.uncompressed_size {
+            return Err(StorageError::InvalidCheckpoint("committed length mismatch"));
+        }
+        let body = encode_record(record)?;
+        let length = u32::try_from(body.len()).map_err(|_| StorageError::ArithmeticOverflow)?;
+        self.file.write_all(&length.to_le_bytes())?;
+        self.file.write_all(&body)?;
+        let crc = checksum(&body);
+        self.file.write_all(&crc.to_le_bytes())?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Removes a completed journal and synchronizes its parent directory.
+    pub fn remove(path: impl AsRef<Path>) -> Result<(), StorageError> {
+        let path = path.as_ref();
+        reject_symlink_components(path)?;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(StorageError::UnsafePath);
+            }
+        }
+        match fs::remove_file(path) {
+            Ok(()) => sync_directory(path.parent()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+}
+
+fn replay(
+    file: &mut File,
+    app_id: AppId,
+    depot_id: DepotId,
+    manifest_id: ManifestId,
+) -> Result<Vec<CheckpointRecord>, StorageError> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut records = Vec::new();
+    loop {
+        let mut length_bytes = [0_u8; 4];
+        let read = file.read(&mut length_bytes)?;
+        if read == 0 {
+            break;
+        }
+        if read != length_bytes.len() {
+            return Err(StorageError::InvalidCheckpoint("truncated record length"));
+        }
+        let length = u64::from(u32::from_le_bytes(length_bytes));
+        if length > MAX_RECORD_BYTES {
+            return Err(StorageError::RecordTooLarge(length));
+        }
+        let body_len = usize::try_from(length).map_err(|_| StorageError::ArithmeticOverflow)?;
+        let mut body = vec![0_u8; body_len];
+        file.read_exact(&mut body)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => {
+                    StorageError::InvalidCheckpoint("truncated record body")
+                }
+                _ => StorageError::Io(error),
+            })?;
+        let mut crc_bytes = [0_u8; 4];
+        file.read_exact(&mut crc_bytes)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => {
+                    StorageError::InvalidCheckpoint("truncated record checksum")
+                }
+                _ => StorageError::Io(error),
+            })?;
+        if checksum(&body) != u32::from_le_bytes(crc_bytes) {
+            return Err(StorageError::InvalidCheckpoint("record checksum mismatch"));
+        }
+        let record = decode_record(&body)?;
+        let identity = record.identity;
+        if (identity.app_id, identity.depot_id, identity.manifest_id)
+            != (app_id, depot_id, manifest_id)
+        {
+            return Err(StorageError::CheckpointIdentityMismatch);
+        }
+        if record.committed_bytes != identity.uncompressed_size {
+            return Err(StorageError::InvalidCheckpoint("committed length mismatch"));
+        }
+        records.push(record);
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(records)
+}
+
+fn reject_symlink_components(path: &Path) -> Result<(), StorageError> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StorageError::UnsafePath)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn encode_record(record: CheckpointRecord) -> Result<Vec<u8>, StorageError> {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&JOURNAL_MAGIC);
+    body.extend_from_slice(&CHECKPOINT_FORMAT_VERSION.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    let identity = record.identity;
+    body.extend_from_slice(&identity.app_id.get().to_le_bytes());
+    body.extend_from_slice(&identity.depot_id.get().to_le_bytes());
+    body.extend_from_slice(&identity.manifest_id.get().to_le_bytes());
+    body.extend_from_slice(&identity.file_index.to_le_bytes());
+    body.extend_from_slice(&identity.chunk_index.to_le_bytes());
+    body.extend_from_slice(identity.chunk_id.as_bytes());
+    body.extend_from_slice(&identity.offset.to_le_bytes());
+    body.extend_from_slice(&identity.compressed_size.to_le_bytes());
+    body.extend_from_slice(&identity.uncompressed_size.to_le_bytes());
+    body.extend_from_slice(&identity.checksum.to_le_bytes());
+    body.extend_from_slice(&record.committed_bytes.to_le_bytes());
+    Ok(body)
+}
+
+fn decode_record(body: &[u8]) -> Result<CheckpointRecord, StorageError> {
+    if body.len() != 96 || body[..4] != JOURNAL_MAGIC {
+        return Err(StorageError::InvalidCheckpoint("record header or length"));
+    }
+    let mut cursor = Cursor::new(&body[4..]);
+    let version = read_u16(&mut cursor)?;
+    if version != CHECKPOINT_FORMAT_VERSION {
+        return Err(StorageError::InvalidCheckpoint(
+            "unsupported journal version",
+        ));
+    }
+    if read_u16(&mut cursor)? != 0 {
+        return Err(StorageError::InvalidCheckpoint("reserved journal flags"));
+    }
+    let app_id = AppId::new(read_u64(&mut cursor)?);
+    let depot_id = DepotId::new(read_u64(&mut cursor)?);
+    let manifest_id = ManifestId::new(read_u64(&mut cursor)?);
+    let file_index = read_u32(&mut cursor)?;
+    let chunk_index = read_u32(&mut cursor)?;
+    let mut id = [0_u8; ChunkId::LEN];
+    cursor.read_exact(&mut id)?;
+    let identity = CheckpointIdentity {
+        app_id,
+        depot_id,
+        manifest_id,
+        file_index,
+        chunk_index,
+        chunk_id: ChunkId::from_bytes(id),
+        offset: read_u64(&mut cursor)?,
+        compressed_size: read_u64(&mut cursor)?,
+        uncompressed_size: read_u64(&mut cursor)?,
+        checksum: read_u32(&mut cursor)?,
+    };
+    let committed_bytes = read_u64(&mut cursor)?;
+    Ok(CheckpointRecord {
+        identity,
+        committed_bytes,
+    })
+}
+
+fn read_u16(cursor: &mut Cursor<&[u8]>) -> Result<u16, StorageError> {
+    let mut bytes = [0_u8; 2];
+    cursor.read_exact(&mut bytes)?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_u32(cursor: &mut Cursor<&[u8]>) -> Result<u32, StorageError> {
+    let mut bytes = [0_u8; 4];
+    cursor.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64, StorageError> {
+    let mut bytes = [0_u8; 8];
+    cursor.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    let mut value = 0x811c_9dc5_u32;
+    for byte in bytes {
+        value ^= u32::from(*byte);
+        value = value.wrapping_mul(0x0100_0193);
+    }
+    value
+}
+
+/// A process-local in-memory random-access file useful for deterministic callers and tests.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryFile {
+    bytes: Vec<u8>,
+}
+
+impl MemoryFile {
+    /// Creates a zero-filled file of `length` bytes.
+    pub fn new(length: u64) -> Result<Self, StorageError> {
+        let length = usize::try_from(length).map_err(|_| StorageError::ArithmeticOverflow)?;
+        Ok(Self {
+            bytes: vec![0; length],
+        })
+    }
+
+    /// Borrows the complete file contents.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl RandomAccessSource for MemoryFile {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+        let offset = usize::try_from(offset).map_err(|_| StorageError::ArithmeticOverflow)?;
+        if offset >= self.bytes.len() {
+            return Ok(0);
+        }
+        let length = buffer.len().min(self.bytes.len() - offset);
+        buffer[..length].copy_from_slice(&self.bytes[offset..offset + length]);
+        Ok(length)
+    }
+
+    fn len(&mut self) -> Result<u64, StorageError> {
+        u64::try_from(self.bytes.len()).map_err(|_| StorageError::ArithmeticOverflow)
+    }
+}
+
+impl RandomAccessSink for MemoryFile {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, StorageError> {
+        RandomAccessSource::read_at(self, offset, buffer)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let offset = usize::try_from(offset).map_err(|_| StorageError::ArithmeticOverflow)?;
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        if end > self.bytes.len() {
+            return Err(StorageError::InvalidCheckpoint("write exceeds memory file"));
+        }
+        self.bytes[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn len(&mut self) -> Result<u64, StorageError> {
+        u64::try_from(self.bytes.len()).map_err(|_| StorageError::ArithmeticOverflow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root() -> PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("sc-storage-{suffix}"))
+    }
+
+    fn identity() -> CheckpointIdentity {
+        CheckpointIdentity {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+            file_index: 4,
+            chunk_index: 5,
+            chunk_id: ChunkId::from_bytes([6; 20]),
+            offset: 7,
+            compressed_size: 8,
+            uncompressed_size: 9,
+            checksum: 10,
+        }
+    }
+
+    #[test]
+    fn checkpoint_round_trips_and_corruption_is_rejected() {
+        let root = temp_root();
+        let path = root.join("checkpoints.journal");
+        let (mut journal, _) =
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                .unwrap();
+        let record = CheckpointRecord {
+            identity: identity(),
+            committed_bytes: 9,
+        };
+        journal.append(record).unwrap();
+        drop(journal);
+        let (_, records) =
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                .unwrap();
+        assert_eq!(records, vec![record]);
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3)),
+            Err(StorageError::InvalidCheckpoint("record checksum mismatch"))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn memory_file_is_random_access() {
+        let mut file = MemoryFile::new(5).unwrap();
+        file.write_at(2, b"xy").unwrap();
+        let mut output = [0; 2];
+        assert_eq!(
+            RandomAccessSource::read_at(&mut file, 2, &mut output).unwrap(),
+            2
+        );
+        assert_eq!(&output, b"xy");
+    }
+
+    #[test]
+    fn preflight_preserves_unknown_capacity_and_types_insufficient_capacity() {
+        struct Capacity(AvailableSpace);
+
+        impl StorageProvider for Capacity {
+            type Source = MemoryFile;
+            type Sink = MemoryFile;
+
+            fn available_staging_space(&self) -> Result<AvailableSpace, StorageError> {
+                Ok(self.0)
+            }
+
+            fn open_source(&self, _: &RelativePath) -> Result<Self::Source, StorageError> {
+                Err(StorageError::Unsupported("test source"))
+            }
+
+            fn open_staging(
+                &self,
+                _: &RelativePath,
+                length: u64,
+            ) -> Result<Self::Sink, StorageError> {
+                MemoryFile::new(length)
+            }
+
+            fn publish(&self, _: &RelativePath, _: &RelativePath) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn remove(&self, _: &RelativePath) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn cleanup_staging(
+                &self,
+                _: StagingCleanupPolicy,
+            ) -> Result<StagingCleanupReport, StorageError> {
+                Ok(StagingCleanupReport::default())
+            }
+        }
+
+        assert_eq!(
+            Capacity(AvailableSpace::Unknown)
+                .preflight_staging(17)
+                .unwrap(),
+            StagingPreflight {
+                required_bytes: 17,
+                available_space: AvailableSpace::Unknown,
+            }
+        );
+        assert!(matches!(
+            Capacity(AvailableSpace::Known(16)).preflight_staging(17),
+            Err(StorageError::StorageFull {
+                required: 17,
+                available: 16
+            })
+        ));
+    }
+
+    #[test]
+    fn abandoned_cleanup_is_scoped_to_private_staging() {
+        let root = temp_root();
+        let storage = FileStorage::new(&root).unwrap();
+        let staging = RelativePath::new("nested/old.part").unwrap();
+        let mut sink = storage.open_staging(&staging, 4).unwrap();
+        sink.write_at(0, b"part").unwrap();
+        sink.sync().unwrap();
+        fs::write(root.join("final.bin"), b"final").unwrap();
+
+        let report = storage
+            .cleanup_staging(StagingCleanupPolicy {
+                modified_before: SystemTime::now(),
+            })
+            .unwrap();
+
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(report.removed_bytes, 4);
+        assert!(!storage.staging_exists(&staging).unwrap());
+        assert_eq!(fs::read(root.join("final.bin")).unwrap(), b"final");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_cache_round_trips_manifest_and_chunk_entries() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 1024).unwrap();
+        let manifest_key = ManifestCacheKey {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+        };
+        let chunk_key = ChunkCacheKey {
+            app_id: manifest_key.app_id,
+            depot_id: manifest_key.depot_id,
+            manifest_id: manifest_key.manifest_id,
+            chunk_id: ChunkId::from_bytes([4; 20]),
+        };
+
+        assert_eq!(cache.load_manifest(manifest_key).unwrap(), None);
+        cache
+            .store_manifest(manifest_key, b"manifest-bytes")
+            .unwrap();
+        cache.store_chunk(chunk_key, b"encoded-chunk").unwrap();
+        assert_eq!(
+            cache.load_manifest(manifest_key).unwrap(),
+            Some(b"manifest-bytes".to_vec())
+        );
+        assert_eq!(
+            cache.load_chunk(chunk_key).unwrap(),
+            Some(b"encoded-chunk".to_vec())
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_cache_replaces_entries_atomically_and_discards_corruption() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 1024).unwrap();
+        let key = ManifestCacheKey {
+            app_id: AppId::new(10),
+            depot_id: DepotId::new(20),
+            manifest_id: ManifestId::new(30),
+        };
+        cache.store_manifest(key, b"first").unwrap();
+        cache.store_manifest(key, b"replacement").unwrap();
+        assert_eq!(
+            cache.load_manifest(key).unwrap(),
+            Some(b"replacement".to_vec())
+        );
+
+        let path = root.join("manifests/10/20/30.manifest");
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(cache.load_manifest(key).unwrap(), None);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_cache_rejects_entries_over_the_configured_limit() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 4).unwrap();
+        let key = ManifestCacheKey {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+        };
+        assert!(matches!(
+            cache.store_manifest(key, b"12345"),
+            Err(StorageError::InvalidCache("entry exceeds configured limit"))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+}

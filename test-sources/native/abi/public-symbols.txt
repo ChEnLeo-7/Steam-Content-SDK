@@ -1,0 +1,18 @@
+# Public C ABI symbols. Keep this list limited to deliberate sc_* exports.
+sc_abi_version
+sc_engine_create
+sc_engine_start
+sc_engine_state
+sc_engine_close
+sc_engine_release
+sc_task_create
+sc_task_cancel
+sc_task_release
+sc_stream_preview_create
+sc_stream_read
+sc_stream_cancel
+sc_stream_close
+sc_stream_release
+sc_event_poll
+sc_last_error_message
+sc_handle_release

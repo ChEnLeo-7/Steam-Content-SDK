@@ -1,0 +1,637 @@
+use crate::{
+    invalid, validate_filter, validate_page, AccountId, AuthorQuery, Authorization,
+    AuthorizationRequirement, CapabilityReport, CommentQuery, DataSource, DegradationReason, Field,
+    InteractionRequest, InteractionResult, PersonalList, PersonalQuery, RetryAdvice, Sourced,
+    WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError, WorkshopErrorCode,
+    WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary, MAX_QUERY_BYTES,
+};
+use sc_types::WorkshopId;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// A boxed asynchronous provider operation without a prescribed runtime.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Injected Workshop service implementation.
+///
+/// Providers own source selection and protocol translation. Every result must report its selected
+/// source and degradation, and every field must retain its own source and availability state.
+pub trait WorkshopProvider: Send + Sync {
+    fn capabilities(&self) -> CapabilityReport;
+
+    fn details<'a>(
+        &'a self,
+        item_id: WorkshopId,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>>;
+
+    fn search<'a>(
+        &'a self,
+        query: WorkshopQuery,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>;
+
+    fn author_items<'a>(
+        &'a self,
+        query: AuthorQuery,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>;
+
+    fn personal_items<'a>(
+        &'a self,
+        authorization: Authorization,
+        query: PersonalQuery,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>;
+
+    fn comments<'a>(
+        &'a self,
+        query: CommentQuery,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>>>;
+
+    fn set_subscribed<'a>(
+        &'a self,
+        request: InteractionRequest,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>>;
+
+    fn set_favorited<'a>(
+        &'a self,
+        request: InteractionRequest,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>>;
+}
+
+/// Validating client over an injected Workshop provider.
+#[derive(Clone)]
+pub struct WorkshopClient {
+    provider: Arc<dyn WorkshopProvider>,
+}
+
+impl WorkshopClient {
+    pub fn new(provider: Arc<dyn WorkshopProvider>) -> Self {
+        Self { provider }
+    }
+
+    /// Returns the provider's source-level capability report.
+    pub fn capabilities(&self) -> CapabilityReport {
+        self.provider.capabilities()
+    }
+
+    pub async fn details(&self, item_id: WorkshopId) -> WorkshopResult<Sourced<WorkshopDetail>> {
+        let capabilities = self.require(WorkshopCapability::Details)?;
+        validate_item(item_id)?;
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(&capabilities, WorkshopCapability::Details, authorization)?;
+        let result = self.provider.details(item_id).await?;
+        if result.value.summary.id != item_id {
+            return Err(contract("provider returned details for a different item"));
+        }
+        validate_sourced(&result, &capabilities, WorkshopCapability::Details)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::Details,
+            authorization,
+        )?;
+        validate_detail(&result.value, &result.report, &capabilities)?;
+        Ok(result)
+    }
+
+    pub async fn search(
+        &self,
+        query: WorkshopQuery,
+    ) -> WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>> {
+        let capabilities = self.require(WorkshopCapability::Search)?;
+        validate_query(&query)?;
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(&capabilities, WorkshopCapability::Search, authorization)?;
+        let expected_page = query.page;
+        let result = self.provider.search(query).await?;
+        validate_page(&result.value, expected_page)?;
+        validate_sourced(&result, &capabilities, WorkshopCapability::Search)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::Search,
+            authorization,
+        )?;
+        validate_summary_page(&result.value, &result.report, &capabilities, None)?;
+        Ok(result)
+    }
+
+    pub async fn author_items(
+        &self,
+        query: AuthorQuery,
+    ) -> WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>> {
+        let capabilities = self.require(WorkshopCapability::AuthorItems)?;
+        validate_account(query.author_id)?;
+        query.page.end()?;
+        validate_filter(&query.filter)?;
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(
+            &capabilities,
+            WorkshopCapability::AuthorItems,
+            authorization,
+        )?;
+        let expected_page = query.page;
+        let expected_author = query.author_id;
+        let result = self.provider.author_items(query).await?;
+        validate_page(&result.value, expected_page)?;
+        validate_sourced(&result, &capabilities, WorkshopCapability::AuthorItems)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::AuthorItems,
+            authorization,
+        )?;
+        validate_summary_page(
+            &result.value,
+            &result.report,
+            &capabilities,
+            Some(expected_author),
+        )?;
+        Ok(result)
+    }
+
+    pub async fn personal_items(
+        &self,
+        authorization: Authorization,
+        query: PersonalQuery,
+    ) -> WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>> {
+        let capabilities = self.require(WorkshopCapability::PersonalItems)?;
+        validate_account(authorization.account_id)?;
+        validate_account(query.account_id)?;
+        if authorization.account_id != query.account_id {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::AccessDenied,
+                "personal query must target the authorized account",
+                RetryAdvice::Never,
+            )
+            .with_operation(WorkshopCapability::PersonalItems));
+        }
+        query.page.end()?;
+        validate_filter(&query.filter)?;
+        let operation_authorization =
+            AuthorizationContext::personal(authorization.account_id, query.account_id);
+        validate_preflight(
+            &capabilities,
+            WorkshopCapability::PersonalItems,
+            operation_authorization,
+        )?;
+        let expected_page = query.page;
+        let expected_author = (query.list == PersonalList::Published).then_some(query.account_id);
+        let result = self.provider.personal_items(authorization, query).await?;
+        validate_page(&result.value, expected_page)?;
+        validate_sourced(&result, &capabilities, WorkshopCapability::PersonalItems)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::PersonalItems,
+            operation_authorization,
+        )?;
+        validate_summary_page(
+            &result.value,
+            &result.report,
+            &capabilities,
+            expected_author,
+        )?;
+        Ok(result)
+    }
+
+    pub async fn comments(
+        &self,
+        query: CommentQuery,
+    ) -> WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>> {
+        let capabilities = self.require(WorkshopCapability::Comments)?;
+        validate_item(query.item_id)?;
+        query.page.end()?;
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(&capabilities, WorkshopCapability::Comments, authorization)?;
+        let expected_page = query.page;
+        let result = self.provider.comments(query).await?;
+        validate_page(&result.value, expected_page)?;
+        if result
+            .value
+            .items
+            .iter()
+            .any(|comment| comment.item_id != query.item_id)
+        {
+            return Err(contract("provider returned a comment for a different item"));
+        }
+        validate_sourced(&result, &capabilities, WorkshopCapability::Comments)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::Comments,
+            authorization,
+        )?;
+        validate_comment_page(&result.value, &result.report, &capabilities)?;
+        Ok(result)
+    }
+
+    pub async fn set_subscribed(
+        &self,
+        request: InteractionRequest,
+    ) -> WorkshopResult<Sourced<InteractionResult>> {
+        self.interaction(WorkshopCapability::Subscribe, request)
+            .await
+    }
+
+    pub async fn set_favorited(
+        &self,
+        request: InteractionRequest,
+    ) -> WorkshopResult<Sourced<InteractionResult>> {
+        self.interaction(WorkshopCapability::Favorite, request)
+            .await
+    }
+
+    async fn interaction(
+        &self,
+        capability: WorkshopCapability,
+        request: InteractionRequest,
+    ) -> WorkshopResult<Sourced<InteractionResult>> {
+        let capabilities = self.require(capability)?;
+        validate_item(request.item_id)?;
+        validate_account(request.authorization.account_id)?;
+        let authorization = AuthorizationContext::authenticated(request.authorization.account_id);
+        validate_preflight(&capabilities, capability, authorization)?;
+        let result = match capability {
+            WorkshopCapability::Subscribe => self.provider.set_subscribed(request).await?,
+            WorkshopCapability::Favorite => self.provider.set_favorited(request).await?,
+            _ => return Err(contract("invalid interaction capability")),
+        };
+        if result.value.item_id != request.item_id
+            || result.value.account_id != request.authorization.account_id
+            || result.value.enabled != request.enabled
+        {
+            return Err(contract("provider returned a mismatched interaction state"));
+        }
+        validate_sourced(&result, &capabilities, capability)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            capability,
+            authorization,
+        )?;
+        Ok(result)
+    }
+
+    fn require(&self, capability: WorkshopCapability) -> WorkshopResult<CapabilityReport> {
+        let report = self.provider.capabilities();
+        if !report.supports(capability) {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "Workshop provider does not support this operation",
+                RetryAdvice::Never,
+            )
+            .with_operation(capability));
+        }
+        Ok(report)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AuthorizationContext {
+    account_id: Option<AccountId>,
+    target_account_id: Option<AccountId>,
+}
+
+impl AuthorizationContext {
+    const fn anonymous() -> Self {
+        Self {
+            account_id: None,
+            target_account_id: None,
+        }
+    }
+
+    const fn authenticated(account_id: AccountId) -> Self {
+        Self {
+            account_id: Some(account_id),
+            target_account_id: None,
+        }
+    }
+
+    const fn personal(account_id: AccountId, target_account_id: AccountId) -> Self {
+        Self {
+            account_id: Some(account_id),
+            target_account_id: Some(target_account_id),
+        }
+    }
+
+    fn satisfies(self, requirement: AuthorizationRequirement) -> bool {
+        match requirement {
+            AuthorizationRequirement::None => true,
+            AuthorizationRequirement::SignedIn => self.account_id.is_some(),
+            AuthorizationRequirement::AccountOwner => {
+                self.account_id.is_some() && self.target_account_id == self.account_id
+            }
+            AuthorizationRequirement::ItemAuthor => false,
+        }
+    }
+}
+
+fn validate_preflight(
+    capabilities: &CapabilityReport,
+    operation: WorkshopCapability,
+    authorization: AuthorizationContext,
+) -> WorkshopResult<()> {
+    if capabilities.sources.iter().any(|source| {
+        source.capabilities.iter().any(|descriptor| {
+            descriptor.capability == operation
+                && descriptor.available
+                && authorization.satisfies(descriptor.authorization)
+        })
+    }) {
+        return Ok(());
+    }
+
+    let requirement = capabilities.authorization_for(operation).ok_or_else(|| {
+        WorkshopError::new(
+            WorkshopErrorCode::Unsupported,
+            "Workshop provider does not support this operation",
+            RetryAdvice::Never,
+        )
+        .with_operation(operation)
+    })?;
+    Err(authorization_error(
+        operation,
+        requirement,
+        authorization,
+        None,
+    ))
+}
+
+fn validate_selected_authorization(
+    capabilities: &CapabilityReport,
+    source: DataSource,
+    operation: WorkshopCapability,
+    authorization: AuthorizationContext,
+) -> WorkshopResult<()> {
+    let Some(requirement) = source_authorization(capabilities, source, operation) else {
+        return Ok(());
+    };
+    if authorization.satisfies(requirement) {
+        return Ok(());
+    }
+    Err(authorization_error(
+        operation,
+        requirement,
+        authorization,
+        Some(source),
+    ))
+}
+
+fn authorization_error(
+    operation: WorkshopCapability,
+    requirement: AuthorizationRequirement,
+    authorization: AuthorizationContext,
+    source: Option<DataSource>,
+) -> WorkshopError {
+    let (code, summary, retry) = match requirement {
+        AuthorizationRequirement::None => (
+            WorkshopErrorCode::ProviderContractViolation,
+            "provider authorization validation failed unexpectedly",
+            RetryAdvice::Never,
+        ),
+        AuthorizationRequirement::SignedIn => (
+            WorkshopErrorCode::AuthenticationRequired,
+            "Workshop operation requires authentication",
+            RetryAdvice::AfterAuthentication,
+        ),
+        AuthorizationRequirement::AccountOwner | AuthorizationRequirement::ItemAuthor
+            if authorization.account_id.is_none() =>
+        {
+            (
+                WorkshopErrorCode::AuthenticationRequired,
+                "Workshop operation requires authentication",
+                RetryAdvice::AfterAuthentication,
+            )
+        }
+        AuthorizationRequirement::AccountOwner | AuthorizationRequirement::ItemAuthor => (
+            WorkshopErrorCode::AccessDenied,
+            "Workshop operation requires account or item authorization",
+            RetryAdvice::Never,
+        ),
+    };
+    let error = WorkshopError::new(code, summary, retry).with_operation(operation);
+    if let Some(source) = source {
+        error.with_source(source)
+    } else {
+        error
+    }
+}
+
+fn validate_sourced<T>(
+    result: &Sourced<T>,
+    capabilities: &CapabilityReport,
+    operation: WorkshopCapability,
+) -> WorkshopResult<()> {
+    if !source_supports(capabilities, result.report.source, operation) {
+        return Err(contract(
+            "provider selected a source that does not advertise the operation",
+        ));
+    }
+    for (index, degradation) in result.report.degraded.iter().enumerate() {
+        if !source_is_known(capabilities, degradation.source) {
+            return Err(contract(
+                "provider degradation references an unknown source",
+            ));
+        }
+        if result.report.degraded[..index].contains(degradation) {
+            return Err(contract("provider returned duplicate degradation claims"));
+        }
+        match degradation.reason {
+            DegradationReason::CapabilityUnavailable
+                if source_supports(capabilities, degradation.source, operation) =>
+            {
+                return Err(contract(
+                    "provider degradation contradicts advertised capability",
+                ));
+            }
+            DegradationReason::AuthorizationMissing
+                if source_authorization(capabilities, degradation.source, operation)
+                    .is_none_or(|requirement| requirement == AuthorizationRequirement::None) =>
+            {
+                return Err(contract(
+                    "provider degradation contradicts authorization requirements",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_detail(
+    detail: &WorkshopDetail,
+    report: &crate::SourceReport,
+    capabilities: &CapabilityReport,
+) -> WorkshopResult<()> {
+    validate_summary(&detail.summary, report, capabilities, None)?;
+    validate_field(&detail.description, report, capabilities)?;
+    validate_field(&detail.created_at_unix_ms, report, capabilities)?;
+    validate_field(&detail.file_size, report, capabilities)?;
+    validate_field(&detail.visibility, report, capabilities)?;
+    validate_field(&detail.interaction.subscribed, report, capabilities)?;
+    validate_field(&detail.interaction.favorited, report, capabilities)
+}
+
+fn validate_summary_page(
+    page: &WorkshopPage<WorkshopSummary>,
+    report: &crate::SourceReport,
+    capabilities: &CapabilityReport,
+    expected_author: Option<AccountId>,
+) -> WorkshopResult<()> {
+    validate_field(&page.total, report, capabilities)?;
+    for summary in &page.items {
+        validate_summary(summary, report, capabilities, expected_author)?;
+    }
+    Ok(())
+}
+
+fn validate_summary(
+    summary: &WorkshopSummary,
+    report: &crate::SourceReport,
+    capabilities: &CapabilityReport,
+    expected_author: Option<AccountId>,
+) -> WorkshopResult<()> {
+    if summary.id.is_zero() {
+        return Err(contract("provider returned a zero Workshop identity"));
+    }
+    if let Field::Value { value, .. } = &summary.author_id {
+        if value.is_zero() {
+            return Err(contract("provider returned a zero author identity"));
+        }
+        if expected_author.is_some_and(|expected| *value != expected) {
+            return Err(contract("provider returned an item for a different author"));
+        }
+    }
+    validate_field(&summary.app_id, report, capabilities)?;
+    validate_field(&summary.content_type, report, capabilities)?;
+    validate_field(&summary.title, report, capabilities)?;
+    validate_field(&summary.author_id, report, capabilities)?;
+    validate_field(&summary.preview_url, report, capabilities)?;
+    validate_field(&summary.tags, report, capabilities)?;
+    validate_field(&summary.subscriptions, report, capabilities)?;
+    validate_field(&summary.favorites, report, capabilities)?;
+    validate_field(&summary.updated_at_unix_ms, report, capabilities)
+}
+
+fn validate_comment_page(
+    page: &WorkshopPage<WorkshopComment>,
+    report: &crate::SourceReport,
+    capabilities: &CapabilityReport,
+) -> WorkshopResult<()> {
+    validate_field(&page.total, report, capabilities)?;
+    for comment in &page.items {
+        if comment.id.is_zero() {
+            return Err(contract("provider returned a zero comment identity"));
+        }
+        if matches!(&comment.author_id, Field::Value { value, .. } if value.is_zero()) {
+            return Err(contract("provider returned a zero comment author identity"));
+        }
+        validate_field(&comment.author_id, report, capabilities)?;
+        validate_field(&comment.body, report, capabilities)?;
+        validate_field(&comment.created_at_unix_ms, report, capabilities)?;
+        validate_field(&comment.updated_at_unix_ms, report, capabilities)?;
+    }
+    Ok(())
+}
+
+fn validate_field<T>(
+    field: &Field<T>,
+    report: &crate::SourceReport,
+    capabilities: &CapabilityReport,
+) -> WorkshopResult<()> {
+    let source = field.source();
+    if !source_is_known(capabilities, source) {
+        return Err(contract("provider field references an unknown source"));
+    }
+    if source != report.source
+        && !report
+            .degraded
+            .iter()
+            .any(|degradation| degradation.source == source)
+    {
+        return Err(contract(
+            "provider field source is absent from the source report",
+        ));
+    }
+    match field {
+        Field::Unsupported { capability, .. }
+            if source_supports(capabilities, source, *capability) =>
+        {
+            Err(contract(
+                "provider field state contradicts advertised capability",
+            ))
+        }
+        Field::Denied { authorization, .. } if *authorization == AuthorizationRequirement::None => {
+            Err(contract("provider field has an invalid denial requirement"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn source_is_known(capabilities: &CapabilityReport, source: DataSource) -> bool {
+    capabilities
+        .sources
+        .iter()
+        .any(|candidate| candidate.source == source)
+}
+
+fn source_supports(
+    capabilities: &CapabilityReport,
+    source: DataSource,
+    capability: WorkshopCapability,
+) -> bool {
+    capabilities.sources.iter().any(|candidate| {
+        candidate.source == source
+            && candidate
+                .capabilities
+                .iter()
+                .any(|descriptor| descriptor.capability == capability && descriptor.available)
+    })
+}
+
+fn source_authorization(
+    capabilities: &CapabilityReport,
+    source: DataSource,
+    capability: WorkshopCapability,
+) -> Option<AuthorizationRequirement> {
+    capabilities
+        .sources
+        .iter()
+        .filter(|candidate| candidate.source == source)
+        .flat_map(|candidate| candidate.capabilities.iter())
+        .find(|descriptor| descriptor.capability == capability && descriptor.available)
+        .map(|descriptor| descriptor.authorization)
+}
+
+fn validate_query(query: &WorkshopQuery) -> WorkshopResult<()> {
+    query.page.end()?;
+    validate_filter(&query.filter)?;
+    if let Some(text) = &query.text {
+        if text.is_empty() || text.len() > MAX_QUERY_BYTES || text.chars().any(char::is_control) {
+            return Err(invalid("Workshop query text is invalid"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_item(item_id: WorkshopId) -> WorkshopResult<()> {
+    if item_id.is_zero() {
+        return Err(invalid("Workshop identity must be non-zero"));
+    }
+    Ok(())
+}
+
+fn validate_account(account_id: AccountId) -> WorkshopResult<()> {
+    if account_id.is_zero() {
+        return Err(invalid("account identity must be non-zero"));
+    }
+    Ok(())
+}
+
+fn contract(summary: &'static str) -> WorkshopError {
+    WorkshopError::new(
+        WorkshopErrorCode::ProviderContractViolation,
+        summary,
+        RetryAdvice::Never,
+    )
+}

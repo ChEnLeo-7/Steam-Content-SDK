@@ -1,0 +1,27 @@
+[package]
+name = "sc-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
+[dependencies]
+aes.workspace = true
+sc-proto.workspace = true
+sc-transport.workspace = true
+getrandom.workspace = true
+rand.workspace = true
+rsa.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "macros"] }
+rustls = { workspace = true, optional = true }
+sha1.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+
+[lib]
+path = "src/lib.rs"

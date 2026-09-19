@@ -1,0 +1,479 @@
+# Steam Content SDK Progress
+
+The complete dependency-ordered unattended queue is
+[`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md). This file records current evidence and
+the next executable slice; the TODO document records every remaining phase and exit gate.
+
+Last updated: 2026-09-19
+
+## Current Status
+
+The confirmed development contract is ADR 0020: deliver one Rust WallHub Steam/content core, validate
+the first permitted real vertical slice on Linux x64, then Android ARM64, preserve existing WallHub
+contracts during migration, and request missing live-test inputs explicitly. Credentials and raw live
+materials stay local; no password or token belongs in chat, source, logs, or fixtures.
+
+The directory is now an independent Git repository with a stable Rust toolchain declaration,
+offline lockfile, workspace checks, ADRs, isolated test sources, synthetic fixture policy, and an
+executable Rust core. Local implementation and controlled personal testing follow an independent
+development track; legal, provenance, supply-chain, and publication review remain release gates and
+do not block local work.
+
+The temporary internal prefix is `sc-`; it is not a public package or trademark commitment.
+
+The authoritative product target is now ADR 0016: two graphical frontends, one Rust application
+service core, one stable business API, and small platform adapters. The topology and migration/deletion
+gates are documented; the live composition root and product migrations are not yet complete.
+
+## Implemented And Verified
+
+- `sc-types`: platform-neutral IDs, normalized paths, stable errors, task states/events, progress,
+  Manifest/file/Chunk models, and 64-bit value semantics.
+- `sc-depot`: bounded synthetic `SCMF` Manifest parser/encoder, safe paths, Steam-seeded Adler-32,
+  AES-256 wrapped-IV/CBC/PKCS#7 decoding, bounded VZstd, VZip/LZMA, and stored ZIP decoding.
+- `sc-storage`: filesystem and memory random access, symlink rejection, atomic publication, staged
+  writes, versioned checksum-protected Manifest-bound checkpoint journal, and a bounded versioned
+  Manifest/encoded-Chunk cache with atomic replacement and corruption recovery.
+- `sc-download`: injected ChunkSource, multi-file plans, out-of-order scheduling, separate network/
+  decode/write budgets, durable checkpoint ordering, SHA-1/file verification, pause/cancel/resume,
+  cleanup, and deterministic fault-injection tests.
+- `sc-stream`: checked `read_at`, Manifest chunk mapping, read-through bounded LRU cache, cache
+  telemetry, foreground/background prefetch metadata, seek generations, stale-plan invalidation,
+  and idempotent close/cancel.
+- `sc-transport`: runtime-free bounded body validation, CM length-prefixed frame codec, request/job
+  correlation, phase-specific timeout policy, retry classes, and deterministic CDN candidate policy.
+ - `sc-protocol`: schema-free CM TCP `VT01` envelope, raw EMsg protobuf flag handling, basic and
+   extended legacy headers, bounded common protobuf-header routing fields, host-owned TCP channel,
+   wire Job ID semantics, CM candidate discovery policy, heartbeat body codec, wire correlation,
+   bounded message router, synthetic replay log/driver with outbound metadata checks, bounded
+   WebSocket frame codec, host-owned WebSocket link, and typed `sc-proto` body dispatch.
+- `sc-protocol` now includes an explicit Tokio-owned Steam3 encrypted TCP adapter. It validates the
+  legacy channel-encryption handshake, performs RSA-OAEP-SHA1 session-key exchange, keeps `VT01`
+  framing outside the AES-256/CBC/HMAC-SHA1 payload filter, and bounds ciphertext, padding, HMAC,
+  CRC, reconnect, timeout, and cancellation behavior. A synthetic fragmented fake-server test
+  completes the handshake and encrypted payload round trip; real CM interoperability remains open.
+- `sc-proto` now accepts bounded gzip-compressed `CMsgMulti` bodies, validates the declared
+  uncompressed size, and preserves frame/count/memory limits during expansion.
+ - `sc-proto`: independently maintained bounded protobuf codec for CM hello/logon/logon response/
+  heartbeat/logged-off, redacted session secrets, bounded `CMsgMulti` expansion, and real Steam
+  Content Manifest payload/metadata/signature types. The first independent generator now emits
+  top-level and nested content-manifest field metadata; the exact authentication/content-manifest
+  message manifest, formatter/runtime lock, committed field metadata, and regeneration drift check are
+  implemented; complete generated message codecs still remain deferred.
+- `sc-protocol` now includes a standard-library plaintext `StdTcpChannel` with bounded address
+  candidate selection, connect/read/write timeouts, TCP_NODELAY, close semantics, and a receive API
+  feeding the existing envelope decoder, plus synchronous and Tokio-backed asynchronous typed CM
+  clients that send correlated protobuf requests, route typed responses, map anonymous logon metadata,
+  and automatically answer connection heartbeats. It also includes an optional Tokio TLS-over-TCP
+  adapter with explicit-root verification, hostname checks, bounded handshake/I/O, and
+  cancellation-safe teardown. A direct bounded WSS adapter now performs strict HTTP/1.1 upgrade over
+  that TLS channel, handles control frames, maps binary messages to the existing CM envelope, and
+  discards ambiguous connections. It also supports bounded failover across caller-provided CM
+  candidates with typed failure categories; live CM discovery and protocol probing remain separate
+  work.
+- `sc-protocol` includes the credential-free public `GetCMList` request description and a bounded
+  response parser that validates status, separates TCP/WSS endpoints, rejects malformed addresses,
+  deduplicates candidates, and constructs the existing discovery plan. Its explicit-root HTTPS
+  executor validates a bounded HTTP/1.1 response over TLS; monotonic refresh state adds a success TTL,
+  failure backoff, and explicit invalidation. Candidate-level monotonic cooldown now excludes
+  transiently failed endpoints until a bounded deadline and resets health after success. System
+  roots/proxy adapters, protocol probing, and live runtime evidence remain open.
+- `sc-protocol` now includes the authenticated `CMsgClientGetDepotDecryptionKey` request/response
+  slice over correlated CM Jobs. It rejects zero request identities, non-success `EResult`, response
+  Depot mismatches, and keys that are not exactly 32 bytes; key bytes are omitted from `Debug` output.
+  This is synthetic wire evidence only until an authorized live account/content smoke test passes.
+- `sc-protocol` now includes the pinned `ContentServerDirectory` request/response slices for
+  `GetManifestRequestCode`, `GetCDNAuthToken`, and `GetServersForSteamPipe`. Inputs and outputs are
+  bounded, token fields use redacted secret types, request codes and expiration are non-zero checked,
+  and server-list cardinality is capped. These are synthetic CM wire tests; live authorization and
+  CDN HTTP remain open.
+- `sc-proto` and `sc-protocol` now include the pinned PICS access-token request/response slice
+  (`ClientPICSAccessTokenRequest`/`Response`, EMsg 8905/8906). App/package IDs, token lists, denied
+  lists, nested token messages, repeated-field bounds, zero-token rejection, duplicate-input
+  rejection, and secret-safe formatting are covered. PICS product-info parsing and live authorization
+  remain open.
+- `sc-proto` and `sc-protocol` now include the pinned `CMsgClientLicenseList` codec and the
+  `ClientGetLicenses`/`ClientLicenseList` Job slice. The request uses the empty-body legacy EMsg 728;
+  the response uses the protobuf EMsg 780, validates successful `EResult`, rejects zero package IDs,
+  deduplicates package records, and redacts access tokens. `AsyncContentAccessClient` now requires an
+  explicit package entitlement and checks it before requesting Depot Key material; App-to-package
+  mapping, complete account services, and live Steam evidence remain open.
+- `sc-services` now exposes an async Rust-owned content-access seam. `AsyncContentAccessClient`
+  composes License entitlement, Depot Key, Manifest Request Code, ContentServerDirectory, and
+  per-host CDN token retrieval into a validated `DepotAccess`; `AsyncContentAccessResolver` applies
+  the same identity, non-zero key, and CDN material checks as the synchronous seam. `sc-cdn` now
+  binds authorization records to candidate IDs, preserves expiration metadata, refreshes only the
+  rejected candidate, and never reuses one host's token during failover. Proactive expiry policy,
+  live Steam evidence, and real CDN HTTP remain open.
+- `sc-depot` now validates the known real Manifest protobuf sections as a bounded, protocol-neutral
+  intermediate model. Its composite decoder applies section, path, signature, mapping, and per-file
+  chunk limits before handing data to the validator.
+  `ContentManifestIdentity` is checked against metadata, signatures are required and bounded, paths,
+  hashes, file/chunk layout, aggregate sizes, and unique chunk counts are validated, and encrypted
+  filenames/link targets are rejected conservatively. The confirmed raw protobuf envelope is now
+  bounded and decoded through the same seam. CDN ZIP extraction, signature verification algorithm/
+  key policy, filename decryption, portable Unicode filename handling, compression mapping, CRC
+  interpretation, and conversion into the synthetic-download `DepotManifest` remain open.
+- The first real-content target is AppID `431960` / Workshop item `3757825891`; PackageID and DepotID
+  discovery is an SDK responsibility. The live-test envelope is one process/session, 30 minutes,
+  2 GiB, four concurrent transfers, and two retries, with automatic pause before any expansion.
+ - The opt-in `test-sources/harness/auth-live` now provides credential-free anonymous CM probing with
+  public directory discovery, bounded TCP/WSS selection, ClientHello, anonymous logon, heartbeat,
+   protocol-level candidate failover, and redacted output. The first live run reached the public
+   directory successfully (`83` TCP and `11` WSS candidates), but all four attempted TCP candidates
+   were rejected during protocol exchange. After Steam3 encryption, the client accepted the real
+   compressed `CMsgMulti` response, corrected anonymous logon routing and fields, and completed two
+   real TCP passes with `EResult=1`, `cell_id=211`, and heartbeat response observed on both passes.
+    No account or content request was made. WSS remains unvalidated for the live session gate.
+ - `sc-session` now exposes credential-safe account authentication failure stages and optional numeric
+   EResults. `sc-content` maps ClientHello, RSA-key retrieval, password encryption, BeginAuth,
+   Guard-code update, polling, and access-token CM-logon failures without retaining response text or
+   secret material. Synthetic redaction/classification tests pass; the next local account probe is
+   required to identify the previously generic failure. The unauthenticated Authentication service
+   path now uses standard Unified Service framing (`9804` request, `target_job_name`, `147` response)
+   with a loopback RSA-key test; the older `5594/5595` wrapper remains for explicit legacy callers.
+ - The access-token CM logon request now includes the current client package/OS/rate-limit fields and
+   authenticated SteamID/session header, with a loopback test covering request fields, Job correlation,
+   and `ClientLogonResponse`. Authentication failures now retain only a safe cause category such as
+   remote result, remote close, read timeout, transport I/O, protocol, unexpected response, or invalid
+   input. `ClientLoggedOff` is recognized during logon instead of being misreported as a generic
+   transport failure. The logon now also carries an independently authored bounded `machine_id`
+   MessageObject, and Authentication BeginAuth receives the same machine identity in device details;
+   the live harness uses a stable synthetic seed for this controlled probe. The live account session
+   now explicitly propagates CellID `211`, matching the successful anonymous CM probe, into the final
+   `CMsgClientLogon` body. Authentication polling now correctly passes the returned refresh token to
+   CM `ClientLogon`; SteamKit2 documents the subordinate access token separately and uses the refresh
+   token for `LogOnDetails.AccessToken`. A subordinate-only response is rejected as a protocol error.
+   Steam3 causes are now classified separately for HMAC, padding, ciphertext, envelope, handshake,
+   message, timeout, and remote-close outcomes instead of collapsing to generic protocol. CM decode
+   causes are also separate for envelope, message, typed-message, and route failures; typed-message
+   failures distinguish body decoding, protobuf decoding, non-protobuf responses, multi-depth, and
+    multi-child failures; nested multi-child diagnostics now report the innermost typed failure
+    instead of hiding it behind the wrapper. Bounded legacy Basic/Extended children are accepted
+    inside `CMsgMulti`, Extended child headers are detected from their bounded signature, nested
+    logon response lookup compares normalized EMsg values, and the account logon waiter accepts a
+    typed `ClientLogonResponse` child when Steam omits local Job correlation.
+    The controlled live account probe now completed the full password-to-CM-authenticated session
+    and clean logout (`SC_AUTH_LIVE_OK logged_out=true`). A bounded authenticated PICS App probe for
+     AppID `431960` is available in the live harness; it reports only token-grant state and product
+     metadata sizes, never tokens or raw app buffers. Probe failures now retain a safe stage/cause
+     taxonomy instead of collapsing to `protocol adapter failed`; Steam3 content-probe failures now
+     distinguish unexpected message, invalid result, allocation, and remote-close/truncated-envelope
+      outcomes, plus read-timeout and Steam3 I/O outcomes. The probe no longer requires the fragile
+     license-list request; it preserves bounded PICS access-token/denial counts and only requests
+     product-info when an App token is actually present. The output now distinguishes returned App
+     entries, matching App IDs, and non-zero token entries without exposing token values.
+     A later live run completed authentication again (`Authenticated`) and reached the public
+     ProductInfo fallback, which ended in a bounded `ReadTimeout`; this remains a PICS ProductInfo
+     availability limitation and is not an account-login failure.
+      A separate public Workshop metadata probe is now available. It performs verified-TLS bounded
+      HTML retrieval for a supplied AppID/item pair and reports title presence, type, decimal file
+      size, removed/incompatible flags, and `depot_backed: unknown`; it never treats public HTML as
+      authorization or download evidence.
+      The public HTML label parser now handles the observed `Type:&nbsp;</span><a>Scene</a>` shape
+      with a regression test. A follow-up live request was rate-limited with HTTP `429`; no further
+      retries were made, and the previously captured `Scene` classification remains the usable public
+      evidence.
+      A second operator-approved target probe for AppID `431960` / Workshop item `3786163296`
+      reported type `Video`, approximately 40.551 MB, `removed=true`, and `incompatible=true`.
+      It is therefore metadata-only evidence and was not advanced to account, PICS, or CDN access.
+      The public Workshop parser initially misclassified AppID `431960` / Workshop item
+      `3803547930` because Steam includes hidden `bannedNotification` and
+      `incompatibleNotification` template nodes with `style="display: none"`. The parser now checks
+      notification visibility and has regression coverage for hidden and visible nodes. The item is
+      approximately 25.141 MB and the operator screenshot confirms the visible page is a normal
+      `Scene`; a follow-up request hit HTTP `429`, so no additional live request was made.
+      A subsequent operator-run authenticated probe for the same AppID completed CM directory
+      discovery (`83` TCP and `21` WSS candidates) and account authentication through
+      `Authenticated`. The bounded content probe then stopped at `PicsProductInfo` with a sanitized
+      `ReadTimeout` and no result. This is new confirmation that login works, not evidence of missing
+      entitlement; ProductInfo remains blocked by the evidence-driven stop rule.
+      The locked ProductInfo schema was independently rechecked against the pinned upstream file.
+      The bounded Rust request codec now also models schema field 5,
+      `OBSOLETE_supports_package_tokens`, without assigning it a guessed live value; round-trip
+      coverage passes. The repository's Node-based schema fetch could not run in this shell because
+      `node` is unavailable, so no fetched schema input was written.
+      Public behavior comparison also showed that the ProductInfo request had been sending
+      speculative `num_prev_failed=0` and `single_response=true` fields, while the reviewed reference
+      request sends only the app/package entries, `only_public_obsolete=false`, and
+      `meta_data_only`. The request shape is now aligned to that evidence and locked by loopback
+      assertions; a new live probe is still required before claiming interoperability.
+      ProductInfo waiters now also accept a bounded unsolicited typed ProductInfo response when Steam
+      omits the local Job correlation, matching the existing logon fallback behavior. Loopback
+      protocol tests pass; a new WSS live probe is required to determine whether this was the timeout
+      cause.
+      The public-reference ProductInfo request also leaves `meta_data_only` at its default false for
+      public fallback; the Rust fallback now matches that shape. Loopback protocol checks pass again.
+      A later WSS attempt did not reach content probing: it authenticated only through CM connect,
+      then stopped at `PasswordRsaPublicKey` with a sanitized `ReadTimeout` and disconnected. This
+      is a transport/candidate live failure and provides no new ProductInfo evidence.
+      Latest live evidence: the authenticated PICS response returned one matching App entry for
+      `431960` with zero token and no denial; the bounded public ProductInfo retry then resulted in
+      `ReadTimeout` with no response. A later authenticated TCP run reproduced the same ProductInfo
+      `ReadTimeout`; a WSS run failed earlier at `PasswordRsaPublicKey` and supplied no ProductInfo
+      evidence. These are retained as live PICS access/interoperability limitations, not proof of
+      missing entitlement. The public fallback request now has a focused loopback regression test
+      asserting `meta_data_only=false`, no speculative fields, and no access token. Per the
+      evidence-driven stop rule, no further ProductInfo wire guesses should be made without a
+      reviewed response/schema or sanitized approved fixture.
+      The latest authenticated TCP probe reached `PicsProductInfo` and the CM closed the connection
+      (`RemoteClosed`, no result), rather than timing out. Reviewing the typed response model exposed
+      that the ProductInfo waiter previously returned the first page without honoring the schema's
+      `response_pending` field. The async CM router now retains the Job while that field is true, and
+      the high-level waiter aggregates pages until the terminal response under strict page, encoded
+      byte, and repeated-item bounds. Loopback coverage includes a pending page inside a
+      Job-correlated `CMsgMulti`, followed by a terminal page on the same Job. A regression test first
+      reproduced `UnknownJob` on the second page; after the fix, all protocol tests pass. The latest
+      pre-fix live result remains `RemoteClosed`. The live harness now reports only safe ProductInfo
+      page-count and last-pending-state diagnostics if the response stream is interrupted; it retains
+      no page payload. The latest run after adding this diagnostic reached authentication, then
+      `PicsProductInfo` failed with `ReadTimeout`, `pages_received=0`, and no pending-state value. This
+       establishes that this attempt received no CM message before its read deadline; it does not
+       validate or invalidate the multi-page path. ProductInfo children inside `CMsgMulti` inherit the
+       outer request Job when a child omits its target Job; terminal pages complete and remove the
+       local correlation entry. Focused loopback tests cover these cases. Workspace checks and the
+       auth-live harness checks pass; another controlled live probe is needed for interoperability
+       evidence. The latest implementation now emits a bounded ProductInfo diagnostic snapshot on
+       failure: whether the request send completed, elapsed milliseconds, request bytes including
+       VT01 framing when the send completed, configured read timeout, adapter-boundary byte count
+       when available, CM decoder input bytes, complete envelopes, decoded EMsgs, last EMsg/failure
+       stage, and ProductInfo page
+       state. Steam3 prefix/payload read timeouts include their stage and partial byte count. No
+       payload or credential data is included. Loopback tests verify a request-sent/no-inbound-byte
+       timeout and a partial Steam3 envelope timeout. Adapter-byte semantics are explicit: Steam3
+       counts its TCP bytes, plaintext TCP counts its byte stream, and TLS/WSS counts TLS plaintext
+       (including WebSocket framing for WSS), not encrypted socket bytes. Therefore `channel_bytes_received`
+       is adapter-specific and is not universally a raw TCP counter.
+      Protocol review found one concrete routing defect independent of the unresolved live wire
+      behavior: a `CMsgMulti` outer message with the ProductInfo request's `target_job` was routed
+      as completed and its children were not inspected. The async client now always expands bounded
+      Multi children, and a loopback test proves a Job-correlated Multi-wrapped ProductInfo response
+      reaches the ProductInfo waiter. This is a local interoperability fix, not live Steam evidence.
+- `sc-cdn`: externally supplied access material, strict HTTPS URL construction, redacted secrets,
+  bounded response collection, token-refresh hook, candidate failover/load telemetry, and an
+  injected HTTP boundary. It now also exposes a concrete rustls HTTPS client with explicit roots,
+  phase deadlines, Content-Length/chunked decoding, and inclusive chunk-range validation. Chunk
+  ranges are enabled by default for CDN chunk requests. It does not discover access material or
+  entitlement.
+- `sc-session` and `sc-services`: protocol-neutral connection/reconnect/heartbeat state, executable
+  host-owned `SessionController`, pending-job policy, authentication challenge models,
+  credential/device-store contracts, bounded service requests, request correlation, explicit
+  unsupported-schema behavior, and a schema-free content-access provider seam that validates the
+  handoff into `sc-cdn`.
+- `sc-workshop`: provider-backed details/search/comments/author/personal/subscribe/favorite boundary,
+  pagination validation, source/field availability and degradation reporting, and redacted errors.
+- Isolated test harnesses: loopback HTTP fault server/client, SIGKILL checkpoint recovery, native/C/C++/
+  managed/Node clean consumers, schema provenance self-tests, supply-chain inventory, and Android
+  native/AAR/APK device harnesses. No harness writes to either WallHub repository.
+ - `sc-runtime` and `sc-content`: lifecycle, bounded typed events, cancellation handles, capability
+  queries, provider-composition seams, explicit unsupported control-plane behavior, and async Rust
+  high-level APIs. `sc-content` now also defines versioned application command/event vocabulary,
+  platform-port reporting, and a Rust-owned anonymous CM session provider with loopback logon/logout
+   composition. `ContentEngineOptions` can construct anonymous or preview account providers internally
+   and rejects incomplete required platform ports before network work. Live Workshop, authorization,
+    and real content providers remain open. The public Workshop page for item `3757825891` identifies
+    it as a Wallpaper Engine Scene with an approximately 13.837 MB file, while also reporting removed
+    and incompatible status; this is metadata classification only, not a download authorization.
+- `sc-content-ffi`: preview fixed-width C ABI with ABI version query, opaque registry handles,
+  lifecycle/task cancellation, event polling, panic containment, error retrieval, overflow status,
+  and invalid/double-release tests.
+- Binding boundaries: C/C++ RAII preview, C# SafeHandle preview, Linux x64 Node N-API preview,
+  ARM64 Kotlin/Java JNI/AAR preview, and isolated clean consumer tests. No binding is supported or
+  published.
+- Governance: `AGENTS.md`, ADRs including the owner-approved public-schema route,
+  `CONTRIBUTING.md`, `SECURITY.md`, CI for Linux/Windows/Android build stages, fixture provenance,
+  and reproducible local scripts.
+
+## Verification Evidence
+
+Latest local evidence:
+
+| Area | Evidence |
+|---|---|
+| Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
+| Rust tests | `./scripts/check.sh` passed 308 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
+| Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
+| C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
+| C ABI | `./scripts/check-c.sh` builds and links `test-sources/native/c/c_smoke.c` against `sc-content-ffi` |
+| Java/Kotlin | Java consumer compilation and offline ARM64 AAR/Kotlin unit build passed |
+| C# | clean offline restore, Release build and native runtime conformance passed |
+| Node | N-API addon, Promise/iterator/AbortSignal/Buffer runtime and HTTP Range tests passed |
+| Android AAR | ARM64 AAR/APK build, JNI linkage, ELF and package inspection passed; device runtime was not run because no Android device was connected |
+| HTTP fault | `./scripts/check-http-fault.sh` passed Node and Rust loopback fault scenarios |
+| Schema policy | `./scripts/check-schema.sh` passed; twelve exact CM/login/auth/content-manifest/content-system/appinfo/license schema paths and imports locked, including generated `ContentManifestSignature` metadata; release/legal status is separate from local development |
+| Supply chain | Locked offline inventory is configured for the RSA authentication dependency closure; duplicate versions are explicitly allowlisted and this remains an inventory, not a vulnerability audit |
+| Process recovery | `./scripts/check-process-resume.sh` passed twice; SIGKILL resume skipped committed Chunk |
+| Protocol wire | `./scripts/check.sh` passed the canonical protocol checks; all-feature protocol runs passed 126 `sc-protocol` tests and 20 `sc-proto` tests, doc-tests, and Clippy with warnings denied, including ProductInfo transport-boundary diagnostics, partial Steam3 timeout byte reporting, Steam3 handshake, compressed `CMsgMulti`, Basic/Extended legacy children inside `CMsgMulti`, Job-correlated and multi-page ProductInfo response handling, uncorrelated nested logon response handling, normalized nested logon response matching, encrypted framing conformance, standard Authentication service framing, access-token CM logon, and bounded machine identity encoding |
+| Content control-plane seam | `./scripts/check-services.sh` passed with 14 tests, doc-tests, and Clippy; the async grant seam now requires an explicit package entitlement and produces per-host CDN authorization records, while live Steam/PICS/license resolution remains open. `sc-content` additionally passes 25 tests including Rust-owned anonymous-session composition, platform-port validation, credential-safe account-auth failure classification, refresh-token CM-logon selection, Steam3 cause mapping, CM typed-message classification, bounded authenticated PICS probing, and content-probe error taxonomy |
+| Diff hygiene | `git diff --check` passed |
+| Secret scan | `./scripts/check-secrets.sh` is part of `./scripts/check.sh` and passed |
+
+The workspace can prove Linux host behavior and Android ARM64 cross-compilation. Historical local
+evidence records Android device runtime conformance, but no Windows host or live Steam test is
+available in this environment; the supplied ADB endpoint currently refuses connections. These checks
+do not yet prove process-death recovery or a platform support claim.
+
+## TODO State
+
+### Foundation
+
+- [x] Independent Git repository initialized.
+- [x] Temporary internal `sc-` prefix selected; public naming remains blocked by trademark review.
+- [x] Apache-2.0 intent recorded; publication remains blocked pending formal review.
+- [~] MSRV 1.85 workspace policy is recorded; the local stable compiler currently reports Rust
+  1.98.0, but the compiler channel is not exact-pinned.
+- [x] Runtime ADR records synchronous core plus optional Tokio orchestration.
+- [x] Minimal workspace, lockfile, format/test/Clippy scripts, CI, and Android linker strategy.
+- [x] Initial ADR queue, fixture policy, contribution and security boundaries.
+- [x] Credential-shaped secret scan integrated into the canonical check.
+- [x] Offline dependency/license inventory and CycloneDX-like SBOM foundation with explicit policy.
+- [ ] Release gate: vulnerability audit and formal license approval remain required; they do not block
+  local development.
+
+### Depot And Recovery Data Plane
+
+- [x] Synthetic, legal-by-authorship fixture policy documented.
+- [x] Bounded Manifest model/parser and malformed-input tests.
+- [x] Safe filename/path normalization and traversal/device-path rejection.
+- [x] Steam checksum, AES, VZstd, VZip/LZMA, and stored ZIP tests.
+- [x] Local download plans, staging, atomic publication, checkpoints, budgets, cancellation,
+  pause/resume, partial reads, source faults, checkpoint corruption, and interruption tests.
+- [x] Credential-safe external access-material and injected HTTP/CDN boundary with loopback fault tests.
+- [x] Standalone HTTP fault server/client covers headers, first byte, stall, truncation, wrong length,
+  status, and chunked responses.
+- [x] Standalone SIGKILL process-restart harness proves committed Chunk reuse and final hash equality.
+- [ ] Live CDN validation with externally supplied permitted access material.
+
+### Range Stream
+
+- [x] `read_at`, range-to-Chunk mapping, read-through cache, bounded LRU, prefetch metadata,
+  foreground priority, seek generation, stale cancellation semantics, and deterministic tests.
+- [x] Standalone Node HTTP Range adapter using the Node native preview.
+- [ ] Player adapters for Media3, Windows, and Linux.
+- [ ] Real-content rebuffer/seek tests.
+
+### Control Plane
+
+- [x] Transport-independent frame, correlation, timeout, retry, and candidate policy primitives.
+- [x] Schema-free CM TCP `VT01` envelope, EMsg protobuf marker, basic/extended/protobuf headers,
+  bounded common-header fields, host-owned TCP channel, bounded WebSocket frames, heartbeat codec,
+  wire Job IDs, CM discovery policy, message routing, wire correlation, synthetic replay driver,
+  and host-owned WebSocket link.
+- [x] Executable host-owned session controller composes adapter connect/send/complete, pending
+  rollback, disconnect retention, and stable replay of capability metadata.
+- [x] Schema-free content-access orchestration validates App/Depot/Manifest identity, Depot Key,
+  Manifest Request Code, CDN candidates, and secret-safe handoff to `sc-cdn`.
+- [x] Pinned candidate provenance lock, owner-approved public-source policy, and retrieval/verification tooling.
+- [x] Select and lock the minimum exact CM/login/content-manifest schema paths and import closure.
+- [x] Implement the first independently maintained typed Rust body boundary and bounded `CMsgMulti` dispatch.
+- [x] Implement the first standard-library plaintext TCP CM channel and bounded receive integration.
+- [x] Implement the synchronous typed `CmClient` composition around TCP framing, Job IDs, router,
+  protobuf body encoding, and typed response decoding.
+ - [x] Implement Tokio-backed asynchronous plaintext TCP channel/link with bounded address resolution,
+   connect/read/write timeouts, cancellation-safe close, fragmented envelope receive, and EOF handling.
+- [x] Add an explicit Steam3-encrypted Tokio TCP channel with bounded legacy channel handshake,
+  RSA-OAEP-SHA1 session exchange, AES-256/CBC/HMAC-SHA1 payload filtering, and loopback conformance.
+- [x] Implement the asynchronous typed CM client, anonymous logon metadata mapping, and automatic
+  connection-heartbeat response on the bounded plaintext link.
+- [x] Add the optional Tokio TLS-over-TCP channel with explicit-root trust configuration, hostname
+  validation, bounded handshake/read/write operations, loopback encrypted-I/O tests, and
+  cancellation-safe teardown. System trust-store, proxy, and live CM behavior remain open.
+- [x] Add the direct bounded HTTP/1.1 WSS adapter with strict upgrade validation, fresh secure
+  nonces/masks, control-frame handling, CM-envelope mapping, and TLS loopback integration tests.
+- [x] Add bounded asynchronous failover across caller-provided CM candidates with typed connection
+  failure categories, total-attempt/deadline limits, health updates, and cancellation-safe teardown.
+  Live Steam CM discovery, protocol probing, and live evidence remain open; candidate cooldown is
+  implemented.
+- [~] Add bounded live CM discovery. The fixed public Directory request and bounded TCP/WSS response
+  parser, explicit-root HTTPS execution, success TTL, failure backoff, invalidation state, and
+  candidate cooldown are implemented; system trust/proxy adapters, protocol probing, and controlled
+  live runtime evidence remain open.
+- [~] Add asynchronous heartbeat scheduling, timeout teardown, explicit reconnect cleanup, and a
+  safe default that never replays pending requests across a physical connection; idempotent replay
+  policy remains open.
+- [~] Add bounded legacy EMsg classification and schema-derived
+  `CMsgClientServiceMethodLegacy` request/response dispatch with opaque serialized method bodies and
+  method-identity validation. Authentication service request/response calls and method-identity checks
+  are now implemented; complete generated EMsg/service coverage remains deferred.
+- [~] Start the Rust-owned application-service composition: stable command/event vocabulary,
+  platform-port reporting, anonymous CM session composition, internal provider construction, and
+  pre-network port validation are implemented. Account password authentication, RSA encryption,
+  Guard challenge events, polling, and access-token CM handoff are implemented as a preview provider;
+  secure-store restore/revoke, QR, Workshop, authorization, real CDN, download, and stream providers
+  remain.
+- [~] Pin the deterministic Rust generator/compiler/runtime and replace the interim hand-maintained
+  codec with reproducible generated output. Generator/runtime/formatter and the first authentication
+  field metadata are pinned and consumed by the codec; complete generated message codecs remain.
+- [~] Live CM discovery, typed Steam Jobs, License, PICS, Depot Key, Manifest Request Code, Content
+  Directory, and CDN Token service implementation. License list retrieval and package-entitlement
+  gating, Depot Key validation, ContentServerDirectory Manifest Code/CDN Token, bounded server-list
+  request/response, PICS access-token, opaque ProductInfo request/response, and an async multi-host
+  Rust-owned grant composition are implemented; App-to-package mapping, proactive token expiry,
+  live evidence, and real CDN access remain.
+- [~] Real Manifest and CDN data plane. Known protobuf metadata, payload, and signature sections now
+  decode through a bounded composite seam into an identity-checked intermediate model. The confirmed
+  raw envelope markers, little-endian section lengths, ordering, end marker, and strict bounds are
+  implemented; the caller supplies App identity while metadata echoes and validates Depot/Manifest
+  identity. CDN ZIP extraction, signature verification, filename decryption, compression/checksum
+  semantics, and real CDN/chunk integration remain.
+- [~] Account password authentication, Guard challenge events, bounded polling, and access-token CM
+  handoff are implemented with in-memory credentials; QR, Refresh Token restore/revoke, secure-store
+  adapters, and live Steam evidence remain.
+- [ ] Workshop details/search/comments/subscription/favorite/personal-content services.
+
+### ABI And Bindings
+
+- [x] Preview C ABI version, fixed-width status, handles, lifecycle/task events, error retrieval,
+  panic containment, bounded event polling, overflow status, and ownership tests.
+- [x] Preview caller-owned stream read ABI, ownership, bounds, cancellation, and C conformance.
+- [x] JNI bridge, ARM64 AAR, Kotlin `suspend`/`Flow`, Java consumer build, and APK harness build.
+- [x] Linux C# managed runtime conformance with SafeHandle; NuGet RID packaging remains open.
+- [x] Linux x64 Node N-API preview, Promise/AsyncIterator/AbortSignal surface, and clean consumer.
+- [x] C++ RAII task/event/stream preview, static/shared linkage and ABI symbol baseline.
+- [~] Cross-platform packaged bindings and stable ABI support claim remain open; Android device runtime
+  conformance has historical local evidence, but was not rerun in this pass.
+
+### Platform And Product
+
+- [ ] Windows x86_64 CI runtime and filesystem verification; workflow is present but hosted CI has not run here.
+- [x] Isolated Android ARM64 native and AAR/APK conformance harnesses built without sibling writes.
+- [~] Android physical-device runtime conformance has historical evidence on one authorized ARM64 device;
+  the current device endpoint is unavailable.
+- [ ] Android process-death recovery and lifecycle persistence evidence.
+- [ ] Linux/Windows/Android live content parity and byte-identical result evidence.
+- [ ] WallHub opt-in adapters, A/B parity/performance tests, rollback path, and production migration.
+- [ ] Security, privacy, Steam terms, schema/fixture licensing, dependency/SBOM, trademark, and
+  release-supply-chain reviews.
+- [ ] v1.0 publication and support claims. Compilation alone must not close this item.
+
+## Release Blockers And Local Inputs
+
+- The generator/formatter/output policy for the locked schema closure is pinned; the Rust compiler
+  channel is still stable rather than exact-pinned. Live protocol evidence and formal release review
+  remain separate gates.
+- Legal, terms, privacy, trademark, fixture, and publication review remain release gates and do not block
+  local compilation or controlled personal testing.
+- A Windows host and a reachable authorized Android device are required only for their corresponding
+  runtime evidence. The isolated APK/device harness exists; the supplied ADB endpoint currently refuses
+  connections.
+- Kotlin/Java JNI, Node N-API, and packaged native artifacts are preview-only; no public package is
+  supported or published.
+- Full Steam control plane, Workshop, live CDN, player adapters, and WallHub production migration
+  require additional protocol maintenance and runtime evidence; formal legal review is a release gate.
+- Dependency/license audit tools are not installed locally; publication cannot proceed on the current
+  evidence, but local development can continue.
+
+## Next Safe Milestone
+
+Do not claim v1.0 or migrate WallHub yet. Continue with the first unchecked dependency-ready item in
+[`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md), currently real Manifest envelope/CDN
+integration after the bounded Manifest intermediate model. Then proceed through typed login, account
+services, full content authorization, and the Rust composition root. Formal legal, credential,
+Windows, device, and release gates remain separate; only after all gates pass should preview bindings
+become supported packages.
+
+The complete convergence target is recorded in
+[`docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md): both WallHub
+products retain their graphical shells and platform lifecycle integrations but share one Rust-owned
+Steam session, Workshop, authorization, Depot, download, recovery, cache, and Range-stream engine.

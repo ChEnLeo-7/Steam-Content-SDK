@@ -1,0 +1,254 @@
+use crate::{
+    BoxFuture, ChallengeResponse, LoginRequest, SessionCapability, SessionCapabilityDescriptor,
+    SessionCapabilityReport, SessionProvider,
+};
+use sc_protocol::{
+    AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError, CmClientConfig,
+    CmDiscovery, DiscoveryConnectPolicy,
+};
+use sc_runtime::{EventBus, EventBusError, EventReceiver};
+use sc_session::{ConnectionState, ServiceCapability, SessionError, SessionEvent};
+use std::fmt;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+#[derive(Debug)]
+pub enum AnonymousSessionProviderError {
+    Client(AsyncCmClientError),
+    EventBus,
+}
+
+impl fmt::Display for AnonymousSessionProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(error) => error.fmt(formatter),
+            Self::EventBus => {
+                formatter.write_str("anonymous session event bus configuration failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnonymousSessionProviderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Client(error) => Some(error),
+            Self::EventBus => None,
+        }
+    }
+}
+
+/// Rust-owned anonymous CM session composition.
+///
+/// This is the first application-service provider that owns the typed CM client and candidate
+/// policy rather than asking Kotlin or Node to assemble protocol internals. Account authentication
+/// remains explicitly unavailable until its reviewed schemas and credential flow are implemented.
+pub struct AnonymousSessionProvider<C: AsyncCmChannel> {
+    client: AsyncMutex<AsyncCmClient<C>>,
+    discovery: AsyncMutex<CmDiscovery>,
+    connect_policy: DiscoveryConnectPolicy,
+    protocol_version: u32,
+    started_at: Instant,
+    state: RwLock<ConnectionState>,
+    events: EventBus<SessionEvent>,
+    operation: AsyncMutex<()>,
+}
+
+impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
+    pub fn new(
+        channel: C,
+        client_config: CmClientConfig,
+        discovery: CmDiscovery,
+        connect_policy: DiscoveryConnectPolicy,
+        protocol_version: u32,
+        event_capacity: usize,
+    ) -> Result<Self, AnonymousSessionProviderError> {
+        if protocol_version == 0 {
+            return Err(AnonymousSessionProviderError::Client(
+                AsyncCmClientError::InvalidConfig,
+            ));
+        }
+        let client = AsyncCmClient::new(channel, client_config)
+            .map_err(AnonymousSessionProviderError::Client)?;
+        let events =
+            EventBus::new(event_capacity).map_err(|_| AnonymousSessionProviderError::EventBus)?;
+        Ok(Self {
+            client: AsyncMutex::new(client),
+            discovery: AsyncMutex::new(discovery),
+            connect_policy,
+            protocol_version,
+            started_at: Instant::now(),
+            state: RwLock::new(ConnectionState::Disconnected),
+            events,
+            operation: AsyncMutex::new(()),
+        })
+    }
+
+    fn transition(&self, state: ConnectionState) {
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        let _ = self.events.publish(SessionEvent::StateChanged(state));
+    }
+
+    fn map_connect_error(_error: AsyncCmDiscoveryError) -> SessionError {
+        SessionError::AdapterFailure
+    }
+
+    fn map_client_error(_error: AsyncCmClientError) -> SessionError {
+        SessionError::AdapterFailure
+    }
+}
+
+impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C> {
+    fn capabilities(&self) -> SessionCapabilityReport {
+        SessionCapabilityReport {
+            capabilities: vec![
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::State,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Events,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::AnonymousLogin,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::AccountLogin,
+                    available: false,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::ChallengeResponse,
+                    available: false,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Logout,
+                    available: true,
+                },
+            ],
+        }
+    }
+
+    fn state(&self) -> ConnectionState {
+        *self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn events(&self) -> EventReceiver<SessionEvent> {
+        self.events.subscribe()
+    }
+
+    fn login<'a>(&'a self, request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            if !matches!(request, LoginRequest::Anonymous) {
+                return Err(SessionError::UnsupportedSchema {
+                    capability: ServiceCapability("account_login".to_owned()),
+                });
+            }
+            let _operation = self.operation.lock().await;
+            if matches!(self.state(), ConnectionState::Authenticated) {
+                return Ok(());
+            }
+
+            self.transition(ConnectionState::Connecting);
+            let mut client = self.client.lock().await;
+            let mut discovery = self.discovery.lock().await;
+            if let Err(error) = client
+                .connect_with_discovery_at(
+                    &mut discovery,
+                    self.connect_policy,
+                    self.started_at.elapsed(),
+                )
+                .await
+            {
+                self.transition(ConnectionState::Disconnected);
+                return Err(Self::map_connect_error(error));
+            }
+            self.transition(ConnectionState::Connected);
+            self.transition(ConnectionState::Authenticating);
+            if let Err(error) = client.send_client_hello(self.protocol_version).await {
+                client.close();
+                self.transition(ConnectionState::Disconnected);
+                return Err(Self::map_client_error(error));
+            }
+            match client.anonymous_logon(self.protocol_version).await {
+                Ok(result) if result.is_success() => {
+                    if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
+                        let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
+                        let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
+                        client
+                            .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy {
+                                interval,
+                                timeout,
+                            })
+                            .map_err(Self::map_client_error)?;
+                    }
+                    self.transition(ConnectionState::Authenticated);
+                    Ok(())
+                }
+                Ok(_) => {
+                    client.close();
+                    self.transition(ConnectionState::Disconnected);
+                    Err(SessionError::AdapterFailure)
+                }
+                Err(error) => {
+                    client.close();
+                    self.transition(ConnectionState::Disconnected);
+                    Err(Self::map_client_error(error))
+                }
+            }
+        })
+    }
+
+    fn respond_to_challenge<'a>(
+        &'a self,
+        _response: ChallengeResponse,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async {
+            Err(SessionError::UnsupportedSchema {
+                capability: ServiceCapability("authentication_challenge".to_owned()),
+            })
+        })
+    }
+
+    fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            let _operation = self.operation.lock().await;
+            let mut client = self.client.lock().await;
+            let result = client.shutdown().await;
+            client.close();
+            self.transition(ConnectionState::Disconnected);
+            let _ = self
+                .events
+                .publish(SessionEvent::LoggedOut { revoked: false });
+            result.map_err(Self::map_client_error)
+        })
+    }
+}
+
+impl<C: AsyncCmChannel> fmt::Debug for AnonymousSessionProvider<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = *self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        formatter
+            .debug_struct("AnonymousSessionProvider")
+            .field("state", &state)
+            .field("protocol_version", &self.protocol_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<EventBusError> for AnonymousSessionProviderError {
+    fn from(_value: EventBusError) -> Self {
+        Self::EventBus
+    }
+}

@@ -1,0 +1,1309 @@
+use crate::{
+    BoxFuture, LoginRequest, SessionCapability, SessionCapabilityDescriptor,
+    SessionCapabilityReport, SessionProvider,
+};
+use sc_protocol::{
+    encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
+    AuthSessionGuardType, AuthTokenPlatformType, AuthenticationDeviceDetails,
+    BeginAuthSessionViaCredentialsRequest, CmClientConfig, CmDiscovery, DiscoveryConnectPolicy,
+    PicsProductInfoDiagnostics, PollAuthSessionStatusRequest, SessionPersistence,
+};
+use sc_runtime::{EventBus, EventBusError, EventReceiver};
+use sc_session::{
+    AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
+    ConnectionState, SecretText, ServiceCapability, SessionError, SessionEvent,
+};
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Host-owned password source. The account name is a login intent, while the password is obtained
+/// only inside the provider operation and is never included in a stable application command.
+pub trait AccountPasswordProvider: Send + Sync {
+    fn password<'a>(
+        &'a self,
+        account_name: &'a str,
+    ) -> BoxFuture<'a, Result<SecretText, SessionError>>;
+}
+
+/// A host-owned in-memory password source for controlled local runs and tests.
+///
+/// It is deliberately not a persistence mechanism. Production hosts should implement
+/// [`AccountPasswordProvider`] by reading from their secure credential UI/store at login time.
+#[derive(Clone)]
+pub struct InMemoryAccountPasswordProvider {
+    password: SecretText,
+}
+
+/// Construction-time account session settings that are safe to keep alongside the provider.
+#[derive(Clone, Debug)]
+pub struct AccountSessionConfig {
+    pub protocol_version: u32,
+    pub event_capacity: usize,
+    pub machine_id: Option<Vec<u8>>,
+    pub cell_id: Option<u32>,
+}
+
+/// Redacted PICS metadata returned by one authenticated App probe.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountAppContentProbe {
+    pub app_id: u32,
+    pub app_token_granted: bool,
+    pub app_denied: bool,
+    pub app_access_token_count: u32,
+    pub app_matching_entry_count: u32,
+    pub app_nonzero_token_count: u32,
+    pub app_denied_count: u32,
+    pub product_app_count: u32,
+    pub unknown_app_count: u32,
+    pub response_pending: bool,
+    pub app_change_number: Option<u32>,
+    pub app_missing_token: Option<bool>,
+    pub app_buffer_bytes: u64,
+    pub app_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountContentProbeStage {
+    PicsAccessToken,
+    PicsProductInfo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountContentProbeCause {
+    RemoteResult,
+    PicsTokenDenied,
+    PicsTokenMissing,
+    RemoteClosed,
+    ReadTimeout,
+    TransportIo,
+    TransportOther,
+    Steam3Envelope,
+    Steam3Message,
+    Steam3Ciphertext,
+    Steam3Padding,
+    Steam3Hmac,
+    Steam3Handshake,
+    Steam3UnexpectedMessage,
+    Steam3InvalidResult,
+    Steam3Allocation,
+    CmEnvelope,
+    CmMessage,
+    CmTypedMessage,
+    CmRoute,
+    UnexpectedResponse,
+    Protocol,
+    InvalidInput,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountContentProbeError {
+    pub stage: AccountContentProbeStage,
+    pub cause: AccountContentProbeCause,
+    pub result: Option<i32>,
+    pub product_info_pages_received: Option<u32>,
+    pub product_info_response_pending: Option<bool>,
+    pub product_info_diagnostics: Option<Box<PicsProductInfoDiagnostics>>,
+}
+
+impl fmt::Display for AccountContentProbeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "content probe failed during {:?} cause={:?} (result={:?}, product_info_pages_received={:?}, product_info_response_pending={:?}, product_info_diagnostics={:?})",
+            self.stage,
+            self.cause,
+            self.result,
+            self.product_info_pages_received,
+            self.product_info_response_pending,
+            self.product_info_diagnostics,
+        )
+    }
+}
+
+impl std::error::Error for AccountContentProbeError {}
+
+impl InMemoryAccountPasswordProvider {
+    pub fn new(password: SecretText) -> Self {
+        Self { password }
+    }
+}
+
+impl fmt::Debug for InMemoryAccountPasswordProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InMemoryAccountPasswordProvider")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl AccountPasswordProvider for InMemoryAccountPasswordProvider {
+    fn password<'a>(
+        &'a self,
+        _account_name: &'a str,
+    ) -> BoxFuture<'a, Result<SecretText, SessionError>> {
+        Box::pin(async move { Ok(self.password.clone()) })
+    }
+}
+
+#[derive(Debug)]
+pub enum AccountSessionProviderError {
+    Client(AsyncCmClientError),
+    EventBus,
+    InvalidConfig,
+}
+
+impl fmt::Display for AccountSessionProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(error) => error.fmt(formatter),
+            Self::EventBus => formatter.write_str("account session event bus configuration failed"),
+            Self::InvalidConfig => formatter.write_str("account session configuration is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for AccountSessionProviderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Client(error) => Some(error),
+            Self::EventBus | Self::InvalidConfig => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingAuthentication {
+    account_name: String,
+    client_id: u64,
+    request_id: Vec<u8>,
+    steamid: u64,
+    challenge_id: String,
+    code_type: AuthSessionGuardType,
+    interval: Duration,
+}
+
+/// Rust-owned account authentication through Steam's modern Authentication service.
+///
+/// Passwords and issued tokens stay in bounded in-memory operations. Refresh-token persistence is
+/// intentionally not claimed here; a future host secure-store adapter must be injected before
+/// restore/revoke is enabled.
+pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
+    client: AsyncMutex<AsyncCmClient<C>>,
+    discovery: AsyncMutex<CmDiscovery>,
+    connect_policy: DiscoveryConnectPolicy,
+    protocol_version: u32,
+    started_at: Instant,
+    machine_id: Option<Vec<u8>>,
+    cell_id: Option<u32>,
+    state: RwLock<ConnectionState>,
+    events: EventBus<SessionEvent>,
+    operation: AsyncMutex<()>,
+    pending: AsyncMutex<Option<PendingAuthentication>>,
+    password_provider: Arc<P>,
+}
+
+impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvider<C, P> {
+    pub fn new(
+        channel: C,
+        client_config: CmClientConfig,
+        discovery: CmDiscovery,
+        connect_policy: DiscoveryConnectPolicy,
+        session_config: AccountSessionConfig,
+        password_provider: Arc<P>,
+    ) -> Result<Self, AccountSessionProviderError> {
+        if session_config.protocol_version == 0 || session_config.event_capacity == 0 {
+            return Err(AccountSessionProviderError::InvalidConfig);
+        }
+        let client = AsyncCmClient::new(channel, client_config)
+            .map_err(AccountSessionProviderError::Client)?;
+        let events = EventBus::new(session_config.event_capacity)
+            .map_err(|_| AccountSessionProviderError::EventBus)?;
+        Ok(Self {
+            client: AsyncMutex::new(client),
+            discovery: AsyncMutex::new(discovery),
+            connect_policy,
+            protocol_version: session_config.protocol_version,
+            started_at: Instant::now(),
+            machine_id: session_config.machine_id,
+            cell_id: session_config.cell_id,
+            state: RwLock::new(ConnectionState::Disconnected),
+            events,
+            operation: AsyncMutex::new(()),
+            pending: AsyncMutex::new(None),
+            password_provider,
+        })
+    }
+
+    fn transition(&self, state: ConnectionState) {
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        let _ = self.events.publish(SessionEvent::StateChanged(state));
+    }
+
+    fn map_client_error(_error: AsyncCmClientError) -> SessionError {
+        SessionError::AdapterFailure
+    }
+
+    fn map_connect_error(_error: AsyncCmDiscoveryError) -> SessionError {
+        SessionError::AdapterFailure
+    }
+
+    async fn connect(&self) -> Result<(), SessionError> {
+        self.transition(ConnectionState::Connecting);
+        let mut client = self.client.lock().await;
+        let mut discovery = self.discovery.lock().await;
+        if let Err(error) = client
+            .connect_with_discovery_at(
+                &mut discovery,
+                self.connect_policy,
+                self.started_at.elapsed(),
+            )
+            .await
+        {
+            self.transition(ConnectionState::Disconnected);
+            return Err(Self::map_connect_error(error));
+        }
+        self.transition(ConnectionState::Connected);
+        Ok(())
+    }
+
+    async fn authenticate(&self, account_name: String) -> Result<(), SessionError> {
+        let account_name_for_session = account_name.clone();
+        let password = self.password_provider.password(&account_name).await?;
+        let mut client = self.client.lock().await;
+        self.transition(ConnectionState::Authenticating);
+
+        client
+            .send_client_hello(self.protocol_version)
+            .await
+            .map_err(|error| {
+                map_auth_client_error(AuthenticationFailureStage::ClientHello, error)
+            })?;
+        let key = client
+            .get_password_rsa_public_key(&account_name)
+            .await
+            .map_err(|error| {
+                map_auth_client_error(AuthenticationFailureStage::PasswordRsaPublicKey, error)
+            })?;
+        let encrypted_password = encrypt_password_from_key(&key, password.expose_secret())
+            .map_err(|_| SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::PasswordEncryption,
+                cause: AuthenticationFailureCause::InvalidInput,
+                result: None,
+            })?;
+        drop(password);
+
+        let begin = client
+            .begin_auth_session_via_credentials(&BeginAuthSessionViaCredentialsRequest {
+                device_friendly_name: Some("Steam Content SDK".to_owned()),
+                account_name: Some(account_name),
+                encrypted_password: Some(encrypted_password),
+                encryption_timestamp: key.timestamp,
+                remember_login: Some(false),
+                platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
+                persistence: Some(SessionPersistence::Ephemeral as i32),
+                website_id: Some("Client".to_owned()),
+                device_details: self.machine_id.as_ref().map(|machine_id| {
+                    AuthenticationDeviceDetails {
+                        device_friendly_name: Some("Steam Content SDK".to_owned()),
+                        platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
+                        os_type: Some(-184),
+                        machine_id: Some(machine_id.clone()),
+                        ..AuthenticationDeviceDetails::default()
+                    }
+                }),
+                guard_data: None,
+                language: Some(0),
+                qos_level: Some(2),
+            })
+            .await
+            .map_err(|error| {
+                map_auth_client_error(AuthenticationFailureStage::BeginAuthSession, error)
+            })?;
+
+        let client_id = begin.client_id.ok_or(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::BeginAuthSession,
+            cause: AuthenticationFailureCause::Protocol,
+            result: None,
+        })?;
+        let request_id = begin
+            .request_id
+            .ok_or(SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::BeginAuthSession,
+                cause: AuthenticationFailureCause::Protocol,
+                result: None,
+            })?;
+        let steamid = begin.steamid.unwrap_or(0);
+        let interval = bounded_poll_interval(begin.interval);
+        let challenge = begin
+            .allowed_confirmations
+            .iter()
+            .find_map(challenge_for_confirmation);
+        if let Some((challenge, code_type)) = challenge {
+            let challenge_id = format!("steam-auth:{client_id}");
+            let event_challenge = match challenge {
+                ChallengeKind::Email => AuthenticationChallenge::Email {
+                    challenge_id: challenge_id.clone(),
+                },
+                ChallengeKind::Mobile => AuthenticationChallenge::Mobile {
+                    challenge_id: challenge_id.clone(),
+                },
+                ChallengeKind::DeviceConfirmation => AuthenticationChallenge::DeviceConfirmation {
+                    challenge_id: challenge_id.clone(),
+                },
+            };
+            *self.pending.lock().await = Some(PendingAuthentication {
+                account_name: account_name_for_session.clone(),
+                client_id,
+                request_id: request_id.clone(),
+                steamid,
+                challenge_id: challenge_id.clone(),
+                code_type,
+                interval,
+            });
+            self.events
+                .publish(SessionEvent::AuthenticationChallenge(event_challenge))
+                .map_err(|_| SessionError::Closed)?;
+            if matches!(challenge, ChallengeKind::DeviceConfirmation) {
+                return self
+                    .poll_until_authenticated(
+                        &mut client,
+                        PendingAuthentication {
+                            account_name: account_name_for_session,
+                            client_id,
+                            request_id,
+                            steamid,
+                            challenge_id,
+                            code_type,
+                            interval,
+                        },
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+
+        self.poll_until_authenticated(
+            &mut client,
+            PendingAuthentication {
+                account_name: account_name_for_session,
+                client_id,
+                request_id,
+                steamid,
+                challenge_id: String::new(),
+                code_type: AuthSessionGuardType::None,
+                interval,
+            },
+        )
+        .await
+    }
+
+    async fn poll_until_authenticated(
+        &self,
+        client: &mut AsyncCmClient<C>,
+        mut pending: PendingAuthentication,
+    ) -> Result<(), SessionError> {
+        for attempt in 0..120_u32 {
+            if attempt != 0 {
+                tokio::time::sleep(pending.interval).await;
+            }
+            let response = client
+                .poll_auth_session_status(&PollAuthSessionStatusRequest {
+                    client_id: Some(pending.client_id),
+                    request_id: Some(pending.request_id.clone()),
+                    token_to_revoke: None,
+                })
+                .await
+                .map_err(|error| {
+                    map_auth_client_error(AuthenticationFailureStage::PollAuthSession, error)
+                })?;
+            if let Some(new_client_id) = response.new_client_id {
+                pending.client_id = new_client_id;
+            }
+            if let Some(refresh_token) = cm_logon_token(&response) {
+                let result = client
+                    .access_token_logon(
+                        &pending.account_name,
+                        refresh_token,
+                        (pending.steamid != 0).then_some(pending.steamid),
+                        self.cell_id,
+                        self.machine_id.clone(),
+                        self.protocol_version,
+                    )
+                    .await
+                    .map_err(|error| {
+                        map_auth_client_error(AuthenticationFailureStage::AccessTokenLogon, error)
+                    })?;
+                if !result.is_success() {
+                    return Err(SessionError::AuthenticationFailure {
+                        stage: AuthenticationFailureStage::AccessTokenLogon,
+                        cause: AuthenticationFailureCause::RemoteResult,
+                        result: Some(result.eresult),
+                    });
+                }
+                self.configure_heartbeat(client, result)?;
+                *self.pending.lock().await = None;
+                self.transition(ConnectionState::Authenticated);
+                return Ok(());
+            }
+            if response.access_token.is_some() {
+                return Err(SessionError::AuthenticationFailure {
+                    stage: AuthenticationFailureStage::PollAuthSession,
+                    cause: AuthenticationFailureCause::Protocol,
+                    result: None,
+                });
+            }
+        }
+        Err(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::PollAuthSession,
+            cause: AuthenticationFailureCause::Timeout,
+            result: None,
+        })
+    }
+
+    fn configure_heartbeat(
+        &self,
+        client: &mut AsyncCmClient<C>,
+        result: sc_protocol::AnonymousLogonResult,
+    ) -> Result<(), SessionError> {
+        if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
+            let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
+            let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
+            client
+                .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy { interval, timeout })
+                .map_err(Self::map_client_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
+    AccountSessionProvider<C, P>
+{
+    /// Performs one bounded authenticated PICS App probe without exposing token or buffer bytes.
+    pub async fn probe_app_content(
+        &self,
+        app_id: u32,
+    ) -> Result<AccountAppContentProbe, AccountContentProbeError> {
+        if app_id == 0 {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::InvalidInput,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let tokens = client
+            .get_pics_access_tokens_unvalidated(&[], &[app_id])
+            .await
+            .map_err(|error| {
+                map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error)
+            })?;
+        let app_denied = tokens.app_denied_ids.contains(&app_id);
+        let app_matching_entry_count = tokens
+            .app_access_tokens
+            .iter()
+            .filter(|token| token.app_id == app_id)
+            .count();
+        let app_nonzero_token_count = tokens
+            .app_access_tokens
+            .iter()
+            .filter(|token| token.app_id == app_id && token.access_token.expose_secret() != 0)
+            .count();
+        let app_token = tokens
+            .app_access_tokens
+            .iter()
+            .find(|token| token.app_id == app_id)
+            .map(|token| token.access_token.expose_secret())
+            .filter(|token| *token != 0);
+        let app_token_granted = app_token.is_some();
+        let product = if let Some(app_token) = app_token {
+            client
+                .get_pics_product_info(&[app_id], &[], &[app_token], &[])
+                .await
+        } else {
+            client.get_pics_public_product_info(app_id).await
+        }
+        .map_err(|error| {
+            map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error)
+        })?;
+        let app = product.apps.iter().find(|app| app.app_id == Some(app_id));
+        let app_buffer_bytes = app
+            .and_then(|value| u64::try_from(value.buffer.as_ref()?.len()).ok())
+            .unwrap_or(0);
+        Ok(AccountAppContentProbe {
+            app_id,
+            app_token_granted,
+            app_denied,
+            app_access_token_count: u32::try_from(tokens.app_access_tokens.len())
+                .unwrap_or(u32::MAX),
+            app_matching_entry_count: u32::try_from(app_matching_entry_count).unwrap_or(u32::MAX),
+            app_nonzero_token_count: u32::try_from(app_nonzero_token_count).unwrap_or(u32::MAX),
+            app_denied_count: u32::try_from(tokens.app_denied_ids.len()).unwrap_or(u32::MAX),
+            product_app_count: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
+            unknown_app_count: u32::try_from(product.unknown_app_ids.len()).unwrap_or(u32::MAX),
+            response_pending: product.response_pending.unwrap_or(false),
+            app_change_number: app.and_then(|value| value.change_number),
+            app_missing_token: app.and_then(|value| value.missing_token),
+            app_buffer_bytes,
+            app_size: app.and_then(|value| value.size),
+        })
+    }
+}
+
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> SessionProvider
+    for AccountSessionProvider<C, P>
+{
+    fn capabilities(&self) -> SessionCapabilityReport {
+        SessionCapabilityReport {
+            capabilities: vec![
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::State,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Events,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::AnonymousLogin,
+                    available: false,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::AccountLogin,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::ChallengeResponse,
+                    available: true,
+                },
+                SessionCapabilityDescriptor {
+                    capability: SessionCapability::Logout,
+                    available: true,
+                },
+            ],
+        }
+    }
+
+    fn state(&self) -> ConnectionState {
+        *self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn events(&self) -> EventReceiver<SessionEvent> {
+        self.events.subscribe()
+    }
+
+    fn login<'a>(&'a self, request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            let LoginRequest::Account { account_name } = request else {
+                return Err(SessionError::UnsupportedSchema {
+                    capability: ServiceCapability("anonymous_login".to_owned()),
+                });
+            };
+            if account_name.is_empty() || account_name.chars().any(char::is_control) {
+                return Err(SessionError::AdapterFailure);
+            }
+            let _operation = self.operation.lock().await;
+            if self.state() == ConnectionState::Authenticated {
+                return Ok(());
+            }
+            self.connect().await?;
+            match self.authenticate(account_name).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let mut client = self.client.lock().await;
+                    client.close();
+                    self.transition(ConnectionState::Disconnected);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn respond_to_challenge<'a>(
+        &'a self,
+        response: crate::ChallengeResponse,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            let _operation = self.operation.lock().await;
+            let pending = self
+                .pending
+                .lock()
+                .await
+                .clone()
+                .ok_or(SessionError::AdapterFailure)?;
+            if pending.challenge_id != response.challenge_id {
+                return Err(SessionError::AdapterFailure);
+            }
+            if pending.code_type == AuthSessionGuardType::DeviceConfirmation {
+                return Err(SessionError::UnsupportedSchema {
+                    capability: ServiceCapability("device_confirmation_response".to_owned()),
+                });
+            }
+            let mut client = self.client.lock().await;
+            client
+                .update_auth_session_with_steam_guard_code(
+                    &sc_protocol::UpdateAuthSessionWithSteamGuardCodeRequest {
+                        client_id: Some(pending.client_id),
+                        steamid: Some(pending.steamid),
+                        code: Some(response.expose_answer().to_owned()),
+                        code_type: Some(pending.code_type as i32),
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    map_auth_client_error(AuthenticationFailureStage::GuardCode, error)
+                })?;
+            self.poll_until_authenticated(&mut client, pending).await
+        })
+    }
+
+    fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            let _operation = self.operation.lock().await;
+            let mut client = self.client.lock().await;
+            let result = client.shutdown().await;
+            client.close();
+            *self.pending.lock().await = None;
+            self.transition(ConnectionState::Disconnected);
+            let _ = self
+                .events
+                .publish(SessionEvent::LoggedOut { revoked: false });
+            result.map_err(Self::map_client_error)
+        })
+    }
+}
+
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> fmt::Debug
+    for AccountSessionProvider<C, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AccountSessionProvider")
+            .field("state", &self.state())
+            .field("protocol_version", &self.protocol_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChallengeKind {
+    Email,
+    Mobile,
+    DeviceConfirmation,
+}
+
+fn challenge_for_confirmation(
+    confirmation: &sc_protocol::AuthenticationAllowedConfirmation,
+) -> Option<(ChallengeKind, AuthSessionGuardType)> {
+    match confirmation.confirmation_type {
+        Some(value) if value == AuthSessionGuardType::EmailCode as i32 => {
+            Some((ChallengeKind::Email, AuthSessionGuardType::EmailCode))
+        }
+        Some(value) if value == AuthSessionGuardType::DeviceCode as i32 => {
+            Some((ChallengeKind::Mobile, AuthSessionGuardType::DeviceCode))
+        }
+        Some(value) if value == AuthSessionGuardType::DeviceConfirmation as i32 => Some((
+            ChallengeKind::DeviceConfirmation,
+            AuthSessionGuardType::DeviceConfirmation,
+        )),
+        _ => None,
+    }
+}
+
+fn bounded_poll_interval(interval: Option<f32>) -> Duration {
+    let seconds = interval
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    Duration::from_secs_f32(seconds.clamp(0.25, 60.0))
+}
+
+// Steam's authentication poll returns a subordinate access token and a refresh token. The CM
+// ClientLogon `access_token` field expects the refresh token used by the Steam client session.
+fn cm_logon_token(
+    response: &sc_protocol::PollAuthSessionStatusResponse,
+) -> Option<sc_protocol::ProtoSecretString> {
+    response.refresh_token.clone()
+}
+
+fn encrypt_password_from_key(
+    key: &sc_protocol::GetPasswordRsaPublicKeyResponse,
+    password: &str,
+) -> Result<sc_protocol::ProtoSecretString, sc_protocol::PasswordEncryptionError> {
+    encrypt_password(
+        key.publickey_mod.as_deref().unwrap_or_default(),
+        key.publickey_exp.as_deref().unwrap_or_default(),
+        password,
+    )
+}
+
+fn map_auth_client_error(
+    stage: AuthenticationFailureStage,
+    error: AsyncCmClientError,
+) -> SessionError {
+    let (cause, result) = match error {
+        AsyncCmClientError::ServiceMethodFailed { result } => {
+            (AuthenticationFailureCause::RemoteResult, result)
+        }
+        AsyncCmClientError::ClientLoggedOff { result } => {
+            (AuthenticationFailureCause::RemoteResult, result)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof) => {
+            (AuthenticationFailureCause::RemoteClosed, None)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::ReadTimeout,
+        )) => (AuthenticationFailureCause::ReadTimeout, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Io(_),
+        )) => (AuthenticationFailureCause::TransportIo, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::EndOfStream
+                | sc_protocol::Steam3ChannelError::TruncatedEnvelope { .. },
+            ),
+        )) => (AuthenticationFailureCause::RemoteClosed, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::ReadTimeout
+                | sc_protocol::Steam3ChannelError::ReadTimeoutAt { .. },
+            ),
+        )) => (AuthenticationFailureCause::ReadTimeout, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(sc_protocol::Steam3ChannelError::Io(error)),
+        )) if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ) =>
+        {
+            (AuthenticationFailureCause::RemoteClosed, None)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidEnvelope
+                | sc_protocol::Steam3ChannelError::EnvelopeTooLarge { .. }
+                | sc_protocol::Steam3ChannelError::InvalidMagic { .. },
+            ),
+        )) => (AuthenticationFailureCause::Steam3Envelope, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidCiphertext,
+            ),
+        )) => (AuthenticationFailureCause::Steam3Ciphertext, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidPadding,
+            ),
+        )) => (AuthenticationFailureCause::Steam3Padding, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::HmacMismatch,
+            ),
+        )) => (AuthenticationFailureCause::Steam3Hmac, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::UnexpectedMessage { .. }
+                | sc_protocol::Steam3ChannelError::InvalidProtocolVersion { .. }
+                | sc_protocol::Steam3ChannelError::InvalidUniverse { .. }
+                | sc_protocol::Steam3ChannelError::InvalidChallengeLength { .. }
+                | sc_protocol::Steam3ChannelError::InvalidHandshake
+                | sc_protocol::Steam3ChannelError::InvalidResult { .. }
+                | sc_protocol::Steam3ChannelError::InvalidKey
+                | sc_protocol::Steam3ChannelError::RsaEncryptionFailed
+                | sc_protocol::Steam3ChannelError::RandomnessFailed
+                | sc_protocol::Steam3ChannelError::InvalidCrc,
+            ),
+        )) => (AuthenticationFailureCause::Steam3Handshake, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(sc_protocol::Steam3ChannelError::Io(_)),
+        )) => (AuthenticationFailureCause::TransportIo, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(_),
+        )) => (AuthenticationFailureCause::Steam3Message, None),
+        AsyncCmClientError::Link(_) => (AuthenticationFailureCause::TransportOther, None),
+        AsyncCmClientError::HeartbeatTimedOut => (AuthenticationFailureCause::Timeout, None),
+        AsyncCmClientError::UnexpectedResponse { .. }
+        | AsyncCmClientError::ServiceMethodNameMismatch { .. } => {
+            (AuthenticationFailureCause::UnexpectedResponse, None)
+        }
+        AsyncCmClientError::Envelope(_) => (AuthenticationFailureCause::CmEnvelope, None),
+        AsyncCmClientError::Message(_) => (AuthenticationFailureCause::CmMessage, None),
+        AsyncCmClientError::Typed(error) => (map_typed_message_cause(&error), None),
+        AsyncCmClientError::Route(_) => (AuthenticationFailureCause::CmRoute, None),
+        _ => (AuthenticationFailureCause::InvalidInput, None),
+    };
+    SessionError::AuthenticationFailure {
+        stage,
+        cause,
+        result,
+    }
+}
+
+fn map_content_probe_error(
+    stage: AccountContentProbeStage,
+    error: AsyncCmClientError,
+) -> AccountContentProbeError {
+    if let AsyncCmClientError::PicsProductInfoCollectionFailed {
+        diagnostics,
+        source,
+    } = error
+    {
+        let mut mapped = map_content_probe_error(stage, *source);
+        let diagnostics = *diagnostics;
+        mapped.product_info_pages_received = Some(diagnostics.pages_received);
+        mapped.product_info_response_pending = diagnostics.response_pending;
+        mapped.product_info_diagnostics = Some(Box::new(diagnostics));
+        return mapped;
+    }
+    let (cause, result) = match error {
+        AsyncCmClientError::PicsTokenDenied { .. } => {
+            (AccountContentProbeCause::PicsTokenDenied, None)
+        }
+        AsyncCmClientError::PicsTokenMissing { .. } => {
+            (AccountContentProbeCause::PicsTokenMissing, None)
+        }
+        AsyncCmClientError::ServiceMethodFailed { result }
+        | AsyncCmClientError::ClientLoggedOff { result } => {
+            (AccountContentProbeCause::RemoteResult, result)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof) => {
+            (AccountContentProbeCause::RemoteClosed, None)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::ReadTimeout,
+        )) => (AccountContentProbeCause::ReadTimeout, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::ReadTimeout
+                | sc_protocol::Steam3ChannelError::ReadTimeoutAt { .. },
+            ),
+        )) => (AccountContentProbeCause::ReadTimeout, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Io(_),
+        )) => (AccountContentProbeCause::TransportIo, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::EndOfStream
+                | sc_protocol::Steam3ChannelError::TruncatedEnvelope { .. },
+            ),
+        )) => (AccountContentProbeCause::RemoteClosed, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(sc_protocol::Steam3ChannelError::Io(error)),
+        )) if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ) =>
+        {
+            (AccountContentProbeCause::RemoteClosed, None)
+        }
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(sc_protocol::Steam3ChannelError::Io(_)),
+        )) => (AccountContentProbeCause::TransportIo, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidEnvelope
+                | sc_protocol::Steam3ChannelError::EnvelopeTooLarge { .. }
+                | sc_protocol::Steam3ChannelError::InvalidMagic { .. },
+            ),
+        )) => (AccountContentProbeCause::Steam3Envelope, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidCiphertext,
+            ),
+        )) => (AccountContentProbeCause::Steam3Ciphertext, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidPadding,
+            ),
+        )) => (AccountContentProbeCause::Steam3Padding, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::HmacMismatch,
+            ),
+        )) => (AccountContentProbeCause::Steam3Hmac, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::UnexpectedMessage { .. },
+            ),
+        )) => (AccountContentProbeCause::Steam3UnexpectedMessage, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidResult { .. },
+            ),
+        )) => (AccountContentProbeCause::Steam3InvalidResult, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::AllocationFailed,
+            ),
+        )) => (AccountContentProbeCause::Steam3Allocation, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(
+                sc_protocol::Steam3ChannelError::InvalidProtocolVersion { .. }
+                | sc_protocol::Steam3ChannelError::InvalidUniverse { .. }
+                | sc_protocol::Steam3ChannelError::InvalidChallengeLength { .. }
+                | sc_protocol::Steam3ChannelError::InvalidHandshake
+                | sc_protocol::Steam3ChannelError::InvalidKey
+                | sc_protocol::Steam3ChannelError::RsaEncryptionFailed
+                | sc_protocol::Steam3ChannelError::RandomnessFailed
+                | sc_protocol::Steam3ChannelError::InvalidCrc,
+            ),
+        )) => (AccountContentProbeCause::Steam3Handshake, None),
+        AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+            sc_protocol::AsyncTcpChannelError::Steam3(_),
+        )) => (AccountContentProbeCause::Steam3Message, None),
+        AsyncCmClientError::Link(_) => (AccountContentProbeCause::TransportOther, None),
+        AsyncCmClientError::Envelope(_) => (AccountContentProbeCause::CmEnvelope, None),
+        AsyncCmClientError::Message(_) => (AccountContentProbeCause::CmMessage, None),
+        AsyncCmClientError::Typed(_) => (AccountContentProbeCause::CmTypedMessage, None),
+        AsyncCmClientError::Route(_) => (AccountContentProbeCause::CmRoute, None),
+        AsyncCmClientError::UnexpectedResponse { .. }
+        | AsyncCmClientError::ServiceMethodNameMismatch { .. } => {
+            (AccountContentProbeCause::UnexpectedResponse, None)
+        }
+        _ => (AccountContentProbeCause::Protocol, None),
+    };
+    AccountContentProbeError {
+        stage,
+        cause,
+        result,
+        product_info_pages_received: None,
+        product_info_response_pending: None,
+        product_info_diagnostics: None,
+    }
+}
+
+fn map_typed_message_cause(error: &sc_protocol::TypedMessageError) -> AuthenticationFailureCause {
+    match error {
+        sc_protocol::TypedMessageError::Message(_) => {
+            AuthenticationFailureCause::CmTypedMessageBody
+        }
+        sc_protocol::TypedMessageError::Proto(_) => AuthenticationFailureCause::CmTypedMessageProto,
+        sc_protocol::TypedMessageError::NonProtobuf { .. } => {
+            AuthenticationFailureCause::CmTypedMessageNonProtobuf
+        }
+        sc_protocol::TypedMessageError::MultiDepthExceeded { .. } => {
+            AuthenticationFailureCause::CmTypedMessageMultiDepth
+        }
+        sc_protocol::TypedMessageError::MultiChild { source, .. } => {
+            map_typed_message_cause(source)
+        }
+    }
+}
+
+impl From<EventBusError> for AccountSessionProviderError {
+    fn from(_value: EventBusError) -> Self {
+        Self::EventBus
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_service_failure_preserves_only_stage_and_result() {
+        let error = map_auth_client_error(
+            AuthenticationFailureStage::BeginAuthSession,
+            AsyncCmClientError::ServiceMethodFailed { result: Some(5) },
+        );
+
+        assert_eq!(
+            error,
+            SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::BeginAuthSession,
+                cause: AuthenticationFailureCause::RemoteResult,
+                result: Some(5),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "authentication failed during BeginAuthSession cause=RemoteResult (result=Some(5))"
+        );
+    }
+
+    #[test]
+    fn authentication_transport_failure_does_not_expose_protocol_details() {
+        let error = map_auth_client_error(
+            AuthenticationFailureStage::PasswordRsaPublicKey,
+            AsyncCmClientError::InvalidConfig,
+        );
+
+        assert_eq!(
+            error,
+            SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::PasswordRsaPublicKey,
+                cause: AuthenticationFailureCause::InvalidInput,
+                result: None,
+            }
+        );
+        assert!(!error.to_string().contains("password"));
+        assert!(!format!("{error:?}").contains("token"));
+    }
+
+    #[test]
+    fn authentication_remote_close_is_distinguished_from_other_transport_failures() {
+        let error = map_auth_client_error(
+            AuthenticationFailureStage::AccessTokenLogon,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof),
+        );
+
+        assert_eq!(
+            error,
+            SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::AccessTokenLogon,
+                cause: AuthenticationFailureCause::RemoteClosed,
+                result: None,
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "authentication failed during AccessTokenLogon cause=RemoteClosed (result=None)"
+        );
+    }
+
+    #[test]
+    fn cm_logon_uses_refresh_token_not_subordinate_access_token() {
+        let response = sc_protocol::PollAuthSessionStatusResponse {
+            refresh_token: Some(sc_protocol::ProtoSecretString::new("refresh")),
+            access_token: Some(sc_protocol::ProtoSecretString::new("access")),
+            ..sc_protocol::PollAuthSessionStatusResponse::default()
+        };
+
+        let token = cm_logon_token(&response).expect("refresh token should be selected");
+        assert_eq!(token.expose_secret(), "refresh");
+    }
+
+    #[test]
+    fn authentication_hmac_failure_is_not_reported_as_generic_protocol_failure() {
+        let error = map_auth_client_error(
+            AuthenticationFailureStage::AccessTokenLogon,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+                sc_protocol::AsyncTcpChannelError::Steam3(
+                    sc_protocol::Steam3ChannelError::HmacMismatch,
+                ),
+            )),
+        );
+
+        assert_eq!(
+            error,
+            SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::AccessTokenLogon,
+                cause: AuthenticationFailureCause::Steam3Hmac,
+                result: None,
+            }
+        );
+    }
+
+    #[test]
+    fn authentication_cm_decode_layers_are_classified_separately() {
+        let cases = [
+            (
+                AsyncCmClientError::Envelope(sc_protocol::TcpEnvelopeError::InvalidMagic {
+                    actual: 0,
+                }),
+                AuthenticationFailureCause::CmEnvelope,
+            ),
+            (
+                AsyncCmClientError::Message(sc_protocol::MessageError::InvalidEmsg),
+                AuthenticationFailureCause::CmMessage,
+            ),
+            (
+                AsyncCmClientError::Typed(sc_protocol::TypedMessageError::NonProtobuf {
+                    emsg: sc_protocol::EMsg::new(1),
+                }),
+                AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+            ),
+            (
+                AsyncCmClientError::Route(sc_protocol::RouteError::AllocationFailed),
+                AuthenticationFailureCause::CmRoute,
+            ),
+        ];
+
+        for (client_error, expected_cause) in cases {
+            let error =
+                map_auth_client_error(AuthenticationFailureStage::AccessTokenLogon, client_error);
+            assert!(matches!(
+                error,
+                SessionError::AuthenticationFailure { cause, result: None, .. }
+                    if cause == expected_cause
+            ));
+        }
+    }
+
+    #[test]
+    fn authentication_typed_message_layers_are_classified_separately() {
+        let cases = [
+            (
+                sc_protocol::TypedMessageError::Message(sc_protocol::MessageError::InvalidEmsg),
+                AuthenticationFailureCause::CmTypedMessageBody,
+            ),
+            (
+                sc_protocol::TypedMessageError::Proto(sc_protocol::ProtoError::InvalidFieldKey),
+                AuthenticationFailureCause::CmTypedMessageProto,
+            ),
+            (
+                sc_protocol::TypedMessageError::NonProtobuf {
+                    emsg: sc_protocol::EMsg::new(1),
+                },
+                AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+            ),
+            (
+                sc_protocol::TypedMessageError::MultiDepthExceeded { depth: 1, limit: 1 },
+                AuthenticationFailureCause::CmTypedMessageMultiDepth,
+            ),
+            (
+                sc_protocol::TypedMessageError::MultiChild {
+                    index: 0,
+                    source: Box::new(sc_protocol::TypedMessageError::Proto(
+                        sc_protocol::ProtoError::InvalidFieldKey,
+                    )),
+                },
+                AuthenticationFailureCause::CmTypedMessageProto,
+            ),
+        ];
+
+        for (typed_error, expected_cause) in cases {
+            let error = map_auth_client_error(
+                AuthenticationFailureStage::AccessTokenLogon,
+                AsyncCmClientError::Typed(typed_error),
+            );
+            assert!(matches!(
+                error,
+                SessionError::AuthenticationFailure { cause, result: None, .. }
+                    if cause == expected_cause
+            ));
+        }
+    }
+
+    #[test]
+    fn content_probe_errors_preserve_stage_and_safe_cause() {
+        let denied = map_content_probe_error(
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::PicsTokenDenied {
+                id: 431_960,
+                is_app: true,
+            },
+        );
+        assert_eq!(
+            denied,
+            AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::PicsTokenDenied,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            }
+        );
+
+        let timeout = map_content_probe_error(
+            AccountContentProbeStage::PicsProductInfo,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+                sc_protocol::AsyncTcpChannelError::ReadTimeout,
+            )),
+        );
+        assert_eq!(
+            timeout,
+            AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsProductInfo,
+                cause: AccountContentProbeCause::ReadTimeout,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            }
+        );
+
+        let interrupted = map_content_probe_error(
+            AccountContentProbeStage::PicsProductInfo,
+            AsyncCmClientError::PicsProductInfoCollectionFailed {
+                diagnostics: Box::new(PicsProductInfoDiagnostics {
+                    pages_received: 1,
+                    response_pending: Some(true),
+                    messages_received: 1,
+                    last_emsg: Some(sc_protocol::message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                    ..PicsProductInfoDiagnostics::default()
+                }),
+                source: Box::new(AsyncCmClientError::Link(
+                    sc_protocol::AsyncTcpLinkError::Channel(
+                        sc_protocol::AsyncTcpChannelError::Steam3(
+                            sc_protocol::Steam3ChannelError::EndOfStream,
+                        ),
+                    ),
+                )),
+            },
+        );
+        assert_eq!(interrupted.cause, AccountContentProbeCause::RemoteClosed);
+        assert_eq!(interrupted.product_info_pages_received, Some(1));
+        assert_eq!(interrupted.product_info_response_pending, Some(true));
+        assert_eq!(
+            interrupted
+                .product_info_diagnostics
+                .unwrap()
+                .messages_received,
+            1
+        );
+
+        let unexpected = map_content_probe_error(
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+                sc_protocol::AsyncTcpChannelError::Steam3(
+                    sc_protocol::Steam3ChannelError::UnexpectedMessage {
+                        expected: 1,
+                        actual: 2,
+                    },
+                ),
+            )),
+        );
+        assert_eq!(
+            unexpected.cause,
+            AccountContentProbeCause::Steam3UnexpectedMessage
+        );
+
+        let closed = map_content_probe_error(
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+                sc_protocol::AsyncTcpChannelError::Steam3(
+                    sc_protocol::Steam3ChannelError::TruncatedEnvelope { stage: "payload" },
+                ),
+            )),
+        );
+        assert_eq!(closed.cause, AccountContentProbeCause::RemoteClosed);
+
+        let timeout = map_content_probe_error(
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Channel(
+                sc_protocol::AsyncTcpChannelError::Steam3(
+                    sc_protocol::Steam3ChannelError::ReadTimeout,
+                ),
+            )),
+        );
+        assert_eq!(timeout.cause, AccountContentProbeCause::ReadTimeout);
+    }
+}

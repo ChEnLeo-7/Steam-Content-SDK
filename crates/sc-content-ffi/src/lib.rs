@@ -1,0 +1,940 @@
+//! Preview C ABI for the proven runtime lifecycle and task-handle seam.
+//!
+//! The ABI intentionally exposes only behavior that exists in the Rust API.  Handles are opaque
+//! numeric registry tokens rather than Rust pointers, so double release and stale-token use can be
+//! reported without dereferencing arbitrary caller memory.  The registry is process-local; durable
+//! download state remains in `sc-storage` and is never represented by a native handle.
+
+use sc_content::{ContentEngine, ContentEngineOptions};
+use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const ABI_MAJOR: u16 = 0;
+const ABI_MINOR: u16 = 1;
+const ABI_PATCH: u16 = 0;
+const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Stable status values returned by every C ABI function.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScStatus {
+    Ok = 0,
+    NoEvent = 1,
+    InvalidArgument = 2,
+    InvalidHandle = 3,
+    Closed = 4,
+    Internal = 5,
+    Panic = 6,
+    EventOverflow = 7,
+}
+
+/// Runtime ABI version.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+    pub reserved: u16,
+}
+
+/// Engine creation options. Zero means the documented default.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScEngineOptions {
+    pub event_capacity: u32,
+}
+
+/// One event returned by the caller-owned event buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScEvent {
+    pub kind: u32,
+    pub id: u64,
+    pub value: u64,
+}
+
+/// Event kinds exposed by the preview ABI.
+pub mod event_kind {
+    pub const TASK_CREATED: u32 = 1;
+    pub const TASK_CANCELLED: u32 = 2;
+    pub const TASK_CLOSED: u32 = 3;
+    pub const STREAM_CREATED: u32 = 4;
+    pub const STREAM_CANCELLED: u32 = 5;
+    pub const STREAM_CLOSED: u32 = 6;
+    pub const ENGINE_CLOSED: u32 = 7;
+}
+
+struct EngineEntry {
+    engine: ContentEngine,
+    events: Mutex<EventReceiver<RuntimeEvent>>,
+    gate: Mutex<()>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+struct TaskEntry {
+    owner: u64,
+    handle: sc_runtime::TaskHandle,
+}
+
+struct StreamState {
+    bytes: Vec<u8>,
+    closed: bool,
+    cancelled: bool,
+}
+
+struct StreamEntry {
+    state: Mutex<StreamState>,
+}
+
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<EngineEntry>>>> = OnceLock::new();
+static TASKS: OnceLock<Mutex<HashMap<u64, TaskEntry>>> = OnceLock::new();
+static STREAMS: OnceLock<Mutex<HashMap<u64, Arc<StreamEntry>>>> = OnceLock::new();
+thread_local! {
+    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn engines() -> &'static Mutex<HashMap<u64, Arc<EngineEntry>>> {
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tasks() -> &'static Mutex<HashMap<u64, TaskEntry>> {
+    TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn streams() -> &'static Mutex<HashMap<u64, Arc<StreamEntry>>> {
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_handle() -> Result<u64, ScStatus> {
+    NEXT_HANDLE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| {
+            set_error("native handle counter exhausted");
+            ScStatus::Internal
+        })
+}
+
+fn set_error(message: impl Into<String>) {
+    LAST_ERROR.with(|error| *error.borrow_mut() = Some(message.into()));
+}
+
+fn clear_error() {
+    LAST_ERROR.with(|error| *error.borrow_mut() = None);
+}
+
+fn invalid_handle(kind: &str) -> ScStatus {
+    set_error(format!("invalid {kind} handle"));
+    ScStatus::InvalidHandle
+}
+
+fn lock<'a, T>(value: &'a Mutex<T>, name: &str) -> Result<std::sync::MutexGuard<'a, T>, ScStatus> {
+    value.lock().map_err(|_| {
+        set_error(format!("{name} registry is poisoned"));
+        ScStatus::Internal
+    })
+}
+
+fn catch_abi(function: impl FnOnce() -> ScStatus + std::panic::UnwindSafe) -> ScStatus {
+    clear_error();
+    catch_abi_preserving_error(function)
+}
+
+fn catch_abi_preserving_error(
+    function: impl FnOnce() -> ScStatus + std::panic::UnwindSafe,
+) -> ScStatus {
+    match std::panic::catch_unwind(function) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("Rust panic was contained at the C ABI boundary");
+            ScStatus::Panic
+        }
+    }
+}
+
+fn engine_status(entry: &EngineEntry) -> ScStatus {
+    match entry.engine.state() {
+        EngineState::Closed | EngineState::Closing => ScStatus::Closed,
+        EngineState::Created | EngineState::Running => ScStatus::InvalidArgument,
+    }
+}
+
+fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
+    let _gate = match entry.gate.lock() {
+        Ok(value) => value,
+        Err(_) => {
+            set_error("engine lifecycle gate is poisoned");
+            return ScStatus::Internal;
+        }
+    };
+    entry.closed.store(true, Ordering::Release);
+    if let Err(error) = entry.engine.close() {
+        set_error(error.to_string());
+        return ScStatus::Internal;
+    }
+    match lock(tasks(), "task") {
+        Ok(mut registry) => {
+            registry.retain(|_, task| task.owner != owner);
+            ScStatus::Ok
+        }
+        Err(status) => status,
+    }
+}
+
+fn engine_options(options: *const ScEngineOptions) -> Result<EngineOptions, ScStatus> {
+    let capacity = if options.is_null() {
+        EngineOptions::default().event_capacity
+    } else {
+        let capacity = unsafe { (*options).event_capacity };
+        usize::try_from(if capacity == 0 { 64 } else { capacity }).map_err(|_| {
+            set_error("event capacity is too large");
+            ScStatus::InvalidArgument
+        })?
+    };
+    Ok(EngineOptions {
+        event_capacity: capacity,
+    })
+}
+
+fn map_runtime_event(event: RuntimeEvent) -> ScEvent {
+    match event {
+        RuntimeEvent::TaskCreated { task_id } => ScEvent {
+            kind: event_kind::TASK_CREATED,
+            id: task_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::TaskCancelled { task_id } => ScEvent {
+            kind: event_kind::TASK_CANCELLED,
+            id: task_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::TaskClosed { task_id } => ScEvent {
+            kind: event_kind::TASK_CLOSED,
+            id: task_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::StreamCreated { stream_id } => ScEvent {
+            kind: event_kind::STREAM_CREATED,
+            id: stream_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::StreamCancelled { stream_id } => ScEvent {
+            kind: event_kind::STREAM_CANCELLED,
+            id: stream_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::StreamClosed { stream_id } => ScEvent {
+            kind: event_kind::STREAM_CLOSED,
+            id: stream_id.get(),
+            value: 0,
+        },
+        RuntimeEvent::EngineClosed => ScEvent {
+            kind: event_kind::ENGINE_CLOSED,
+            id: 0,
+            value: 0,
+        },
+    }
+}
+
+/// Returns the C ABI version supported by this library.
+///
+/// # Safety
+/// `out` must be null or point to writable storage for one `ScVersion`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_abi_version(out: *mut ScVersion) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("version output is null");
+            return ScStatus::InvalidArgument;
+        }
+        unsafe {
+            *out = ScVersion {
+                major: ABI_MAJOR,
+                minor: ABI_MINOR,
+                patch: ABI_PATCH,
+                reserved: 0,
+            };
+        }
+        ScStatus::Ok
+    })
+}
+
+/// Creates an engine and returns an opaque registry token.
+///
+/// # Safety
+/// `options` may be null or point to a readable `ScEngineOptions`, and `out_engine` must point to
+/// writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_create(
+    options: *const ScEngineOptions,
+    out_engine: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_engine.is_null() {
+            set_error("engine output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let options = match engine_options(options) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let engine = match ContentEngine::new(ContentEngineOptions {
+            runtime: options,
+            ..ContentEngineOptions::default()
+        }) {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+        };
+        let token = match next_handle() {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let entry = Arc::new(EngineEntry {
+            events: Mutex::new(engine.events()),
+            gate: Mutex::new(()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            engine,
+        });
+        match lock(engines(), "engine") {
+            Ok(mut registry) => {
+                registry.insert(token, entry);
+                unsafe { *out_engine = token };
+                ScStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Starts an engine.
+///
+/// # Safety
+/// The numeric handle must be an engine token returned by this library, or the call returns an
+/// error without dereferencing it.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_start(engine: u64) -> ScStatus {
+    catch_abi(|| {
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => match registry.get(&engine) {
+                Some(entry) => Arc::clone(entry),
+                None => return invalid_handle("engine"),
+            },
+            Err(status) => return status,
+        };
+        let _gate = match entry.gate.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        match entry.engine.start() {
+            Ok(()) => ScStatus::Ok,
+            Err(error) => {
+                set_error(error.to_string());
+                engine_status(&entry)
+            }
+        }
+    })
+}
+
+/// Returns the lifecycle state as 0=created, 1=running, 2=closing, 3=closed.
+///
+/// # Safety
+/// `out_state` must point to writable storage for one `u32`. The engine token is validated before
+/// use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_state(engine: u64, out_state: *mut u32) -> ScStatus {
+    catch_abi(|| {
+        if out_state.is_null() {
+            set_error("state output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(value) => value,
+            Err(status) => return status,
+        }
+        .get(&engine)
+        .cloned();
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let state = match entry.engine.state() {
+            EngineState::Created => 0,
+            EngineState::Running => 1,
+            EngineState::Closing => 2,
+            EngineState::Closed => 3,
+        };
+        unsafe { *out_state = state };
+        ScStatus::Ok
+    })
+}
+
+/// Creates a runtime task handle that emits events through the engine queue.
+///
+/// # Safety
+/// `out_task` must point to writable storage for one handle. The engine token is validated before
+/// use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_create(engine: u64, out_task: *mut u64) -> ScStatus {
+    catch_abi(|| {
+        if out_task.is_null() {
+            set_error("task output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(value) => value.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let _gate = match entry.gate.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
+        let task = match entry.engine.runtime_task_for_ffi() {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(error.to_string());
+                return engine_status(&entry);
+            }
+        };
+        let token = match next_handle() {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        match lock(tasks(), "task") {
+            Ok(mut registry) => {
+                registry.insert(
+                    token,
+                    TaskEntry {
+                        owner: engine,
+                        handle: task,
+                    },
+                );
+                unsafe { *out_task = token };
+                ScStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Requests task cancellation. Repeating the call is safe.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_cancel(task: u64) -> ScStatus {
+    catch_abi(|| match lock(tasks(), "task") {
+        Ok(registry) => match registry.get(&task) {
+            Some(entry) => {
+                entry.handle.cancel();
+                ScStatus::Ok
+            }
+            None => invalid_handle("task"),
+        },
+        Err(status) => status,
+    })
+}
+
+/// Closes an engine and all child handles.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_close(engine: u64) -> ScStatus {
+    catch_abi(|| {
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        close_entry(engine, &entry)
+    })
+}
+
+/// Polls one event into caller-owned memory. `timeout_ms` is a bounded best-effort wait.
+///
+/// # Safety
+/// `out_event` must point to writable storage for one `ScEvent`. The engine token is validated
+/// before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_event_poll(
+    engine: u64,
+    out_event: *mut ScEvent,
+    timeout_ms: u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_event.is_null() {
+            set_error("event output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(value) => value.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let mut events = match entry.events.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("engine event receiver is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    unsafe { *out_event = map_runtime_event(event) };
+                    return ScStatus::Ok;
+                }
+                Err(EventBusError::Overflow { dropped }) => {
+                    set_error(format!("event queue overflowed; dropped {dropped} events"));
+                    return ScStatus::EventOverflow;
+                }
+                Err(EventBusError::Closed) => return ScStatus::Closed,
+                Err(EventBusError::Empty) => {}
+            }
+            if timeout_ms == 0 || deadline.is_none_or(|value| std::time::Instant::now() >= value) {
+                return ScStatus::NoEvent;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    })
+}
+
+/// Copies the last error for the current calling thread into a caller-owned UTF-8 buffer.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to
+/// writable storage for one `usize`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_last_error_message(
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut usize,
+) -> ScStatus {
+    catch_abi_preserving_error(|| {
+        if out_length.is_null() {
+            set_error("error length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let message = LAST_ERROR.with(|error| error.borrow().clone().unwrap_or_default());
+        let bytes = message.as_bytes();
+        if capacity != 0 && buffer.is_null() {
+            set_error("error buffer is null");
+            return ScStatus::InvalidArgument;
+        }
+        let count = bytes.len().min(capacity);
+        if count != 0 {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count) };
+        }
+        unsafe { *out_length = bytes.len() };
+        if count < bytes.len() {
+            ScStatus::InvalidArgument
+        } else {
+            ScStatus::Ok
+        }
+    })
+}
+
+/// Releases a task token. Repeating release reports invalid handle and never dereferences it.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_release(task: u64) -> ScStatus {
+    catch_abi(|| match lock(tasks(), "task") {
+        Ok(mut registry) => match registry.remove(&task) {
+            Some(entry) => {
+                entry.handle.close();
+                ScStatus::Ok
+            }
+            None => invalid_handle("task"),
+        },
+        Err(status) => status,
+    })
+}
+
+/// Copies caller-owned bytes into a bounded preview stream.
+///
+/// `data` may be null only when `length` is zero. The stream owns its copy after this call.
+///
+/// # Safety
+/// `data` must point to `length` readable bytes when `length` is non-zero, and `out_stream` must
+/// point to writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_preview_create(
+    data: *const u8,
+    length: usize,
+    out_stream: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_stream.is_null() {
+            set_error("stream output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if length > PREVIEW_STREAM_MAX_BYTES {
+            set_error("preview stream is too large");
+            return ScStatus::InvalidArgument;
+        }
+        if length != 0 && data.is_null() {
+            set_error("stream data is null for non-empty input");
+            return ScStatus::InvalidArgument;
+        }
+        let bytes = if length == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data, length) }.to_vec()
+        };
+        let token = match next_handle() {
+            Ok(token) => token,
+            Err(status) => return status,
+        };
+        let entry = Arc::new(StreamEntry {
+            state: Mutex::new(StreamState {
+                bytes,
+                closed: false,
+                cancelled: false,
+            }),
+        });
+        match lock(streams(), "stream") {
+            Ok(mut registry) => registry.insert(token, entry),
+            Err(status) => return status,
+        };
+        unsafe { *out_stream = token };
+        ScStatus::Ok
+    })
+}
+
+/// Reads up to `capacity` bytes at `position` into caller-owned memory.
+///
+/// Reads at or beyond EOF succeed with zero bytes written. A null `data` pointer is valid only
+/// for a zero-capacity read. `written` is always required, including on failure.
+///
+/// # Safety
+/// `data` must point to `capacity` writable bytes when `capacity` is non-zero, and `written` must
+/// point to writable storage for one `usize`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_read(
+    stream: u64,
+    position: u64,
+    data: *mut u8,
+    capacity: usize,
+    written: *mut usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if written.is_null() {
+            set_error("stream written output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if capacity != 0 && data.is_null() {
+            set_error("stream data is null for non-empty read");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        } {
+            Some(entry) => entry,
+            None => return invalid_handle("stream"),
+        };
+        let state = match entry.state.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if state.closed || state.cancelled {
+            return ScStatus::Closed;
+        }
+        let position = match usize::try_from(position) {
+            Ok(position) => position,
+            Err(_) => {
+                set_error("stream position is too large");
+                return ScStatus::InvalidArgument;
+            }
+        };
+        if position.checked_add(capacity).is_none() {
+            set_error("stream read range overflowed");
+            return ScStatus::InvalidArgument;
+        }
+        let count = capacity.min(state.bytes.len().saturating_sub(position));
+        if count != 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(state.bytes.as_ptr().add(position), data, count)
+            };
+        }
+        unsafe { *written = count };
+        ScStatus::Ok
+    })
+}
+
+fn stream_mark(stream: u64, close: bool) -> ScStatus {
+    let entry = match lock(streams(), "stream") {
+        Ok(registry) => registry.get(&stream).cloned(),
+        Err(status) => return status,
+    };
+    let Some(entry) = entry else {
+        return invalid_handle("stream");
+    };
+    let mut state = match entry.state.lock() {
+        Ok(value) => value,
+        Err(_) => {
+            set_error("stream state is poisoned");
+            return ScStatus::Internal;
+        }
+    };
+    if close {
+        state.closed = true;
+    }
+    state.cancelled = true;
+    ScStatus::Ok
+}
+
+/// Requests cancellation. Repeating the call is safe.
+///
+/// # Safety
+/// `stream` is treated as an opaque token and is not dereferenced.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_cancel(stream: u64) -> ScStatus {
+    catch_abi(|| stream_mark(stream, false))
+}
+
+/// Closes the stream and cancels future reads. Repeating the call is safe.
+///
+/// # Safety
+/// `stream` is treated as an opaque token and is not dereferenced.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_close(stream: u64) -> ScStatus {
+    catch_abi(|| stream_mark(stream, true))
+}
+
+/// Releases a stream token. Repeating release reports invalid handle.
+///
+/// # Safety
+/// `stream` is treated as an opaque token and is not dereferenced.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_release(stream: u64) -> ScStatus {
+    catch_abi(|| match lock(streams(), "stream") {
+        Ok(mut registry) => match registry.remove(&stream) {
+            Some(entry) => {
+                if let Ok(mut state) = entry.state.lock() {
+                    state.closed = true;
+                    state.cancelled = true;
+                }
+                ScStatus::Ok
+            }
+            None => invalid_handle("stream"),
+        },
+        Err(status) => status,
+    })
+}
+
+/// Releases an engine token after closing it. Repeating release reports invalid handle.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_release(engine: u64) -> ScStatus {
+    catch_abi(|| {
+        let entry = match lock(engines(), "engine") {
+            Ok(mut registry) => registry.remove(&engine),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        close_entry(engine, &entry)
+    })
+}
+
+/// Compatibility symbol for bindings that carry a generic handle kind.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_handle_release(handle: u64, kind: u32) -> ScStatus {
+    catch_abi(|| match kind {
+        1 => sc_engine_release(handle),
+        2 => sc_task_release(handle),
+        3 => sc_stream_release(handle),
+        _ => {
+            set_error("unknown handle kind");
+            ScStatus::InvalidArgument
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_version_and_lifecycle_are_usable() {
+        let mut version = ScVersion::default();
+        assert_eq!(unsafe { sc_abi_version(&mut version) }, ScStatus::Ok);
+        assert_eq!(version.major, ABI_MAJOR);
+        let mut engine = 0;
+        assert_eq!(
+            unsafe { sc_engine_create(std::ptr::null(), &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_start(engine) }, ScStatus::Ok);
+        let mut task = 0;
+        assert_eq!(unsafe { sc_task_create(engine, &mut task) }, ScStatus::Ok);
+        let mut event = ScEvent::default();
+        assert_eq!(
+            unsafe { sc_event_poll(engine, &mut event, 0) },
+            ScStatus::Ok
+        );
+        assert_eq!(event.kind, event_kind::TASK_CREATED);
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_engine_release(engine) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    #[test]
+    fn null_and_bad_handles_are_reported() {
+        assert_eq!(
+            unsafe { sc_engine_create(std::ptr::null(), std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_engine_start(999_999) }, ScStatus::InvalidHandle);
+    }
+
+    #[test]
+    fn preview_stream_reads_ranges_and_has_safe_lifecycle() {
+        let bytes = b"abcdef";
+        let mut stream = 0;
+        assert_eq!(
+            unsafe { sc_stream_preview_create(bytes.as_ptr(), bytes.len(), &mut stream) },
+            ScStatus::Ok
+        );
+        let mut output = [0_u8; 4];
+        let mut written = 0;
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 1, output.as_mut_ptr(), output.len(), &mut written) },
+            ScStatus::Ok
+        );
+        assert_eq!(&output[..written], b"bcde");
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 6, output.as_mut_ptr(), output.len(), &mut written) },
+            ScStatus::Ok
+        );
+        assert_eq!(written, 0);
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 0, std::ptr::null_mut(), 0, &mut written) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_stream_close(stream) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 0, output.as_mut_ptr(), 1, &mut written) },
+            ScStatus::Closed
+        );
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_stream_release(stream) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    #[test]
+    fn preview_stream_validates_copy_and_cancel_inputs() {
+        let mut stream = 0;
+        assert_eq!(
+            unsafe { sc_stream_preview_create(std::ptr::null(), 1, &mut stream) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_stream_preview_create(std::ptr::null(), 0, &mut stream) },
+            ScStatus::Ok
+        );
+        let mut written = 0;
+        assert_eq!(unsafe { sc_stream_cancel(stream) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 0, std::ptr::null_mut(), 0, &mut written) },
+            ScStatus::Closed
+        );
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 0, std::ptr::null_mut(), 1, &mut written) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn last_error_is_readable_and_child_handles_are_retired_on_engine_close() {
+        assert_eq!(unsafe { sc_engine_start(888_888) }, ScStatus::InvalidHandle);
+        let mut buffer = [0_u8; 64];
+        let mut length = 0_usize;
+        assert_eq!(
+            unsafe { sc_last_error_message(buffer.as_mut_ptr(), buffer.len(), &mut length) },
+            ScStatus::Ok
+        );
+        assert_eq!(&buffer[..length], b"invalid engine handle");
+
+        let mut engine = 0;
+        assert_eq!(
+            unsafe { sc_engine_create(std::ptr::null(), &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_start(engine) }, ScStatus::Ok);
+        let mut task = 0;
+        assert_eq!(unsafe { sc_task_create(engine, &mut task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_close(engine) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::InvalidHandle);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn event_overflow_has_a_distinct_status() {
+        let options = ScEngineOptions { event_capacity: 1 };
+        let mut engine = 0;
+        assert_eq!(
+            unsafe { sc_engine_create(&options, &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_start(engine) }, ScStatus::Ok);
+        let mut first = 0;
+        let mut second = 0;
+        assert_eq!(unsafe { sc_task_create(engine, &mut first) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_create(engine, &mut second) }, ScStatus::Ok);
+        let mut event = ScEvent::default();
+        assert_eq!(
+            unsafe { sc_event_poll(engine, &mut event, 0) },
+            ScStatus::EventOverflow
+        );
+        assert_eq!(unsafe { sc_task_release(first) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(second) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+}

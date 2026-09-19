@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["harness"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+sc-types = { path = "../../../crates/sc-types" }
+sc-depot = { path = "../../../crates/sc-depot" }
+sc-storage = { path = "../../../crates/sc-storage" }
+sc-download = { path = "../../../crates/sc-download" }
+sha1 = "0.10.7"

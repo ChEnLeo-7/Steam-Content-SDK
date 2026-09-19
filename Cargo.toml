@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sc-types",
+    "crates/sc-depot",
+    "crates/sc-storage",
+    "crates/sc-download",
+    "crates/sc-stream",
+    "crates/sc-runtime",
+    "crates/sc-content",
+    "crates/sc-content-ffi",
+    "crates/sc-transport",
+    "crates/sc-protocol",
+    "crates/sc-cdn",
+    "crates/sc-workshop",
+    "crates/sc-session",
+    "crates/sc-services",
+    "crates/sc-proto",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Steam Content SDK contributors"]
+repository = "https://example.invalid/steam-content-sdk"
+
+[workspace.dependencies]
+aes = "0.8.4"
+base64 = "0.22.1"
+getrandom = "0.4.3"
+flate2 = { version = "1.1.5", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3.0"
+rand = "0.10.2"
+rsa = { version = "0.10.0-rc.18", default-features = false, features = ["std", "encoding", "hazmat", "getrandom"] }
+ruzstd = "0.7.3"
+sha1 = "0.10.7"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
+
+sc-types = { path = "crates/sc-types" }
+sc-depot = { path = "crates/sc-depot" }
+sc-storage = { path = "crates/sc-storage" }
+sc-download = { path = "crates/sc-download" }
+sc-stream = { path = "crates/sc-stream" }
+sc-runtime = { path = "crates/sc-runtime" }
+sc-content = { path = "crates/sc-content" }
+sc-transport = { path = "crates/sc-transport" }
+sc-protocol = { path = "crates/sc-protocol" }
+sc-cdn = { path = "crates/sc-cdn" }
+sc-workshop = { path = "crates/sc-workshop" }
+sc-session = { path = "crates/sc-session" }
+sc-services = { path = "crates/sc-services" }
+sc-proto = { path = "crates/sc-proto" }

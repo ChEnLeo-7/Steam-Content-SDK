@@ -1,0 +1,12 @@
+{
+  "name": "@sc/steam-content",
+  "version": "0.1.0",
+  "description": "Linux x64 Node N-API preview for the Steam Content SDK native ABI",
+  "type": "commonjs",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "private": true,
+  "scripts": {
+    "test": "node --test ../../test-sources/bindings/node/*.test.js"
+  }
+}

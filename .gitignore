@@ -1,0 +1,15 @@
+/target/
+/target/schema-inputs/
+/artifacts/
+*.log
+*.tmp
+.DS_Store
+*.class
+
+# Build and package output (Rust, .NET, Node, Gradle)
+**/target/
+**/bin/
+**/obj/
+**/build/
+**/node_modules/
+**/.gradle/

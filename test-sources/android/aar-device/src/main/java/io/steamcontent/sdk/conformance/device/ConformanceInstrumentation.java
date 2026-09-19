@@ -1,0 +1,92 @@
+package io.steamcontent.sdk.conformance.device;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.os.Bundle;
+import android.util.Log;
+import io.steamcontent.sdk.PreviewStream;
+import io.steamcontent.sdk.SteamContentEngine;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+public final class ConformanceInstrumentation extends Instrumentation {
+    private static final String TAG = "ScAarConformance";
+    private static final String SUCCESS = "SC_ANDROID_AAR_DEVICE_RUNTIME_OK";
+
+    @Override
+    public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override
+    public void onStart() {
+        Bundle result = new Bundle();
+        try {
+            runConformance();
+            result.putString("stream", SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR);
+            Log.i(TAG, SUCCESS);
+            finish(Activity.RESULT_OK, result);
+        } catch (Throwable failure) {
+            String detail = failure.getClass().getName() + ": " + failure.getMessage();
+            result.putString("stream", "SC_ANDROID_AAR_DEVICE_RUNTIME_FAILED " + detail);
+            Log.e(TAG, "SC_ANDROID_AAR_DEVICE_RUNTIME_FAILED", failure);
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private static void runConformance() {
+        require(
+            SteamContentEngine.nativeAbiMajor() == SteamContentEngine.REQUIRED_ABI_MAJOR,
+            "ABI major mismatch"
+        );
+
+        SteamContentEngine engine = SteamContentEngine.create(8);
+        try {
+            engine.start();
+            require(engine.poll(0) == null, "unexpected event before stream creation");
+
+            byte[] source = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+            PreviewStream stream = engine.openPreviewStream(source);
+            try {
+                byte[] destination = new byte[] {0x55, 0x55, 0x55, 0x55, 0x55, 0x55};
+                int read = stream.readAt(5, destination, 1, 4);
+                require(read == 4, "range read returned " + read);
+                require(
+                    Arrays.equals(destination, new byte[] {0x55, 0x35, 0x36, 0x37, 0x38, 0x55}),
+                    "range read copied incorrect bytes"
+                );
+                require(stream.readAt(source.length, destination, 0, destination.length) == 0, "EOF read was nonzero");
+            } finally {
+                stream.close();
+            }
+
+            expectIllegalState(
+                () -> stream.readAt(0, new byte[1]),
+                "closed stream accepted a read"
+            );
+            stream.close();
+            require(engine.poll(0) == null, "unexpected event after stream close");
+        } finally {
+            engine.close();
+        }
+
+        expectIllegalState(engine::start, "closed engine accepted start");
+        engine.close();
+    }
+
+    private static void expectIllegalState(Runnable action, String message) {
+        try {
+            action.run();
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        throw new AssertionError(message);
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+}

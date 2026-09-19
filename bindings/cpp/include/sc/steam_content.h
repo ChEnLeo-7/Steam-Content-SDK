@@ -1,0 +1,248 @@
+#ifndef SC_STEAM_CONTENT_H
+#define SC_STEAM_CONTENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(SC_STATIC)
+#define SC_API
+#elif defined(_WIN32)
+#define SC_API __declspec(dllimport)
+#else
+#define SC_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint64_t sc_engine_handle;
+typedef uint64_t sc_task_handle;
+typedef uint64_t sc_stream_handle;
+
+typedef int32_t sc_status;
+/* Compile-time constants for callers that negotiate with sc_abi_version. */
+enum {
+  SC_ABI_MAJOR = 0,
+  SC_ABI_MINOR = 1,
+};
+enum {
+  SC_STATUS_OK = 0,
+  SC_STATUS_NO_EVENT = 1,
+  SC_STATUS_INVALID_ARGUMENT = 2,
+  SC_STATUS_INVALID_HANDLE = 3,
+  SC_STATUS_CLOSED = 4,
+  SC_STATUS_INTERNAL = 5,
+  SC_STATUS_PANIC = 6,
+  SC_STATUS_EVENT_OVERFLOW = 7,
+};
+
+typedef struct sc_version {
+  uint16_t major;
+  uint16_t minor;
+  uint16_t patch;
+  uint16_t reserved;
+} sc_version;
+
+typedef struct sc_engine_options {
+  uint32_t event_capacity;
+} sc_engine_options;
+
+typedef struct sc_event {
+  uint32_t kind;
+  uint64_t id;
+  uint64_t value;
+} sc_event;
+
+SC_API sc_status sc_abi_version(sc_version* out);
+SC_API sc_status sc_engine_create(const sc_engine_options* options, sc_engine_handle* out);
+SC_API sc_status sc_engine_start(sc_engine_handle engine);
+SC_API sc_status sc_engine_state(sc_engine_handle engine, uint32_t* out_state);
+SC_API sc_status sc_engine_close(sc_engine_handle engine);
+SC_API sc_status sc_engine_release(sc_engine_handle engine);
+SC_API sc_status sc_task_create(sc_engine_handle engine, sc_task_handle* out);
+SC_API sc_status sc_task_cancel(sc_task_handle task);
+SC_API sc_status sc_task_release(sc_task_handle task);
+SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
+SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
+                                size_t capacity, size_t* written);
+SC_API sc_status sc_stream_cancel(sc_stream_handle stream);
+SC_API sc_status sc_stream_close(sc_stream_handle stream);
+SC_API sc_status sc_stream_release(sc_stream_handle stream);
+SC_API sc_status sc_event_poll(sc_engine_handle engine, sc_event* out, uint32_t timeout_ms);
+SC_API sc_status sc_last_error_message(uint8_t* buffer, size_t capacity, size_t* out_length);
+SC_API sc_status sc_handle_release(uint64_t handle, uint32_t kind);
+
+#ifdef __cplusplus
+}
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace sc {
+
+inline std::string last_error_message() {
+  std::size_t length = 0;
+  (void)sc_last_error_message(nullptr, 0, &length);
+  if (length == 0) return "Steam Content SDK native call failed";
+
+  std::string message(length, '\0');
+  std::size_t actual_length = 0;
+  if (sc_last_error_message(reinterpret_cast<std::uint8_t*>(message.data()), message.size(),
+                            &actual_length) != SC_STATUS_OK) {
+    return "Steam Content SDK native call failed";
+  }
+  message.resize(actual_length);
+  return message;
+}
+
+class status_error : public std::runtime_error {
+ public:
+  status_error(sc_status status, std::string message)
+      : std::runtime_error(std::move(message)), status_(status) {}
+
+  sc_status status() const noexcept { return status_; }
+
+ private:
+  sc_status status_;
+};
+
+inline void check(sc_status status) {
+  if (status != SC_STATUS_OK) throw status_error(status, last_error_message());
+}
+
+class task {
+ public:
+  task() noexcept = default;
+  task(const task&) = delete;
+  task& operator=(const task&) = delete;
+  task(task&& other) noexcept : value_(std::exchange(other.value_, 0)) {}
+  task& operator=(task&& other) noexcept {
+    if (this != &other) {
+      reset();
+      value_ = std::exchange(other.value_, 0);
+    }
+    return *this;
+  }
+  ~task() { reset(); }
+
+  sc_task_handle get() const noexcept { return value_; }
+  explicit operator bool() const noexcept { return value_ != 0; }
+  void cancel() const { check(sc_task_cancel(value_)); }
+  void reset() noexcept {
+    if (value_ != 0) {
+      (void)sc_task_release(value_);
+      value_ = 0;
+    }
+  }
+
+ private:
+  explicit task(sc_task_handle value) noexcept : value_(value) {}
+
+  sc_task_handle value_ = 0;
+  friend class engine;
+};
+
+class engine {
+ public:
+  engine() noexcept = default;
+  engine(const engine&) = delete;
+  engine& operator=(const engine&) = delete;
+  engine(engine&& other) noexcept : value_(std::exchange(other.value_, 0)) {}
+  engine& operator=(engine&& other) noexcept {
+    if (this != &other) {
+      reset();
+      value_ = std::exchange(other.value_, 0);
+    }
+    return *this;
+  }
+  ~engine() { reset(); }
+
+  static engine create(const sc_engine_options* options = nullptr) {
+    sc_engine_handle value = 0;
+    check(sc_engine_create(options, &value));
+    return engine(value);
+  }
+
+  sc_engine_handle get() const noexcept { return value_; }
+  explicit operator bool() const noexcept { return value_ != 0; }
+  void start() const { check(sc_engine_start(value_)); }
+  std::uint32_t state() const {
+    std::uint32_t value = 0;
+    check(sc_engine_state(value_, &value));
+    return value;
+  }
+  task create_task() const {
+    sc_task_handle value = 0;
+    check(sc_task_create(value_, &value));
+    return task(value);
+  }
+  sc_event poll_event(std::uint32_t timeout_ms = 0) const {
+    sc_event event{};
+    check(sc_event_poll(value_, &event, timeout_ms));
+    return event;
+  }
+  void close() const { check(sc_engine_close(value_)); }
+  void reset() noexcept {
+    if (value_ != 0) {
+      (void)sc_engine_release(value_);
+      value_ = 0;
+    }
+  }
+
+ private:
+  explicit engine(sc_engine_handle value) noexcept : value_(value) {}
+
+  sc_engine_handle value_ = 0;
+};
+
+class preview_stream {
+ public:
+  preview_stream() noexcept = default;
+  preview_stream(const preview_stream&) = delete;
+  preview_stream& operator=(const preview_stream&) = delete;
+  preview_stream(preview_stream&& other) noexcept : value_(std::exchange(other.value_, 0)) {}
+  preview_stream& operator=(preview_stream&& other) noexcept {
+    if (this != &other) {
+      reset();
+      value_ = std::exchange(other.value_, 0);
+    }
+    return *this;
+  }
+  ~preview_stream() { reset(); }
+
+  static preview_stream create(const std::uint8_t* data, std::size_t length) {
+    sc_stream_handle value = 0;
+    check(sc_stream_preview_create(data, length, &value));
+    return preview_stream(value);
+  }
+
+  sc_stream_handle get() const noexcept { return value_; }
+  explicit operator bool() const noexcept { return value_ != 0; }
+  std::size_t read(std::uint64_t position, std::uint8_t* data, std::size_t capacity) const {
+    std::size_t written = 0;
+    check(sc_stream_read(value_, position, data, capacity, &written));
+    return written;
+  }
+  void cancel() const { check(sc_stream_cancel(value_)); }
+  void close() const { check(sc_stream_close(value_)); }
+  void reset() noexcept {
+    if (value_ != 0) {
+      (void)sc_stream_release(value_);
+      value_ = 0;
+    }
+  }
+
+ private:
+  explicit preview_stream(sc_stream_handle value) noexcept : value_(value) {}
+
+  sc_stream_handle value_ = 0;
+};
+
+}  // namespace sc
+#endif
+
+#endif

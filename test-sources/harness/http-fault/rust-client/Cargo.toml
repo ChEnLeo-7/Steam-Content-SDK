@@ -1,0 +1,13 @@
+[package]
+name = "sc-http-fault-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+sc-cdn = { path = "../../../../crates/sc-cdn" }
+sc-transport = { path = "../../../../crates/sc-transport" }
+
+[workspace]
+resolver = "2"

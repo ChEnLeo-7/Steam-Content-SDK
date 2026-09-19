@@ -1,0 +1,26 @@
+package io.steamcontent.sdk
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class ApiValidationTest {
+    @Test
+    fun eventKindsMatchTheCAbi() {
+        assertEquals(1, EventKind.TASK_CREATED)
+        assertEquals(7, EventKind.ENGINE_CLOSED)
+    }
+
+    @Test
+    fun optionsRejectInvalidCapacityBeforeNativeLoading() {
+        assertThrows(IllegalArgumentException::class.java) {
+            SteamContentEngine.create(SteamContentEngine.Options(0))
+        }
+    }
+
+    @Test
+    fun previewLimitMatchesTheNativeBoundary() {
+        assertEquals(16 * 1024 * 1024, PreviewStream.MAX_PREVIEW_BYTES)
+        assertEquals(0, SteamContentEngine.REQUIRED_ABI_MAJOR)
+    }
+}

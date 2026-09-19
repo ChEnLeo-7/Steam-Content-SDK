@@ -1,0 +1,84 @@
+buildscript {
+    configurations.classpath {
+        resolutionStrategy {
+            force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
+            force 'org.jetbrains.kotlin:kotlin-reflect:1.9.24'
+        }
+    }
+    repositories {
+        maven { url uri('../../../target/build/android-aar/local-maven') }
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.3'
+    }
+}
+
+apply plugin: 'com.android.application'
+
+configurations.configureEach {
+    resolutionStrategy {
+        force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
+        force 'org.jetbrains.kotlin:kotlin-reflect:1.9.24'
+    }
+}
+
+def sdkRoot = file('../../..')
+def generatedRoot = sdkRoot.toPath().resolve('target/build/android-aar-device').toFile()
+def aarFile = sdkRoot.toPath()
+    .resolve('target/build/android-aar/gradle/outputs/aar/sc-content-android-preview-release.aar')
+    .toFile()
+
+android {
+    namespace 'io.steamcontent.sdk.conformance.device'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.steamcontent.sdk.conformance.device'
+        archivesBaseName = 'sc-content-aar-device-conformance'
+        minSdk 31
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'src/main/AndroidManifest.xml'
+            java.srcDir 'src/main/java'
+        }
+    }
+
+    buildTypes {
+        debug { minifyEnabled false }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packagingOptions {
+        jniLibs { useLegacyPackaging = true }
+    }
+}
+
+dependencies {
+    implementation files(aarFile)
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.9.0'
+}
+
+layout.buildDirectory.set(generatedRoot.toPath().resolve('gradle').toFile())
+
+tasks.register('verifyAarInput') {
+    doLast {
+        if (!aarFile.isFile()) {
+            throw new GradleException("AAR input is missing: ${aarFile}")
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn 'verifyAarInput' }

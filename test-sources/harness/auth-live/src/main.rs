@@ -1,0 +1,806 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rustls::pki_types::CertificateDer;
+use rustls::RootCertStore;
+use sc_content::{
+    AccountSessionConfig, AccountSessionProvider, ChallengeResponse,
+    InMemoryAccountPasswordProvider, LoginRequest,
+    SessionEvent, SessionProvider,
+};
+use sc_protocol::{
+    AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
+    AsyncWssChannel, AsyncWssChannelConfig, CmClientConfig, CmDiscovery, CmDirectoryLimits,
+    CmTransport, DiscoveryConnectPolicy, Steam3ChannelConfig, AsyncSteam3TcpChannel,
+    TcpEnvelopeLimits,
+};
+use sc_protocol::{fetch_cm_directory, AsyncCmDirectoryConfig};
+use sc_session::SecretText;
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+const ROOTS_ENV: &str = "SC_STEAM_ROOTS_PEM";
+const DEFAULT_ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
+// Steam3 channel encryption uses protocol version 1 separately. ClientHello/ClientLogon use the
+// current client protocol version on the encrypted CM connection.
+const PROTOCOL_VERSION: u32 = 65_581;
+const MAX_LIVE_PASSES: u32 = 2;
+const MAX_PROTOCOL_CANDIDATES: u32 = 4;
+const PASS_TIMEOUT: Duration = Duration::from_secs(20);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
+enum Mode {
+    Anonymous { transport: Transport },
+    Account {
+        account: String,
+        transport: Transport,
+        probe_content: bool,
+    },
+    Workshop {
+        app_id: u32,
+        item_id: u64,
+        roots: RootCertStore,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Transport {
+    Tcp,
+    WebSocket,
+}
+
+impl Transport {
+    const fn kind(self) -> CmTransport {
+        match self {
+            Self::Tcp => CmTransport::Tcp,
+            Self::WebSocket => CmTransport::WebSocket,
+        }
+    }
+
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mode = parse_mode()?;
+    let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
+    let roots = load_roots(&roots_path)?;
+    match mode {
+        Mode::Anonymous { transport } => match transport {
+            Transport::Tcp => {
+                run_anonymous(
+                    AsyncSteam3TcpChannel::new(Steam3ChannelConfig::public(tcp_config()))?,
+                    transport,
+                    roots,
+                )
+                .await
+            }
+            Transport::WebSocket => run_anonymous(wss_channel(roots.clone())?, transport, roots).await,
+        },
+        Mode::Account {
+            account,
+            transport,
+            probe_content,
+        } => match transport {
+            Transport::Tcp => {
+                run_account(
+                    AsyncSteam3TcpChannel::new(Steam3ChannelConfig::public(tcp_config()))?,
+                    account,
+                    transport,
+                    roots,
+                    probe_content,
+                )
+                .await
+            }
+            Transport::WebSocket => {
+                run_account(
+                    wss_channel(roots.clone())?,
+                    account,
+                    transport,
+                    roots,
+                    probe_content,
+                )
+                .await
+            }
+        },
+        Mode::Workshop {
+            app_id,
+            item_id,
+            roots,
+        } => run_workshop_metadata(app_id, item_id, roots).await,
+    }
+}
+
+fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
+    let mut arguments = env::args().skip(1);
+    let mode = match arguments.next().as_deref() {
+        Some("anonymous") => {
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Anonymous { transport }
+        }
+        Some("account") => {
+            let flag = arguments.next().ok_or("account mode requires --account")?;
+            if flag != "--account" {
+                return Err("account mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe_content: false,
+            }
+        }
+        Some("content") => {
+            let flag = arguments.next().ok_or("content mode requires --account")?;
+            if flag != "--account" {
+                return Err("content mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe_content: true,
+            }
+        }
+        Some("workshop") => {
+            let app_flag = arguments.next().ok_or("workshop mode requires --app")?;
+            if app_flag != "--app" {
+                return Err("workshop mode requires --app <id> --item <id>".into());
+            }
+            let app_id = arguments
+                .next()
+                .ok_or("app id is required")?
+                .parse::<u32>()?;
+            let item_flag = arguments.next().ok_or("workshop mode requires --item")?;
+            if item_flag != "--item" {
+                return Err("workshop mode requires --app <id> --item <id>".into());
+            }
+            let item_id = arguments
+                .next()
+                .ok_or("Workshop item id is required")?
+                .parse::<u64>()?;
+            if app_id == 0 || item_id == 0 || arguments.next().is_some() {
+                return Err("workshop ids must be non-zero and no extra arguments are allowed".into());
+            }
+            Mode::Workshop {
+                app_id,
+                item_id,
+                roots: load_roots(
+                    &env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned()),
+                )?,
+            }
+        }
+        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
+    };
+    Ok(mode)
+}
+
+fn parse_transport(
+    arguments: &mut impl Iterator<Item = String>,
+) -> Result<Transport, Box<dyn std::error::Error>> {
+    match arguments.next() {
+        None => Ok(Transport::Tcp),
+        Some(flag) if flag == "--transport" => match arguments.next().as_deref() {
+            Some("tcp") => Ok(Transport::Tcp),
+            Some("wss") => Ok(Transport::WebSocket),
+            _ => Err("--transport requires tcp or wss".into()),
+        },
+        Some(argument) => Err(format!("unexpected argument: {argument}").into()),
+    }
+}
+
+fn tcp_config() -> AsyncTcpChannelConfig {
+    AsyncTcpChannelConfig {
+        connect_timeout: Duration::from_secs(10),
+        read_timeout: Duration::from_secs(30),
+        write_timeout: Duration::from_secs(30),
+        max_address_candidates: 8,
+    }
+}
+
+fn wss_channel(
+    roots: RootCertStore,
+) -> Result<AsyncWssChannel, Box<dyn std::error::Error>> {
+    let tls_config = tls_config(roots)?;
+    Ok(AsyncWssChannel::new(AsyncWssChannelConfig::new(
+        tls_config,
+        TcpEnvelopeLimits::default(),
+    )?)?)
+}
+
+fn tls_config(
+    roots: RootCertStore,
+) -> Result<AsyncTlsTcpChannelConfig, Box<dyn std::error::Error>> {
+    Ok(AsyncTlsTcpChannelConfig::from_root_certificates(
+        tcp_config(),
+        Duration::from_secs(10),
+        roots,
+    )?)
+}
+
+async fn discover_cm(
+    roots: &RootCertStore,
+    transport: Transport,
+) -> Result<CmDiscovery, Box<dyn std::error::Error>> {
+    let directory = fetch_cm_directory(
+        0,
+        AsyncCmDirectoryConfig::new(
+            tls_config(roots.clone())?,
+            CmDirectoryLimits::default(),
+        )?,
+    )
+    .await?;
+    println!(
+        "SC_ANONYMOUS_CM_DIRECTORY tcp_candidates={} wss_candidates={}",
+        directory.candidates(CmTransport::Tcp).len(),
+        directory.candidates(CmTransport::WebSocket).len(),
+    );
+    Ok(directory.into_discovery(transport.kind(), 3)?)
+}
+
+async fn run_anonymous<C: AsyncCmChannel>(
+    channel: C,
+    transport: Transport,
+    roots: RootCertStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut discovery = discover_cm(&roots, transport).await?;
+    let mut client = sc_protocol::AsyncCmClient::new(
+        channel,
+        CmClientConfig {
+            envelope_limits: TcpEnvelopeLimits::default(),
+            ..CmClientConfig::default()
+        },
+    )?;
+    let started = std::time::Instant::now();
+    for pass in 1..=MAX_LIVE_PASSES {
+        let mut logon = None;
+        let mut connected_endpoint = None;
+        for attempt in 1..=MAX_PROTOCOL_CANDIDATES {
+            let connected = tokio::time::timeout(
+                PASS_TIMEOUT,
+                client.connect_with_discovery(
+                    &mut discovery,
+                    DiscoveryConnectPolicy {
+                        max_attempts: 1,
+                        overall_timeout: PASS_TIMEOUT,
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| "anonymous CM connect timed out")??;
+            client.send_client_hello(PROTOCOL_VERSION).await?;
+            let endpoint = connected.endpoint().clone();
+            match tokio::time::timeout(PASS_TIMEOUT, client.anonymous_logon(PROTOCOL_VERSION)).await {
+                Ok(Ok(result)) => {
+                    connected_endpoint = Some(endpoint);
+                    logon = Some(result);
+                    break;
+                }
+                Ok(Err(error)) => {
+                    println!(
+                        "SC_ANONYMOUS_CM_CANDIDATE_REJECTED pass={pass} attempt={attempt} category=protocol_exchange detail={error}"
+                    );
+                }
+                Err(_) => {
+                    println!(
+                        "SC_ANONYMOUS_CM_CANDIDATE_REJECTED pass={pass} attempt={attempt} category=protocol_timeout"
+                    );
+                }
+            }
+            client.close();
+            discovery.record_failure_at(
+                &endpoint,
+                sc_protocol::DiscoveryFailure::ProtocolRejected,
+                std::time::Duration::ZERO,
+            )?;
+        }
+        let logon = logon.ok_or("anonymous CM has no candidate accepting the protocol")?;
+        let endpoint = connected_endpoint.ok_or("anonymous CM endpoint was not retained")?;
+        println!(
+            "SC_ANONYMOUS_CM_PASS pass={pass} endpoint={} eresult={} success={} cell_id={:?} heartbeat_seconds={:?}",
+            endpoint.address(),
+            logon.eresult,
+            logon.is_success(),
+            logon.cell_id,
+            logon.heartbeat_seconds,
+        );
+        if !logon.is_success() {
+            client.close();
+            return Err(format!("anonymous CM logon returned EResult {}", logon.eresult).into());
+        }
+
+        client.send_heartbeat(true).await?;
+        let messages = tokio::time::timeout(HEARTBEAT_TIMEOUT, client.receive_typed())
+            .await
+            .map_err(|_| "anonymous CM heartbeat response timed out")??;
+        let heartbeat_count = messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message.routed,
+                    sc_protocol::RouteOutcome::Heartbeat { .. }
+                )
+            })
+            .count();
+        println!(
+            "SC_ANONYMOUS_CM_HEARTBEAT pass={pass} messages={} heartbeat_responses={heartbeat_count}",
+            messages.len(),
+        );
+        if heartbeat_count == 0 {
+            client.close();
+            return Err("anonymous CM heartbeat response was not observed".into());
+        }
+
+        client.shutdown().await?;
+        if pass != MAX_LIVE_PASSES {
+            println!("SC_ANONYMOUS_CM_RECONNECT next_pass={}", pass + 1);
+        }
+    }
+    println!(
+        "SC_ANONYMOUS_CM_OK passes={MAX_LIVE_PASSES} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct WorkshopMetadata {
+    app_id: u32,
+    item_id: u64,
+    title_present: bool,
+    type_label: Option<String>,
+    file_size_bytes: Option<u64>,
+    removed: bool,
+    incompatible: bool,
+    depot_backed: Option<bool>,
+}
+
+async fn run_workshop_metadata(
+    app_id: u32,
+    item_id: u64,
+    roots: RootCertStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = format!("/sharedfiles/filedetails/?id={item_id}");
+    let mut channel = sc_protocol::AsyncTlsTcpChannel::new(tls_config(roots)?)?;
+    let endpoint = sc_protocol::CmEndpoint::new(
+        "steamcommunity.com",
+        443,
+        CmTransport::Tcp,
+    )?;
+    channel.connect(&endpoint).await?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: steamcommunity.com\r\nAccept: text/html\r\nConnection: close\r\nUser-Agent: steam-content-sdk/0.1\r\n\r\n"
+    );
+    channel.send(request.as_bytes()).await?;
+    let (status, location, body) = read_http_body(&mut channel, 2 * 1024 * 1024).await?;
+    channel.close();
+    if status != 200 {
+        return Err(workshop_http_status_error(status, location.is_some()).into());
+    }
+    let html = String::from_utf8(body).map_err(|_| "Workshop response was not UTF-8")?;
+    let metadata = parse_workshop_metadata(&html, app_id, item_id)?;
+    println!(
+        "SC_WORKSHOP_PUBLIC_METADATA app_id={} item_id={} title_present={} type={:?} file_size_bytes={:?} removed={} incompatible={} depot_backed={:?}",
+        metadata.app_id,
+        metadata.item_id,
+        metadata.title_present,
+        metadata.type_label,
+        metadata.file_size_bytes,
+        metadata.removed,
+        metadata.incompatible,
+        metadata.depot_backed,
+    );
+    Ok(())
+}
+
+fn workshop_http_status_error(status: u16, location_present: bool) -> String {
+    if status == 429 {
+        return format!(
+            "Workshop public metadata rate limited status=429 retry=false location_present={location_present}"
+        );
+    }
+    format!("Workshop HTTP status={status} location_present={location_present}")
+}
+
+async fn read_http_body(
+    channel: &mut sc_protocol::AsyncTlsTcpChannel,
+    limit: usize,
+) -> Result<(u16, Option<String>, Vec<u8>), Box<dyn std::error::Error>> {
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut header_end = None;
+    loop {
+        let count = channel.receive(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if bytes.len() > limit + 64 * 1024 {
+            return Err("Workshop response exceeded bounded HTTP limit".into());
+        }
+        if header_end.is_none() {
+            header_end = bytes.windows(4).position(|window| window == b"\r\n\r\n");
+        }
+    }
+    let end = header_end.ok_or("Workshop HTTP headers were incomplete")? + 4;
+    let headers = std::str::from_utf8(&bytes[..end])?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or("Workshop HTTP status was missing")?
+        .parse::<u16>()?;
+    let location = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("location")
+            .then(|| value.trim().to_owned())
+    });
+    let body = bytes.get(end..).ok_or("Workshop HTTP body was missing")?;
+    if body.len() > limit {
+        return Err("Workshop response body exceeded bounded limit".into());
+    }
+    Ok((status, location, body.to_vec()))
+}
+
+fn parse_workshop_metadata(
+    html: &str,
+    app_id: u32,
+    item_id: u64,
+) -> Result<WorkshopMetadata, Box<dyn std::error::Error>> {
+    let title_present = html.contains("Sunset of the Seven Suns - Deltarune")
+        || html.contains("<title>Steam Workshop");
+    let type_label = extract_label(html, "Type:");
+    let file_size_bytes = extract_file_size(html);
+    Ok(WorkshopMetadata {
+        app_id,
+        item_id,
+        title_present,
+        type_label,
+        file_size_bytes,
+        removed: visible_notification(html, "bannedNotification"),
+        incompatible: visible_notification(html, "incompatibleNotification"),
+        depot_backed: None,
+    })
+}
+
+fn visible_notification(html: &str, element_id: &str) -> bool {
+    let Some(start) = html.find(&format!("id=\"{element_id}\"")) else {
+        return false;
+    };
+    let Some(element_start) = html[..start].rfind('<') else {
+        return false;
+    };
+    let Some(element_end) = html[start..].find('>') else {
+        return false;
+    };
+    let opening_tag = &html[element_start..start + element_end + 1];
+    let normalized_style = opening_tag
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect::<String>();
+    !normalized_style.contains("display:none")
+}
+
+fn extract_label(html: &str, label: &str) -> Option<String> {
+    let after = html.split_once(label)?.1;
+    let mut value = after.trim_start();
+    loop {
+        if let Some(rest) = value.strip_prefix("&nbsp;") {
+            value = rest.trim_start();
+            continue;
+        }
+        let rest = value.strip_prefix('<')?;
+        let tag_end = rest.find('>')?;
+        value = rest.get(tag_end + 1..)?.trim_start();
+        if !value.starts_with('<') {
+            break;
+        }
+    }
+    let value = value.split('<').next()?.trim();
+    let value = value
+        .strip_prefix("&nbsp;")
+        .unwrap_or(value)
+        .trim()
+        .to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn extract_file_size(html: &str) -> Option<u64> {
+    let start = html.find("File Size")?;
+    let bounded = html.get(start..)?.get(..512).unwrap_or(&html[start..]);
+    for unit in ["GB", "MB", "KB"] {
+        let Some(unit_start) = bounded.find(unit) else {
+            continue;
+        };
+        let number = bounded[..unit_start]
+            .trim_end()
+            .chars()
+            .rev()
+            .take_while(|character| character.is_ascii_digit() || matches!(character, '.' | ','))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        if let Some(bytes) = parse_decimal_size(&number, unit) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn parse_decimal_size(number: &str, unit: &str) -> Option<u64> {
+    let normalized = number.replace(',', "");
+    let (whole, fraction) = normalized.split_once('.').unwrap_or((&normalized, ""));
+    let whole = whole.parse::<u64>().ok()?;
+    if fraction.len() > 6 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let fraction_value = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>().ok()?
+    };
+    let denominator = 10_u64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    let multiplier = match unit {
+        "KB" => 1_000_u64,
+        "MB" => 1_000_000_u64,
+        "GB" => 1_000_000_000_u64,
+        _ => return None,
+    };
+    whole
+        .checked_mul(multiplier)?
+        .checked_add(multiplier.checked_mul(fraction_value)? / denominator)
+}
+
+async fn run_account<C: AsyncCmChannel + 'static>(
+    channel: C,
+    account: String,
+    transport: Transport,
+    roots: RootCertStore,
+    probe_content: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let password = read_hidden_secret("Steam password: ")?;
+    let discovery = discover_cm(&roots, transport).await?;
+    let password_provider = Arc::new(InMemoryAccountPasswordProvider::new(password));
+    let provider = AccountSessionProvider::new(
+        channel,
+        CmClientConfig {
+            envelope_limits: TcpEnvelopeLimits::default(),
+            ..CmClientConfig::default()
+        },
+        discovery,
+        DiscoveryConnectPolicy {
+            max_attempts: 1,
+            overall_timeout: PASS_TIMEOUT,
+        },
+        AccountSessionConfig {
+            protocol_version: PROTOCOL_VERSION,
+            event_capacity: 64,
+            machine_id: Some(sc_protocol::synthetic_machine_id(b"sc-auth-live-machine")),
+            cell_id: Some(211),
+        },
+        password_provider,
+    )?;
+    let mut events = provider.events();
+    let result = provider.login(LoginRequest::Account { account_name: account }).await;
+    if let Err(error) = result {
+        let _ = provider.logout().await;
+        drain_account_events(&mut events);
+        println!("SC_AUTH_LIVE_FAILED category={error}");
+        return Err("account authentication failed".into());
+    }
+    if let Some(challenge_id) = drain_account_events(&mut events) {
+        let answer = read_hidden_secret("Steam Guard answer (local only): ")?;
+        let response = ChallengeResponse::new(challenge_id, answer.expose_secret())?;
+        provider.respond_to_challenge(response).await?;
+        let _ = drain_account_events(&mut events);
+    }
+    if probe_content {
+        let probe = provider
+            .probe_app_content(431_960)
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_CONTENT_LIVE_FAILED stage={:?} cause={:?} result={:?} product_info_diagnostics={:?}",
+                    error.stage,
+                    error.cause,
+                    error.result,
+                    error.product_info_diagnostics,
+                );
+                "authenticated content probe failed"
+            })?;
+        println!(
+            "SC_CONTENT_PICS_APP app_id={} app_token_granted={} app_denied={} app_access_tokens={} app_matching_entries={} app_nonzero_tokens={} app_denied_count={} product_apps={} unknown_apps={} response_pending={} change_number={:?} missing_token={:?} app_buffer_bytes={} app_size={:?}",
+            probe.app_id,
+            probe.app_token_granted,
+            probe.app_denied,
+            probe.app_access_token_count,
+            probe.app_matching_entry_count,
+            probe.app_nonzero_token_count,
+            probe.app_denied_count,
+            probe.product_app_count,
+            probe.unknown_app_count,
+            probe.response_pending,
+            probe.app_change_number,
+            probe.app_missing_token,
+            probe.app_buffer_bytes,
+            probe.app_size,
+        );
+    }
+    let logout_result = provider.logout().await;
+    logout_result.map_err(|_| "account logout failed")?;
+    println!(
+        "SC_AUTH_LIVE_OK logged_out=true content_probe={probe_content}"
+    );
+    Ok(())
+}
+
+fn drain_account_events(events: &mut sc_runtime::EventReceiver<SessionEvent>) -> Option<String> {
+    let mut challenge_id = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SessionEvent::AuthenticationChallenge(challenge) => {
+                let (kind, id) = match challenge {
+                    sc_session::AuthenticationChallenge::Email { challenge_id } => {
+                        ("email", challenge_id)
+                    }
+                    sc_session::AuthenticationChallenge::Mobile { challenge_id } => {
+                        ("mobile", challenge_id)
+                    }
+                    sc_session::AuthenticationChallenge::DeviceConfirmation { challenge_id } => {
+                        ("device_confirmation", challenge_id)
+                    }
+                    sc_session::AuthenticationChallenge::Qr { challenge_id, .. } => {
+                        ("qr", challenge_id)
+                    }
+                };
+                println!("SC_AUTH_LIVE_CHALLENGE type={kind}");
+                challenge_id = Some(id);
+            }
+            SessionEvent::StateChanged(state) => println!("SC_AUTH_LIVE_STATE state={state:?}"),
+            _ => {}
+        }
+    }
+    challenge_id
+}
+
+fn read_hidden_secret(prompt: &str) -> Result<SecretText, Box<dyn std::error::Error>> {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return Err("secret input requires an interactive terminal".into());
+    }
+    let _echo_guard = TerminalEchoGuard::disable()?;
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let mut value = String::new();
+    let input = io::stdin();
+    input.read_line(&mut value)?;
+    eprintln!();
+    while matches!(value.as_bytes().last(), Some(b'\n' | b'\r')) {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err("secret input is empty".into());
+    }
+    Ok(SecretText::new(value))
+}
+
+struct TerminalEchoGuard;
+
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, Box<dyn std::error::Error>> {
+        let status = Command::new("stty").arg("-echo").status()?;
+        if !status.success() {
+            return Err("failed to disable terminal echo".into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("stty").arg("echo").status();
+    }
+}
+
+fn load_roots(path: &str) -> Result<RootCertStore, Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    let mut roots = RootCertStore::empty();
+    for pem in split_pem_certificates(&bytes) {
+        roots.add(CertificateDer::from(pem))?;
+    }
+    if roots.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "PEM bundle has no certificates").into());
+    }
+    Ok(roots)
+}
+
+fn split_pem_certificates(input: &[u8]) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(input);
+    text.split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .filter_map(|part| part.split("-----END CERTIFICATE-----").next())
+        .filter_map(|body| {
+            let compact: String = body.chars().filter(|character| !character.is_whitespace()).collect();
+            STANDARD.decode(compact).ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bounded_public_workshop_metadata() {
+        let html = "<title>Steam Workshop::Example</title>\
+            <div id=\"bannedNotification\">This item has been removed from the community.</div>\
+            <div id=\"incompatibleNotification\">This item is incompatible with Wallpaper Engine.</div>\
+            Type: <a>Scene</a> File Size <span>13.837 MB</span>";
+        let metadata = parse_workshop_metadata(html, 431_960, 3_757_825_891).unwrap();
+        assert_eq!(metadata.app_id, 431_960);
+        assert_eq!(metadata.item_id, 3_757_825_891);
+        assert!(metadata.title_present);
+        assert_eq!(metadata.type_label.as_deref(), Some("Scene"));
+        assert_eq!(metadata.file_size_bytes, Some(13_837_000));
+        assert!(metadata.removed);
+        assert!(metadata.incompatible);
+        assert_eq!(metadata.depot_backed, None);
+    }
+
+    #[test]
+    fn parses_workshop_label_through_non_breaking_space_and_tags() {
+        let html = "Type:&nbsp;</span><a href=\"/workshop/filedetails/?id=1\">Scene</a>";
+
+        assert_eq!(extract_label(html, "Type:"), Some("Scene".to_owned()));
+    }
+
+    #[test]
+    fn ignores_hidden_workshop_status_notifications() {
+        let html = r#"
+            <div id="bannedNotification" style="display: none">This item has been removed from the community</div>
+            <div id="incompatibleNotification" style="display: none">This item is incompatible with Wallpaper Engine</div>
+        "#;
+
+        let metadata = parse_workshop_metadata(html, 431_960, 3_803_547_930).unwrap();
+        assert!(!metadata.removed);
+        assert!(!metadata.incompatible);
+    }
+
+    #[test]
+    fn detects_visible_workshop_status_notifications() {
+        let html = r#"
+            <div id="bannedNotification">This item has been removed from the community</div>
+            <div id="incompatibleNotification">This item is incompatible with Wallpaper Engine</div>
+        "#;
+
+        let metadata = parse_workshop_metadata(html, 431_960, 3_803_547_930).unwrap();
+        assert!(metadata.removed);
+        assert!(metadata.incompatible);
+    }
+
+    #[test]
+    fn classifies_public_workshop_rate_limits_without_retry_advice() {
+        assert_eq!(
+            workshop_http_status_error(429, false),
+            "Workshop public metadata rate limited status=429 retry=false location_present=false"
+        );
+    }
+
+    #[test]
+    fn parses_decimal_sizes_with_bounded_units() {
+        assert_eq!(parse_decimal_size("1.5", "MB"), Some(1_500_000));
+        assert_eq!(parse_decimal_size("2", "GB"), Some(2_000_000_000));
+        assert_eq!(parse_decimal_size("bad", "MB"), None);
+    }
+}

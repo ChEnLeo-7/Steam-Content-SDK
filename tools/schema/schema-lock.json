@@ -1,0 +1,126 @@
+{
+  "formatVersion": 1,
+  "source": {
+    "canonicalRepositoryUrl": "https://github.com/SteamTracking/Protobufs",
+    "historicalRedirectUrl": "https://github.com/SteamDatabase/Protobufs",
+    "commit": "5f5b3a1ad4c12ab2be5a3e3d182a37b8a2bf6565",
+    "retrievalDate": "2026-09-14",
+    "extractionMechanismNote": "Upstream README states automatic dumps use SteamKit's protobuf dumper; web UI inputs use a separate JavaScript AST dumper. This upstream claim is not independently verified provenance or permission."
+  },
+  "license": {
+    "declared": "Unlicense",
+    "path": "LICENSE",
+    "url": "https://raw.githubusercontent.com/SteamTracking/Protobufs/5f5b3a1ad4c12ab2be5a3e3d182a37b8a2bf6565/LICENSE",
+    "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+  },
+  "policyStatus": "owner-approved-development-public-source",
+  "legalStatus": "blocked",
+  "allowedSchemaPaths": [
+    "google/protobuf/descriptor.proto",
+    "steam/content_manifest.proto",
+    "steam/enums.proto",
+    "steam/encrypted_app_ticket.proto",
+    "steam/steammessages_base.proto",
+    "steam/steammessages_auth.steamclient.proto",
+    "steam/steammessages_clientserver_2.proto",
+    "steam/steammessages_clientserver.proto",
+    "steam/steammessages_clientserver_login.proto",
+    "steam/steammessages_clientserver_appinfo.proto",
+    "steam/steammessages_contentsystem.steamclient.proto",
+    "steam/steammessages_unified_base.steamclient.proto"
+  ],
+  "files": [
+    {
+      "path": "LICENSE",
+      "role": "provenance",
+      "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+    },
+    {
+      "path": "README.md",
+      "role": "provenance",
+      "sha256": "2e7cbcd5aa87b4f743d05bcb0703a7e0ca7bbcac5e9f1b7bbb98d6d7cb332d4a"
+    },
+    {
+      "path": "google/protobuf/descriptor.proto",
+      "role": "schema",
+      "sha256": "b8cf56d2bc408ebf5a487997b7bd0dd3e0da4a6eaa228217d697ac21106a3891",
+      "imports": []
+    },
+    {
+      "path": "steam/content_manifest.proto",
+      "role": "schema",
+      "sha256": "104b66386fd09b195bda60998aaa3568c668c52576143f50d8bae197c4955b04",
+      "imports": []
+    },
+    {
+      "path": "steam/enums.proto",
+      "role": "schema",
+      "sha256": "a901891813114f9e7cfa1701dd753808642f82f76ed2630cbc735fb3daa70923",
+      "imports": []
+    },
+    {
+      "path": "steam/encrypted_app_ticket.proto",
+      "role": "schema",
+      "sha256": "f4669cdb81c01675917e0e39e16baf75ab1b8bd947667a40a61b2a41f4fdddd2",
+      "imports": []
+    },
+    {
+      "path": "steam/steammessages_base.proto",
+      "role": "schema",
+      "sha256": "a3330e42ea841aa66a0fc6a8008325ac515dedb439ebe06c1f27f5d3ecf79adb",
+      "imports": ["google/protobuf/descriptor.proto"]
+    },
+    {
+      "path": "steam/steammessages_auth.steamclient.proto",
+      "role": "schema",
+      "sha256": "6a52feb13bb2e5eeae5fe34fa958705384b4d4a59903897e7b68ea8c201ecef1",
+      "imports": [
+        "steammessages_base.proto",
+        "steammessages_unified_base.steamclient.proto",
+        "enums.proto"
+      ]
+    },
+    {
+      "path": "steam/steammessages_clientserver_2.proto",
+      "role": "schema",
+      "sha256": "29772a64601c8c3a1ce3427d4401e2483f0397f2e55ab0fdc861289a92833421",
+      "imports": ["steammessages_base.proto"]
+    },
+    {
+      "path": "steam/steammessages_clientserver.proto",
+      "role": "schema",
+      "sha256": "f96f5619259b84855f22b2c26da0927627891086e25eb96273476176a02d7488",
+      "imports": [
+        "steammessages_base.proto",
+        "encrypted_app_ticket.proto"
+      ]
+    },
+    {
+      "path": "steam/steammessages_clientserver_login.proto",
+      "role": "schema",
+      "sha256": "beedb1526f280ddc59133f4ca8987c1043837003d38fa50f3079c4bee24ced1b",
+      "imports": ["steammessages_base.proto"]
+    },
+    {
+      "path": "steam/steammessages_clientserver_appinfo.proto",
+      "role": "schema",
+      "sha256": "493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121",
+      "imports": ["steammessages_base.proto"]
+    },
+    {
+      "path": "steam/steammessages_contentsystem.steamclient.proto",
+      "role": "schema",
+      "sha256": "92d24e63c42ba9c93007d7a7710a6dd10790ac666535d73b67faa7fafa7d4cdf",
+      "imports": [
+        "steammessages_base.proto",
+        "steammessages_unified_base.steamclient.proto"
+      ]
+    },
+    {
+      "path": "steam/steammessages_unified_base.steamclient.proto",
+      "role": "schema",
+      "sha256": "b1e07001d591f1df08a8e1f486ef4e08cd3addb429b000756f032b58e0119a3a",
+      "imports": ["google/protobuf/descriptor.proto"]
+    }
+  ]
+}

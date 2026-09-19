@@ -1,0 +1,18 @@
+[package]
+name = "sc-auth-live-smoke"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+sc-content = { path = "../../../crates/sc-content" }
+sc-protocol = { path = "../../../crates/sc-protocol", features = ["tls"] }
+sc-runtime = { path = "../../../crates/sc-runtime" }
+sc-session = { path = "../../../crates/sc-session" }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+
+[workspace]
+resolver = "2"

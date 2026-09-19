@@ -1,0 +1,18 @@
+[package]
+name = "sc-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+rand.workspace = true
+rsa.workspace = true
+sha1.workspace = true

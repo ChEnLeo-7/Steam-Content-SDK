@@ -1,0 +1,4342 @@
+use super::{
+    decode_message, decode_typed_message, encode_basic_message, encode_client_heartbeat,
+    encode_protobuf_message_with_header, AsyncCmChannel, AsyncTcpChannel, AsyncTcpLink,
+    AsyncTcpLinkConfig, AsyncTcpLinkError, BasicHeader, BeginAuthSessionViaCredentialsRequest,
+    BeginAuthSessionViaCredentialsResponse, ClientHeartbeat, CmClientConfig, CmDiscovery,
+    CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg,
+    GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse, LegacyHeaderKind,
+    MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoClientHello,
+    ProtoError, ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse,
+    ProtoGetManifestRequestCodeRequest, ProtoGetManifestRequestCodeResponse,
+    ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
+    ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
+    ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
+    ProtoPicsProductPackageInfoRequest, ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError,
+    TypedCmMessage, TypedMessage, TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
+    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
+};
+use sc_transport::RequestId;
+use std::fmt;
+use std::io::ErrorKind;
+use std::time::{Duration, Instant};
+
+/// Errors raised by the asynchronous typed CM client.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum AsyncCmClientError {
+    InvalidConfig,
+    AllocationFailed,
+    Envelope(TcpEnvelopeError),
+    Link(AsyncTcpLinkError),
+    Message(super::MessageError),
+    Typed(TypedMessageError),
+    Route(RouteError),
+    JobIdExhausted,
+    InvalidHeartbeatPolicy,
+    HeartbeatTimedOut,
+    ClientLoggedOff {
+        result: Option<i32>,
+    },
+    UnexpectedResponse {
+        expected: EMsg,
+        actual: EMsg,
+    },
+    InvalidServiceMethodName,
+    ServiceMethodNameMismatch {
+        expected: String,
+        actual: String,
+    },
+    ServiceMethodFailed {
+        result: Option<i32>,
+    },
+    InvalidDepotKeyRequest,
+    InvalidLegacyRequest,
+    DepotKeyFailed {
+        result: i32,
+    },
+    DepotKeyIdentityMismatch {
+        expected: u32,
+        actual: Option<u32>,
+    },
+    InvalidDepotKeyLength {
+        actual: u64,
+    },
+    InvalidManifestRequest,
+    InvalidManifestRequestCode,
+    InvalidCdnAuthToken,
+    InvalidContentServerRequest,
+    ContentServerListTooLarge {
+        actual: u64,
+        limit: u32,
+    },
+    InvalidPicsRequest,
+    PicsProductInfoCollectionFailed {
+        diagnostics: Box<PicsProductInfoDiagnostics>,
+        source: Box<AsyncCmClientError>,
+    },
+    PicsTokenDenied {
+        id: u32,
+        is_app: bool,
+    },
+    PicsTokenMissing {
+        id: u32,
+        is_app: bool,
+    },
+    LicenseListFailed {
+        result: i32,
+    },
+    LicensePackageIdInvalid,
+}
+
+impl fmt::Display for AsyncCmClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig => formatter.write_str("async CM client configuration is invalid"),
+            Self::AllocationFailed => formatter.write_str("async CM client allocation failed"),
+            Self::Envelope(error) => error.fmt(formatter),
+            Self::Link(error) => error.fmt(formatter),
+            Self::Message(error) => error.fmt(formatter),
+            Self::Typed(error) => error.fmt(formatter),
+            Self::Route(error) => error.fmt(formatter),
+            Self::JobIdExhausted => {
+                formatter.write_str("async CM client wire Job ID space is exhausted")
+            }
+            Self::InvalidHeartbeatPolicy => {
+                formatter.write_str("async CM heartbeat policy is invalid")
+            }
+            Self::HeartbeatTimedOut => formatter.write_str("async CM heartbeat timed out"),
+            Self::ClientLoggedOff { result } => {
+                write!(formatter, "CM logged off the client with result {result:?}")
+            }
+            Self::UnexpectedResponse { expected, actual } => {
+                write!(
+                    formatter,
+                    "expected CM response {expected}, received {actual}"
+                )
+            }
+            Self::InvalidServiceMethodName => {
+                formatter.write_str("CM service method name is invalid")
+            }
+            Self::ServiceMethodNameMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "CM service response method {actual} does not match {expected}"
+                )
+            }
+            Self::ServiceMethodFailed { result } => {
+                write!(formatter, "CM service method failed with result {result:?}")
+            }
+            Self::InvalidDepotKeyRequest => {
+                formatter.write_str("Depot Key request identities must be non-zero")
+            }
+            Self::InvalidLegacyRequest => {
+                formatter.write_str("legacy request must not carry the protobuf EMsg flag")
+            }
+            Self::DepotKeyFailed { result } => {
+                write!(formatter, "Depot Key request failed with result {result}")
+            }
+            Self::DepotKeyIdentityMismatch { expected, actual } => write!(
+                formatter,
+                "Depot Key response identity {actual:?} does not match requested Depot {expected}"
+            ),
+            Self::InvalidDepotKeyLength { actual } => {
+                write!(formatter, "Depot Key response has invalid length {actual}")
+            }
+            Self::InvalidManifestRequest => {
+                formatter.write_str("Manifest Request Code identities are invalid")
+            }
+            Self::InvalidManifestRequestCode => {
+                formatter.write_str("Manifest Request Code response is empty")
+            }
+            Self::InvalidCdnAuthToken => {
+                formatter.write_str("CDN authorization response is invalid")
+            }
+            Self::InvalidContentServerRequest => {
+                formatter.write_str("Content Server Directory request is invalid")
+            }
+            Self::ContentServerListTooLarge { actual, limit } => write!(
+                formatter,
+                "Content Server Directory returned {actual} servers, limit is {limit}"
+            ),
+            Self::InvalidPicsRequest => formatter.write_str("PICS request contains invalid IDs"),
+            Self::PicsProductInfoCollectionFailed {
+                diagnostics,
+                source,
+            } => write!(
+                formatter,
+                "PICS ProductInfo stream failed ({diagnostics:?}): {source}"
+            ),
+            Self::PicsTokenDenied { id, is_app } => {
+                write!(
+                    formatter,
+                    "PICS {} {id} was denied",
+                    if *is_app { "App" } else { "Package" }
+                )
+            }
+            Self::PicsTokenMissing { id, is_app } => {
+                write!(
+                    formatter,
+                    "PICS {} {id} returned no token",
+                    if *is_app { "App" } else { "Package" }
+                )
+            }
+            Self::LicenseListFailed { result } => {
+                write!(
+                    formatter,
+                    "license list request failed with result {result}"
+                )
+            }
+            Self::LicensePackageIdInvalid => {
+                formatter.write_str("license list contains a zero package ID")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AsyncCmClientError {}
+
+impl From<super::MessageError> for AsyncCmClientError {
+    fn from(value: super::MessageError) -> Self {
+        Self::Message(value)
+    }
+}
+
+impl From<TypedMessageError> for AsyncCmClientError {
+    fn from(value: TypedMessageError) -> Self {
+        Self::Typed(value)
+    }
+}
+
+impl From<ProtoError> for AsyncCmClientError {
+    fn from(value: ProtoError) -> Self {
+        Self::Typed(TypedMessageError::Proto(value))
+    }
+}
+
+impl From<RouteError> for AsyncCmClientError {
+    fn from(value: RouteError) -> Self {
+        Self::Route(value)
+    }
+}
+
+impl From<AsyncTcpLinkError> for AsyncCmClientError {
+    fn from(value: AsyncTcpLinkError) -> Self {
+        Self::Link(value)
+    }
+}
+
+/// Bounds one asynchronous pass through a caller-provided CM candidate list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveryConnectPolicy {
+    /// Maximum number of candidates attempted during this pass.
+    pub max_attempts: u32,
+    /// Total time allowed for all candidate connection attempts.
+    pub overall_timeout: Duration,
+}
+
+impl Default for DiscoveryConnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: u32::try_from(MAX_DISCOVERY_CANDIDATES).unwrap_or(u32::MAX),
+            overall_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Errors raised while connecting an asynchronous client through supplied CM candidates.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum AsyncCmDiscoveryError {
+    InvalidPolicy,
+    Busy {
+        connected: bool,
+        pending: usize,
+    },
+    NoEligibleCandidate,
+    DeadlineExceeded {
+        attempts: u32,
+        candidate: Option<CmEndpoint>,
+    },
+    Candidate {
+        candidate: CmEndpoint,
+        failure: DiscoveryFailure,
+        source: Box<AsyncCmClientError>,
+    },
+    Discovery(DiscoveryError),
+    Client(Box<AsyncCmClientError>),
+}
+
+impl DiscoveryConnectPolicy {
+    fn validate(self) -> Result<(), AsyncCmDiscoveryError> {
+        if self.max_attempts == 0
+            || usize::try_from(self.max_attempts)
+                .map(|attempts| attempts > MAX_DISCOVERY_CANDIDATES)
+                .unwrap_or(true)
+            || self.overall_timeout.is_zero()
+        {
+            return Err(AsyncCmDiscoveryError::InvalidPolicy);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for AsyncCmDiscoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPolicy => formatter.write_str("CM discovery connect policy is invalid"),
+            Self::Busy { connected, pending } => write!(
+                formatter,
+                "CM discovery connect requires a disconnected client (connected={connected}, pending={pending})"
+            ),
+            Self::NoEligibleCandidate => {
+                formatter.write_str("CM discovery has no eligible candidate")
+            }
+            Self::DeadlineExceeded { attempts, candidate } => write!(
+                formatter,
+                "CM discovery connection deadline exceeded after {attempts} attempts{}",
+                candidate
+                    .as_ref()
+                    .map(|candidate| format!(" at {}", candidate.address()))
+                    .unwrap_or_default()
+            ),
+            Self::Candidate {
+                candidate,
+                failure,
+                source,
+            } => write!(
+                formatter,
+                "CM candidate {} failed with {failure}: {source}",
+                candidate.address()
+            ),
+            Self::Discovery(error) => error.fmt(formatter),
+            Self::Client(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for AsyncCmDiscoveryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Candidate { source, .. } | Self::Client(source) => Some(source.as_ref()),
+            Self::Discovery(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+struct PendingRequestGuard<'a> {
+    router: &'a mut MessageRouter,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl<'a> PendingRequestGuard<'a> {
+    fn new(router: &'a mut MessageRouter, request_id: RequestId) -> Self {
+        Self {
+            router,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn bind_job(&mut self, job: WireJobId) -> Result<(), RouteError> {
+        self.router.bind_job(self.request_id, job)
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.router.cancel(self.request_id);
+        }
+    }
+}
+
+struct ClientOperationGuard<'a, C: AsyncCmChannel> {
+    link: &'a mut AsyncTcpLink<C>,
+    router: &'a mut MessageRouter,
+    armed: bool,
+}
+
+impl<'a, C: AsyncCmChannel> ClientOperationGuard<'a, C> {
+    fn new(link: &'a mut AsyncTcpLink<C>, router: &'a mut MessageRouter) -> Self {
+        Self {
+            link,
+            router,
+            armed: true,
+        }
+    }
+
+    fn link(&mut self) -> &mut AsyncTcpLink<C> {
+        self.link
+    }
+
+    fn router(&mut self) -> &mut MessageRouter {
+        self.router
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<C: AsyncCmChannel> Drop for ClientOperationGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.link.close();
+            self.router.clear_pending();
+        }
+    }
+}
+
+/// One typed message together with the router decision that consumed it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AsyncReceivedCmMessage {
+    pub typed: TypedCmMessage,
+    pub routed: RouteOutcome,
+}
+
+/// Sanitized operation-level counters for one ProductInfo request attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PicsProductInfoDiagnostics {
+    /// True only when the channel reports a complete request write.
+    pub request_send_completed: bool,
+    pub elapsed_ms: u64,
+    /// CM request payload plus the 8-byte VT01 prefix; unknown on an incomplete write.
+    pub request_bytes: Option<u64>,
+    pub read_timeout_ms: Option<u64>,
+    pub transport_read_stage: Option<&'static str>,
+    /// Bytes consumed during a timed-out Steam3 prefix/payload read, if any.
+    pub transport_read_partial_bytes: Option<u64>,
+    /// Adapter-level bytes: raw Steam3 TCP bytes, plaintext TCP bytes, or TLS plaintext bytes.
+    pub channel_bytes_received: Option<u64>,
+    /// Bytes delivered to the CM VT01 envelope decoder.
+    pub receive_bytes: u64,
+    pub complete_envelopes: u64,
+    pub emsgs_decoded: u64,
+    pub messages_received: u64,
+    pub last_emsg: Option<u32>,
+    pub failure_stage: Option<&'static str>,
+    pub pages_received: u32,
+    pub response_pending: Option<bool>,
+}
+
+/// A bounded response from a legacy unified service method.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceMethodResponse {
+    pub result: Option<i32>,
+    pub body: Vec<u8>,
+}
+
+/// Bounded liveness policy for an established asynchronous CM connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AsyncHeartbeatPolicy {
+    pub interval: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for AsyncHeartbeatPolicy {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(90),
+        }
+    }
+}
+
+impl AsyncHeartbeatPolicy {
+    fn validate(self) -> Result<(), AsyncCmClientError> {
+        if self.interval.is_zero() || self.timeout.is_zero() || self.interval > self.timeout {
+            return Err(AsyncCmClientError::InvalidHeartbeatPolicy);
+        }
+        Ok(())
+    }
+}
+
+/// The next liveness action for an asynchronous CM connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsyncHeartbeatDecision {
+    Idle,
+    Send,
+    TimedOut,
+}
+
+/// The bounded metadata returned by an anonymous CM logon response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnonymousLogonResult {
+    /// The response EResult. Steam's protobuf default is 2 when the field is absent.
+    pub eresult: i32,
+    /// The SteamID carried by the common protobuf header, when supplied by the CM.
+    pub steam_id: Option<u64>,
+    /// The client session ID carried by the common protobuf header.
+    pub client_session_id: Option<i32>,
+    /// The routing AppID carried by the common protobuf header.
+    pub routing_app_id: Option<u32>,
+    pub cell_id: Option<u32>,
+    pub client_supplied_steam_id: Option<u64>,
+    pub client_instance_id: Option<u64>,
+    pub heartbeat_seconds: Option<i32>,
+    pub legacy_out_of_game_heartbeat_seconds: Option<i32>,
+}
+
+impl AnonymousLogonResult {
+    /// Steam's protobuf default for an omitted `eresult` field.
+    pub const DEFAULT_ERESULT: i32 = 2;
+
+    /// Returns whether the CM reported the success EResult.
+    pub const fn is_success(&self) -> bool {
+        self.eresult == 1
+    }
+}
+
+/// Async typed CM client over an owned asynchronous CM channel.
+pub struct AsyncCmClient<C = AsyncTcpChannel> {
+    link: AsyncTcpLink<C>,
+    router: MessageRouter,
+    config: CmClientConfig,
+    next_wire_job: u64,
+    heartbeat_policy: AsyncHeartbeatPolicy,
+    last_sent: Instant,
+    last_received: Instant,
+    decoded_emsgs: u64,
+    last_decoded_emsg: Option<u32>,
+    last_failure_stage: Option<&'static str>,
+}
+
+const MAX_PICS_PRODUCT_INFO_PAGES: u32 = 256;
+
+impl<C: fmt::Debug> fmt::Debug for AsyncCmClient<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AsyncCmClient")
+            .field("link", &self.link)
+            .field("pending_requests", &self.router.pending_len())
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: AsyncCmChannel> AsyncCmClient<C> {
+    pub fn new(channel: C, config: CmClientConfig) -> Result<Self, AsyncCmClientError> {
+        if config.receive_buffer_bytes == 0 || config.max_multi_depth == 0 {
+            return Err(AsyncCmClientError::InvalidConfig);
+        }
+        let link = AsyncTcpLink::new(
+            channel,
+            AsyncTcpLinkConfig {
+                envelope_limits: config.envelope_limits,
+                receive_buffer_bytes: config.receive_buffer_bytes,
+            },
+        )?;
+        let router = MessageRouter::new(config.router_limits)?;
+        let heartbeat_policy = AsyncHeartbeatPolicy::default();
+        heartbeat_policy.validate()?;
+        let now = Instant::now();
+        Ok(Self {
+            link,
+            router,
+            config,
+            next_wire_job: 1,
+            heartbeat_policy,
+            last_sent: now,
+            last_received: now,
+            decoded_emsgs: 0,
+            last_decoded_emsg: None,
+            last_failure_stage: None,
+        })
+    }
+
+    pub fn config(&self) -> CmClientConfig {
+        self.config
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.link.is_connected()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.router.pending_len()
+    }
+
+    pub fn heartbeat_policy(&self) -> AsyncHeartbeatPolicy {
+        self.heartbeat_policy
+    }
+
+    pub fn set_heartbeat_policy(
+        &mut self,
+        policy: AsyncHeartbeatPolicy,
+    ) -> Result<(), AsyncCmClientError> {
+        policy.validate()?;
+        self.heartbeat_policy = policy;
+        Ok(())
+    }
+
+    pub fn heartbeat_decision(&self) -> AsyncHeartbeatDecision {
+        let now = Instant::now();
+        if now.duration_since(self.last_received) >= self.heartbeat_policy.timeout {
+            AsyncHeartbeatDecision::TimedOut
+        } else if now.duration_since(self.last_sent) >= self.heartbeat_policy.interval {
+            AsyncHeartbeatDecision::Send
+        } else {
+            AsyncHeartbeatDecision::Idle
+        }
+    }
+
+    pub fn link(&self) -> &AsyncTcpLink<C> {
+        &self.link
+    }
+
+    pub fn link_mut(&mut self) -> &mut AsyncTcpLink<C> {
+        &mut self.link
+    }
+
+    pub async fn connect(&mut self, endpoint: &CmEndpoint) -> Result<(), AsyncCmClientError> {
+        self.router.clear_pending();
+        self.link.connect(endpoint).await?;
+        self.reset_heartbeat();
+        Ok(())
+    }
+
+    /// Connects through caller-provided candidates without probing the CM protocol.
+    ///
+    /// Candidates are attempted in the current [`CmDiscovery`] order. A successful physical
+    /// connection resets that candidate's health, while transient connection failures are recorded
+    /// before the next candidate is tried. This method never changes transport kinds, performs an
+    /// implicit plaintext fallback, or replays pending requests.
+    pub async fn connect_with_discovery(
+        &mut self,
+        discovery: &mut CmDiscovery,
+        policy: DiscoveryConnectPolicy,
+    ) -> Result<DiscoveryCandidate, AsyncCmDiscoveryError> {
+        self.connect_with_discovery_at(discovery, policy, Duration::ZERO)
+            .await
+    }
+
+    /// Connects through candidates eligible at a caller-provided monotonic time.
+    pub async fn connect_with_discovery_at(
+        &mut self,
+        discovery: &mut CmDiscovery,
+        policy: DiscoveryConnectPolicy,
+        now: Duration,
+    ) -> Result<DiscoveryCandidate, AsyncCmDiscoveryError> {
+        policy.validate()?;
+        if self.is_connected() || self.pending_len() != 0 {
+            return Err(AsyncCmDiscoveryError::Busy {
+                connected: self.is_connected(),
+                pending: self.pending_len(),
+            });
+        }
+
+        let candidates = {
+            let ordered = discovery.ordered_at(now);
+            let mut candidates = Vec::new();
+            candidates
+                .try_reserve(
+                    ordered
+                        .len()
+                        .min(usize::try_from(policy.max_attempts).unwrap_or(0)),
+                )
+                .map_err(|_| {
+                    AsyncCmDiscoveryError::Client(Box::new(AsyncCmClientError::AllocationFailed))
+                })?;
+            for candidate in ordered {
+                let health = discovery
+                    .health(candidate.endpoint())
+                    .map_err(AsyncCmDiscoveryError::Discovery)?;
+                if health.excluded {
+                    continue;
+                }
+                candidates.push(candidate.clone());
+                if candidates.len() >= usize::try_from(policy.max_attempts).unwrap_or(0) {
+                    break;
+                }
+            }
+            candidates
+        };
+
+        if candidates.is_empty() {
+            return Err(AsyncCmDiscoveryError::NoEligibleCandidate);
+        }
+
+        let started_at = Instant::now();
+        let mut attempts = 0_u32;
+        let mut last_failure: Option<AsyncCmDiscoveryError> = None;
+        for candidate in candidates {
+            let elapsed = started_at.elapsed();
+            let Some(remaining) = policy.overall_timeout.checked_sub(elapsed) else {
+                self.close();
+                return Err(AsyncCmDiscoveryError::DeadlineExceeded {
+                    attempts,
+                    candidate: last_failure.as_ref().and_then(discovery_error_candidate),
+                });
+            };
+            if remaining.is_zero() {
+                self.close();
+                return Err(AsyncCmDiscoveryError::DeadlineExceeded {
+                    attempts,
+                    candidate: last_failure.as_ref().and_then(discovery_error_candidate),
+                });
+            }
+
+            let endpoint = candidate.endpoint().clone();
+            attempts = attempts.saturating_add(1);
+            match tokio::time::timeout(remaining, self.connect(&endpoint)).await {
+                Ok(Ok(())) => {
+                    discovery
+                        .record_success(&endpoint)
+                        .map_err(AsyncCmDiscoveryError::Discovery)?;
+                    return Ok(candidate);
+                }
+                Err(_) => {
+                    self.close();
+                    discovery
+                        .record_failure_at(
+                            &endpoint,
+                            DiscoveryFailure::ConnectTimeout,
+                            now.saturating_add(started_at.elapsed()),
+                        )
+                        .map_err(AsyncCmDiscoveryError::Discovery)?;
+                    return Err(AsyncCmDiscoveryError::DeadlineExceeded {
+                        attempts,
+                        candidate: Some(endpoint),
+                    });
+                }
+                Ok(Err(error)) => {
+                    self.close();
+                    let Some(failure) = classify_connect_failure(&error) else {
+                        return Err(AsyncCmDiscoveryError::Client(Box::new(error)));
+                    };
+                    discovery
+                        .record_failure_at(
+                            &endpoint,
+                            failure,
+                            now.saturating_add(started_at.elapsed()),
+                        )
+                        .map_err(AsyncCmDiscoveryError::Discovery)?;
+                    let candidate_error = AsyncCmDiscoveryError::Candidate {
+                        candidate: endpoint,
+                        failure,
+                        source: Box::new(error),
+                    };
+                    if !failure.is_failoverable() {
+                        return Err(candidate_error);
+                    }
+                    last_failure = Some(candidate_error);
+                }
+            }
+        }
+
+        Err(last_failure.unwrap_or(AsyncCmDiscoveryError::NoEligibleCandidate))
+    }
+
+    pub fn close(&mut self) {
+        self.link.close();
+        self.router.clear_pending();
+    }
+
+    pub async fn send_typed_request(
+        &mut self,
+        message: &TypedMessage,
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        self.send_typed_request_with_header(message, ProtoHeaderFields::default())
+            .await
+    }
+
+    /// Sends a basic-header legacy request with a bounded body.
+    ///
+    /// Some older client EMsgs, including `ClientGetLicenses`, are not protobuf-framed requests
+    /// even though their corresponding response is a protobuf message.
+    pub async fn send_legacy_request(
+        &mut self,
+        emsg: EMsg,
+        body: &[u8],
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        if emsg.is_protobuf() {
+            return Err(AsyncCmClientError::InvalidLegacyRequest);
+        }
+        let body_length =
+            u64::try_from(body.len()).map_err(|_| AsyncCmClientError::AllocationFailed)?;
+        if body_length > self.config.message_limits.max_body_bytes {
+            return Err(super::MessageError::BodyTooLarge {
+                actual: body_length,
+                limit: self.config.message_limits.max_body_bytes,
+            }
+            .into());
+        }
+        let job = self.allocate_wire_job()?;
+        let request_id = self.router.register(emsg)?;
+        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
+        let payload = encode_basic_message(
+            emsg,
+            BasicHeader {
+                source_job: job,
+                ..BasicHeader::default()
+            },
+            body,
+            self.config.message_limits,
+        )?;
+        pending.bind_job(job)?;
+        self.link.send_payload(&payload).await?;
+        self.last_sent = Instant::now();
+        pending.disarm();
+        Ok((request_id, job))
+    }
+
+    /// Sends a typed request with caller-selected bounded common-header fields.
+    pub async fn send_typed_request_with_header(
+        &mut self,
+        message: &TypedMessage,
+        mut fields: ProtoHeaderFields,
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        let (emsg_value, body) = super::encode_proto_body(message, self.config.proto_limits)?;
+        let emsg = EMsg::new(emsg_value);
+        let job = self.allocate_wire_job()?;
+        let request_id = self.router.register(emsg)?;
+        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
+        fields.source_job = job;
+        let payload =
+            encode_protobuf_message_with_header(emsg, &fields, &body, self.config.message_limits)?;
+        pending.bind_job(job)?;
+        self.link.send_payload(&payload).await?;
+        self.last_sent = Instant::now();
+        pending.disarm();
+        Ok((request_id, job))
+    }
+
+    async fn send_protobuf_request_with_header(
+        &mut self,
+        emsg: EMsg,
+        mut fields: ProtoHeaderFields,
+        body: &[u8],
+    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        let body_length =
+            u64::try_from(body.len()).map_err(|_| AsyncCmClientError::AllocationFailed)?;
+        if body_length > self.config.proto_limits.max_field_bytes {
+            return Err(ProtoError::FieldTooLarge {
+                length: body_length,
+                limit: self.config.proto_limits.max_field_bytes,
+            }
+            .into());
+        }
+        let job = self.allocate_wire_job()?;
+        let request_id = self.router.register(emsg)?;
+        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
+        fields.source_job = job;
+        let payload =
+            encode_protobuf_message_with_header(emsg, &fields, body, self.config.message_limits)?;
+        pending.bind_job(job)?;
+        self.link.send_payload(&payload).await?;
+        self.last_sent = Instant::now();
+        pending.disarm();
+        Ok((request_id, job))
+    }
+
+    /// Sends the connection heartbeat without creating a request correlation entry.
+    pub async fn send_heartbeat(&mut self, send_reply: bool) -> Result<(), AsyncCmClientError> {
+        let payload = encode_client_heartbeat(
+            &ProtoHeaderFields::default(),
+            ClientHeartbeat { send_reply },
+            self.config.message_limits,
+        )?;
+        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        operation.link().send_payload(&payload).await?;
+        operation.disarm();
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Sends a periodic heartbeat or closes the connection after a liveness timeout.
+    pub async fn poll_heartbeat(&mut self) -> Result<AsyncHeartbeatDecision, AsyncCmClientError> {
+        match self.heartbeat_decision() {
+            AsyncHeartbeatDecision::Idle => Ok(AsyncHeartbeatDecision::Idle),
+            AsyncHeartbeatDecision::TimedOut => {
+                self.close();
+                Err(AsyncCmClientError::HeartbeatTimedOut)
+            }
+            AsyncHeartbeatDecision::Send => {
+                self.send_heartbeat(true).await?;
+                Ok(AsyncHeartbeatDecision::Send)
+            }
+        }
+    }
+
+    /// Sends the first anonymous CM logon request.
+    pub async fn send_anonymous_logon(
+        &mut self,
+        protocol_version: u32,
+    ) -> Result<(), AsyncCmClientError> {
+        // Steam's anonymous client logon carries the anonymous SteamID in the common protobuf
+        // header. The channel-encryption protocol version is separate from this client version.
+        let message =
+            TypedMessage::ClientLogon(super::ProtoClientLogon::anonymous(protocol_version));
+        let (_, body) = super::encode_proto_body(&message, self.config.proto_limits)?;
+        let payload = encode_protobuf_message_with_header(
+            EMsg::new(super::message_ids::CLIENT_LOGON).with_protobuf(true),
+            &ProtoHeaderFields {
+                steam_id: Some(0x01a0_0000_0000_0000),
+                client_session_id: Some(0),
+                ..ProtoHeaderFields::default()
+            },
+            &body,
+            self.config.message_limits,
+        )?;
+        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        operation.link().send_payload(&payload).await?;
+        operation.disarm();
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Sends the uncorrelated ClientHello required immediately after CM transport setup.
+    pub async fn send_client_hello(
+        &mut self,
+        protocol_version: u32,
+    ) -> Result<(), AsyncCmClientError> {
+        let message = TypedMessage::ClientHello(ProtoClientHello::new(protocol_version));
+        let (_, body) = super::encode_proto_body(&message, self.config.proto_limits)?;
+        let emsg = EMsg::new(super::message_ids::CLIENT_HELLO).with_protobuf(true);
+        let payload = encode_protobuf_message_with_header(
+            emsg,
+            &ProtoHeaderFields::default(),
+            &body,
+            self.config.message_limits,
+        )?;
+        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        operation.link().send_payload(&payload).await?;
+        operation.disarm();
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    /// Sends anonymous logon and waits for its correlated typed response.
+    ///
+    /// Connection heartbeats received while waiting are handled by [`Self::receive_typed`].
+    /// A remote non-success EResult is returned as data so callers can apply their own session
+    /// policy without losing the wire result.
+    pub async fn anonymous_logon(
+        &mut self,
+        protocol_version: u32,
+    ) -> Result<AnonymousLogonResult, AsyncCmClientError> {
+        self.send_anonymous_logon(protocol_version).await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let AsyncReceivedCmMessage { typed, routed: _ } = received;
+                let expected =
+                    EMsg::new(super::message_ids::CLIENT_LOGON_RESPONSE).with_protobuf(true);
+                let Some(response_message) = find_typed_message(&typed, expected) else {
+                    continue;
+                };
+                let TypedMessage::ClientLogonResponse(response) = &response_message.body else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_message.emsg,
+                    });
+                };
+                return Ok(AnonymousLogonResult {
+                    eresult: response
+                        .eresult
+                        .unwrap_or(AnonymousLogonResult::DEFAULT_ERESULT),
+                    steam_id: response_message.header.steam_id,
+                    client_session_id: response_message.header.client_session_id,
+                    routing_app_id: response_message.header.routing_app_id,
+                    cell_id: response.cell_id,
+                    client_supplied_steam_id: response.client_supplied_steam_id,
+                    client_instance_id: response.client_instance_id,
+                    heartbeat_seconds: response.heartbeat_seconds,
+                    legacy_out_of_game_heartbeat_seconds: response
+                        .legacy_out_of_game_heartbeat_seconds,
+                });
+            }
+        }
+    }
+
+    /// Sends one bounded legacy unified-service request and waits for its correlated response.
+    ///
+    /// The method body is opaque to the CM layer. Authentication and other service clients own
+    /// the schema-specific request/response codecs while this function owns framing, Job IDs,
+    /// response identity, heartbeat handling, and pending-request cleanup.
+    pub async fn service_method(
+        &mut self,
+        method_name: &str,
+        serialized_method: &[u8],
+    ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
+        if method_name.is_empty()
+            || method_name.len() > 256
+            || method_name.chars().any(char::is_control)
+        {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let serialized_length = u64::try_from(serialized_method.len())
+            .map_err(|_| AsyncCmClientError::AllocationFailed)?;
+        if serialized_length > self.config.proto_limits.max_field_bytes {
+            return Err(ProtoError::FieldTooLarge {
+                length: serialized_length,
+                limit: self.config.proto_limits.max_field_bytes,
+            }
+            .into());
+        }
+        let request =
+            TypedMessage::ClientServiceMethodLegacy(super::ProtoClientServiceMethodLegacy {
+                method_name: Some(method_name.to_owned()),
+                serialized_method: Some(serialized_method.to_vec()),
+                is_notification: Some(false),
+            });
+        let (request_id, _) = self.send_typed_request(&request).await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                let expected = EMsg::new(super::message_ids::CLIENT_SERVICE_METHOD_LEGACY_RESPONSE)
+                    .with_protobuf(true);
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                let result = received.typed.header.result;
+                let TypedMessage::ClientServiceMethodLegacyResponse(response) = received.typed.body
+                else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: received.typed.emsg,
+                    });
+                };
+                let actual = response.method_name.unwrap_or_default();
+                if actual != method_name {
+                    return Err(AsyncCmClientError::ServiceMethodNameMismatch {
+                        expected: method_name.to_owned(),
+                        actual,
+                    });
+                }
+                if result != Some(1) {
+                    return Err(AsyncCmClientError::ServiceMethodFailed { result });
+                }
+                return Ok(ServiceMethodResponse {
+                    result: Some(result.unwrap_or(2)),
+                    body: response.serialized_method_response.unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    /// Sends an unauthenticated standard Unified Service request.
+    ///
+    /// Authentication service calls use EMsg 9804 with the method name in the common protobuf
+    /// header and the method-specific protobuf directly as the body. Steam answers with EMsg 147
+    /// and the same direct body shape. The legacy 5594/5595 wrapper remains available through
+    /// [`Self::service_method`] for callers that explicitly need that older family.
+    async fn service_method_non_authed(
+        &mut self,
+        method_name: &str,
+        body: &[u8],
+    ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
+        self.service_method_standard(
+            method_name,
+            body,
+            EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED)
+                .with_protobuf(true),
+        )
+        .await
+    }
+
+    async fn service_method_standard(
+        &mut self,
+        method_name: &str,
+        body: &[u8],
+        request_emsg: EMsg,
+    ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
+        if method_name.is_empty()
+            || method_name.len() > 256
+            || method_name.chars().any(char::is_control)
+        {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body_length =
+            u64::try_from(body.len()).map_err(|_| AsyncCmClientError::AllocationFailed)?;
+        if body_length > self.config.proto_limits.max_field_bytes {
+            return Err(ProtoError::FieldTooLarge {
+                length: body_length,
+                limit: self.config.proto_limits.max_field_bytes,
+            }
+            .into());
+        }
+        let (request_id, _) = self
+            .send_protobuf_request_with_header(
+                request_emsg,
+                ProtoHeaderFields {
+                    target_job_name: Some(method_name.to_owned()),
+                    ..ProtoHeaderFields::default()
+                },
+                body,
+            )
+            .await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                let expected =
+                    EMsg::new(super::message_ids::SERVICE_METHOD_RESPONSE).with_protobuf(true);
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                let actual_method = received
+                    .typed
+                    .header
+                    .target_job_name
+                    .clone()
+                    .unwrap_or_default();
+                if actual_method != method_name {
+                    return Err(AsyncCmClientError::ServiceMethodNameMismatch {
+                        expected: method_name.to_owned(),
+                        actual: actual_method,
+                    });
+                }
+                let result = received.typed.header.result.or(Some(2));
+                if result != Some(1) {
+                    return Err(AsyncCmClientError::ServiceMethodFailed { result });
+                }
+                let TypedCmMessage {
+                    body: TypedMessage::Unknown { body, .. },
+                    ..
+                } = received.typed
+                else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                };
+                return Ok(ServiceMethodResponse { result, body });
+            }
+        }
+    }
+
+    /// Calls `Authentication.GetPasswordRSAPublicKey#1`.
+    pub async fn get_password_rsa_public_key(
+        &mut self,
+        account_name: &str,
+    ) -> Result<GetPasswordRsaPublicKeyResponse, AsyncCmClientError> {
+        let body = GetPasswordRsaPublicKeyRequest {
+            account_name: Some(account_name.to_owned()),
+        }
+        .encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_non_authed("Authentication.GetPasswordRSAPublicKey#1", &body)
+            .await?;
+        Ok(GetPasswordRsaPublicKeyResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Calls `Authentication.BeginAuthSessionViaCredentials#1`.
+    pub async fn begin_auth_session_via_credentials(
+        &mut self,
+        request: &BeginAuthSessionViaCredentialsRequest,
+    ) -> Result<BeginAuthSessionViaCredentialsResponse, AsyncCmClientError> {
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_non_authed("Authentication.BeginAuthSessionViaCredentials#1", &body)
+            .await?;
+        Ok(BeginAuthSessionViaCredentialsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Calls `Authentication.UpdateAuthSessionWithSteamGuardCode#1`.
+    pub async fn update_auth_session_with_steam_guard_code(
+        &mut self,
+        request: &UpdateAuthSessionWithSteamGuardCodeRequest,
+    ) -> Result<UpdateAuthSessionWithSteamGuardCodeResponse, AsyncCmClientError> {
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_non_authed(
+                "Authentication.UpdateAuthSessionWithSteamGuardCode#1",
+                &body,
+            )
+            .await?;
+        Ok(UpdateAuthSessionWithSteamGuardCodeResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Calls `Authentication.PollAuthSessionStatus#1`.
+    pub async fn poll_auth_session_status(
+        &mut self,
+        request: &PollAuthSessionStatusRequest,
+    ) -> Result<PollAuthSessionStatusResponse, AsyncCmClientError> {
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_non_authed("Authentication.PollAuthSessionStatus#1", &body)
+            .await?;
+        Ok(PollAuthSessionStatusResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Logs into the CM using an access token obtained from the Authentication service.
+    pub async fn access_token_logon(
+        &mut self,
+        account_name: &str,
+        access_token: super::ProtoSecretString,
+        steam_id: Option<u64>,
+        cell_id: Option<u32>,
+        machine_id: Option<Vec<u8>>,
+        protocol_version: u32,
+    ) -> Result<AnonymousLogonResult, AsyncCmClientError> {
+        let request = TypedMessage::ClientLogon(super::ProtoClientLogon {
+            account_name: Some(account_name.to_owned()),
+            cell_id,
+            access_token: Some(access_token),
+            machine_id,
+            should_remember_password: Some(false),
+            client_language: Some("english".to_owned()),
+            supports_rate_limit_response: Some(true),
+            ..super::ProtoClientLogon::anonymous(protocol_version)
+        });
+        let (request_id, _) = self
+            .send_typed_request_with_header(
+                &request,
+                ProtoHeaderFields {
+                    steam_id: steam_id.filter(|value| *value != 0),
+                    client_session_id: Some(0),
+                    ..ProtoHeaderFields::default()
+                },
+            )
+            .await?;
+        self.wait_for_logon_response(request_id).await
+    }
+
+    /// Requests and validates the authenticated account's 32-byte key for one Depot.
+    pub async fn get_depot_decryption_key(
+        &mut self,
+        app_id: u32,
+        depot_id: u32,
+    ) -> Result<[u8; 32], AsyncCmClientError> {
+        if app_id == 0 || depot_id == 0 {
+            return Err(AsyncCmClientError::InvalidDepotKeyRequest);
+        }
+        let request =
+            TypedMessage::ClientGetDepotDecryptionKey(super::ProtoClientGetDepotDecryptionKey {
+                depot_id: Some(depot_id),
+                app_id: Some(app_id),
+            });
+        let (request_id, _) = self.send_typed_request(&request).await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                let expected =
+                    EMsg::new(super::message_ids::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE)
+                        .with_protobuf(true);
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                let TypedMessage::ClientGetDepotDecryptionKeyResponse(response) =
+                    received.typed.body
+                else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: received.typed.emsg,
+                    });
+                };
+                return validate_depot_key_response(depot_id, response);
+            }
+        }
+    }
+
+    /// Requests the authenticated account's package license list.
+    ///
+    /// The request is the legacy, empty-body `ClientGetLicenses` EMsg. Steam returns the
+    /// `CMsgClientLicenseList` protobuf response with the correlated target Job ID.
+    pub async fn get_licenses(
+        &mut self,
+    ) -> Result<Vec<super::ProtoClientLicense>, AsyncCmClientError> {
+        let (request_id, _) = self
+            .send_legacy_request(EMsg::new(super::message_ids::CLIENT_GET_LICENSES), &[])
+            .await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                let expected =
+                    EMsg::new(super::message_ids::CLIENT_LICENSE_LIST).with_protobuf(true);
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                let TypedMessage::ClientLicenseList(response) = received.typed.body else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: received.typed.emsg,
+                    });
+                };
+                let result = response.eresult.unwrap_or(2);
+                if result != 1 {
+                    return Err(AsyncCmClientError::LicenseListFailed { result });
+                }
+                return normalize_license_list(response.licenses);
+            }
+        }
+    }
+
+    /// Calls `ContentServerDirectory.GetManifestRequestCode#1` and validates its non-zero code.
+    pub async fn get_manifest_request_code(
+        &mut self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: u64,
+    ) -> Result<u64, AsyncCmClientError> {
+        validate_manifest_request(app_id, depot_id, manifest_id)?;
+        let body = ProtoGetManifestRequestCodeRequest {
+            app_id: Some(app_id),
+            depot_id: Some(depot_id),
+            manifest_id: Some(manifest_id),
+            ..ProtoGetManifestRequestCodeRequest::default()
+        }
+        .encode(self.config.proto_limits)?;
+        let response = self
+            .service_method("ContentServerDirectory.GetManifestRequestCode#1", &body)
+            .await?;
+        let response =
+            ProtoGetManifestRequestCodeResponse::decode(&response.body, self.config.proto_limits)?;
+        response
+            .manifest_request_code
+            .filter(|code| *code != 0)
+            .ok_or(AsyncCmClientError::InvalidManifestRequestCode)
+    }
+
+    /// Calls `ContentServerDirectory.GetCDNAuthToken#1` and validates its secret and expiry.
+    pub async fn get_cdn_auth_token(
+        &mut self,
+        app_id: u32,
+        depot_id: u32,
+        host_name: &str,
+    ) -> Result<(super::ProtoSecretString, u32), AsyncCmClientError> {
+        validate_cdn_auth_request(app_id, depot_id, host_name)?;
+        let body = ProtoGetCdnAuthTokenRequest {
+            depot_id: Some(depot_id),
+            host_name: Some(host_name.to_owned()),
+            app_id: Some(app_id),
+        }
+        .encode(self.config.proto_limits)?;
+        let response = self
+            .service_method("ContentServerDirectory.GetCDNAuthToken#1", &body)
+            .await?;
+        let response =
+            ProtoGetCdnAuthTokenResponse::decode(&response.body, self.config.proto_limits)?;
+        let token = response
+            .token
+            .filter(|token| !token.expose_secret().is_empty());
+        match (token, response.expiration_time.filter(|value| *value != 0)) {
+            (Some(token), Some(expiration_time)) => Ok((token, expiration_time)),
+            _ => Err(AsyncCmClientError::InvalidCdnAuthToken),
+        }
+    }
+
+    /// Calls `ContentServerDirectory.GetServersForSteamPipe#1` with bounded candidate output.
+    pub async fn get_content_servers(
+        &mut self,
+        cell_id: u32,
+        max_servers: u32,
+    ) -> Result<Vec<super::ProtoContentServerInfo>, AsyncCmClientError> {
+        if max_servers == 0 || max_servers > 256 {
+            return Err(AsyncCmClientError::InvalidContentServerRequest);
+        }
+        let body = ProtoGetServersForSteamPipeRequest {
+            cell_id: Some(cell_id),
+            max_servers: Some(max_servers),
+        }
+        .encode(self.config.proto_limits)?;
+        let response = self
+            .service_method("ContentServerDirectory.GetServersForSteamPipe#1", &body)
+            .await?;
+        let response =
+            ProtoGetServersForSteamPipeResponse::decode(&response.body, self.config.proto_limits)?;
+        let count = u32::try_from(response.servers.len()).unwrap_or(u32::MAX);
+        if count > max_servers {
+            return Err(AsyncCmClientError::ContentServerListTooLarge {
+                actual: u64::from(count),
+                limit: max_servers,
+            });
+        }
+        Ok(response.servers)
+    }
+
+    /// Requests one App and/or Package PICS access token set using the legacy protobuf EMsg pair.
+    pub async fn get_pics_access_tokens(
+        &mut self,
+        package_ids: &[u32],
+        app_ids: &[u32],
+    ) -> Result<ProtoPicsAccessTokenResponse, AsyncCmClientError> {
+        validate_pics_ids(package_ids, app_ids)?;
+        let response = self
+            .get_pics_access_tokens_unvalidated(package_ids, app_ids)
+            .await?;
+        validate_pics_response(&response, package_ids, app_ids)?;
+        Ok(response)
+    }
+
+    /// Requests PICS access tokens while preserving denied/missing entries for a bounded caller.
+    pub async fn get_pics_access_tokens_unvalidated(
+        &mut self,
+        package_ids: &[u32],
+        app_ids: &[u32],
+    ) -> Result<ProtoPicsAccessTokenResponse, AsyncCmClientError> {
+        validate_pics_ids(package_ids, app_ids)?;
+        let request = TypedMessage::PicsAccessTokenRequest(ProtoPicsAccessTokenRequest {
+            package_ids: package_ids.to_vec(),
+            app_ids: app_ids.to_vec(),
+        });
+        let (request_id, _) = self.send_typed_request(&request).await?;
+        loop {
+            for received in self.receive_typed().await? {
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                let expected = EMsg::new(super::message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE)
+                    .with_protobuf(true);
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                let TypedMessage::PicsAccessTokenResponse(response) = received.typed.body else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: received.typed.emsg,
+                    });
+                };
+                return Ok(response);
+            }
+        }
+    }
+
+    /// Requests bounded PICS product-info envelopes. Product-specific buffers remain opaque.
+    pub async fn get_pics_product_info(
+        &mut self,
+        app_ids: &[u32],
+        package_ids: &[u32],
+        app_tokens: &[u64],
+        package_tokens: &[u64],
+    ) -> Result<ProtoPicsProductInfoResponse, AsyncCmClientError> {
+        validate_product_info_ids(app_ids, package_ids, app_tokens, package_tokens)?;
+        let apps = app_ids
+            .iter()
+            .zip(app_tokens)
+            .map(|(app_id, token)| ProtoPicsProductAppInfoRequest {
+                app_id: *app_id,
+                access_token: ProtoSecretU64::new(*token),
+                only_public_obsolete: Some(false),
+            })
+            .collect();
+        let packages = package_ids
+            .iter()
+            .zip(package_tokens)
+            .map(|(package_id, token)| ProtoPicsProductPackageInfoRequest {
+                package_id: *package_id,
+                access_token: ProtoSecretU64::new(*token),
+            })
+            .collect();
+        let request = TypedMessage::PicsProductInfoRequest(ProtoPicsProductInfoRequest {
+            packages,
+            apps,
+            meta_data_only: Some(false),
+            num_prev_failed: None,
+            supports_package_tokens_obsolete: None,
+            sequence_number: None,
+            single_response: None,
+        });
+        self.request_pics_product_info(&request).await
+    }
+
+    /// Requests one App's public PICS metadata without requiring a non-zero access token.
+    pub async fn get_pics_public_product_info(
+        &mut self,
+        app_id: u32,
+    ) -> Result<ProtoPicsProductInfoResponse, AsyncCmClientError> {
+        if app_id == 0 {
+            return Err(AsyncCmClientError::InvalidPicsRequest);
+        }
+        let request = TypedMessage::PicsProductInfoRequest(ProtoPicsProductInfoRequest {
+            packages: Vec::new(),
+            apps: vec![ProtoPicsProductAppInfoRequest {
+                app_id,
+                access_token: ProtoSecretU64::new(0),
+                only_public_obsolete: Some(false),
+            }],
+            meta_data_only: Some(false),
+            num_prev_failed: None,
+            supports_package_tokens_obsolete: None,
+            sequence_number: None,
+            single_response: None,
+        });
+        self.request_pics_product_info(&request).await
+    }
+
+    async fn request_pics_product_info(
+        &mut self,
+        request: &TypedMessage,
+    ) -> Result<ProtoPicsProductInfoResponse, AsyncCmClientError> {
+        let started = Instant::now();
+        self.last_failure_stage = None;
+        let sent_before = self.link.sent_payload_bytes();
+        let channel_before = self.link.channel_byte_counters();
+        let receive_before = self.link.received_bytes();
+        let envelopes_before = self.link.completed_envelopes();
+        let decoded_before = self.decoded_emsgs;
+        let (request_id, _) = match self.send_typed_request(request).await {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(AsyncCmClientError::PicsProductInfoCollectionFailed {
+                    diagnostics: PicsProductInfoDiagnostics {
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        read_timeout_ms: self
+                            .link
+                            .channel_read_timeout()
+                            .and_then(|timeout| u64::try_from(timeout.as_millis()).ok()),
+                        failure_stage: Some("request_send"),
+                        ..PicsProductInfoDiagnostics::default()
+                    }
+                    .into(),
+                    source: Box::new(source),
+                });
+            }
+        };
+        let mut diagnostics = PicsProductInfoDiagnostics {
+            request_send_completed: true,
+            request_bytes: Some(
+                self.link
+                    .sent_payload_bytes()
+                    .saturating_sub(sent_before)
+                    .saturating_add(8),
+            ),
+            read_timeout_ms: self
+                .link
+                .channel_read_timeout()
+                .and_then(|timeout| u64::try_from(timeout.as_millis()).ok()),
+            transport_read_stage: None,
+            transport_read_partial_bytes: None,
+            ..PicsProductInfoDiagnostics::default()
+        };
+        let result = self
+            .wait_for_pics_product_info(request_id, &mut diagnostics)
+            .await;
+        result.map_err(|source| {
+            let channel_after = self.link.channel_byte_counters();
+            diagnostics.channel_bytes_received = channel_after
+                .zip(channel_before)
+                .map(|(after, before)| after.bytes_received.saturating_sub(before.bytes_received));
+            diagnostics.receive_bytes = self.link.received_bytes().saturating_sub(receive_before);
+            diagnostics.complete_envelopes = self
+                .link
+                .completed_envelopes()
+                .saturating_sub(envelopes_before);
+            diagnostics.emsgs_decoded = self.decoded_emsgs.saturating_sub(decoded_before);
+            diagnostics.elapsed_ms =
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            diagnostics.failure_stage = self.last_failure_stage;
+            let (diagnostic_read_stage, diagnostic_partial_bytes) = transport_read_timeout(&source);
+            diagnostics.transport_read_stage = diagnostic_read_stage;
+            diagnostics.transport_read_partial_bytes = diagnostic_partial_bytes;
+            if self.decoded_emsgs > decoded_before {
+                diagnostics.last_emsg = self.last_decoded_emsg;
+            }
+            if let AsyncCmClientError::PicsProductInfoCollectionFailed {
+                diagnostics: nested,
+                source,
+            } = source
+            {
+                diagnostics.pages_received = nested.pages_received;
+                diagnostics.response_pending = nested.response_pending;
+                diagnostics.messages_received = nested.messages_received;
+                diagnostics.last_emsg = diagnostics.last_emsg.or(nested.last_emsg);
+                diagnostics.failure_stage = diagnostics.failure_stage.or(nested.failure_stage);
+                return AsyncCmClientError::PicsProductInfoCollectionFailed {
+                    diagnostics: Box::new(diagnostics),
+                    source,
+                };
+            }
+            AsyncCmClientError::PicsProductInfoCollectionFailed {
+                diagnostics: Box::new(diagnostics),
+                source: Box::new(source),
+            }
+        })
+    }
+
+    async fn wait_for_pics_product_info(
+        &mut self,
+        request_id: RequestId,
+        diagnostics: &mut PicsProductInfoDiagnostics,
+    ) -> Result<ProtoPicsProductInfoResponse, AsyncCmClientError> {
+        let expected =
+            EMsg::new(super::message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE).with_protobuf(true);
+        let limits = self.config.proto_limits;
+        let mut aggregate = ProtoPicsProductInfoResponse::default();
+        let mut pages = 0_u32;
+        let mut encoded_bytes = 0_u64;
+        loop {
+            let received_messages = self.receive_typed().await?;
+            for received in received_messages {
+                diagnostics.messages_received = diagnostics.messages_received.saturating_add(1);
+                diagnostics.last_emsg = Some(received.typed.emsg.value());
+                let correlated = match received.routed {
+                    RouteOutcome::Completed {
+                        request_id: completed,
+                        response_emsg,
+                        ..
+                    } if completed == request_id => {
+                        if response_emsg.value() == super::message_ids::MULTI {
+                            false
+                        } else {
+                            if response_emsg != expected {
+                                return Err(AsyncCmClientError::UnexpectedResponse {
+                                    expected,
+                                    actual: response_emsg,
+                                });
+                            }
+                            true
+                        }
+                    }
+                    RouteOutcome::UnsolicitedQueued if received.typed.emsg == expected => true,
+                    _ => false,
+                };
+                if !correlated {
+                    continue;
+                }
+                let TypedMessage::PicsProductInfoResponse(response) = received.typed.body else {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: received.typed.emsg,
+                    });
+                };
+                pages = pages
+                    .checked_add(1)
+                    .ok_or(AsyncCmClientError::AllocationFailed)?;
+                diagnostics.pages_received = pages;
+                if pages > MAX_PICS_PRODUCT_INFO_PAGES {
+                    return Err(ProtoError::TooManyRepeatedItems {
+                        count: u64::from(pages),
+                        limit: u64::from(MAX_PICS_PRODUCT_INFO_PAGES),
+                    }
+                    .into());
+                }
+                let page_bytes = u64::try_from(response.encode(limits)?.len())
+                    .map_err(|_| AsyncCmClientError::AllocationFailed)?;
+                encoded_bytes = encoded_bytes
+                    .checked_add(page_bytes)
+                    .ok_or(ProtoError::ArithmeticOverflow)?;
+                if encoded_bytes > limits.max_message_bytes {
+                    return Err(ProtoError::FieldTooLarge {
+                        length: encoded_bytes,
+                        limit: limits.max_message_bytes,
+                    }
+                    .into());
+                }
+                merge_pics_product_info(&mut aggregate, response, limits)?;
+                diagnostics.response_pending = aggregate.response_pending;
+                if aggregate.response_pending != Some(true) {
+                    let _ = self.router.cancel(request_id);
+                    return Ok(aggregate);
+                }
+            }
+        }
+    }
+
+    async fn wait_for_logon_response(
+        &mut self,
+        request_id: RequestId,
+    ) -> Result<AnonymousLogonResult, AsyncCmClientError> {
+        loop {
+            for received in self.receive_typed().await? {
+                let logged_off =
+                    EMsg::new(super::message_ids::CLIENT_LOGGED_OFF).with_protobuf(true);
+                if let Some(logged_off_message) = find_typed_message(&received.typed, logged_off) {
+                    let TypedMessage::ClientLoggedOff(response) = &logged_off_message.body else {
+                        return Err(AsyncCmClientError::UnexpectedResponse {
+                            expected: logged_off,
+                            actual: logged_off_message.emsg,
+                        });
+                    };
+                    return Err(AsyncCmClientError::ClientLoggedOff {
+                        result: Some(
+                            response
+                                .eresult
+                                .unwrap_or(AnonymousLogonResult::DEFAULT_ERESULT),
+                        ),
+                    });
+                }
+                let expected =
+                    EMsg::new(super::message_ids::CLIENT_LOGON_RESPONSE).with_protobuf(true);
+                if let Some(logon_message) = find_typed_message(&received.typed, expected) {
+                    // Steam may deliver ClientLogonResponse in CMsgMulti without a target Job
+                    // matching the locally registered request. The typed response is sufficient
+                    // for session bootstrap; discard the stale local correlation entry.
+                    let _ = self.router.cancel(request_id);
+                    return logon_result_from_message(logon_message);
+                }
+                let RouteOutcome::Completed {
+                    request_id: completed,
+                    response_emsg,
+                    ..
+                } = received.routed
+                else {
+                    continue;
+                };
+                if completed != request_id {
+                    continue;
+                }
+                if response_emsg != expected {
+                    return Err(AsyncCmClientError::UnexpectedResponse {
+                        expected,
+                        actual: response_emsg,
+                    });
+                }
+                return logon_result_from_message(&received.typed);
+            }
+        }
+    }
+
+    /// Reads one bounded transport block and routes every complete typed message it contains.
+    pub async fn receive_typed(
+        &mut self,
+    ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
+        let mut operation = ClientOperationGuard::new(&mut self.link, &mut self.router);
+        let payloads = match operation.link().receive_payloads().await {
+            Ok(payloads) => payloads,
+            Err(error) => {
+                self.last_failure_stage = Some(match error {
+                    AsyncTcpLinkError::Channel(_) => "transport_receive",
+                    AsyncTcpLinkError::Envelope(_) => "cm_envelope",
+                    AsyncTcpLinkError::Eof => "transport_eof",
+                    AsyncTcpLinkError::InvalidConfiguration => "cm_link",
+                });
+                return Err(error.into());
+            }
+        };
+        self.last_received = Instant::now();
+        let mut output = Vec::new();
+        for payload in payloads {
+            let message = match decode_message(
+                &payload,
+                LegacyHeaderKind::Basic,
+                self.config.message_limits,
+            ) {
+                Ok(message) => message,
+                Err(error) => {
+                    self.last_failure_stage = Some("cm_message");
+                    return Err(error.into());
+                }
+            };
+            self.last_decoded_emsg = Some(message.emsg.value());
+            self.decoded_emsgs = self.decoded_emsgs.saturating_add(1);
+            let typed = match decode_typed_message(
+                &payload,
+                LegacyHeaderKind::Basic,
+                self.config.message_limits,
+                self.config.proto_limits,
+                self.config.max_multi_depth,
+            ) {
+                Ok(typed) => typed,
+                Err(error) => {
+                    self.last_failure_stage = Some("typed_message");
+                    return Err(error.into());
+                }
+            };
+            self.last_failure_stage = None;
+            if let Some(emsg) = note_nested_emsgs(&typed, &mut self.decoded_emsgs)? {
+                self.last_decoded_emsg = Some(emsg);
+            }
+            let response_pending = if contains_pics_product_info_response(&typed) {
+                // Route ProductInfo children individually so a terminal child completes the Job.
+                true
+            } else {
+                pics_response_pending_state(&typed).unwrap_or(false)
+            };
+            let routed = match operation
+                .router()
+                .route_with_pending_response(message, response_pending)
+            {
+                Ok(routed) => routed,
+                Err(error) => {
+                    self.last_failure_stage = Some("cm_route");
+                    return Err(error.into());
+                }
+            };
+            if let RouteOutcome::Heartbeat {
+                source_job,
+                body: ClientHeartbeat { send_reply: true },
+                ..
+            } = &routed
+            {
+                let fields = ProtoHeaderFields {
+                    target_job: *source_job,
+                    ..ProtoHeaderFields::default()
+                };
+                let response = match encode_client_heartbeat(
+                    &fields,
+                    ClientHeartbeat { send_reply: false },
+                    self.config.message_limits,
+                ) {
+                    Ok(response) => response,
+                    Err(error) => return Err(error.into()),
+                };
+                operation.link().send_payload(&response).await?;
+                self.last_sent = Instant::now();
+            }
+            if let TypedMessage::Multi(multi) = &typed.body {
+                // Steam may put a Multi response under the outer request Job. The outer route then
+                // consumes that Job before its child response is inspected, so child routing must
+                // not depend on the outer RouteOutcome being unsolicited.
+                let children = multi.split_messages(self.config.proto_limits)?;
+                let outer_target_job = typed.header.target_job;
+                for (index, child_payload) in children.iter().enumerate() {
+                    let Some(child_typed) = typed.multi_children.get(index).cloned() else {
+                        return Err(AsyncCmClientError::AllocationFailed);
+                    };
+                    let child_message = decode_message(
+                        child_payload,
+                        super::legacy_header_for_multi_child(child_payload),
+                        self.config.message_limits,
+                    )
+                    .map_err(|error| {
+                        self.last_failure_stage = Some("multi_child_message");
+                        AsyncCmClientError::Message(error)
+                    })?;
+                    let child_routed = match operation.router().route_with_pending_response_and_job(
+                        child_message,
+                        pics_response_pending_state(&child_typed).unwrap_or(false),
+                        Some(outer_target_job),
+                    ) {
+                        Ok(routed) => routed,
+                        // A CMsgMulti child can be an unsolicited session message, including
+                        // ClientLogonResponse. Keep its typed form visible to the waiter even
+                        // when Steam omits or changes the wire Job correlation.
+                        Err(RouteError::UnknownJob { .. }) => RouteOutcome::UnsolicitedQueued,
+                        Err(error) => {
+                            self.last_failure_stage = Some("multi_child_route");
+                            return Err(error.into());
+                        }
+                    };
+                    if let RouteOutcome::Heartbeat {
+                        source_job,
+                        body: ClientHeartbeat { send_reply: true },
+                        ..
+                    } = &child_routed
+                    {
+                        let fields = ProtoHeaderFields {
+                            target_job: *source_job,
+                            ..ProtoHeaderFields::default()
+                        };
+                        let response = encode_client_heartbeat(
+                            &fields,
+                            ClientHeartbeat { send_reply: false },
+                            self.config.message_limits,
+                        )?;
+                        operation.link().send_payload(&response).await?;
+                        self.last_sent = Instant::now();
+                    }
+                    if output.try_reserve(1).is_err() {
+                        return Err(AsyncCmClientError::AllocationFailed);
+                    }
+                    output.push(AsyncReceivedCmMessage {
+                        typed: child_typed,
+                        routed: child_routed,
+                    });
+                }
+            }
+            if output.try_reserve(1).is_err() {
+                return Err(AsyncCmClientError::AllocationFailed);
+            }
+            output.push(AsyncReceivedCmMessage { typed, routed });
+        }
+        operation.disarm();
+        Ok(output)
+    }
+
+    pub fn finish_receive(&mut self) -> Result<(), AsyncCmClientError> {
+        match self.link.finish_receive() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.router.clear_pending();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Gracefully shuts down the physical channel and drops all pending request correlation.
+    pub async fn shutdown(&mut self) -> Result<(), AsyncCmClientError> {
+        self.router.clear_pending();
+        self.link.shutdown().await.map_err(Into::into)
+    }
+
+    fn allocate_wire_job(&mut self) -> Result<WireJobId, AsyncCmClientError> {
+        if self.next_wire_job == u64::MAX {
+            return Err(AsyncCmClientError::JobIdExhausted);
+        }
+        let job = WireJobId::new(self.next_wire_job);
+        self.next_wire_job = self
+            .next_wire_job
+            .checked_add(1)
+            .ok_or(AsyncCmClientError::JobIdExhausted)?;
+        Ok(job)
+    }
+
+    fn reset_heartbeat(&mut self) {
+        let now = Instant::now();
+        self.last_sent = now;
+        self.last_received = now;
+    }
+}
+
+fn validate_depot_key_response(
+    expected_depot_id: u32,
+    response: super::ProtoClientGetDepotDecryptionKeyResponse,
+) -> Result<[u8; 32], AsyncCmClientError> {
+    let result = response.eresult.unwrap_or(2);
+    if result != 1 {
+        return Err(AsyncCmClientError::DepotKeyFailed { result });
+    }
+    if response.depot_id != Some(expected_depot_id) {
+        return Err(AsyncCmClientError::DepotKeyIdentityMismatch {
+            expected: expected_depot_id,
+            actual: response.depot_id,
+        });
+    }
+    let key = response.depot_encryption_key.unwrap_or_default();
+    let actual = u64::try_from(key.len()).map_err(|_| AsyncCmClientError::AllocationFailed)?;
+    key.try_into()
+        .map_err(|_| AsyncCmClientError::InvalidDepotKeyLength { actual })
+}
+
+fn validate_manifest_request(
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+) -> Result<(), AsyncCmClientError> {
+    if app_id == 0 || depot_id == 0 || manifest_id == 0 {
+        return Err(AsyncCmClientError::InvalidManifestRequest);
+    }
+    Ok(())
+}
+
+fn validate_cdn_auth_request(
+    app_id: u32,
+    depot_id: u32,
+    host_name: &str,
+) -> Result<(), AsyncCmClientError> {
+    if app_id == 0
+        || depot_id == 0
+        || host_name.is_empty()
+        || host_name.len() > 253
+        || host_name.chars().any(char::is_control)
+    {
+        return Err(AsyncCmClientError::InvalidCdnAuthToken);
+    }
+    Ok(())
+}
+
+fn validate_pics_ids(package_ids: &[u32], app_ids: &[u32]) -> Result<(), AsyncCmClientError> {
+    let total = package_ids
+        .len()
+        .checked_add(app_ids.len())
+        .ok_or(AsyncCmClientError::AllocationFailed)?;
+    if total == 0 || total > 256 {
+        return Err(AsyncCmClientError::InvalidPicsRequest);
+    }
+    if package_ids.contains(&0)
+        || app_ids.contains(&0)
+        || package_ids
+            .iter()
+            .enumerate()
+            .any(|(index, id)| package_ids[..index].contains(id))
+        || app_ids
+            .iter()
+            .enumerate()
+            .any(|(index, id)| app_ids[..index].contains(id))
+    {
+        return Err(AsyncCmClientError::InvalidPicsRequest);
+    }
+    Ok(())
+}
+
+fn validate_pics_response(
+    response: &ProtoPicsAccessTokenResponse,
+    package_ids: &[u32],
+    app_ids: &[u32],
+) -> Result<(), AsyncCmClientError> {
+    for id in package_ids {
+        if response.package_denied_ids.contains(id) {
+            return Err(AsyncCmClientError::PicsTokenDenied {
+                id: *id,
+                is_app: false,
+            });
+        }
+        let token = response
+            .package_access_tokens
+            .iter()
+            .find(|token| token.package_id == *id)
+            .ok_or(AsyncCmClientError::PicsTokenMissing {
+                id: *id,
+                is_app: false,
+            })?;
+        if token.access_token.expose_secret() == 0 {
+            return Err(AsyncCmClientError::PicsTokenMissing {
+                id: *id,
+                is_app: false,
+            });
+        }
+    }
+    for id in app_ids {
+        if response.app_denied_ids.contains(id) {
+            return Err(AsyncCmClientError::PicsTokenDenied {
+                id: *id,
+                is_app: true,
+            });
+        }
+        let token = response
+            .app_access_tokens
+            .iter()
+            .find(|token| token.app_id == *id)
+            .ok_or(AsyncCmClientError::PicsTokenMissing {
+                id: *id,
+                is_app: true,
+            })?;
+        if token.access_token.expose_secret() == 0 {
+            return Err(AsyncCmClientError::PicsTokenMissing {
+                id: *id,
+                is_app: true,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_product_info_ids(
+    app_ids: &[u32],
+    package_ids: &[u32],
+    app_tokens: &[u64],
+    package_tokens: &[u64],
+) -> Result<(), AsyncCmClientError> {
+    if app_ids.len() != app_tokens.len()
+        || package_ids.len() != package_tokens.len()
+        || app_ids.len().saturating_add(package_ids.len()) == 0
+        || app_ids.len().saturating_add(package_ids.len()) > 256
+        || app_ids.contains(&0)
+        || package_ids.contains(&0)
+        || app_tokens.contains(&0)
+        || package_tokens.contains(&0)
+    {
+        return Err(AsyncCmClientError::InvalidPicsRequest);
+    }
+    Ok(())
+}
+
+fn normalize_license_list(
+    licenses: Vec<super::ProtoClientLicense>,
+) -> Result<Vec<super::ProtoClientLicense>, AsyncCmClientError> {
+    let mut output = Vec::new();
+    output
+        .try_reserve(licenses.len())
+        .map_err(|_| AsyncCmClientError::AllocationFailed)?;
+    for license in licenses {
+        let Some(package_id) = license.package_id else {
+            return Err(AsyncCmClientError::LicensePackageIdInvalid);
+        };
+        if package_id == 0 {
+            return Err(AsyncCmClientError::LicensePackageIdInvalid);
+        }
+        if output
+            .iter()
+            .any(|existing: &super::ProtoClientLicense| existing.package_id == Some(package_id))
+        {
+            continue;
+        }
+        output.push(license);
+    }
+    Ok(output)
+}
+
+fn discovery_error_candidate(error: &AsyncCmDiscoveryError) -> Option<CmEndpoint> {
+    match error {
+        AsyncCmDiscoveryError::Candidate { candidate, .. } => Some(candidate.clone()),
+        _ => None,
+    }
+}
+
+fn find_typed_message(
+    message: &super::TypedCmMessage,
+    expected: EMsg,
+) -> Option<&super::TypedCmMessage> {
+    // CMsgMulti children may use the legacy header, so match the normalized message number
+    // without requiring the outer protobuf marker.
+    if message.emsg.value() == expected.value() {
+        return Some(message);
+    }
+    message
+        .multi_children
+        .iter()
+        .find_map(|child| find_typed_message(child, expected))
+}
+
+fn pics_response_pending_state(message: &super::TypedCmMessage) -> Option<bool> {
+    match &message.body {
+        TypedMessage::PicsProductInfoResponse(response) => response.response_pending,
+        _ => None,
+    }
+}
+
+fn contains_pics_product_info_response(message: &super::TypedCmMessage) -> bool {
+    matches!(message.body, TypedMessage::PicsProductInfoResponse(_))
+        || message
+            .multi_children
+            .iter()
+            .any(contains_pics_product_info_response)
+}
+
+fn note_nested_emsgs(
+    message: &super::TypedCmMessage,
+    count: &mut u64,
+) -> Result<Option<u32>, AsyncCmClientError> {
+    let mut last_emsg = None;
+    for child in &message.multi_children {
+        *count = count
+            .checked_add(1)
+            .ok_or(AsyncCmClientError::AllocationFailed)?;
+        last_emsg = Some(note_nested_emsgs(child, count)?.unwrap_or_else(|| child.emsg.value()));
+    }
+    Ok(last_emsg)
+}
+
+fn transport_read_timeout(error: &AsyncCmClientError) -> (Option<&'static str>, Option<u64>) {
+    match error {
+        AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+            super::AsyncTcpChannelError::Steam3(super::Steam3ChannelError::ReadTimeoutAt {
+                stage,
+                bytes_received,
+            }),
+        )) => (Some(*stage), Some(*bytes_received)),
+        _ => (None, None),
+    }
+}
+
+fn merge_pics_product_info(
+    aggregate: &mut ProtoPicsProductInfoResponse,
+    mut page: ProtoPicsProductInfoResponse,
+    limits: ProtoLimits,
+) -> Result<(), AsyncCmClientError> {
+    let accumulated_count = aggregate
+        .apps
+        .len()
+        .checked_add(aggregate.unknown_app_ids.len())
+        .and_then(|count| count.checked_add(aggregate.packages.len()))
+        .and_then(|count| count.checked_add(aggregate.unknown_package_ids.len()))
+        .ok_or(ProtoError::ArithmeticOverflow)?;
+    let page_count = page
+        .apps
+        .len()
+        .checked_add(page.unknown_app_ids.len())
+        .and_then(|count| count.checked_add(page.packages.len()))
+        .and_then(|count| count.checked_add(page.unknown_package_ids.len()))
+        .ok_or(ProtoError::ArithmeticOverflow)?;
+    let total_count = accumulated_count
+        .checked_add(page_count)
+        .ok_or(ProtoError::ArithmeticOverflow)?;
+    if u64::try_from(total_count).map_err(|_| ProtoError::ArithmeticOverflow)?
+        > u64::from(limits.max_repeated_items)
+    {
+        return Err(ProtoError::TooManyRepeatedItems {
+            count: u64::try_from(total_count).unwrap_or(u64::MAX),
+            limit: u64::from(limits.max_repeated_items),
+        }
+        .into());
+    }
+
+    macro_rules! append_bounded {
+        ($target:expr, $source:expr) => {{
+            $target
+                .try_reserve($source.len())
+                .map_err(|_| AsyncCmClientError::AllocationFailed)?;
+            $target.append(&mut $source);
+        }};
+    }
+
+    append_bounded!(aggregate.apps, page.apps);
+    append_bounded!(aggregate.unknown_app_ids, page.unknown_app_ids);
+    append_bounded!(aggregate.packages, page.packages);
+    append_bounded!(aggregate.unknown_package_ids, page.unknown_package_ids);
+    aggregate.meta_data_only = page.meta_data_only.or(aggregate.meta_data_only);
+    aggregate.http_min_size = page.http_min_size.or(aggregate.http_min_size);
+    aggregate.http_host = page.http_host.take().or(aggregate.http_host.take());
+    aggregate.response_pending = page.response_pending;
+    Ok(())
+}
+
+fn logon_result_from_message(
+    message: &super::TypedCmMessage,
+) -> Result<AnonymousLogonResult, AsyncCmClientError> {
+    let TypedMessage::ClientLogonResponse(response) = &message.body else {
+        return Err(AsyncCmClientError::UnexpectedResponse {
+            expected: EMsg::new(super::message_ids::CLIENT_LOGON_RESPONSE).with_protobuf(true),
+            actual: message.emsg,
+        });
+    };
+    Ok(AnonymousLogonResult {
+        eresult: response
+            .eresult
+            .unwrap_or(AnonymousLogonResult::DEFAULT_ERESULT),
+        steam_id: message.header.steam_id,
+        client_session_id: message.header.client_session_id,
+        routing_app_id: message.header.routing_app_id,
+        cell_id: response.cell_id,
+        client_supplied_steam_id: response.client_supplied_steam_id,
+        client_instance_id: response.client_instance_id,
+        heartbeat_seconds: response.heartbeat_seconds,
+        legacy_out_of_game_heartbeat_seconds: response.legacy_out_of_game_heartbeat_seconds,
+    })
+}
+
+fn classify_connect_failure(error: &AsyncCmClientError) -> Option<DiscoveryFailure> {
+    let AsyncCmClientError::Link(AsyncTcpLinkError::Channel(channel_error)) = error else {
+        return None;
+    };
+    match channel_error {
+        super::AsyncTcpChannelError::ConnectTimeout => Some(DiscoveryFailure::ConnectTimeout),
+        super::AsyncTcpChannelError::UnsupportedTransport(_) => {
+            Some(DiscoveryFailure::RequiresCallerAction)
+        }
+        #[cfg(feature = "tls")]
+        super::AsyncTcpChannelError::Tls(tls_error) => match tls_error {
+            super::AsyncTlsChannelError::HandshakeTimeout => Some(DiscoveryFailure::ConnectTimeout),
+            super::AsyncTlsChannelError::CertificateRejected
+            | super::AsyncTlsChannelError::InvalidServerName => {
+                Some(DiscoveryFailure::RequiresCallerAction)
+            }
+            super::AsyncTlsChannelError::HandshakeFailed => {
+                Some(DiscoveryFailure::ProtocolRejected)
+            }
+            super::AsyncTlsChannelError::InvalidConfiguration => None,
+            super::AsyncTlsChannelError::SecureRandomFailed => {
+                Some(DiscoveryFailure::RequiresCallerAction)
+            }
+        },
+        #[cfg(feature = "tls")]
+        super::AsyncTcpChannelError::Wss(wss_error) => match wss_error {
+            super::AsyncWssChannelError::Tls(tls_error) => match tls_error {
+                super::AsyncTlsChannelError::HandshakeTimeout => {
+                    Some(DiscoveryFailure::ConnectTimeout)
+                }
+                super::AsyncTlsChannelError::CertificateRejected
+                | super::AsyncTlsChannelError::InvalidServerName
+                | super::AsyncTlsChannelError::SecureRandomFailed => {
+                    Some(DiscoveryFailure::RequiresCallerAction)
+                }
+                super::AsyncTlsChannelError::HandshakeFailed => {
+                    Some(DiscoveryFailure::ProtocolRejected)
+                }
+                super::AsyncTlsChannelError::InvalidConfiguration => None,
+            },
+            super::AsyncWssChannelError::UpgradeTimeout => Some(DiscoveryFailure::ConnectTimeout),
+            super::AsyncWssChannelError::Upgrade(error) => match error {
+                super::HttpUpgradeError::InvalidHost
+                | super::HttpUpgradeError::InvalidPath
+                | super::HttpUpgradeError::InvalidLimits
+                | super::HttpUpgradeError::InvalidNonceLength => {
+                    Some(DiscoveryFailure::RequiresCallerAction)
+                }
+                _ => Some(DiscoveryFailure::ProtocolRejected),
+            },
+            super::AsyncWssChannelError::Frame(_)
+            | super::AsyncWssChannelError::Envelope(_)
+            | super::AsyncWssChannelError::MaskedServerFrame
+            | super::AsyncWssChannelError::TextMessage
+            | super::AsyncWssChannelError::MessageBufferTooLarge { .. }
+            | super::AsyncWssChannelError::RandomnessFailed => {
+                Some(DiscoveryFailure::ProtocolRejected)
+            }
+            super::AsyncWssChannelError::PeerClosed => Some(DiscoveryFailure::ConnectionReset),
+        },
+        super::AsyncTcpChannelError::Io(io_error) => match io_error.kind() {
+            ErrorKind::TimedOut => Some(DiscoveryFailure::ConnectTimeout),
+            ErrorKind::NotFound | ErrorKind::AddrNotAvailable => {
+                Some(DiscoveryFailure::NameResolution)
+            }
+            ErrorKind::ConnectionRefused => Some(DiscoveryFailure::ConnectionRefused),
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown => Some(DiscoveryFailure::ConnectionReset),
+            ErrorKind::InvalidInput | ErrorKind::PermissionDenied => {
+                Some(DiscoveryFailure::RequiresCallerAction)
+            }
+            _ => None,
+        },
+        super::AsyncTcpChannelError::Steam3(error) => match error {
+            super::Steam3ChannelError::ConnectTimeout
+            | super::Steam3ChannelError::HandshakeTimeout
+            | super::Steam3ChannelError::ReadTimeout
+            | super::Steam3ChannelError::ReadTimeoutAt { .. }
+            | super::Steam3ChannelError::WriteTimeout => Some(DiscoveryFailure::ConnectTimeout),
+            super::Steam3ChannelError::Io(io_error) => match io_error.kind() {
+                ErrorKind::TimedOut => Some(DiscoveryFailure::ConnectTimeout),
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown => Some(DiscoveryFailure::ConnectionReset),
+                _ => Some(DiscoveryFailure::ProtocolRejected),
+            },
+            super::Steam3ChannelError::InvalidConfiguration
+            | super::Steam3ChannelError::UnsupportedTransport(_) => None,
+            _ => Some(DiscoveryFailure::ProtocolRejected),
+        },
+        super::AsyncTcpChannelError::InvalidConfiguration
+        | super::AsyncTcpChannelError::ReadTimeout
+        | super::AsyncTcpChannelError::WriteTimeout
+        | super::AsyncTcpChannelError::NotConnected
+        | super::AsyncTcpChannelError::InvalidReadLength { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        decode_message, decode_tcp_envelope, encode_extended_message,
+        encode_protobuf_message_with_header, encode_tcp_envelope, message_ids, ExtendedHeader,
+        MessageHeader, MessageLimits, ProtoClientGetDepotDecryptionKey,
+        ProtoClientGetDepotDecryptionKeyResponse, ProtoClientLicense, ProtoClientLicenseList,
+        ProtoClientLogonResponse, ProtoClientServiceMethodLegacy,
+        ProtoClientServiceMethodLegacyResponse, ProtoContentServerInfo,
+        ProtoGetCdnAuthTokenRequest, ProtoGetManifestRequestCodeRequest, ProtoLimits,
+        ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse, ProtoPicsAppAccessToken,
+        ProtoPicsPackageAccessToken, ProtoPicsProductInfoRequest, ProtoSecretU64, RouterLimits,
+        TcpEnvelopeLimits, TypedCmMessage, TypedMessage, WireJobId,
+    };
+    use sc_proto::MultiMessage;
+    use sc_proto::ProtoMessage;
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio::time::{sleep, Duration as TokioDuration};
+
+    #[test]
+    fn logon_response_lookup_accepts_legacy_multi_child_emsg() {
+        let message = TypedCmMessage {
+            emsg: EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+            header: ProtoHeaderFields::default(),
+            body: TypedMessage::ClientLogonResponse(ProtoClientLogonResponse::default()),
+            multi_children: Vec::new(),
+        };
+        let expected = EMsg::new(message_ids::CLIENT_LOGON_RESPONSE).with_protobuf(true);
+
+        assert!(find_typed_message(&message, expected).is_some());
+    }
+
+    #[derive(Debug)]
+    struct BlockingClientChannel {
+        connected: bool,
+        send_started: std::sync::Arc<Notify>,
+        send_gate: std::sync::Arc<Notify>,
+        receive_started: std::sync::Arc<Notify>,
+        receive_gate: std::sync::Arc<Notify>,
+        shutdown_started: std::sync::Arc<Notify>,
+        shutdown_gate: std::sync::Arc<Notify>,
+    }
+
+    impl BlockingClientChannel {
+        fn new() -> (
+            Self,
+            std::sync::Arc<Notify>,
+            std::sync::Arc<Notify>,
+            std::sync::Arc<Notify>,
+        ) {
+            let send_started = std::sync::Arc::new(Notify::new());
+            let receive_started = std::sync::Arc::new(Notify::new());
+            let shutdown_started = std::sync::Arc::new(Notify::new());
+            (
+                Self {
+                    connected: false,
+                    send_started: send_started.clone(),
+                    send_gate: std::sync::Arc::new(Notify::new()),
+                    receive_started: receive_started.clone(),
+                    receive_gate: std::sync::Arc::new(Notify::new()),
+                    shutdown_started: shutdown_started.clone(),
+                    shutdown_gate: std::sync::Arc::new(Notify::new()),
+                },
+                send_started,
+                receive_started,
+                shutdown_started,
+            )
+        }
+    }
+
+    impl AsyncCmChannel for BlockingClientChannel {
+        fn connect<'a>(
+            &'a mut self,
+            _endpoint: &'a CmEndpoint,
+        ) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            self.connected = true;
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send<'a>(&'a mut self, _bytes: &'a [u8]) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            let started = self.send_started.clone();
+            let gate = self.send_gate.clone();
+            Box::pin(async move {
+                started.notify_one();
+                gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn receive<'a>(
+            &'a mut self,
+            _buffer: &'a mut [u8],
+        ) -> super::super::AsyncCmChannelFuture<'a, usize> {
+            let started = self.receive_started.clone();
+            let gate = self.receive_gate.clone();
+            Box::pin(async move {
+                started.notify_one();
+                gate.notified().await;
+                Ok(0)
+            })
+        }
+
+        fn shutdown<'a>(&'a mut self) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            let started = self.shutdown_started.clone();
+            let gate = self.shutdown_gate.clone();
+            Box::pin(async move {
+                started.notify_one();
+                gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn close(&mut self) {
+            self.connected = false;
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedConnectChannel {
+        connected: bool,
+        outcomes: VecDeque<Result<(), super::super::AsyncTcpChannelError>>,
+        attempted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedConnectChannel {
+        fn new(
+            outcomes: impl IntoIterator<Item = Result<(), super::super::AsyncTcpChannelError>>,
+            attempted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> Self {
+            Self {
+                connected: false,
+                outcomes: outcomes.into_iter().collect(),
+                attempted,
+            }
+        }
+    }
+
+    impl AsyncCmChannel for ScriptedConnectChannel {
+        fn connect<'a>(
+            &'a mut self,
+            endpoint: &'a CmEndpoint,
+        ) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            self.attempted
+                .lock()
+                .unwrap()
+                .push(endpoint.host().to_owned());
+            let outcome = self.outcomes.pop_front().unwrap_or_else(|| {
+                Err(super::super::AsyncTcpChannelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "scripted connection outcome exhausted",
+                )))
+            });
+            self.connected = outcome.is_ok();
+            Box::pin(async move { outcome })
+        }
+
+        fn send<'a>(&'a mut self, _bytes: &'a [u8]) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive<'a>(
+            &'a mut self,
+            _buffer: &'a mut [u8],
+        ) -> super::super::AsyncCmChannelFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn close(&mut self) {
+            self.connected = false;
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingConnectChannel {
+        connected: bool,
+        started: std::sync::Arc<Notify>,
+        gate: std::sync::Arc<Notify>,
+    }
+
+    impl BlockingConnectChannel {
+        fn new() -> (Self, std::sync::Arc<Notify>) {
+            let started = std::sync::Arc::new(Notify::new());
+            let gate = std::sync::Arc::new(Notify::new());
+            (
+                Self {
+                    connected: false,
+                    started: started.clone(),
+                    gate,
+                },
+                started,
+            )
+        }
+    }
+
+    impl AsyncCmChannel for BlockingConnectChannel {
+        fn connect<'a>(
+            &'a mut self,
+            _endpoint: &'a CmEndpoint,
+        ) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            self.connected = true;
+            let started = self.started.clone();
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                started.notify_one();
+                gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn send<'a>(&'a mut self, _bytes: &'a [u8]) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive<'a>(
+            &'a mut self,
+            _buffer: &'a mut [u8],
+        ) -> super::super::AsyncCmChannelFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn close(&mut self) {
+            self.connected = false;
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+    }
+
+    fn config() -> CmClientConfig {
+        CmClientConfig {
+            envelope_limits: TcpEnvelopeLimits {
+                max_payload_bytes: 4096,
+                max_buffered_bytes: 8192,
+            },
+            message_limits: MessageLimits {
+                max_body_bytes: 1024,
+                max_header_bytes: 256,
+                max_message_bytes: 2048,
+                max_proto_fields: 32,
+                max_proto_field_bytes: 128,
+            },
+            router_limits: RouterLimits {
+                max_pending: 4,
+                max_unsolicited: 4,
+                max_body_bytes: 1024,
+            },
+            proto_limits: ProtoLimits {
+                max_message_bytes: 1024,
+                max_field_bytes: 256,
+                max_fields: 32,
+                max_repeated_items: 8,
+                max_multi_messages: 4,
+            },
+            max_multi_depth: 2,
+            receive_buffer_bytes: 256,
+        }
+    }
+
+    #[tokio::test]
+    async fn async_client_sends_and_routes_fragmented_typed_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+            let body = ProtoClientLogonResponse {
+                eresult: Some(1),
+                legacy_out_of_game_heartbeat_seconds: Some(60),
+                heartbeat_seconds: Some(30),
+                cell_id: Some(7),
+                client_supplied_steam_id: Some(76561198000000002),
+                client_instance_id: Some(8),
+                ..ProtoClientLogonResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                &ProtoHeaderFields {
+                    steam_id: Some(76561198000000001),
+                    client_session_id: Some(42),
+                    routing_app_id: Some(753),
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope[..3]).await.unwrap();
+            stream.write_all(&envelope[3..]).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let result = client.anonymous_logon(1).await.unwrap();
+        assert_eq!(result.eresult, 1);
+        assert!(result.is_success());
+        assert_eq!(result.steam_id, Some(76561198000000001));
+        assert_eq!(result.client_session_id, Some(42));
+        assert_eq!(result.routing_app_id, Some(753));
+        assert_eq!(result.cell_id, Some(7));
+        assert_eq!(result.client_supplied_steam_id, Some(76561198000000002));
+        assert_eq!(result.client_instance_id, Some(8));
+        assert_eq!(result.heartbeat_seconds, Some(30));
+        assert_eq!(result.legacy_out_of_game_heartbeat_seconds, Some(60));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_and_validates_depot_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_GET_DEPOT_DECRYPTION_KEY
+            );
+            assert_eq!(
+                ProtoClientGetDepotDecryptionKey::decode(request.body, limits.proto_limits)
+                    .unwrap(),
+                ProtoClientGetDepotDecryptionKey {
+                    depot_id: Some(20),
+                    app_id: Some(10),
+                }
+            );
+
+            let body = ProtoClientGetDepotDecryptionKeyResponse {
+                eresult: Some(1),
+                depot_id: Some(20),
+                depot_encryption_key: Some(vec![7; 32]),
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        assert_eq!(
+            client.get_depot_decryption_key(10, 20).await.unwrap(),
+            [7; 32]
+        );
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_legacy_license_list_and_deduplicates_packages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Basic(fields) = request.header else {
+                panic!("expected basic legacy request")
+            };
+            assert_eq!(request.emsg.value(), message_ids::CLIENT_GET_LICENSES);
+            assert!(request.body.is_empty());
+
+            let body = ProtoClientLicenseList {
+                eresult: Some(1),
+                licenses: vec![
+                    ProtoClientLicense {
+                        package_id: Some(20),
+                        flags: Some(1),
+                        ..ProtoClientLicense::default()
+                    },
+                    ProtoClientLicense {
+                        package_id: Some(20),
+                        flags: Some(2),
+                        ..ProtoClientLicense::default()
+                    },
+                    ProtoClientLicense {
+                        package_id: Some(21),
+                        ..ProtoClientLicense::default()
+                    },
+                ],
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LICENSE_LIST),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let licenses = client.get_licenses().await.unwrap();
+        assert_eq!(licenses.len(), 2);
+        assert_eq!(licenses[0].package_id, Some(20));
+        assert_eq!(licenses[1].package_id, Some(21));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_and_validates_pics_access_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_ACCESS_TOKEN_REQUEST
+            );
+            assert_eq!(
+                ProtoPicsAccessTokenRequest::decode(request.body, limits.proto_limits).unwrap(),
+                ProtoPicsAccessTokenRequest {
+                    package_ids: vec![20],
+                    app_ids: vec![10],
+                }
+            );
+            let body = ProtoPicsAccessTokenResponse {
+                package_access_tokens: vec![ProtoPicsPackageAccessToken {
+                    package_id: 20,
+                    access_token: ProtoSecretU64::new(0x1122),
+                }],
+                package_denied_ids: Vec::new(),
+                app_access_tokens: vec![ProtoPicsAppAccessToken {
+                    app_id: 10,
+                    access_token: ProtoSecretU64::new(0x3344),
+                }],
+                app_denied_ids: Vec::new(),
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client.get_pics_access_tokens(&[20], &[10]).await.unwrap();
+        assert_eq!(
+            response.package_access_tokens[0]
+                .access_token
+                .expose_secret(),
+            0x1122
+        );
+        assert_eq!(
+            response.app_access_tokens[0].access_token.expose_secret(),
+            0x3344
+        );
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_pics_product_info_with_opaque_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_PRODUCT_INFO_REQUEST
+            );
+            let request =
+                ProtoPicsProductInfoRequest::decode(request.body, limits.proto_limits).unwrap();
+            assert_eq!(request.apps[0].app_id, 10);
+            assert_eq!(request.apps[0].only_public_obsolete, Some(false));
+            assert_eq!(request.packages[0].package_id, 20);
+            assert_eq!(request.meta_data_only, Some(false));
+            assert_eq!(request.num_prev_failed, None);
+            assert_eq!(request.single_response, None);
+            let body = ProtoPicsProductInfoResponse {
+                apps: vec![super::super::ProtoPicsProductAppInfo {
+                    app_id: Some(10),
+                    buffer: Some(vec![1, 2, 3]),
+                    size: Some(3),
+                    ..super::super::ProtoPicsProductAppInfo::default()
+                }],
+                packages: vec![super::super::ProtoPicsProductPackageInfo {
+                    package_id: Some(20),
+                    buffer: Some(vec![4, 5]),
+                    size: Some(2),
+                    ..super::super::ProtoPicsProductPackageInfo::default()
+                }],
+                ..ProtoPicsProductInfoResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .get_pics_product_info(&[10], &[20], &[0x3344], &[0x1122])
+            .await
+            .unwrap();
+        assert_eq!(response.apps[0].buffer.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(response.packages[0].buffer.as_deref(), Some(&[4, 5][..]));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_public_pics_product_info_with_public_metadata_shape() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_PRODUCT_INFO_REQUEST
+            );
+            let request =
+                ProtoPicsProductInfoRequest::decode(request.body, limits.proto_limits).unwrap();
+            assert!(request.packages.is_empty());
+            assert_eq!(request.apps.len(), 1);
+            assert_eq!(request.apps[0].app_id, 10);
+            assert_eq!(request.apps[0].access_token.expose_secret(), 0);
+            assert_eq!(request.apps[0].only_public_obsolete, Some(false));
+            assert_eq!(request.meta_data_only, Some(false));
+            assert_eq!(request.num_prev_failed, None);
+            assert_eq!(request.supports_package_tokens_obsolete, None);
+            assert_eq!(request.sequence_number, None);
+            assert_eq!(request.single_response, None);
+
+            let body = ProtoPicsProductInfoResponse {
+                apps: vec![super::super::ProtoPicsProductAppInfo {
+                    app_id: Some(10),
+                    buffer: Some(vec![1, 2, 3]),
+                    size: Some(3),
+                    ..super::super::ProtoPicsProductAppInfo::default()
+                }],
+                ..ProtoPicsProductInfoResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client.get_pics_public_product_info(10).await.unwrap();
+        assert_eq!(response.apps[0].buffer.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_reports_product_info_timeout_transport_diagnostics() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(
+                u32::from_le_bytes(prefix[4..].try_into().unwrap()),
+                crate::CM_TCP_MAGIC
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig {
+            read_timeout: Duration::from_millis(25),
+            ..super::super::AsyncTcpChannelConfig::default()
+        })
+        .unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let error = client.get_pics_public_product_info(10).await.unwrap_err();
+        let AsyncCmClientError::PicsProductInfoCollectionFailed {
+            diagnostics,
+            source,
+        } = error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(matches!(
+            *source,
+            AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+                super::super::AsyncTcpChannelError::ReadTimeout
+            ))
+        ));
+        assert!(diagnostics.request_send_completed);
+        assert!(diagnostics.request_bytes.unwrap() > 8);
+        assert_eq!(diagnostics.read_timeout_ms, Some(25));
+        assert_eq!(diagnostics.channel_bytes_received, Some(0));
+        assert_eq!(diagnostics.receive_bytes, 0);
+        assert_eq!(diagnostics.complete_envelopes, 0);
+        assert_eq!(diagnostics.emsgs_decoded, 0);
+        assert_eq!(diagnostics.messages_received, 0);
+        assert_eq!(diagnostics.last_emsg, None);
+        assert_eq!(diagnostics.failure_stage, Some("transport_receive"));
+        assert_eq!(diagnostics.pages_received, 0);
+        assert_eq!(diagnostics.response_pending, None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_accepts_product_info_inside_job_correlated_multi() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_PRODUCT_INFO_REQUEST
+            );
+
+            let body = ProtoPicsProductInfoResponse {
+                apps: vec![super::super::ProtoPicsProductAppInfo {
+                    app_id: Some(10),
+                    buffer: Some(vec![7, 8, 9]),
+                    size: Some(3),
+                    ..super::super::ProtoPicsProductAppInfo::default()
+                }],
+                ..ProtoPicsProductInfoResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let child = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                &ProtoHeaderFields::default(),
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let multi = MultiMessage::from_messages(&[child.as_slice()], limits.proto_limits)
+                .unwrap()
+                .encode(limits.proto_limits)
+                .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::MULTI),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &multi,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client.get_pics_public_product_info(10).await.unwrap();
+        assert_eq!(response.apps[0].buffer.as_deref(), Some(&[7, 8, 9][..]));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_collects_pics_product_info_pages_until_response_is_complete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_PRODUCT_INFO_REQUEST
+            );
+
+            for (app_id, pending) in [(10, true), (11, false)] {
+                let body = ProtoPicsProductInfoResponse {
+                    apps: vec![super::super::ProtoPicsProductAppInfo {
+                        app_id: Some(app_id),
+                        buffer: Some(vec![u8::try_from(app_id).unwrap()]),
+                        size: Some(1),
+                        ..super::super::ProtoPicsProductAppInfo::default()
+                    }],
+                    response_pending: Some(pending),
+                    ..ProtoPicsProductInfoResponse::default()
+                }
+                .encode(limits.proto_limits)
+                .unwrap();
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                    &ProtoHeaderFields {
+                        source_job: WireJobId::new(99),
+                        target_job: if pending {
+                            WireJobId::NONE
+                        } else {
+                            fields.source_job
+                        },
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    limits.message_limits,
+                )
+                .unwrap();
+                let response = if pending {
+                    let multi =
+                        MultiMessage::from_messages(&[response.as_slice()], limits.proto_limits)
+                            .unwrap()
+                            .encode(limits.proto_limits)
+                            .unwrap();
+                    encode_protobuf_message_with_header(
+                        EMsg::new(message_ids::MULTI),
+                        &ProtoHeaderFields {
+                            source_job: WireJobId::new(100),
+                            target_job: fields.source_job,
+                            ..ProtoHeaderFields::default()
+                        },
+                        &multi,
+                        limits.message_limits,
+                    )
+                    .unwrap()
+                } else {
+                    response
+                };
+                stream
+                    .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .get_pics_product_info(&[10, 11], &[], &[0x3344, 0x5566], &[])
+            .await
+            .unwrap();
+        assert_eq!(response.apps.len(), 2);
+        assert_eq!(response.apps[0].app_id, Some(10));
+        assert_eq!(response.apps[1].app_id, Some(11));
+        assert_eq!(response.response_pending, Some(false));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_manifest_code_and_cdn_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for (expected_method, expected_body, response_body) in [
+                (
+                    "ContentServerDirectory.GetManifestRequestCode#1",
+                    ProtoGetManifestRequestCodeRequest {
+                        app_id: Some(10),
+                        depot_id: Some(20),
+                        manifest_id: Some(30),
+                        ..ProtoGetManifestRequestCodeRequest::default()
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                    ProtoGetManifestRequestCodeResponse {
+                        manifest_request_code: Some(40),
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                ),
+                (
+                    "ContentServerDirectory.GetCDNAuthToken#1",
+                    ProtoGetCdnAuthTokenRequest {
+                        depot_id: Some(20),
+                        host_name: Some("cdn.example".to_owned()),
+                        app_id: Some(10),
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                    super::super::ProtoGetCdnAuthTokenResponse {
+                        token: Some(super::super::ProtoSecretString::new("cdn-secret")),
+                        expiration_time: Some(1234),
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                ),
+                (
+                    "ContentServerDirectory.GetServersForSteamPipe#1",
+                    super::super::ProtoGetServersForSteamPipeRequest {
+                        cell_id: Some(7),
+                        max_servers: Some(2),
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                    super::super::ProtoGetServersForSteamPipeResponse {
+                        servers: vec![ProtoContentServerInfo {
+                            server_type: Some("CDN".to_owned()),
+                            source_id: Some(1),
+                            cell_id: Some(7),
+                            load: Some(2),
+                            host: Some("cdn.example".to_owned()),
+                            vhost: Some("cdn.example".to_owned()),
+                            use_as_proxy: Some(false),
+                            https_support: Some("443".to_owned()),
+                        }],
+                        no_change: Some(false),
+                    }
+                    .encode(limits.proto_limits)
+                    .unwrap(),
+                ),
+            ] {
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf request")
+                };
+                assert_eq!(
+                    request.emsg.value(),
+                    message_ids::CLIENT_SERVICE_METHOD_LEGACY
+                );
+                let request_body =
+                    ProtoClientServiceMethodLegacy::decode(request.body, limits.proto_limits)
+                        .unwrap();
+                assert_eq!(request_body.method_name.as_deref(), Some(expected_method));
+                assert_eq!(request_body.serialized_method, Some(expected_body));
+                let body = ProtoClientServiceMethodLegacyResponse {
+                    method_name: Some(expected_method.to_owned()),
+                    serialized_method_response: Some(response_body),
+                }
+                .encode(limits.proto_limits)
+                .unwrap();
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_SERVICE_METHOD_LEGACY_RESPONSE),
+                    &ProtoHeaderFields {
+                        result: Some(1),
+                        source_job: WireJobId::new(99),
+                        target_job: fields.source_job,
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    limits.message_limits,
+                )
+                .unwrap();
+                stream
+                    .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        assert_eq!(
+            client.get_manifest_request_code(10, 20, 30).await.unwrap(),
+            40
+        );
+        let (token, expiration) = client
+            .get_cdn_auth_token(10, 20, "cdn.example")
+            .await
+            .unwrap();
+        assert_eq!(token.expose_secret(), "cdn-secret");
+        assert_eq!(expiration, 1234);
+        let servers = client.get_content_servers(7, 2).await.unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].host.as_deref(), Some("cdn.example"));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_requests_password_rsa_key_through_standard_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected standard service protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED
+            );
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("Authentication.GetPasswordRSAPublicKey#1")
+            );
+            assert_eq!(
+                super::super::GetPasswordRsaPublicKeyRequest::decode(
+                    request.body,
+                    limits.proto_limits
+                )
+                .unwrap()
+                .account_name
+                .as_deref(),
+                Some("account")
+            );
+
+            let body = super::super::GetPasswordRsaPublicKeyResponse {
+                publickey_mod: Some("modulus".to_owned()),
+                publickey_exp: Some("exponent".to_owned()),
+                timestamp: Some(1234),
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("Authentication.GetPasswordRSAPublicKey#1".to_owned()),
+                    result: Some(1),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client.get_password_rsa_public_key("account").await.unwrap();
+        assert_eq!(response.publickey_mod.as_deref(), Some("modulus"));
+        assert_eq!(response.publickey_exp.as_deref(), Some("exponent"));
+        assert_eq!(response.timestamp, Some(1234));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_access_token_logon_uses_account_header_and_current_logon_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf logon request")
+            };
+            assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+            assert_eq!(fields.steam_id, Some(76561198000000001));
+            assert_eq!(fields.client_session_id, Some(0));
+            let logon =
+                super::super::ProtoClientLogon::decode(request.body, limits.proto_limits).unwrap();
+            assert_eq!(logon.account_name.as_deref(), Some("account"));
+            assert_eq!(logon.protocol_version, Some(65_581));
+            assert_eq!(logon.cell_id, Some(7));
+            assert_eq!(logon.client_package_version, Some(1771));
+            assert_eq!(logon.client_os_type, Some((-184_i32) as u32));
+            assert_eq!(logon.supports_rate_limit_response, Some(true));
+            assert!(logon.access_token.is_some());
+            assert!(logon.machine_id.is_some());
+
+            let body = ProtoClientLogonResponse {
+                eresult: Some(1),
+                heartbeat_seconds: Some(30),
+                cell_id: Some(7),
+                client_supplied_steam_id: Some(76561198000000001),
+                ..ProtoClientLogonResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    steam_id: Some(76561198000000001),
+                    client_session_id: Some(0),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let result = client
+            .access_token_logon(
+                "account",
+                super::super::ProtoSecretString::new("access-token"),
+                Some(76561198000000001),
+                Some(7),
+                Some(super::super::synthetic_machine_id(b"test-machine")),
+                65_581,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.eresult, 1);
+        assert_eq!(result.heartbeat_seconds, Some(30));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_accepts_uncorrelated_extended_logon_response_in_multi() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+
+            let body = ProtoClientLogonResponse {
+                eresult: Some(1),
+                heartbeat_seconds: Some(30),
+                cell_id: Some(7),
+                client_supplied_steam_id: Some(76561198000000001),
+                ..ProtoClientLogonResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let child = encode_extended_message(
+                EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                ExtendedHeader {
+                    target_job: WireJobId::new(0xdead),
+                    source_job: WireJobId::new(99),
+                    steam_id: 76561198000000001,
+                    session_id: 0,
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let multi =
+                MultiMessage::from_messages(&[child.as_slice()], limits.proto_limits).unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::MULTI),
+                &ProtoHeaderFields::default(),
+                &multi.encode(limits.proto_limits).unwrap(),
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let result = client
+            .access_token_logon(
+                "account",
+                super::super::ProtoSecretString::new("access-token"),
+                Some(76561198000000001),
+                Some(7),
+                Some(super::super::synthetic_machine_id(b"test-machine")),
+                65_581,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.eresult, 1);
+        assert_eq!(result.heartbeat_seconds, Some(30));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn content_service_calls_reject_invalid_inputs() {
+        assert!(matches!(
+            validate_manifest_request(0, 20, 30),
+            Err(AsyncCmClientError::InvalidManifestRequest)
+        ));
+        assert!(matches!(
+            validate_cdn_auth_request(10, 20, "bad\nhost"),
+            Err(AsyncCmClientError::InvalidCdnAuthToken)
+        ));
+        assert!(matches!(
+            validate_pics_ids(&[20, 20], &[10]),
+            Err(AsyncCmClientError::InvalidPicsRequest)
+        ));
+        assert!(matches!(
+            validate_pics_response(
+                &ProtoPicsAccessTokenResponse {
+                    package_access_tokens: Vec::new(),
+                    package_denied_ids: vec![20],
+                    app_access_tokens: Vec::new(),
+                    app_denied_ids: Vec::new(),
+                },
+                &[20],
+                &[]
+            ),
+            Err(AsyncCmClientError::PicsTokenDenied {
+                id: 20,
+                is_app: false
+            })
+        ));
+    }
+
+    #[test]
+    fn depot_key_response_rejects_failure_identity_and_length() {
+        assert!(matches!(
+            validate_depot_key_response(
+                20,
+                ProtoClientGetDepotDecryptionKeyResponse {
+                    eresult: Some(15),
+                    depot_id: Some(20),
+                    depot_encryption_key: Some(vec![7; 32]),
+                }
+            ),
+            Err(AsyncCmClientError::DepotKeyFailed { result: 15 })
+        ));
+        assert!(matches!(
+            validate_depot_key_response(
+                20,
+                ProtoClientGetDepotDecryptionKeyResponse {
+                    eresult: Some(1),
+                    depot_id: Some(21),
+                    depot_encryption_key: Some(vec![7; 32]),
+                }
+            ),
+            Err(AsyncCmClientError::DepotKeyIdentityMismatch {
+                expected: 20,
+                actual: Some(21)
+            })
+        ));
+        assert!(matches!(
+            validate_depot_key_response(
+                20,
+                ProtoClientGetDepotDecryptionKeyResponse {
+                    eresult: Some(1),
+                    depot_id: Some(20),
+                    depot_encryption_key: Some(vec![7; 31]),
+                }
+            ),
+            Err(AsyncCmClientError::InvalidDepotKeyLength { actual: 31 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn async_client_answers_connection_heartbeat_without_pending_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let heartbeat = encode_client_heartbeat(
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(17),
+                    ..ProtoHeaderFields::default()
+                },
+                super::super::ClientHeartbeat { send_reply: true },
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&heartbeat, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let message =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = message.header else {
+                panic!("expected protobuf heartbeat response")
+            };
+            assert_eq!(message.emsg.value(), message_ids::CLIENT_HEARTBEAT);
+            assert_eq!(fields.target_job, WireJobId::new(17));
+            assert_eq!(message.body, &[]);
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let received = client.receive_typed().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(matches!(
+            received[0].routed,
+            RouteOutcome::Heartbeat {
+                source_job,
+                body: super::super::ClientHeartbeat { send_reply: true },
+                ..
+            } if source_job == WireJobId::new(17)
+        ));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_polls_due_heartbeat_without_creating_pending_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let message =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            assert_eq!(message.emsg.value(), message_ids::CLIENT_HEARTBEAT);
+            assert_eq!(message.body, &[0x08, 0x01]);
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client
+            .set_heartbeat_policy(AsyncHeartbeatPolicy {
+                interval: TokioDuration::from_millis(1),
+                timeout: TokioDuration::from_secs(1),
+            })
+            .unwrap();
+        client.connect(&endpoint).await.unwrap();
+        sleep(TokioDuration::from_millis(2)).await;
+        assert_eq!(
+            client.poll_heartbeat().await.unwrap(),
+            AsyncHeartbeatDecision::Send
+        );
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_timeout_closes_and_drops_pending_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            sleep(TokioDuration::from_millis(50)).await;
+        });
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client
+            .set_heartbeat_policy(AsyncHeartbeatPolicy {
+                interval: TokioDuration::from_millis(1),
+                timeout: TokioDuration::from_millis(2),
+            })
+            .unwrap();
+        client.connect(&endpoint).await.unwrap();
+        client.send_anonymous_logon(1).await.unwrap();
+        sleep(TokioDuration::from_millis(4)).await;
+        assert!(matches!(
+            client.poll_heartbeat().await,
+            Err(AsyncCmClientError::HeartbeatTimedOut)
+        ));
+        assert!(!client.is_connected());
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_cancelling_typed_request_clears_pending_and_closes() {
+        let (channel, send_started, _receive_started, _shutdown_started) =
+            BlockingClientChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint = CmEndpoint::new("test.invalid", 1, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let mut request = Box::pin(client.send_anonymous_logon(1));
+        tokio::select! {
+            result = &mut request => panic!("blocked request completed: {result:?}"),
+            _ = send_started.notified() => {}
+        }
+        drop(request);
+
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_client_cancelling_receive_closes_and_clears_router() {
+        let (channel, _send_started, receive_started, _shutdown_started) =
+            BlockingClientChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint = CmEndpoint::new("test.invalid", 1, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let mut receive = Box::pin(client.receive_typed());
+        tokio::select! {
+            result = &mut receive => panic!("blocked receive completed: {result:?}"),
+            _ = receive_started.notified() => {}
+        }
+        drop(receive);
+
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_client_cancelling_heartbeat_closes_the_link() {
+        let (channel, send_started, _receive_started, _shutdown_started) =
+            BlockingClientChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint = CmEndpoint::new("test.invalid", 1, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let mut heartbeat = Box::pin(client.send_heartbeat(true));
+        tokio::select! {
+            result = &mut heartbeat => panic!("blocked heartbeat completed: {result:?}"),
+            _ = send_started.notified() => {}
+        }
+        drop(heartbeat);
+
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_client_cancelling_shutdown_closes_the_link() {
+        let (channel, _send_started, _receive_started, shutdown_started) =
+            BlockingClientChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint = CmEndpoint::new("test.invalid", 1, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let mut shutdown = Box::pin(client.shutdown());
+        tokio::select! {
+            result = &mut shutdown => panic!("blocked shutdown completed: {result:?}"),
+            _ = shutdown_started.notified() => {}
+        }
+        drop(shutdown);
+
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_client_connects_with_discovery_after_a_transient_failure() {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ScriptedConnectChannel::new(
+            [
+                Err(super::super::AsyncTcpChannelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "first candidate refused",
+                ))),
+                Ok(()),
+            ],
+            attempted.clone(),
+        );
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let first =
+            CmEndpoint::new("first.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let second =
+            CmEndpoint::new("second.invalid", 27018, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery = CmDiscovery::new(
+            vec![
+                DiscoveryCandidate::new(first.clone(), 0),
+                DiscoveryCandidate::new(second.clone(), 1),
+            ],
+            3,
+        )
+        .unwrap();
+
+        let connected = client
+            .connect_with_discovery(
+                &mut discovery,
+                DiscoveryConnectPolicy {
+                    max_attempts: 2,
+                    overall_timeout: TokioDuration::from_secs(1),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(connected.endpoint(), &second);
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["first.invalid".to_owned(), "second.invalid".to_owned()]
+        );
+        assert_eq!(
+            discovery.health(&first).unwrap(),
+            super::super::DiscoveryHealth {
+                failures: 1,
+                excluded: false,
+            }
+        );
+        assert_eq!(
+            discovery.health(&second).unwrap(),
+            super::super::DiscoveryHealth::default()
+        );
+        assert!(client.is_connected());
+        assert!(client.link().channel().is_connected());
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_returns_the_last_transient_failure() {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ScriptedConnectChannel::new(
+            [
+                Err(super::super::AsyncTcpChannelError::ConnectTimeout),
+                Err(super::super::AsyncTcpChannelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "second candidate reset",
+                ))),
+            ],
+            attempted.clone(),
+        );
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let first =
+            CmEndpoint::new("first.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let second =
+            CmEndpoint::new("second.invalid", 27018, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery = CmDiscovery::new(
+            vec![
+                DiscoveryCandidate::new(first.clone(), 0),
+                DiscoveryCandidate::new(second.clone(), 1),
+            ],
+            3,
+        )
+        .unwrap();
+
+        let error = client
+            .connect_with_discovery(
+                &mut discovery,
+                DiscoveryConnectPolicy {
+                    max_attempts: 2,
+                    overall_timeout: TokioDuration::from_secs(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AsyncCmDiscoveryError::Candidate {
+                candidate,
+                failure: DiscoveryFailure::ConnectionReset,
+                ..
+            } if candidate == second
+        ));
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["first.invalid".to_owned(), "second.invalid".to_owned()]
+        );
+        assert_eq!(discovery.health(&first).unwrap().failures, 1);
+        assert_eq!(discovery.health(&second).unwrap().failures, 1);
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_stops_on_a_non_failoverable_error() {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ScriptedConnectChannel::new(
+            [
+                Err(super::super::AsyncTcpChannelError::UnsupportedTransport(
+                    super::super::CmTransport::WebSocket,
+                )),
+                Ok(()),
+            ],
+            attempted.clone(),
+        );
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let first =
+            CmEndpoint::new("first.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let second =
+            CmEndpoint::new("second.invalid", 27018, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery = CmDiscovery::new(
+            vec![
+                DiscoveryCandidate::new(first.clone(), 0),
+                DiscoveryCandidate::new(second, 1),
+            ],
+            3,
+        )
+        .unwrap();
+
+        let error = client
+            .connect_with_discovery(
+                &mut discovery,
+                DiscoveryConnectPolicy {
+                    max_attempts: 2,
+                    overall_timeout: TokioDuration::from_secs(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AsyncCmDiscoveryError::Candidate {
+                candidate,
+                failure: DiscoveryFailure::RequiresCallerAction,
+                ..
+            } if candidate == first
+        ));
+        assert_eq!(*attempted.lock().unwrap(), vec!["first.invalid".to_owned()]);
+        assert!(discovery.health(&first).unwrap().excluded);
+        assert!(!client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_rejects_invalid_policy_and_busy_clients() {
+        let channel = ScriptedConnectChannel::new(
+            [Ok(())],
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint =
+            CmEndpoint::new("candidate.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery =
+            CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint.clone(), 0)], 1).unwrap();
+        assert!(matches!(
+            client
+                .connect_with_discovery(
+                    &mut discovery,
+                    DiscoveryConnectPolicy {
+                        max_attempts: 0,
+                        overall_timeout: TokioDuration::from_secs(1),
+                    },
+                )
+                .await,
+            Err(AsyncCmDiscoveryError::InvalidPolicy)
+        ));
+
+        client.connect(&endpoint).await.unwrap();
+        assert!(matches!(
+            client
+                .connect_with_discovery(&mut discovery, DiscoveryConnectPolicy::default())
+                .await,
+            Err(AsyncCmDiscoveryError::Busy {
+                connected: true,
+                pending: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn discovery_classifier_preserves_resolution_and_refusal_categories() {
+        let resolution = AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+            super::super::AsyncTcpChannelError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "candidate was not resolved",
+            )),
+        ));
+        assert_eq!(
+            classify_connect_failure(&resolution),
+            Some(DiscoveryFailure::NameResolution)
+        );
+
+        let refused = AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+            super::super::AsyncTcpChannelError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "candidate refused",
+            )),
+        ));
+        assert_eq!(
+            classify_connect_failure(&refused),
+            Some(DiscoveryFailure::ConnectionRefused)
+        );
+
+        assert_eq!(
+            classify_connect_failure(&AsyncCmClientError::InvalidConfig),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_deadline_closes_current_attempt() {
+        let (channel, started) = BlockingConnectChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint =
+            CmEndpoint::new("candidate.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery =
+            CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint.clone(), 0)], 3).unwrap();
+
+        let mut connection = Box::pin(client.connect_with_discovery(
+            &mut discovery,
+            DiscoveryConnectPolicy {
+                max_attempts: 1,
+                overall_timeout: TokioDuration::from_millis(10),
+            },
+        ));
+        tokio::select! {
+            result = &mut connection => panic!("blocked discovery connect completed: {result:?}"),
+            _ = started.notified() => {}
+        }
+        let error = tokio::time::timeout(TokioDuration::from_secs(1), &mut connection)
+            .await
+            .unwrap()
+            .unwrap_err();
+        drop(connection);
+
+        assert!(matches!(
+            error,
+            AsyncCmDiscoveryError::DeadlineExceeded {
+                attempts: 1,
+                candidate: Some(candidate),
+            } if candidate == endpoint
+        ));
+        assert_eq!(discovery.health(&endpoint).unwrap().failures, 1);
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_skips_excluded_candidates() {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ScriptedConnectChannel::new([Ok(())], attempted.clone());
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint =
+            CmEndpoint::new("excluded.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery =
+            CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint.clone(), 0)], 1).unwrap();
+        discovery
+            .record_failure(&endpoint, DiscoveryFailure::RequiresCallerAction)
+            .unwrap();
+
+        assert!(matches!(
+            client
+                .connect_with_discovery(&mut discovery, DiscoveryConnectPolicy::default())
+                .await,
+            Err(AsyncCmDiscoveryError::NoEligibleCandidate)
+        ));
+        assert!(attempted.lock().unwrap().is_empty());
+        assert!(!client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn cancelling_discovery_connect_closes_channel_without_penalizing_candidate() {
+        let (channel, started) = BlockingConnectChannel::new();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint =
+            CmEndpoint::new("candidate.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery =
+            CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint.clone(), 0)], 1).unwrap();
+        let mut connection = Box::pin(
+            client.connect_with_discovery(&mut discovery, DiscoveryConnectPolicy::default()),
+        );
+        tokio::select! {
+            result = &mut connection => panic!("blocked discovery connect completed: {result:?}"),
+            _ = started.notified() => {}
+        }
+        drop(connection);
+
+        assert!(!client.is_connected());
+        assert!(!client.link().channel().is_connected());
+        assert_eq!(
+            discovery.health(&endpoint).unwrap(),
+            super::super::DiscoveryHealth::default()
+        );
+    }
+}

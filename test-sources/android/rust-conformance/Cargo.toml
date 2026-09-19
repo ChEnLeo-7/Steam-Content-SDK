@@ -1,0 +1,12 @@
+[package]
+name = "sc-android-conformance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+sc-depot = { path = "../../../crates/sc-depot" }
+sc-stream = { path = "../../../crates/sc-stream" }
+sc-types = { path = "../../../crates/sc-types" }

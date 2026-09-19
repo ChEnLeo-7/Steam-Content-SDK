@@ -1,0 +1,2461 @@
+//! High-level, platform-neutral Rust API for the Steam Content SDK.
+//!
+//! Protocol-independent session, Workshop, download, and stream implementations are composed
+//! through explicitly injected providers. Missing providers return [`ContentError::Unsupported`]
+//! rather than pretending to authenticate or returning fabricated content.
+
+mod account_session;
+mod anonymous_session;
+
+pub use sc_runtime::{
+    CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, EngineOptions,
+    EngineState, EventBus, EventBusError, EventReceiver, Maturity, RuntimeEvent, StreamHandle,
+    StreamId, TaskHandle,
+};
+use sc_runtime::{CapabilityReport as RuntimeCapabilityReport, Engine};
+pub use sc_session::{
+    AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
+    ConnectionState, HeartbeatDecision, PendingFailure, SecretText, SessionError, SessionEvent,
+};
+pub use sc_types::{
+    AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, WorkshopId,
+};
+pub use sc_workshop::{
+    AccountId, AuthorQuery, Authorization, AuthorizationRequirement,
+    CapabilityDescriptor as WorkshopCapabilityDescriptor,
+    CapabilityReport as WorkshopCapabilityReport, CommentId, CommentQuery, CommentSort, DataSource,
+    Degradation, DegradationReason, Field, InteractionRequest, InteractionResult, PageRequest,
+    PersonalList, PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced,
+    VisibilityFilter, WorkshopCapability, WorkshopComment, WorkshopContentType, WorkshopDetail,
+    WorkshopError, WorkshopErrorCode, WorkshopFilter, WorkshopInteraction, WorkshopPage,
+    WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary, WorkshopTag,
+};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+pub use account_session::{
+    AccountAppContentProbe, AccountContentProbeCause, AccountContentProbeError,
+    AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
+    AccountSessionProvider, AccountSessionProviderError, InMemoryAccountPasswordProvider,
+};
+pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
+
+/// A boxed asynchronous operation used by injected providers.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Version of the platform-neutral WallHub application-service contract.
+pub const APPLICATION_API_VERSION: u32 = 1;
+
+/// Operating-system capabilities supplied around, never implemented inside, the Steam core.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PlatformPort {
+    SecureStore,
+    DeviceIdentity,
+    TrustRoots,
+    ProxyPolicy,
+    NetworkMonitor,
+    StorageRoot,
+    BackgroundLifecycle,
+    Notifications,
+    ExportDestination,
+    PlaybackOutput,
+    ProductConversion,
+}
+
+impl PlatformPort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecureStore => "secure_store",
+            Self::DeviceIdentity => "device_identity",
+            Self::TrustRoots => "trust_roots",
+            Self::ProxyPolicy => "proxy_policy",
+            Self::NetworkMonitor => "network_monitor",
+            Self::StorageRoot => "storage_root",
+            Self::BackgroundLifecycle => "background_lifecycle",
+            Self::Notifications => "notifications",
+            Self::ExportDestination => "export_destination",
+            Self::PlaybackOutput => "playback_output",
+            Self::ProductConversion => "product_conversion",
+        }
+    }
+
+    /// Ports required by the shared Rust service rather than optional product integrations.
+    pub const fn required_by_core(self) -> bool {
+        matches!(
+            self,
+            Self::SecureStore
+                | Self::DeviceIdentity
+                | Self::TrustRoots
+                | Self::NetworkMonitor
+                | Self::StorageRoot
+        )
+    }
+}
+
+/// Configuration snapshot used to reject incomplete platform wiring before network work starts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlatformPortReport {
+    configured: Vec<PlatformPort>,
+}
+
+impl PlatformPortReport {
+    pub fn new(mut configured: Vec<PlatformPort>) -> Self {
+        configured.sort_by_key(|port| port.as_str());
+        configured.dedup();
+        Self { configured }
+    }
+
+    pub fn is_configured(&self, port: PlatformPort) -> bool {
+        self.configured.contains(&port)
+    }
+
+    pub fn configured(&self) -> &[PlatformPort] {
+        &self.configured
+    }
+
+    pub fn missing_required(&self) -> Vec<PlatformPort> {
+        const REQUIRED: [PlatformPort; 5] = [
+            PlatformPort::SecureStore,
+            PlatformPort::DeviceIdentity,
+            PlatformPort::TrustRoots,
+            PlatformPort::NetworkMonitor,
+            PlatformPort::StorageRoot,
+        ];
+        REQUIRED
+            .into_iter()
+            .filter(|port| !self.is_configured(*port))
+            .collect()
+    }
+}
+
+/// Options for constructing a high-level content engine.
+#[derive(Clone, Default)]
+pub struct ContentEngineOptions {
+    /// Runtime options, including the bounded engine event queue capacity.
+    pub runtime: EngineOptions,
+    /// Optional data-plane download implementation supplied by the host application.
+    pub download_provider: Option<Arc<dyn DownloadProvider>>,
+    /// Optional random-access stream implementation supplied by the host application.
+    pub stream_provider: Option<Arc<dyn StreamProvider>>,
+    /// Optional session implementation supplied by the host application.
+    pub session_provider: Option<Arc<dyn SessionProvider>>,
+    /// Optional host-owned source for an account password. Passwords are requested only when an
+    /// account login starts and remain inside the provider's bounded authentication operation.
+    pub account_password_provider: Option<Arc<dyn AccountPasswordProvider>>,
+    /// Optional Workshop implementation supplied by the host application.
+    pub workshop_provider: Option<Arc<dyn WorkshopProvider>>,
+    /// Optional hook used to cancel or close provider-owned background activity.
+    pub provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
+    /// Platform ports configured by the host. This is descriptive until a live provider requires a
+    /// particular port; it is exposed here so every binding reports the same wiring state.
+    pub platform_ports: Option<PlatformPortReport>,
+}
+
+impl fmt::Debug for ContentEngineOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContentEngineOptions")
+            .field("runtime", &self.runtime)
+            .field("download_provider", &self.download_provider.is_some())
+            .field("stream_provider", &self.stream_provider.is_some())
+            .field("session_provider", &self.session_provider.is_some())
+            .field(
+                "account_password_provider",
+                &self.account_password_provider.is_some(),
+            )
+            .field("workshop_provider", &self.workshop_provider.is_some())
+            .field("provider_close_hook", &self.provider_close_hook.is_some())
+            .field("platform_ports", &self.platform_ports)
+            .finish()
+    }
+}
+
+impl ContentEngineOptions {
+    /// Installs an injected download provider.
+    pub fn with_download_provider(mut self, provider: Arc<dyn DownloadProvider>) -> Self {
+        self.download_provider = Some(provider);
+        self
+    }
+
+    /// Installs an injected stream provider.
+    pub fn with_stream_provider(mut self, provider: Arc<dyn StreamProvider>) -> Self {
+        self.stream_provider = Some(provider);
+        self
+    }
+
+    /// Installs an injected session provider.
+    pub fn with_session_provider(mut self, provider: Arc<dyn SessionProvider>) -> Self {
+        self.session_provider = Some(provider);
+        self
+    }
+
+    /// Installs a host-owned account password source.
+    pub fn with_account_password_provider(
+        mut self,
+        provider: Arc<dyn AccountPasswordProvider>,
+    ) -> Self {
+        self.account_password_provider = Some(provider);
+        self
+    }
+
+    /// Installs an injected Workshop provider.
+    pub fn with_workshop_provider(mut self, provider: Arc<dyn WorkshopProvider>) -> Self {
+        self.workshop_provider = Some(provider);
+        self
+    }
+
+    /// Installs the engine-owned provider cancellation/close hook.
+    pub fn with_provider_close_hook(mut self, hook: Arc<dyn ProviderCloseHook>) -> Self {
+        self.provider_close_hook = Some(hook);
+        self
+    }
+
+    pub fn with_platform_ports(mut self, ports: PlatformPortReport) -> Self {
+        self.platform_ports = Some(ports);
+        self
+    }
+
+    /// Lets the Rust application service construct its own anonymous CM provider. The host supplies
+    /// only the physical channel and candidate plan; it does not assemble protocol/session objects.
+    pub fn with_anonymous_session<C: sc_protocol::AsyncCmChannel + 'static>(
+        mut self,
+        channel: C,
+        client_config: sc_protocol::CmClientConfig,
+        discovery: sc_protocol::CmDiscovery,
+        connect_policy: sc_protocol::DiscoveryConnectPolicy,
+        protocol_version: u32,
+    ) -> Result<Self, ContentError> {
+        let provider = AnonymousSessionProvider::new(
+            channel,
+            client_config,
+            discovery,
+            connect_policy,
+            protocol_version,
+            self.runtime.event_capacity,
+        )
+        .map_err(|error| {
+            ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+        })?;
+        self.session_provider = Some(Arc::new(provider));
+        Ok(self)
+    }
+
+    /// Lets the Rust application service construct an account-authentication provider. The host
+    /// supplies only the channel, candidate plan, and a password source; credentials never enter
+    /// [`LoginRequest`] or the stable binding payload.
+    pub fn with_account_session<C: sc_protocol::AsyncCmChannel + 'static>(
+        mut self,
+        channel: C,
+        client_config: sc_protocol::CmClientConfig,
+        discovery: sc_protocol::CmDiscovery,
+        connect_policy: sc_protocol::DiscoveryConnectPolicy,
+        session_config: AccountSessionConfig,
+    ) -> Result<Self, ContentError> {
+        let password_provider = self.account_password_provider.clone().ok_or_else(|| {
+            ContentError::Sdk(SdkError::new(
+                ErrorCode::InvalidInput,
+                "account password provider is required",
+            ))
+        })?;
+        let provider = AccountSessionProvider::new(
+            channel,
+            client_config,
+            discovery,
+            connect_policy,
+            AccountSessionConfig {
+                event_capacity: self.runtime.event_capacity,
+                ..session_config
+            },
+            password_provider,
+        )
+        .map_err(|error| {
+            ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+        })?;
+        self.session_provider = Some(Arc::new(provider));
+        Ok(self)
+    }
+}
+
+/// A narrow lifecycle hook for provider-owned work that is not represented by a task or stream.
+///
+/// The engine invokes this hook at most once, even when cloned engine owners race to close. The
+/// implementation should synchronously request cancellation and must not wait for provider work to
+/// finish.
+pub trait ProviderCloseHook: Send + Sync {
+    fn close(&self);
+}
+
+/// High-level SDK errors, including explicit unsupported operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContentError {
+    /// A runtime lifecycle or provider failure.
+    Sdk(SdkError),
+    /// A session provider returned a typed authentication or lifecycle failure.
+    Session(SessionError),
+    /// A Workshop provider returned a typed service failure.
+    Workshop(WorkshopError),
+    /// An operation intentionally unavailable in this release.
+    Unsupported {
+        operation: &'static str,
+        capability: Capability,
+        maturity: Maturity,
+    },
+    /// A bounded event receiver fell behind and lost events.
+    EventQueueOverflow { dropped: u64 },
+    /// A task or stream was cancelled by its owner.
+    Cancelled,
+    /// A task or stream was closed before the operation was used.
+    Closed,
+}
+
+impl ContentError {
+    fn unsupported(operation: &'static str, capability: Capability) -> Self {
+        let maturity = match capability {
+            Capability::SessionControlPlane | Capability::WorkshopControlPlane => {
+                Maturity::Experimental
+            }
+            Capability::DownloadProviderComposition | Capability::StreamProviderComposition => {
+                Maturity::Preview
+            }
+            _ => Maturity::Experimental,
+        };
+        Self::Unsupported {
+            operation,
+            capability,
+            maturity,
+        }
+    }
+
+    fn provider(operation: &'static str, error: SdkError) -> Self {
+        Self::Sdk(error.with_context(operation))
+    }
+}
+
+impl fmt::Display for ContentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sdk(error) => error.fmt(formatter),
+            Self::Session(error) => error.fmt(formatter),
+            Self::Workshop(error) => error.fmt(formatter),
+            Self::Unsupported {
+                operation,
+                capability,
+                maturity,
+            } => write!(
+                formatter,
+                "operation {operation} is unavailable ({capability}, {maturity})"
+            ),
+            Self::EventQueueOverflow { dropped } => {
+                write!(
+                    formatter,
+                    "event queue overflowed; dropped {dropped} events"
+                )
+            }
+            Self::Cancelled => formatter.write_str("operation was cancelled"),
+            Self::Closed => formatter.write_str("operation handle is closed"),
+        }
+    }
+}
+
+impl std::error::Error for ContentError {}
+
+impl From<SdkError> for ContentError {
+    fn from(error: SdkError) -> Self {
+        Self::Sdk(error)
+    }
+}
+
+impl From<SessionError> for ContentError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+impl From<WorkshopError> for ContentError {
+    fn from(error: WorkshopError) -> Self {
+        Self::Workshop(error)
+    }
+}
+
+fn map_event_error(error: EventBusError) -> ContentError {
+    match error {
+        EventBusError::Overflow { dropped } => ContentError::EventQueueOverflow { dropped },
+        EventBusError::Closed => ContentError::Closed,
+        EventBusError::Empty => ContentError::Closed,
+    }
+}
+
+/// A content identity accepted by an injected data-plane provider.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ContentId {
+    pub app_id: AppId,
+    pub depot_id: DepotId,
+    pub manifest_id: ManifestId,
+}
+
+impl ContentId {
+    /// Creates a fully specified depot content identity.
+    pub const fn new(app_id: AppId, depot_id: DepotId, manifest_id: ManifestId) -> Self {
+        Self {
+            app_id,
+            depot_id,
+            manifest_id,
+        }
+    }
+}
+
+/// A data-plane download request.  Credentials, keys, URLs, and filesystem paths remain provider
+/// concerns and never enter this high-level model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadRequest {
+    pub content: ContentId,
+}
+
+/// A summary returned after an injected provider finishes a download.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DownloadResult {
+    /// Bytes that the provider reports as durably committed.
+    pub committed_bytes: u64,
+}
+
+/// An injected download data-plane implementation.
+pub trait DownloadProvider: Send + Sync {
+    /// Starts a provider-owned download and emits typed task events through `events`.
+    fn start<'a>(
+        &'a self,
+        request: DownloadRequest,
+        cancellation: CancellationToken,
+        events: EventBus<TaskEvent>,
+    ) -> BoxFuture<'a, Result<DownloadResult, SdkError>>;
+}
+
+/// A task returned by [`DownloadManager::start`].
+pub struct DownloadTask {
+    handle: TaskHandle,
+    events: EventReceiver<TaskEvent>,
+    completion: Option<JoinHandle<Result<DownloadResult, ContentError>>>,
+}
+
+impl DownloadTask {
+    /// Returns the task identity.
+    pub const fn id(&self) -> TaskId {
+        self.handle.id()
+    }
+
+    /// Receives the next task event.  `Ok(None)` means the provider completed and closed its bus.
+    pub async fn next_event(&mut self) -> Result<Option<TaskEvent>, ContentError> {
+        match self.events.recv().await {
+            Ok(event) => Ok(Some(event)),
+            Err(EventBusError::Closed) => Ok(None),
+            Err(error) => Err(map_event_error(error)),
+        }
+    }
+
+    /// Waits for provider completion.  Events may still be available before this resolves.
+    pub async fn wait(mut self) -> Result<DownloadResult, ContentError> {
+        let completion = self.completion.take().ok_or_else(|| {
+            ContentError::Sdk(SdkError::new(
+                ErrorCode::InternalError,
+                "download task completion handle is missing",
+            ))
+        })?;
+        completion.await.map_err(|_| {
+            ContentError::Sdk(SdkError::new(
+                ErrorCode::InternalError,
+                "download task panicked",
+            ))
+        })?
+    }
+
+    /// Requests cooperative cancellation.  The return value is true only for the first request.
+    pub fn cancel(&self) -> bool {
+        self.handle.cancel()
+    }
+
+    /// Closes the task handle and propagates cancellation.  Repeated calls are harmless.
+    pub fn close(&self) -> bool {
+        self.handle.close()
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.handle.is_cancelled()
+    }
+
+    /// Returns whether this task handle has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+}
+
+impl fmt::Debug for DownloadTask {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DownloadTask")
+            .field("id", &self.id())
+            .field("cancelled", &self.is_cancelled())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl Drop for DownloadTask {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(completion) = &self.completion {
+            completion.abort();
+        }
+    }
+}
+
+/// Composes an injected download provider with runtime task lifetime and events.
+#[derive(Clone)]
+pub struct DownloadManager {
+    engine: Engine,
+    provider: Option<Arc<dyn DownloadProvider>>,
+    event_capacity: usize,
+}
+
+impl DownloadManager {
+    /// Starts a provider-backed download task.
+    pub async fn start(&self, request: DownloadRequest) -> Result<DownloadTask, ContentError> {
+        let provider = self.provider.clone().ok_or_else(|| {
+            ContentError::unsupported("download", Capability::DownloadProviderComposition)
+        })?;
+        let handle = self.engine.create_task().map_err(ContentError::Sdk)?;
+        let events = EventBus::new(self.event_capacity).map_err(ContentError::Sdk)?;
+        let receiver = events.subscribe();
+        let task_id = handle.id();
+        let cancellation = handle.cancellation_token();
+        let _ = events.publish(TaskEvent::TaskCreated { task_id });
+        let completion_events = events.clone();
+        let completion_handle = handle.clone();
+        let completion = tokio::spawn(async move {
+            let result = provider.start(request, cancellation, events.clone()).await;
+            if completion_handle.is_cancelled() {
+                let _ = completion_events.publish(TaskEvent::Cancelled);
+                completion_events.close();
+                completion_handle.finish();
+                return Err(ContentError::Cancelled);
+            }
+            match result {
+                Ok(result) => {
+                    let _ = completion_events.publish(TaskEvent::Completed);
+                    completion_events.close();
+                    completion_handle.finish();
+                    Ok(result)
+                }
+                Err(error) => {
+                    if error.code == ErrorCode::Cancelled {
+                        completion_handle.cancel();
+                        let _ = completion_events.publish(TaskEvent::Cancelled);
+                        completion_events.close();
+                        completion_handle.finish();
+                        return Err(ContentError::Cancelled);
+                    }
+                    let _ = completion_events.publish(TaskEvent::Failed {
+                        error: error.clone(),
+                    });
+                    completion_events.close();
+                    let result = Err(ContentError::provider("download provider", error));
+                    completion_handle.finish();
+                    result
+                }
+            }
+        });
+        Ok(DownloadTask {
+            handle,
+            events: receiver,
+            completion: Some(completion),
+        })
+    }
+}
+
+/// A stream request with no platform-specific path or player type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamRequest {
+    pub content: ContentId,
+}
+
+/// A caller-owned destination for a random-access read.
+pub trait RangeReader: Send + Sync {
+    /// Reads at most `destination.len()` bytes at a checked 64-bit offset.
+    fn read_at<'a>(
+        &'a self,
+        offset: u64,
+        destination: &'a mut [u8],
+    ) -> BoxFuture<'a, Result<usize, SdkError>>;
+}
+
+/// An injected stream data-plane implementation.
+pub trait StreamProvider: Send + Sync {
+    /// Opens a provider-owned random-access source.
+    fn open<'a>(
+        &'a self,
+        request: StreamRequest,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'a, Result<Arc<dyn RangeReader>, SdkError>>;
+}
+
+/// A random-access stream composed over an injected provider.
+pub struct PlaybackStream {
+    handle: StreamHandle,
+    reader: Arc<dyn RangeReader>,
+}
+
+impl PlaybackStream {
+    /// Returns the stream identity.
+    pub const fn id(&self) -> sc_runtime::StreamId {
+        self.handle.id()
+    }
+
+    /// Reads a range into a caller-owned buffer.
+    pub async fn read_at(
+        &self,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> Result<usize, ContentError> {
+        if self.handle.is_closed() {
+            return Err(ContentError::Closed);
+        }
+        if self.handle.is_cancelled() {
+            return Err(ContentError::Cancelled);
+        }
+        let destination_length = u64::try_from(destination.len()).map_err(|_| {
+            ContentError::Sdk(SdkError::new(
+                ErrorCode::InvalidInput,
+                "read destination is too large",
+            ))
+        })?;
+        offset.checked_add(destination_length).ok_or_else(|| {
+            ContentError::Sdk(SdkError::new(
+                ErrorCode::InvalidInput,
+                "read range overflows the 64-bit offset",
+            ))
+        })?;
+        let read = self
+            .reader
+            .read_at(offset, destination)
+            .await
+            .map_err(|error| ContentError::provider("stream provider", error))?;
+        if read > destination.len() {
+            return Err(ContentError::Sdk(SdkError::new(
+                ErrorCode::InternalError,
+                "stream provider returned more bytes than requested",
+            )));
+        }
+        if self.handle.is_cancelled() {
+            return Err(ContentError::Cancelled);
+        }
+        Ok(read)
+    }
+
+    /// Requests cooperative cancellation.  The return value is true only for the first request.
+    pub fn cancel(&self) -> bool {
+        self.handle.cancel()
+    }
+
+    /// Closes the stream and propagates cancellation.  Repeated calls are harmless.
+    pub fn close(&self) -> bool {
+        self.handle.close()
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.handle.is_cancelled()
+    }
+
+    /// Returns whether this stream handle has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+}
+
+impl fmt::Debug for PlaybackStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PlaybackStream")
+            .field("id", &self.id())
+            .field("cancelled", &self.is_cancelled())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl Drop for PlaybackStream {
+    fn drop(&mut self) {
+        self.handle.close();
+    }
+}
+
+/// Composes an injected range provider with runtime stream lifetime.
+#[derive(Clone)]
+pub struct StreamManager {
+    engine: Engine,
+    provider: Option<Arc<dyn StreamProvider>>,
+}
+
+impl StreamManager {
+    /// Opens an injected random-access stream.
+    pub async fn open(&self, request: StreamRequest) -> Result<PlaybackStream, ContentError> {
+        let provider = self.provider.clone().ok_or_else(|| {
+            ContentError::unsupported("open stream", Capability::StreamProviderComposition)
+        })?;
+        let handle = self.engine.create_stream().map_err(ContentError::Sdk)?;
+        let cancellation = handle.cancellation_token();
+        match provider.open(request, cancellation).await {
+            Ok(_reader) if handle.is_cancelled() => {
+                handle.close();
+                Err(ContentError::Cancelled)
+            }
+            Ok(reader) => Ok(PlaybackStream { handle, reader }),
+            Err(error) => {
+                handle.close();
+                Err(ContentError::provider("stream provider", error))
+            }
+        }
+    }
+}
+
+/// Session state from the injected protocol-independent session boundary.
+pub type SessionState = ConnectionState;
+
+/// Session operations independently advertised by an injected provider.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SessionCapability {
+    State,
+    Events,
+    AnonymousLogin,
+    AccountLogin,
+    ChallengeResponse,
+    Logout,
+}
+
+/// One session operation and its current availability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionCapabilityDescriptor {
+    pub capability: SessionCapability,
+    pub available: bool,
+}
+
+/// Operation-level session capabilities reported without attempting authentication.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionCapabilityReport {
+    pub capabilities: Vec<SessionCapabilityDescriptor>,
+}
+
+impl SessionCapabilityReport {
+    /// Returns whether the provider advertises one session operation.
+    pub fn supports(&self, capability: SessionCapability) -> bool {
+        self.capabilities
+            .iter()
+            .any(|descriptor| descriptor.capability == capability && descriptor.available)
+    }
+
+    fn any_available(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|descriptor| descriptor.available)
+    }
+}
+
+/// A request for a future control-plane login operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoginRequest {
+    Anonymous,
+    Account { account_name: String },
+}
+
+/// Stable business commands shared by graphical frontends and language bindings.
+///
+/// These commands contain user intent, never protocol packets, credentials, Depot Keys, tokens,
+/// signed URLs, or raw protobuf bodies. Handle-producing operations return their handle through the
+/// binding-specific asynchronous result rather than embedding it in this value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApplicationCommand {
+    StartEngine,
+    CloseEngine,
+    RestoreSession,
+    Login(LoginRequest),
+    RespondToChallenge(ChallengeResponse),
+    Logout,
+    QueryWorkshop(WorkshopQuery),
+    ResolveWorkshop { workshop_id: WorkshopId },
+    StartDownload { content: ContentId },
+    PauseDownload { task_id: TaskId },
+    ResumeDownload { task_id: TaskId },
+    CancelDownload { task_id: TaskId },
+    OpenStream { content: ContentId },
+    CloseStream { stream_id: StreamId },
+    SetCacheLimit { bytes: u64 },
+    EvictCache { target_bytes: u64 },
+    ReconcileStorage,
+}
+
+impl ApplicationCommand {
+    /// Stable command name used by bindings without serializing Rust enum layout.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::StartEngine => "engine.start",
+            Self::CloseEngine => "engine.close",
+            Self::RestoreSession => "session.restore",
+            Self::Login(_) => "session.login",
+            Self::RespondToChallenge(_) => "session.respond_to_challenge",
+            Self::Logout => "session.logout",
+            Self::QueryWorkshop(_) => "workshop.query",
+            Self::ResolveWorkshop { .. } => "workshop.resolve",
+            Self::StartDownload { .. } => "download.start",
+            Self::PauseDownload { .. } => "download.pause",
+            Self::ResumeDownload { .. } => "download.resume",
+            Self::CancelDownload { .. } => "download.cancel",
+            Self::OpenStream { .. } => "stream.open",
+            Self::CloseStream { .. } => "stream.close",
+            Self::SetCacheLimit { .. } => "cache.set_limit",
+            Self::EvictCache { .. } => "cache.evict",
+            Self::ReconcileStorage => "storage.reconcile",
+        }
+    }
+}
+
+/// Stable event families consumed by both WallHub graphical frontends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApplicationEvent {
+    Runtime(RuntimeEvent),
+    Session(SessionEvent),
+    Download { task_id: TaskId, event: TaskEvent },
+    StreamOpened { stream_id: StreamId },
+    StreamClosed { stream_id: StreamId },
+    CacheChanged { used_bytes: u64, limit_bytes: u64 },
+    NetworkChanged,
+}
+
+impl ApplicationEvent {
+    pub const fn family(&self) -> &'static str {
+        match self {
+            Self::Runtime(_) => "runtime",
+            Self::Session(_) => "session",
+            Self::Download { .. } => "download",
+            Self::StreamOpened { .. } | Self::StreamClosed { .. } => "stream",
+            Self::CacheChanged { .. } => "cache",
+            Self::NetworkChanged => "network",
+        }
+    }
+}
+
+/// A typed answer to a provider-issued authentication challenge.
+///
+/// Secret formatting is always redacted. Providers should consume the answer immediately and must
+/// not persist it outside host-owned secure storage.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ChallengeResponse {
+    pub challenge_id: String,
+    answer: String,
+}
+
+impl ChallengeResponse {
+    pub fn new(
+        challenge_id: impl Into<String>,
+        answer: impl Into<String>,
+    ) -> Result<Self, ContentError> {
+        let challenge_id = challenge_id.into();
+        let answer = answer.into();
+        if challenge_id.is_empty()
+            || challenge_id.chars().any(char::is_control)
+            || answer.is_empty()
+            || answer.chars().any(char::is_control)
+        {
+            return Err(ContentError::Sdk(SdkError::new(
+                ErrorCode::InvalidInput,
+                "authentication challenge response is invalid",
+            )));
+        }
+        Ok(Self {
+            challenge_id,
+            answer,
+        })
+    }
+
+    /// Exposes the secret only to the session provider that must consume it.
+    pub fn expose_answer(&self) -> &str {
+        &self.answer
+    }
+}
+
+impl fmt::Debug for ChallengeResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChallengeResponse")
+            .field("challenge_id", &self.challenge_id)
+            .field("answer", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ChallengeResponse {
+    fn drop(&mut self) {
+        self.answer.clear();
+    }
+}
+
+/// A protocol-independent session implementation owned by the host.
+///
+/// Providers own credentials, protocol adapters, and the session state machine. The high-level
+/// API only passes a sanitized login intent and exposes typed state/events to callers.
+pub trait SessionProvider: Send + Sync {
+    fn capabilities(&self) -> SessionCapabilityReport;
+    fn state(&self) -> SessionState;
+    fn events(&self) -> EventReceiver<SessionEvent>;
+    fn login<'a>(&'a self, request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>>;
+    fn respond_to_challenge<'a>(
+        &'a self,
+        response: ChallengeResponse,
+    ) -> BoxFuture<'a, Result<(), SessionError>>;
+    fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>>;
+}
+
+/// A session facade over the configured provider, or explicit unsupported behavior when absent.
+#[derive(Clone)]
+pub struct Session {
+    provider: Option<Arc<dyn SessionProvider>>,
+    capabilities: Option<SessionCapabilityReport>,
+    lifecycle: Arc<ControlPlaneLifecycle>,
+}
+
+impl Session {
+    /// Returns operation-level capabilities from the configured session provider.
+    pub fn capabilities(&self) -> Result<SessionCapabilityReport, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.provider
+            .as_ref()
+            .map(|provider| provider.capabilities())
+            .ok_or_else(|| {
+                ContentError::unsupported("session capabilities", Capability::SessionControlPlane)
+            })
+    }
+
+    /// Returns the provider state, or `Disconnected` when no provider is configured.
+    pub fn state(&self) -> Result<SessionState, ContentError> {
+        self.require(SessionCapability::State, "session state")?;
+        self.provider
+            .as_ref()
+            .map(|provider| provider.state())
+            .ok_or_else(|| {
+                ContentError::unsupported("session state", Capability::SessionControlPlane)
+            })
+    }
+
+    /// Subscribes to typed provider-owned state, heartbeat, and authentication events.
+    pub fn events(&self) -> Result<EventReceiver<SessionEvent>, ContentError> {
+        self.require(SessionCapability::Events, "session events")?;
+        self.provider
+            .as_ref()
+            .map(|provider| provider.events())
+            .ok_or_else(|| {
+                ContentError::unsupported("session events", Capability::SessionControlPlane)
+            })
+    }
+
+    /// Starts provider-owned anonymous or account authentication.
+    pub async fn login(&self, request: LoginRequest) -> Result<(), ContentError> {
+        let capability = match request {
+            LoginRequest::Anonymous => SessionCapability::AnonymousLogin,
+            LoginRequest::Account { .. } => SessionCapability::AccountLogin,
+        };
+        self.require(capability, "session login")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session login", Capability::SessionControlPlane)
+        })?;
+        provider.login(request).await.map_err(ContentError::Session)
+    }
+
+    /// Answers a typed authentication challenge without exposing protocol messages.
+    pub async fn respond_to_challenge(
+        &self,
+        response: ChallengeResponse,
+    ) -> Result<(), ContentError> {
+        self.require(SessionCapability::ChallengeResponse, "session challenge")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session challenge", Capability::SessionControlPlane)
+        })?;
+        provider
+            .respond_to_challenge(response)
+            .await
+            .map_err(ContentError::Session)
+    }
+
+    /// Ends the provider-owned session and lets the provider revoke host-held credentials as needed.
+    pub async fn logout(&self) -> Result<(), ContentError> {
+        self.require(SessionCapability::Logout, "session logout")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session logout", Capability::SessionControlPlane)
+        })?;
+        provider.logout().await.map_err(ContentError::Session)
+    }
+
+    fn require(
+        &self,
+        capability: SessionCapability,
+        operation: &'static str,
+    ) -> Result<(), ContentError> {
+        self.lifecycle.ensure_open()?;
+        if self
+            .capabilities
+            .as_ref()
+            .is_some_and(|report| report.supports(capability))
+        {
+            Ok(())
+        } else {
+            Err(ContentError::unsupported(
+                operation,
+                Capability::SessionControlPlane,
+            ))
+        }
+    }
+}
+
+/// A high-level Workshop client over the validated, provider-independent Workshop client.
+#[derive(Clone)]
+pub struct WorkshopClient {
+    client: Option<sc_workshop::WorkshopClient>,
+    capabilities: Option<WorkshopCapabilityReport>,
+    lifecycle: Arc<ControlPlaneLifecycle>,
+}
+
+impl WorkshopClient {
+    /// Returns an explicit unsupported error.
+    pub fn capabilities(&self) -> Result<WorkshopCapabilityReport, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.capabilities.clone().ok_or_else(|| {
+            ContentError::unsupported("workshop capabilities", Capability::WorkshopControlPlane)
+        })
+    }
+
+    pub async fn details(&self, item: WorkshopId) -> Result<Sourced<WorkshopDetail>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop details", Capability::WorkshopControlPlane)
+            })?
+            .details(item)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn search(
+        &self,
+        query: WorkshopQuery,
+    ) -> Result<Sourced<WorkshopPage<WorkshopSummary>>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop search", Capability::WorkshopControlPlane)
+            })?
+            .search(query)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn author_items(
+        &self,
+        query: AuthorQuery,
+    ) -> Result<Sourced<WorkshopPage<WorkshopSummary>>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop author items", Capability::WorkshopControlPlane)
+            })?
+            .author_items(query)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn personal_items(
+        &self,
+        authorization: Authorization,
+        query: PersonalQuery,
+    ) -> Result<Sourced<WorkshopPage<WorkshopSummary>>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported(
+                    "workshop personal items",
+                    Capability::WorkshopControlPlane,
+                )
+            })?
+            .personal_items(authorization, query)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn comments(
+        &self,
+        query: CommentQuery,
+    ) -> Result<Sourced<WorkshopPage<WorkshopComment>>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop comments", Capability::WorkshopControlPlane)
+            })?
+            .comments(query)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn set_subscribed(
+        &self,
+        request: InteractionRequest,
+    ) -> Result<Sourced<InteractionResult>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop subscribe", Capability::WorkshopControlPlane)
+            })?
+            .set_subscribed(request)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    pub async fn set_favorited(
+        &self,
+        request: InteractionRequest,
+    ) -> Result<Sourced<InteractionResult>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop favorite", Capability::WorkshopControlPlane)
+            })?
+            .set_favorited(request)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+}
+
+struct ControlPlaneLifecycle {
+    closing: AtomicBool,
+    provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
+}
+
+impl ControlPlaneLifecycle {
+    fn ensure_open(&self) -> Result<(), ContentError> {
+        if self.closing.load(Ordering::Acquire) {
+            Err(ContentError::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn begin_close(&self) -> bool {
+        !self.closing.swap(true, Ordering::AcqRel)
+    }
+
+    fn close_provider(&self) {
+        if let Some(hook) = &self.provider_close_hook {
+            hook.close();
+        }
+    }
+}
+
+/// The application-facing content engine.
+#[derive(Clone)]
+pub struct ContentEngine {
+    runtime: Engine,
+    download_provider: Option<Arc<dyn DownloadProvider>>,
+    stream_provider: Option<Arc<dyn StreamProvider>>,
+    session_provider: Option<Arc<dyn SessionProvider>>,
+    workshop_provider: Option<Arc<dyn WorkshopProvider>>,
+    session_capabilities: Option<SessionCapabilityReport>,
+    workshop_capabilities: Option<WorkshopCapabilityReport>,
+    lifecycle: Arc<ControlPlaneLifecycle>,
+    owners: Arc<()>,
+    event_capacity: usize,
+    platform_ports: Option<PlatformPortReport>,
+}
+
+impl ContentEngine {
+    /// Creates an engine in the `Created` state without contacting Steam.
+    pub fn new(options: ContentEngineOptions) -> Result<Self, ContentError> {
+        if let Some(ports) = &options.platform_ports {
+            let missing = ports.missing_required();
+            if !missing.is_empty() {
+                return Err(ContentError::Sdk(SdkError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "required platform ports are missing: {}",
+                        missing
+                            .iter()
+                            .map(|port| port.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                )));
+            }
+        }
+        let runtime = Engine::new(options.runtime).map_err(ContentError::Sdk)?;
+        let event_capacity = options.runtime.event_capacity;
+        let session_capabilities = options
+            .session_provider
+            .as_ref()
+            .map(|provider| provider.capabilities());
+        let workshop_capabilities = options
+            .workshop_provider
+            .as_ref()
+            .map(|provider| provider.capabilities());
+        Ok(Self {
+            runtime,
+            download_provider: options.download_provider,
+            stream_provider: options.stream_provider,
+            session_provider: options.session_provider,
+            workshop_provider: options.workshop_provider,
+            session_capabilities,
+            workshop_capabilities,
+            lifecycle: Arc::new(ControlPlaneLifecycle {
+                closing: AtomicBool::new(false),
+                provider_close_hook: options.provider_close_hook,
+            }),
+            owners: Arc::new(()),
+            event_capacity,
+            platform_ports: options.platform_ports,
+        })
+    }
+
+    /// Starts the engine.  Repeated starts are idempotent.
+    pub fn start(&self) -> Result<(), ContentError> {
+        self.runtime.start().map_err(ContentError::Sdk)
+    }
+
+    pub fn platform_ports(&self) -> Option<&PlatformPortReport> {
+        self.platform_ports.as_ref()
+    }
+
+    /// Closes the engine and propagates cancellation to child tasks and streams.
+    pub fn close(&self) -> Result<(), ContentError> {
+        let first_close = self.lifecycle.begin_close();
+        let result = self.runtime.close().map_err(ContentError::Sdk);
+        if first_close {
+            self.lifecycle.close_provider();
+        }
+        result
+    }
+
+    /// Alias for [`ContentEngine::close`].
+    pub fn shutdown(&self) -> Result<(), ContentError> {
+        self.close()
+    }
+
+    /// Returns the lifecycle state.
+    pub fn state(&self) -> EngineState {
+        self.runtime.state()
+    }
+
+    /// Returns runtime lifecycle and content-provider capability information.
+    pub fn capabilities(&self) -> RuntimeCapabilityReport {
+        let mut report = self.runtime.capabilities();
+        let control_plane_open = !self.lifecycle.closing.load(Ordering::Acquire);
+        if let Some(descriptor) = report
+            .capabilities
+            .iter_mut()
+            .find(|descriptor| descriptor.capability == Capability::DownloadProviderComposition)
+        {
+            descriptor.available = self.download_provider.is_some();
+        }
+        if let Some(descriptor) = report
+            .capabilities
+            .iter_mut()
+            .find(|d| d.capability == Capability::SessionControlPlane)
+        {
+            if control_plane_open
+                && self
+                    .session_capabilities
+                    .as_ref()
+                    .is_some_and(SessionCapabilityReport::any_available)
+            {
+                descriptor.available = true;
+                descriptor.maturity = Maturity::Preview;
+                descriptor.note = "available for operations advertised by the session provider";
+            }
+        }
+        if let Some(descriptor) = report
+            .capabilities
+            .iter_mut()
+            .find(|d| d.capability == Capability::WorkshopControlPlane)
+        {
+            if control_plane_open
+                && self.workshop_capabilities.as_ref().is_some_and(|report| {
+                    [
+                        WorkshopCapability::Details,
+                        WorkshopCapability::Search,
+                        WorkshopCapability::AuthorItems,
+                        WorkshopCapability::PersonalItems,
+                        WorkshopCapability::Comments,
+                        WorkshopCapability::Subscribe,
+                        WorkshopCapability::Favorite,
+                    ]
+                    .into_iter()
+                    .any(|capability| report.supports(capability))
+                })
+            {
+                descriptor.available = true;
+                descriptor.maturity = Maturity::Preview;
+                descriptor.note = "available for operations advertised by the Workshop provider";
+            }
+        }
+        if let Some(descriptor) = report
+            .capabilities
+            .iter_mut()
+            .find(|descriptor| descriptor.capability == Capability::StreamProviderComposition)
+        {
+            descriptor.available = self.stream_provider.is_some();
+        }
+        report
+    }
+
+    /// Returns the typed runtime event receiver.
+    pub fn events(&self) -> EventReceiver<RuntimeEvent> {
+        self.runtime.events()
+    }
+
+    /// Returns the session facade.
+    pub fn session(&self) -> Session {
+        Session {
+            provider: self.session_provider.clone(),
+            capabilities: self.session_capabilities.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
+        }
+    }
+
+    /// Returns the Workshop facade.
+    pub fn workshop(&self) -> WorkshopClient {
+        WorkshopClient {
+            client: self
+                .workshop_provider
+                .clone()
+                .map(sc_workshop::WorkshopClient::new),
+            capabilities: self.workshop_capabilities.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
+        }
+    }
+
+    /// Returns the provider-backed download manager.
+    pub fn downloads(&self) -> DownloadManager {
+        DownloadManager {
+            engine: self.runtime.clone(),
+            provider: self.download_provider.clone(),
+            event_capacity: self.event_capacity,
+        }
+    }
+
+    /// Returns the provider-backed stream manager.
+    pub fn streams(&self) -> StreamManager {
+        StreamManager {
+            engine: self.runtime.clone(),
+            provider: self.stream_provider.clone(),
+        }
+    }
+
+    /// Allocates a task handle for the native ABI without exposing the runtime engine itself.
+    ///
+    /// This is intentionally a small lifecycle seam; native callers still cannot submit Rust
+    /// futures or provider objects through the ABI.
+    pub fn runtime_task_for_ffi(&self) -> Result<TaskHandle, SdkError> {
+        self.runtime.create_task()
+    }
+}
+
+impl fmt::Debug for ContentEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContentEngine")
+            .field("state", &self.state())
+            .field("download_provider", &self.download_provider.is_some())
+            .field("stream_provider", &self.stream_provider.is_some())
+            .field("session_provider", &self.session_provider.is_some())
+            .field("workshop_provider", &self.workshop_provider.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ContentEngine {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.owners) == 1 {
+            let _ = self.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_types::{TaskProgress, Utf8Text};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct SuccessfulDownloadProvider;
+
+    impl DownloadProvider for SuccessfulDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                events
+                    .publish(TaskEvent::PhaseChanged {
+                        state: sc_types::TaskState::Downloading,
+                    })
+                    .map_err(|_| SdkError::new(ErrorCode::InternalError, "event bus closed"))?;
+                if cancellation.is_cancelled() {
+                    return Err(SdkError::new(ErrorCode::Cancelled, "provider cancelled"));
+                }
+                Ok(DownloadResult {
+                    committed_bytes: 12,
+                })
+            })
+        }
+    }
+
+    struct BlockingDownloadProvider {
+        observed_cancel: Arc<AtomicBool>,
+    }
+
+    impl DownloadProvider for BlockingDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            cancellation: CancellationToken,
+            _events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            let observed_cancel = Arc::clone(&self.observed_cancel);
+            Box::pin(async move {
+                cancellation.cancelled().await;
+                observed_cancel.store(true, Ordering::Release);
+                Err(SdkError::new(ErrorCode::Cancelled, "provider cancelled"))
+            })
+        }
+    }
+
+    struct MemoryReader {
+        bytes: Vec<u8>,
+    }
+
+    impl RangeReader for MemoryReader {
+        fn read_at<'a>(
+            &'a self,
+            offset: u64,
+            destination: &'a mut [u8],
+        ) -> BoxFuture<'a, Result<usize, SdkError>> {
+            Box::pin(async move {
+                let offset = usize::try_from(offset)
+                    .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "offset is too large"))?;
+                if offset >= self.bytes.len() {
+                    return Ok(0);
+                }
+                let count = destination.len().min(self.bytes.len() - offset);
+                destination[..count].copy_from_slice(&self.bytes[offset..offset + count]);
+                Ok(count)
+            })
+        }
+    }
+
+    struct MemoryStreamProvider;
+
+    impl StreamProvider for MemoryStreamProvider {
+        fn open<'a>(
+            &'a self,
+            _request: StreamRequest,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'a, Result<Arc<dyn RangeReader>, SdkError>> {
+            Box::pin(async {
+                Ok(Arc::new(MemoryReader {
+                    bytes: b"hello".to_vec(),
+                }) as Arc<dyn RangeReader>)
+            })
+        }
+    }
+
+    struct SyntheticSessionProvider {
+        state: Mutex<SessionState>,
+        logins: Mutex<Vec<LoginRequest>>,
+        challenge_answers: Mutex<Vec<String>>,
+        events: EventBus<SessionEvent>,
+    }
+
+    impl SessionProvider for SyntheticSessionProvider {
+        fn capabilities(&self) -> SessionCapabilityReport {
+            session_capabilities(true)
+        }
+
+        fn state(&self) -> SessionState {
+            *self.state.lock().unwrap()
+        }
+
+        fn events(&self) -> EventReceiver<SessionEvent> {
+            self.events.subscribe()
+        }
+
+        fn login<'a>(&'a self, request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+            Box::pin(async move {
+                self.logins.lock().unwrap().push(request.clone());
+                match request {
+                    LoginRequest::Anonymous => {
+                        *self.state.lock().unwrap() = SessionState::Authenticated;
+                        self.events
+                            .publish(SessionEvent::StateChanged(SessionState::Authenticated))
+                            .map_err(|_| SessionError::Closed)?;
+                    }
+                    LoginRequest::Account { .. } => {
+                        *self.state.lock().unwrap() = SessionState::Authenticating;
+                        self.events
+                            .publish(SessionEvent::AuthenticationChallenge(
+                                AuthenticationChallenge::Email {
+                                    challenge_id: "synthetic-challenge".into(),
+                                },
+                            ))
+                            .map_err(|_| SessionError::Closed)?;
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        fn respond_to_challenge<'a>(
+            &'a self,
+            response: ChallengeResponse,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            Box::pin(async move {
+                self.challenge_answers
+                    .lock()
+                    .unwrap()
+                    .push(response.expose_answer().into());
+                *self.state.lock().unwrap() = SessionState::Authenticated;
+                self.events
+                    .publish(SessionEvent::StateChanged(SessionState::Authenticated))
+                    .map_err(|_| SessionError::Closed)?;
+                Ok(())
+            })
+        }
+
+        fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+            Box::pin(async move {
+                *self.state.lock().unwrap() = SessionState::Disconnected;
+                self.events
+                    .publish(SessionEvent::LoggedOut { revoked: true })
+                    .map_err(|_| SessionError::Closed)?;
+                Ok(())
+            })
+        }
+    }
+
+    struct SyntheticWorkshopProvider;
+
+    impl sc_workshop::WorkshopProvider for SyntheticWorkshopProvider {
+        fn capabilities(&self) -> WorkshopCapabilityReport {
+            WorkshopCapabilityReport {
+                sources: vec![SourceCapabilities {
+                    source: DataSource::Synthetic,
+                    capabilities: vec![
+                        workshop_descriptor(WorkshopCapability::Details),
+                        workshop_descriptor(WorkshopCapability::Search),
+                        workshop_descriptor(WorkshopCapability::Subscribe),
+                        workshop_descriptor(WorkshopCapability::Favorite),
+                    ],
+                }],
+            }
+        }
+
+        fn details<'a>(
+            &'a self,
+            item_id: WorkshopId,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            Box::pin(async move {
+                Ok(sourced(WorkshopDetail {
+                    summary: workshop_summary(item_id),
+                    description: workshop_value(Utf8Text::new("details")),
+                    created_at_unix_ms: workshop_value(1),
+                    file_size: workshop_value(2),
+                    visibility: workshop_value(VisibilityFilter::Public),
+                    interaction: WorkshopInteraction {
+                        subscribed: workshop_value(false),
+                        favorited: workshop_value(false),
+                    },
+                }))
+            })
+        }
+
+        fn search<'a>(
+            &'a self,
+            query: WorkshopQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            Box::pin(async move {
+                Ok(sourced(WorkshopPage {
+                    items: vec![workshop_summary(WorkshopId::new(11))],
+                    request: query.page,
+                    next: None,
+                    total: workshop_value(1),
+                }))
+            })
+        }
+
+        fn author_items<'a>(
+            &'a self,
+            _query: AuthorQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn personal_items<'a>(
+            &'a self,
+            _authorization: Authorization,
+            _query: PersonalQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn comments<'a>(
+            &'a self,
+            _query: CommentQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn set_subscribed<'a>(
+            &'a self,
+            request: InteractionRequest,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+            Box::pin(async move { Ok(sourced(interaction_result(request))) })
+        }
+
+        fn set_favorited<'a>(
+            &'a self,
+            request: InteractionRequest,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+            Box::pin(async move { Ok(sourced(interaction_result(request))) })
+        }
+    }
+
+    struct UnavailableSessionProvider;
+
+    impl SessionProvider for UnavailableSessionProvider {
+        fn capabilities(&self) -> SessionCapabilityReport {
+            session_capabilities(false)
+        }
+
+        fn state(&self) -> SessionState {
+            panic!("unavailable session provider must not be called")
+        }
+
+        fn events(&self) -> EventReceiver<SessionEvent> {
+            panic!("unavailable session provider must not be called")
+        }
+
+        fn login<'a>(&'a self, _request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session provider must not be called")
+        }
+
+        fn respond_to_challenge<'a>(
+            &'a self,
+            _response: ChallengeResponse,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session provider must not be called")
+        }
+
+        fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session provider must not be called")
+        }
+    }
+
+    struct StateOnlySessionProvider;
+
+    impl SessionProvider for StateOnlySessionProvider {
+        fn capabilities(&self) -> SessionCapabilityReport {
+            SessionCapabilityReport {
+                capabilities: vec![SessionCapabilityDescriptor {
+                    capability: SessionCapability::State,
+                    available: true,
+                }],
+            }
+        }
+
+        fn state(&self) -> SessionState {
+            SessionState::Disconnected
+        }
+
+        fn events(&self) -> EventReceiver<SessionEvent> {
+            panic!("unavailable session operation must not be called")
+        }
+
+        fn login<'a>(&'a self, _request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session operation must not be called")
+        }
+
+        fn respond_to_challenge<'a>(
+            &'a self,
+            _response: ChallengeResponse,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session operation must not be called")
+        }
+
+        fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("unavailable session operation must not be called")
+        }
+    }
+
+    struct UnavailableWorkshopProvider;
+
+    impl WorkshopProvider for UnavailableWorkshopProvider {
+        fn capabilities(&self) -> WorkshopCapabilityReport {
+            WorkshopCapabilityReport::default()
+        }
+
+        fn details<'a>(
+            &'a self,
+            _item_id: WorkshopId,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            unsupported_workshop()
+        }
+
+        fn search<'a>(
+            &'a self,
+            _query: WorkshopQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn author_items<'a>(
+            &'a self,
+            _query: AuthorQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn personal_items<'a>(
+            &'a self,
+            _authorization: Authorization,
+            _query: PersonalQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn comments<'a>(
+            &'a self,
+            _query: CommentQuery,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>>>
+        {
+            unsupported_workshop()
+        }
+
+        fn set_subscribed<'a>(
+            &'a self,
+            _request: InteractionRequest,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+            unsupported_workshop()
+        }
+
+        fn set_favorited<'a>(
+            &'a self,
+            _request: InteractionRequest,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+            unsupported_workshop()
+        }
+    }
+
+    struct CountingCloseHook(AtomicUsize);
+
+    impl ProviderCloseHook for CountingCloseHook {
+        fn close(&self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn session_capabilities(available: bool) -> SessionCapabilityReport {
+        SessionCapabilityReport {
+            capabilities: vec![
+                SessionCapability::State,
+                SessionCapability::Events,
+                SessionCapability::AnonymousLogin,
+                SessionCapability::AccountLogin,
+                SessionCapability::ChallengeResponse,
+                SessionCapability::Logout,
+            ]
+            .into_iter()
+            .map(|capability| SessionCapabilityDescriptor {
+                capability,
+                available,
+            })
+            .collect(),
+        }
+    }
+
+    fn workshop_descriptor(capability: WorkshopCapability) -> WorkshopCapabilityDescriptor {
+        WorkshopCapabilityDescriptor {
+            capability,
+            available: true,
+            authorization: AuthorizationRequirement::None,
+        }
+    }
+
+    fn workshop_value<T>(value: T) -> Field<T> {
+        Field::Value {
+            value,
+            source: DataSource::Synthetic,
+        }
+    }
+
+    fn sourced<T>(value: T) -> Sourced<T> {
+        Sourced {
+            value,
+            report: SourceReport {
+                source: DataSource::Synthetic,
+                degraded: Vec::new(),
+            },
+        }
+    }
+
+    fn workshop_summary(id: WorkshopId) -> WorkshopSummary {
+        WorkshopSummary {
+            id,
+            app_id: workshop_value(AppId::new(1)),
+            content_type: workshop_value(WorkshopContentType::Item),
+            title: workshop_value(Utf8Text::new("synthetic item")),
+            author_id: workshop_value(AccountId::new(7)),
+            preview_url: Field::Unknown {
+                source: DataSource::Synthetic,
+            },
+            tags: workshop_value(Vec::new()),
+            subscriptions: workshop_value(0),
+            favorites: workshop_value(0),
+            updated_at_unix_ms: workshop_value(1),
+        }
+    }
+
+    fn interaction_result(request: InteractionRequest) -> InteractionResult {
+        InteractionResult {
+            item_id: request.item_id,
+            account_id: request.authorization.account_id,
+            enabled: request.enabled,
+        }
+    }
+
+    fn unsupported_workshop<'a, T>() -> sc_workshop::BoxFuture<'a, WorkshopResult<T>> {
+        Box::pin(async {
+            Err(WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "not enabled by synthetic provider",
+                RetryAdvice::Never,
+            ))
+        })
+    }
+
+    fn request() -> DownloadRequest {
+        DownloadRequest {
+            content: ContentId::new(AppId::new(1), DepotId::new(2), ManifestId::new(3)),
+        }
+    }
+
+    #[test]
+    fn lifecycle_capabilities_and_unsupported_control_plane_are_explicit() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(ContentEngineOptions::default()).unwrap();
+            assert_eq!(engine.state(), EngineState::Created);
+            assert!(!engine
+                .capabilities()
+                .is_available(Capability::SessionControlPlane));
+            assert!(!engine
+                .capabilities()
+                .is_available(Capability::DownloadProviderComposition));
+            engine.start().unwrap();
+            assert!(matches!(
+                engine.session().state(),
+                Err(ContentError::Unsupported {
+                    capability: Capability::SessionControlPlane,
+                    ..
+                })
+            ));
+            let error = engine
+                .session()
+                .login(LoginRequest::Anonymous)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ContentError::Unsupported {
+                    capability: Capability::SessionControlPlane,
+                    ..
+                }
+            ));
+            let error = engine
+                .workshop()
+                .details(WorkshopId::new(9))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ContentError::Unsupported {
+                    capability: Capability::WorkshopControlPlane,
+                    ..
+                }
+            ));
+            engine.close().unwrap();
+            engine.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn injected_session_exposes_state_challenge_events_and_logout() {
+        runtime().block_on(async {
+            let events = EventBus::new(8).unwrap();
+            let provider = Arc::new(SyntheticSessionProvider {
+                state: Mutex::new(SessionState::Disconnected),
+                logins: Mutex::new(Vec::new()),
+                challenge_answers: Mutex::new(Vec::new()),
+                events: events.clone(),
+            });
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(provider.clone()),
+            )
+            .unwrap();
+            assert!(engine
+                .capabilities()
+                .is_available(Capability::SessionControlPlane));
+            let session = engine.session();
+            let mut receiver = session.events().unwrap();
+            session.login(LoginRequest::Anonymous).await.unwrap();
+            assert_eq!(
+                receiver.recv().await.unwrap(),
+                SessionEvent::StateChanged(SessionState::Authenticated)
+            );
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+            session
+                .login(LoginRequest::Account {
+                    account_name: "test".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                receiver.recv().await.unwrap(),
+                SessionEvent::AuthenticationChallenge(AuthenticationChallenge::Email {
+                    challenge_id: "synthetic-challenge".into(),
+                })
+            );
+            let response = ChallengeResponse::new("synthetic-challenge", "12345").unwrap();
+            assert!(!format!("{response:?}").contains("12345"));
+            session.respond_to_challenge(response).await.unwrap();
+            assert_eq!(
+                receiver.recv().await.unwrap(),
+                SessionEvent::StateChanged(SessionState::Authenticated)
+            );
+            session.logout().await.unwrap();
+            assert_eq!(
+                receiver.recv().await.unwrap(),
+                SessionEvent::LoggedOut { revoked: true }
+            );
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
+            assert_eq!(provider.logins.lock().unwrap().len(), 2);
+            assert_eq!(
+                provider.challenge_answers.lock().unwrap().as_slice(),
+                ["12345"]
+            );
+        });
+    }
+
+    #[test]
+    fn injected_workshop_exposes_details_search_and_interactions() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider)),
+            )
+            .unwrap();
+            let descriptor = engine
+                .capabilities()
+                .get(Capability::WorkshopControlPlane)
+                .unwrap()
+                .clone();
+            assert!(descriptor.available);
+            assert_eq!(descriptor.maturity, Maturity::Preview);
+
+            let workshop = engine.workshop();
+            assert!(workshop
+                .capabilities()
+                .unwrap()
+                .supports(WorkshopCapability::Search));
+            let details = workshop.details(WorkshopId::new(10)).await.unwrap();
+            assert_eq!(details.value.summary.id, WorkshopId::new(10));
+            let search = workshop.search(WorkshopQuery::default()).await.unwrap();
+            assert_eq!(search.value.items[0].id, WorkshopId::new(11));
+
+            let request = InteractionRequest {
+                item_id: WorkshopId::new(10),
+                authorization: Authorization {
+                    account_id: AccountId::new(7),
+                },
+                enabled: true,
+            };
+            assert!(
+                workshop
+                    .set_subscribed(request)
+                    .await
+                    .unwrap()
+                    .value
+                    .enabled
+            );
+            assert!(workshop.set_favorited(request).await.unwrap().value.enabled);
+        });
+    }
+
+    #[test]
+    fn retained_control_plane_facades_reject_operations_after_engine_close() {
+        runtime().block_on(async {
+            let session_events = EventBus::new(8).unwrap();
+            let session_provider = Arc::new(SyntheticSessionProvider {
+                state: Mutex::new(SessionState::Disconnected),
+                logins: Mutex::new(Vec::new()),
+                challenge_answers: Mutex::new(Vec::new()),
+                events: session_events,
+            });
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(session_provider.clone())
+                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider)),
+            )
+            .unwrap();
+            let session = engine.session();
+            let workshop = engine.workshop();
+
+            engine.close().unwrap();
+
+            assert!(!engine
+                .capabilities()
+                .is_available(Capability::SessionControlPlane));
+            assert!(!engine
+                .capabilities()
+                .is_available(Capability::WorkshopControlPlane));
+            assert_eq!(session.state(), Err(ContentError::Closed));
+            assert!(matches!(session.events(), Err(ContentError::Closed)));
+            assert_eq!(
+                session.login(LoginRequest::Anonymous).await,
+                Err(ContentError::Closed)
+            );
+            assert_eq!(
+                session
+                    .respond_to_challenge(ChallengeResponse::new("challenge", "answer").unwrap())
+                    .await,
+                Err(ContentError::Closed)
+            );
+            assert_eq!(session.logout().await, Err(ContentError::Closed));
+            assert!(session_provider.logins.lock().unwrap().is_empty());
+            assert_eq!(workshop.capabilities(), Err(ContentError::Closed));
+            assert_eq!(
+                workshop.details(WorkshopId::new(1)).await,
+                Err(ContentError::Closed)
+            );
+            assert_eq!(
+                workshop.search(WorkshopQuery::default()).await,
+                Err(ContentError::Closed)
+            );
+            let interaction = InteractionRequest {
+                item_id: WorkshopId::new(1),
+                authorization: Authorization {
+                    account_id: AccountId::new(1),
+                },
+                enabled: true,
+            };
+            assert_eq!(
+                workshop.set_subscribed(interaction).await,
+                Err(ContentError::Closed)
+            );
+            assert_eq!(
+                workshop.set_favorited(interaction).await,
+                Err(ContentError::Closed)
+            );
+        });
+    }
+
+    #[test]
+    fn provider_close_hook_runs_once_across_cloned_engine_owners() {
+        let hook = Arc::new(CountingCloseHook(AtomicUsize::new(0)));
+        let engine = ContentEngine::new(
+            ContentEngineOptions::default().with_provider_close_hook(hook.clone()),
+        )
+        .unwrap();
+        let clone = engine.clone();
+
+        let first = std::thread::spawn(move || engine.close().unwrap());
+        let second = std::thread::spawn(move || clone.close().unwrap());
+        first.join().unwrap();
+        second.join().unwrap();
+
+        assert_eq!(hook.0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn retained_facade_closes_when_last_engine_owner_is_dropped() {
+        let events = EventBus::new(8).unwrap();
+        let provider = Arc::new(SyntheticSessionProvider {
+            state: Mutex::new(SessionState::Disconnected),
+            logins: Mutex::new(Vec::new()),
+            challenge_answers: Mutex::new(Vec::new()),
+            events,
+        });
+        let engine =
+            ContentEngine::new(ContentEngineOptions::default().with_session_provider(provider))
+                .unwrap();
+        let session = engine.session();
+
+        drop(engine);
+
+        assert_eq!(session.state(), Err(ContentError::Closed));
+    }
+
+    #[test]
+    fn unavailable_provider_descriptors_do_not_enable_control_planes() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::new(UnavailableSessionProvider))
+                    .with_workshop_provider(Arc::new(UnavailableWorkshopProvider)),
+            )
+            .unwrap();
+
+            let capabilities = engine.capabilities();
+            assert!(!capabilities.is_available(Capability::SessionControlPlane));
+            assert!(!capabilities.is_available(Capability::WorkshopControlPlane));
+            assert!(matches!(
+                engine.session().login(LoginRequest::Anonymous).await,
+                Err(ContentError::Unsupported {
+                    capability: Capability::SessionControlPlane,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                engine.workshop().details(WorkshopId::new(1)).await,
+                Err(ContentError::Workshop(WorkshopError {
+                    code: WorkshopErrorCode::Unsupported,
+                    ..
+                }))
+            ));
+        });
+    }
+
+    #[test]
+    fn session_capabilities_gate_each_operation() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::new(StateOnlySessionProvider)),
+            )
+            .unwrap();
+            let session = engine.session();
+
+            assert!(engine
+                .capabilities()
+                .is_available(Capability::SessionControlPlane));
+            assert!(session
+                .capabilities()
+                .unwrap()
+                .supports(SessionCapability::State));
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
+            assert!(matches!(
+                session.login(LoginRequest::Anonymous).await,
+                Err(ContentError::Unsupported {
+                    capability: Capability::SessionControlPlane,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn download_manager_composes_provider_events_and_result() {
+        runtime().block_on(async {
+            let options = ContentEngineOptions::default()
+                .with_download_provider(Arc::new(SuccessfulDownloadProvider));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            assert!(engine
+                .capabilities()
+                .is_available(Capability::DownloadProviderComposition));
+            let mut task = engine.downloads().start(request()).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = task.next_event().await.unwrap() {
+                events.push(event);
+            }
+            assert!(events.contains(&TaskEvent::Completed));
+            assert_eq!(task.wait().await.unwrap().committed_bytes, 12);
+        });
+    }
+
+    #[test]
+    fn stream_manager_composes_read_at_and_close() {
+        runtime().block_on(async {
+            let options = ContentEngineOptions::default()
+                .with_stream_provider(Arc::new(MemoryStreamProvider));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let stream = engine
+                .streams()
+                .open(StreamRequest {
+                    content: request().content,
+                })
+                .await
+                .unwrap();
+            let mut destination = [0_u8; 3];
+            assert_eq!(stream.read_at(1, &mut destination).await.unwrap(), 3);
+            assert_eq!(&destination, b"ell");
+            assert!(stream.close());
+            assert!(!stream.close());
+            assert_eq!(
+                stream.read_at(0, &mut destination).await,
+                Err(ContentError::Closed)
+            );
+        });
+    }
+
+    #[test]
+    fn download_handle_cancellation_reaches_provider() {
+        runtime().block_on(async {
+            let observed_cancel = Arc::new(AtomicBool::new(false));
+            let options = ContentEngineOptions::default().with_download_provider(Arc::new(
+                BlockingDownloadProvider {
+                    observed_cancel: Arc::clone(&observed_cancel),
+                },
+            ));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let task = engine.downloads().start(request()).await.unwrap();
+            assert!(task.cancel());
+            assert!(!task.cancel());
+            let result = task.wait().await;
+            assert_eq!(result, Err(ContentError::Cancelled));
+            assert!(observed_cancel.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn engine_close_cancels_child_task() {
+        runtime().block_on(async {
+            let observed_cancel = Arc::new(AtomicBool::new(false));
+            let options = ContentEngineOptions::default().with_download_provider(Arc::new(
+                BlockingDownloadProvider {
+                    observed_cancel: Arc::clone(&observed_cancel),
+                },
+            ));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let task = engine.downloads().start(request()).await.unwrap();
+            engine.close().unwrap();
+            assert!(task.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(1), task.wait())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(observed_cancel.load(Ordering::Acquire));
+        });
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn progress_type_remains_available_at_high_level_boundary() {
+        let progress = TaskProgress::new(Some(10));
+        assert_eq!(progress.decoded_fraction(), Some((0, 10)));
+    }
+
+    #[test]
+    fn application_contract_has_stable_names_and_redacts_challenge_answers() {
+        let command = ApplicationCommand::RespondToChallenge(
+            ChallengeResponse::new("challenge-1", "secret-answer").unwrap(),
+        );
+        assert_eq!(APPLICATION_API_VERSION, 1);
+        assert_eq!(command.name(), "session.respond_to_challenge");
+        let debug = format!("{command:?}");
+        assert!(!debug.contains("secret-answer"));
+        assert!(debug.contains("[REDACTED]"));
+
+        let event = ApplicationEvent::CacheChanged {
+            used_bytes: 10,
+            limit_bytes: 20,
+        };
+        assert_eq!(event.family(), "cache");
+    }
+
+    #[test]
+    fn platform_port_report_distinguishes_core_ports_from_product_adapters() {
+        let report = PlatformPortReport::new(vec![
+            PlatformPort::StorageRoot,
+            PlatformPort::TrustRoots,
+            PlatformPort::StorageRoot,
+            PlatformPort::PlaybackOutput,
+        ]);
+        assert_eq!(report.configured().len(), 3);
+        assert!(report.is_configured(PlatformPort::PlaybackOutput));
+        assert!(!PlatformPort::PlaybackOutput.required_by_core());
+        assert_eq!(
+            report.missing_required(),
+            vec![
+                PlatformPort::SecureStore,
+                PlatformPort::DeviceIdentity,
+                PlatformPort::NetworkMonitor,
+            ]
+        );
+    }
+
+    #[test]
+    fn engine_rejects_incomplete_required_platform_ports_before_start() {
+        let result = ContentEngine::new(
+            ContentEngineOptions::default()
+                .with_platform_ports(PlatformPortReport::new(vec![PlatformPort::StorageRoot])),
+        );
+        assert!(
+            matches!(result, Err(ContentError::Sdk(error)) if error.code == ErrorCode::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn rust_owned_anonymous_session_composes_through_the_high_level_engine() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { .. } = request.header else {
+                    panic!("expected protobuf hello request")
+                };
+                assert_eq!(request.emsg.value(), message_ids::CLIENT_HELLO);
+
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf logon request")
+                };
+                assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+
+                let body = ProtoClientLogonResponse {
+                    eresult: Some(1),
+                    heartbeat_seconds: Some(30),
+                    cell_id: Some(7),
+                    ..ProtoClientLogonResponse::default()
+                }
+                .encode(config.proto_limits)
+                .unwrap();
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        source_job: WireJobId::new(99),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    config.message_limits,
+                )
+                .unwrap();
+                let response = encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                stream.write_all(&response).await.unwrap();
+                let mut remainder = [0_u8; 8];
+                let _ = stream.read(&mut remainder).await;
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AnonymousSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    1,
+                    16,
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(provider.clone()),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+            let mut events = session.events().unwrap();
+            session.login(LoginRequest::Anonymous).await.unwrap();
+            assert_eq!(session.state().unwrap(), ConnectionState::Authenticated);
+
+            let mut states = Vec::new();
+            while states.last() != Some(&ConnectionState::Authenticated) {
+                if let SessionEvent::StateChanged(state) = events.recv().await.unwrap() {
+                    states.push(state);
+                }
+            }
+            assert_eq!(
+                states,
+                vec![
+                    ConnectionState::Connecting,
+                    ConnectionState::Connected,
+                    ConnectionState::Authenticating,
+                    ConnectionState::Authenticated,
+                ]
+            );
+
+            session.logout().await.unwrap();
+            assert_eq!(session.state().unwrap(), ConnectionState::Disconnected);
+            server.await.unwrap();
+        });
+    }
+}

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/root/.cargo/bin:/opt/android-sdk/platform-tools:${PATH}"
+export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/27.0.12077973}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang}"
+export CARGO_TARGET_DIR="${PWD}/target/build/android-aar/rust"
+export GRADLE_USER_HOME="${PWD}/target/build/android-aar/gradle-user-home"
+export GRADLE_RO_DEP_CACHE="${GRADLE_RO_DEP_CACHE:-/root/.gradle/caches}"
+
+gradle="${GRADLE:-/root/.gradle/wrapper/dists/gradle-8.12.1-bin/eumc4uhoysa37zql93vfjkxy0/gradle-8.12.1/bin/gradle}"
+native_dir="${PWD}/target/build/android-aar/jniLibs/arm64-v8a"
+aar="${PWD}/target/build/android-aar/gradle/outputs/aar/sc-content-android-preview-release.aar"
+classes="${PWD}/target/build/android-aar/verify/classes"
+local_maven="${PWD}/target/build/android-aar/local-maven/org/jetbrains/kotlin"
+project_cache="${PWD}/target/build/android-aar/project-cache"
+
+test -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
+test -x "${gradle}"
+case "$(javac -version 2>&1)" in
+  'javac 17.'*) ;;
+  *) printf 'JDK 17 is required; found %s\n' "$(javac -version 2>&1)" >&2; exit 1 ;;
+esac
+mkdir -p "${native_dir}" "${classes}" \
+  "${local_maven}/kotlin-stdlib/1.9.24" \
+  "${local_maven}/kotlin-reflect/1.9.24"
+
+cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.jar \
+  "${local_maven}/kotlin-stdlib/1.9.24/"
+cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.pom \
+  "${local_maven}/kotlin-stdlib/1.9.24/"
+cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.jar \
+  "${local_maven}/kotlin-reflect/1.9.24/"
+cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.pom \
+  "${local_maven}/kotlin-reflect/1.9.24/"
+
+cargo build -p sc-content-ffi --target aarch64-linux-android --offline --locked
+cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${native_dir}/"
+
+"${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" \
+  -shared -fPIC -O2 -Wall -Wextra -Werror \
+  -I"${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
+  -I"${PWD}/bindings/cpp/include" \
+  "${PWD}/bindings/android/src/main/c/sc_content_jni.c" \
+  -L"${native_dir}" -lsc_content_ffi \
+  -Wl,--no-undefined -Wl,-z,defs -Wl,-soname,libsc_content_jni.so \
+  -o "${native_dir}/libsc_content_jni.so"
+
+"${gradle}" --offline --no-daemon --project-cache-dir "${project_cache}" -p bindings/android clean
+typedef_dir="${PWD}/target/build/android-aar/gradle/intermediates/annotations_typedef_file/release/extractReleaseAnnotations"
+mkdir -p "${typedef_dir}"
+: > "${typedef_dir}/typedefs.txt"
+"${gradle}" --offline --no-daemon --project-cache-dir "${project_cache}" \
+  -p bindings/android testReleaseUnitTest assembleRelease
+
+test -f "${aar}"
+unzip -Z1 "${aar}" | LC_ALL=C sort > "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+grep -Fx 'classes.jar' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+grep -Fx 'jni/arm64-v8a/libsc_content_ffi.so' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+grep -Fx 'jni/arm64-v8a/libsc_content_jni.so' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+
+rm -rf "${classes}"
+mkdir -p "${classes}"
+unzip -p "${aar}" classes.jar > "${PWD}/target/build/android-aar/verify/classes.jar"
+javac -cp "${PWD}/target/build/android-aar/verify/classes.jar" \
+  -d "${classes}" \
+  "${PWD}/test-sources/android/aar-conformance/src/main/java/io/steamcontent/sdk/conformance/JavaConsumer.java"
+
+readelf -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Class:[[:space:]]+ELF64'
+readelf -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Machine:[[:space:]]+AArch64'
+readelf -h "${native_dir}/libsc_content_jni.so" | grep -E 'Machine:[[:space:]]+AArch64'
+readelf -d "${native_dir}/libsc_content_jni.so" | grep 'libsc_content_ffi.so'
+
+printf 'SC_ANDROID_AAR_BUILD_OK %s\n' "${aar}"
+printf 'SC_ANDROID_AAR_DEVICE_RUNTIME_NOT_RUN\n'
