@@ -282,7 +282,12 @@ Status: `[~]`
   committed record, and reports the discarded byte count; the download engine emits
   `TaskEvent::CheckpointRecovered` and reuses the committed chunk instead of refetching it. A complete
   record with a bad checksum remains a hard `CheckpointInvalid` error rather than being truncated.
-- [ ] Handle Windows atomic replacement and multi-file consistency.
+- [x] Handle multi-file consistency. A commit that stops part-way now reports a typed
+  `DownloadError::PartialCommit { published_files, total_files, cause }` instead of a bare storage
+  error, so the caller can tell "nothing published" from "some files already at their destinations".
+  Already-published destinations are verified at open time and a retry completes without
+  re-downloading them; a failure with zero published files stays an ordinary storage error.
+- [ ] Handle Windows atomic replacement.
 - [ ] Add permitted real-content download and restart evidence.
 - [ ] Add Linux, Windows, and Android ARM64 byte-identical output evidence.
 
@@ -300,7 +305,11 @@ Status: `[~]`
 - [ ] Implement durable real-content cache index and eviction.
 - [ ] Implement asynchronous concurrent downloads with bounded fairness and cancellation.
 - [ ] Implement task persistence, restart reconciliation, and orphan staging cleanup.
-- [ ] Implement complete/partial multi-file publication policy.
+- [x] Implement complete/partial multi-file publication policy. Each file publication is individually
+  atomic; the file set is not one transaction, and a mid-commit failure is reported as a typed
+  `PartialCommit` with published/total counts so the partial state is visible rather than implied.
+  Resume verifies already-published destinations against the expected file hash and continues from the
+  remaining staged files, and a test proves no committed chunk is fetched twice.
 - [ ] Add real-content rebuffer, seek, cancellation, and cache reuse tests.
 - [ ] Implement Media3, Windows, and Linux player adapters outside the core.
 

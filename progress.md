@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Partial multi-file publication is now explicit instead of implied. Each file publication is
+  individually atomic, but the file set is not one transaction, so a commit that stops part-way now
+  returns a typed `DownloadError::PartialCommit { published_files, total_files, cause }` rather than a
+  bare storage error; a failure with nothing published stays an ordinary storage error. Resume already
+  verifies an already-published destination against the expected file hash and continues from the
+  remaining staged files, and a test proves the retry completes, reports the cache hit, and never
+  fetches a committed chunk twice. Windows atomic replacement remains open.
 - Shutdown ordering across child tasks is now deterministic instead of hash-map order. The engine
   rejects new tasks and streams as soon as it leaves `Running`, closes stream consumers before task
   producers, and closes each group in ascending creation order, publishing one cancel and one close
@@ -344,7 +351,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 338 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 339 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

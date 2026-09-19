@@ -744,16 +744,33 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         }
         drop(sinks);
         phase(&mut task, TaskState::Committing);
+        let total_files = u32::try_from(published.len()).unwrap_or(u32::MAX);
+        let already_committed =
+            u32::try_from(published.iter().filter(|done| **done).count()).unwrap_or(u32::MAX);
+        let mut published_now = 0_u32;
         for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
             if published[file_index] {
                 continue;
             }
             let file_index =
                 u32::try_from(file_index).map_err(|_| DownloadError::ArithmeticOverflow)?;
-            self.storage.publish(
+            let result = self.storage.publish(
                 &request.staging_for(file_index)?,
                 &request.destination_for(file)?,
-            )?;
+            );
+            if let Err(cause) = result {
+                let committed = already_committed.saturating_add(published_now);
+                if committed == 0 {
+                    // Nothing reached a destination, so this is an ordinary storage failure.
+                    return Err(DownloadError::Storage(cause));
+                }
+                return Err(DownloadError::PartialCommit {
+                    published_files: committed,
+                    total_files,
+                    cause: Box::new(cause),
+                });
+            }
+            published_now = published_now.saturating_add(1);
         }
         drop(journal);
         CheckpointJournal::remove(&request.checkpoint_path)?;
@@ -1078,12 +1095,30 @@ pub enum DownloadError {
         expected: [u8; 20],
         actual: [u8; 20],
     },
+    /// Publishing stopped after at least one file was already committed to its destination.
+    ///
+    /// Each file publication is individually atomic, but the file set is not one transaction. The
+    /// remaining files stay staged and checkpointed, and a retry reconciles by verifying the
+    /// already-published destinations instead of downloading them again.
+    PartialCommit {
+        published_files: u32,
+        total_files: u32,
+        cause: Box<StorageError>,
+    },
 }
 
 impl fmt::Display for DownloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(error) => error.fmt(formatter),
+            Self::PartialCommit {
+                published_files,
+                total_files,
+                cause,
+            } => write!(
+                formatter,
+                "download committed {published_files} of {total_files} files before publication stopped: {cause}"
+            ),
             Self::Decode(error) => error.fmt(formatter),
             Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
             Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
@@ -1146,7 +1181,9 @@ impl DownloadError {
             Self::Storage(StorageError::CheckpointIdentityMismatch)
             | Self::Storage(StorageError::InvalidCheckpoint(_)) => ErrorCode::CheckpointInvalid,
             Self::Storage(StorageError::StorageFull { .. }) => ErrorCode::StorageFull,
-            Self::Storage(_) | Self::LengthMismatch { .. } => ErrorCode::StorageUnavailable,
+            Self::Storage(_) | Self::LengthMismatch { .. } | Self::PartialCommit { .. } => {
+                ErrorCode::StorageUnavailable
+            }
             Self::Decode(_) | Self::ChecksumMismatch { .. } | Self::HashMismatch { .. } => {
                 ErrorCode::ContentCorrupted
             }
@@ -1233,6 +1270,115 @@ mod tests {
             root.join("checkpoint.journal"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn partial_publication_failure_is_typed_and_recoverable_without_redownload() {
+        /// Fails the nth `publish` call so a multi-file commit stops mid-way.
+        struct FailingPublishStorage {
+            inner: FileStorage,
+            fail_on: usize,
+            calls: AtomicUsize,
+        }
+
+        impl StorageProvider for FailingPublishStorage {
+            type Source = FileSource;
+            type Sink = FileSink;
+
+            fn available_staging_space(&self) -> Result<AvailableSpace, StorageError> {
+                self.inner.available_staging_space()
+            }
+
+            fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError> {
+                self.inner.open_source(path)
+            }
+
+            fn open_staging(
+                &self,
+                path: &RelativePath,
+                length: u64,
+            ) -> Result<Self::Sink, StorageError> {
+                self.inner.open_staging(path, length)
+            }
+
+            fn staging_exists(&self, path: &RelativePath) -> Result<bool, StorageError> {
+                self.inner.staging_exists(path)
+            }
+
+            fn publish(
+                &self,
+                staging: &RelativePath,
+                destination: &RelativePath,
+            ) -> Result<(), StorageError> {
+                let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if call == self.fail_on {
+                    return Err(StorageError::Io(std::io::Error::other(
+                        "synthetic publish failure",
+                    )));
+                }
+                self.inner.publish(staging, destination)
+            }
+
+            fn remove(&self, path: &RelativePath) -> Result<(), StorageError> {
+                self.inner.remove(path)
+            }
+
+            fn cleanup_staging(
+                &self,
+                policy: StagingCleanupPolicy,
+            ) -> Result<StagingCleanupReport, StorageError> {
+                self.inner.cleanup_staging(policy)
+            }
+        }
+
+        let root = root();
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let storage = FailingPublishStorage {
+            inner: FileStorage::new(&root).unwrap(),
+            fail_on: 2,
+            calls: AtomicUsize::new(0),
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let error = engine.run(&request, &mut source, &control).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+        assert!(
+            matches!(
+                error,
+                DownloadError::PartialCommit {
+                    published_files: 1,
+                    total_files: 2,
+                    ..
+                }
+            ),
+            "expected a typed partial commit, got {error:?}"
+        );
+
+        // The first file reached its destination; the second did not, and stays resumable.
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        assert!(!root.join("output/nested/two.txt").exists());
+        assert!(request.checkpoint_path.exists());
+
+        // A retry completes by verifying the published destination instead of downloading again.
+        let resumed =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default())
+                .run(&request, &mut source, &control)
+                .unwrap();
+        assert_eq!(resumed.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output/nested/two.txt")).unwrap(),
+            b"charlie"
+        );
+        assert!(resumed.telemetry.cache_hits >= 1);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
+        assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
