@@ -4,6 +4,12 @@
 //! protocol, authentication, and CDN policy remain outside this crate.  Each decoded chunk is
 //! written at its manifest offset, synchronized, and then recorded in a Manifest-bound journal.
 
+mod registry;
+
+pub use registry::{
+    DownloadTaskRecord, TaskRegistry, TaskRegistryError, TaskRegistryLimits, TaskRegistryLoad,
+};
+
 use sc_depot::{decode_chunk, DecodeLimits, DepotError};
 use sc_storage::{
     CheckpointIdentity, CheckpointJournal, CheckpointRecord, RandomAccessSink, RandomAccessSource,
@@ -801,6 +807,34 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         self.storage.cleanup_staging(policy).map_err(Into::into)
     }
 
+    /// Runs a download while keeping a durable task record for restart reconciliation.
+    ///
+    /// The record is written before any chunk work starts and removed once the download completes.
+    /// Paused, cancelled, or failed downloads keep their record, because they are exactly the work a
+    /// restart must be able to find. Resuming still requires the caller's own plan, since the SDK
+    /// deliberately does not persist Steam manifests.
+    pub fn run_registered<Q: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut Q,
+        control: &TaskControl,
+        registry: &mut TaskRegistry,
+    ) -> Result<DownloadResult, DownloadError> {
+        let record = task_record_for(request)?;
+        registry
+            .register(record.clone())
+            .map_err(DownloadError::Registry)?;
+        let result = self.run(request, source, control);
+        if let Ok(value) = &result {
+            if value.outcome == DownloadOutcome::Completed {
+                registry
+                    .remove(record.manifest_id, &record.destination)
+                    .map_err(DownloadError::Registry)?;
+            }
+        }
+        result
+    }
+
     /// Reconciles one planned download against the durable state left by a previous process.
     ///
     /// Staging exists to be resumed, so it must be judged by whether a valid checkpoint journal
@@ -864,6 +898,26 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         }
         Ok(report)
     }
+}
+
+/// Builds the durable task record for one request.
+fn task_record_for(request: &DownloadRequest) -> Result<DownloadTaskRecord, DownloadError> {
+    let checkpoint_file = request
+        .checkpoint_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(DownloadError::PlanInvalid(
+            "checkpoint path has no file name",
+        ))?;
+    let manifest = &request.plan.manifest;
+    DownloadTaskRecord::new(
+        manifest.app_id,
+        manifest.depot_id,
+        manifest.manifest_id,
+        &request.destination,
+        checkpoint_file,
+    )
+    .map_err(DownloadError::Registry)
 }
 
 /// Returns whether a journal error means the journal can no longer be trusted.
@@ -1194,6 +1248,8 @@ pub enum DownloadError {
         expected: [u8; 20],
         actual: [u8; 20],
     },
+    /// The durable task registry could not be read or updated.
+    Registry(TaskRegistryError),
     /// Publishing stopped after at least one file was already committed to its destination.
     ///
     /// Each file publication is individually atomic, but the file set is not one transaction. The
@@ -1210,6 +1266,7 @@ impl fmt::Display for DownloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(error) => error.fmt(formatter),
+            Self::Registry(error) => error.fmt(formatter),
             Self::PartialCommit {
                 published_files,
                 total_files,
@@ -1280,9 +1337,10 @@ impl DownloadError {
             Self::Storage(StorageError::CheckpointIdentityMismatch)
             | Self::Storage(StorageError::InvalidCheckpoint(_)) => ErrorCode::CheckpointInvalid,
             Self::Storage(StorageError::StorageFull { .. }) => ErrorCode::StorageFull,
-            Self::Storage(_) | Self::LengthMismatch { .. } | Self::PartialCommit { .. } => {
-                ErrorCode::StorageUnavailable
-            }
+            Self::Storage(_)
+            | Self::LengthMismatch { .. }
+            | Self::PartialCommit { .. }
+            | Self::Registry(_) => ErrorCode::StorageUnavailable,
             Self::Decode(_) | Self::ChecksumMismatch { .. } | Self::HashMismatch { .. } => {
                 ErrorCode::ContentCorrupted
             }
@@ -1477,6 +1535,59 @@ mod tests {
         assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn registered_tasks_survive_interruption_and_clear_on_completion() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let mut source = ProcessLikeInterruptSource {
+            source,
+            control: control.clone(),
+            boundary: 1,
+            fetches: 0,
+            interrupted: false,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let registry_path = root.join("tasks.registry");
+        let (mut registry, _) = TaskRegistry::open(&registry_path).unwrap();
+
+        let interrupted = engine
+            .run_registered(&request, &mut source, &control, &mut registry)
+            .unwrap();
+        assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+        // Interrupted work stays registered because it is resumable.
+        assert_eq!(registry.records().len(), 1);
+        assert_eq!(
+            registry.records()[0].manifest_id,
+            request.plan.manifest.manifest_id
+        );
+        assert_eq!(registry.records()[0].destination, "output");
+        assert_eq!(
+            registry.records()[0].checkpoint_path(&root),
+            request.checkpoint_path
+        );
+        // A separate registry handle observes the same durable record.
+        let (reopened, load) = TaskRegistry::open(&registry_path).unwrap();
+        assert_eq!(load.discarded_records, 0);
+        assert_eq!(reopened.records(), registry.records());
+
+        // The registered record is visible to restart reconciliation.
+        let report = engine.reconcile(&request).unwrap();
+        assert!(report.is_resumable());
+
+        control.resume();
+        let completed = engine
+            .run_registered(&request, &mut source, &control, &mut registry)
+            .unwrap();
+        assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert!(registry.records().is_empty());
+        let (reopened, _) = TaskRegistry::open(&registry_path).unwrap();
+        assert!(reopened.records().is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

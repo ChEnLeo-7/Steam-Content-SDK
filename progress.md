@@ -261,6 +261,15 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Resumable work is now discoverable across a restart. `TaskRegistry` is a bounded, versioned,
+  checksummed index of download task records keyed by manifest and destination, with no absolute host
+  path and no credential in it. `DownloadEngine::run_registered` records the task before chunk work and
+  clears it on completion, so paused, cancelled, and failed work survives; reconciliation then reports
+  whether that work is still resumable. Writes go through a temporary file and an atomic rename, a torn
+  tail is discarded, and a damaged entry is skipped and counted instead of failing unrelated tasks,
+  because the checkpoint journal remains the durability authority. `prune_missing_journals` drops
+  records whose journal is gone. Resuming still needs the caller's own plan, since the SDK deliberately
+  does not persist Steam manifests.
 - Restart reconciliation now judges durable staging by its journal instead of by age. `DownloadEngine
   ::reconcile` retains staging covered by a valid checkpoint journal, removes a stale journal that has
   nothing staged, and removes staging with no usable journal as an orphan, while never touching
@@ -372,7 +381,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 344 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 350 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
