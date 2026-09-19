@@ -830,14 +830,35 @@ pub struct CheckpointJournal {
     identity: (AppId, DepotId, ManifestId),
 }
 
+/// The result of replaying a checkpoint journal at open time.
+///
+/// A crash can leave a partially written trailing record. That record was never committed, so it is
+/// discarded and reported here; the journal is truncated back to the last complete record so the
+/// next append starts on a clean boundary. A complete record that fails its checksum is corruption
+/// and remains a hard error.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CheckpointReplay {
+    pub records: Vec<CheckpointRecord>,
+    /// Bytes of uncommitted trailing data discarded to reach the last complete record.
+    pub discarded_tail_bytes: u64,
+}
+
+impl CheckpointReplay {
+    /// Returns whether a partially written trailing record was discarded.
+    pub const fn recovered_torn_tail(&self) -> bool {
+        self.discarded_tail_bytes != 0
+    }
+}
+
 impl CheckpointJournal {
-    /// Opens a journal and replays only valid records for the supplied manifest identity.
+    /// Opens a journal, discards an uncommitted torn tail, and replays valid records for the
+    /// supplied manifest identity.
     pub fn open(
         path: impl AsRef<Path>,
         app_id: AppId,
         depot_id: DepotId,
         manifest_id: ManifestId,
-    ) -> Result<(Self, Vec<CheckpointRecord>), StorageError> {
+    ) -> Result<(Self, CheckpointReplay), StorageError> {
         let path = path.as_ref();
         reject_symlink_components(path)?;
         if let Some(parent) = path.parent() {
@@ -850,13 +871,23 @@ impl CheckpointJournal {
             .read(true)
             .append(true)
             .open(path)?;
-        let records = replay(&mut file, app_id, depot_id, manifest_id)?;
+        let (records, good_offset, truncated) = replay(&mut file, app_id, depot_id, manifest_id)?;
+        let mut discarded_tail_bytes = 0_u64;
+        if truncated {
+            let length = file.metadata()?.len();
+            discarded_tail_bytes = length.saturating_sub(good_offset);
+            file.set_len(good_offset)?;
+            file.sync_all()?;
+        }
         Ok((
             Self {
                 file,
                 identity: (app_id, depot_id, manifest_id),
             },
-            records,
+            CheckpointReplay {
+                records,
+                discarded_tail_bytes,
+            },
         ))
     }
 
@@ -896,22 +927,29 @@ impl CheckpointJournal {
     }
 }
 
+/// Replays complete records and reports whether the file ends with an uncommitted partial record.
+///
+/// Returns the decoded records, the byte offset of the last complete record boundary, and whether a
+/// torn tail was detected. Truncation (EOF) inside a record's length, body, or checksum is a torn
+/// tail; a checksum mismatch or an implausible length on a complete record is corruption.
 fn replay(
     file: &mut File,
     app_id: AppId,
     depot_id: DepotId,
     manifest_id: ManifestId,
-) -> Result<Vec<CheckpointRecord>, StorageError> {
+) -> Result<(Vec<CheckpointRecord>, u64, bool), StorageError> {
     file.seek(SeekFrom::Start(0))?;
     let mut records = Vec::new();
+    let mut good_offset = 0_u64;
     loop {
+        let record_start = good_offset;
         let mut length_bytes = [0_u8; 4];
         let read = file.read(&mut length_bytes)?;
         if read == 0 {
-            break;
+            return Ok((records, good_offset, false));
         }
         if read != length_bytes.len() {
-            return Err(StorageError::InvalidCheckpoint("truncated record length"));
+            return Ok((records, record_start, true));
         }
         let length = u64::from(u32::from_le_bytes(length_bytes));
         if length > MAX_RECORD_BYTES {
@@ -919,21 +957,19 @@ fn replay(
         }
         let body_len = usize::try_from(length).map_err(|_| StorageError::ArithmeticOverflow)?;
         let mut body = vec![0_u8; body_len];
-        file.read_exact(&mut body)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::UnexpectedEof => {
-                    StorageError::InvalidCheckpoint("truncated record body")
-                }
-                _ => StorageError::Io(error),
-            })?;
+        if let Err(error) = file.read_exact(&mut body) {
+            return match error.kind() {
+                io::ErrorKind::UnexpectedEof => Ok((records, record_start, true)),
+                _ => Err(StorageError::Io(error)),
+            };
+        }
         let mut crc_bytes = [0_u8; 4];
-        file.read_exact(&mut crc_bytes)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::UnexpectedEof => {
-                    StorageError::InvalidCheckpoint("truncated record checksum")
-                }
-                _ => StorageError::Io(error),
-            })?;
+        if let Err(error) = file.read_exact(&mut crc_bytes) {
+            return match error.kind() {
+                io::ErrorKind::UnexpectedEof => Ok((records, record_start, true)),
+                _ => Err(StorageError::Io(error)),
+            };
+        }
         if checksum(&body) != u32::from_le_bytes(crc_bytes) {
             return Err(StorageError::InvalidCheckpoint("record checksum mismatch"));
         }
@@ -948,9 +984,8 @@ fn replay(
             return Err(StorageError::InvalidCheckpoint("committed length mismatch"));
         }
         records.push(record);
+        good_offset = file.stream_position().map_err(StorageError::Io)?;
     }
-    file.seek(SeekFrom::End(0))?;
-    Ok(records)
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), StorageError> {
@@ -1161,10 +1196,12 @@ mod tests {
         };
         journal.append(record).unwrap();
         drop(journal);
-        let (_, records) =
+        let (_, replay) =
             CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
                 .unwrap();
-        assert_eq!(records, vec![record]);
+        assert!(!replay.recovered_torn_tail());
+        assert_eq!(replay.discarded_tail_bytes, 0);
+        assert_eq!(replay.records, vec![record]);
         let mut bytes = fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
@@ -1173,6 +1210,76 @@ mod tests {
             CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3)),
             Err(StorageError::InvalidCheckpoint("record checksum mismatch"))
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn checkpoint_discards_an_uncommitted_torn_tail_and_keeps_committed_records() {
+        let root = temp_root();
+        let path = root.join("torn.journal");
+        let (mut journal, _) =
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                .unwrap();
+        let record = CheckpointRecord {
+            identity: identity(),
+            committed_bytes: 9,
+        };
+        journal.append(record).unwrap();
+        drop(journal);
+        let committed_len = fs::read(&path).unwrap().len();
+
+        for tail in [
+            // A crash inside the 4-byte length prefix.
+            vec![0x01_u8],
+            vec![0x01, 0x00, 0x00],
+            // A crash after the length prefix but before the body completed.
+            vec![0x20, 0x00, 0x00, 0x00, 0xAA, 0xBB],
+            // A crash after a complete body but before the checksum landed.
+            vec![0x04, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0xDE, 0xAD],
+        ] {
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.truncate(committed_len as usize);
+            bytes.extend_from_slice(&tail);
+            fs::write(&path, &bytes).unwrap();
+
+            let (mut journal, replay) =
+                CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                    .unwrap();
+            assert_eq!(replay.records, vec![record], "tail {tail:?}");
+            assert!(replay.recovered_torn_tail(), "tail {tail:?}");
+            assert_eq!(
+                replay.discarded_tail_bytes,
+                u64::try_from(tail.len()).unwrap(),
+                "tail {tail:?}"
+            );
+
+            // The journal is truncated to the last complete record, so a new append is readable.
+            let second = CheckpointRecord {
+                identity: CheckpointIdentity {
+                    chunk_index: 2,
+                    ..identity()
+                },
+                committed_bytes: 9,
+            };
+            journal.append(second).unwrap();
+            drop(journal);
+            let (_, replay) =
+                CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3))
+                    .unwrap();
+            assert!(!replay.recovered_torn_tail(), "tail {tail:?}");
+            assert_eq!(replay.records, vec![record, second], "tail {tail:?}");
+        }
+
+        // A complete record whose checksum is wrong is corruption, not a torn tail.
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3)),
+            Err(StorageError::InvalidCheckpoint("record checksum mismatch"))
+        ));
+
         let _ = fs::remove_dir_all(root);
     }
 

@@ -568,6 +568,10 @@ pub enum TaskEvent {
     CheckpointCommitted {
         committed_bytes: u64,
     },
+    /// An uncommitted, partially written trailing checkpoint record was discarded at open time.
+    CheckpointRecovered {
+        discarded_tail_bytes: u64,
+    },
     Paused,
     Resumed,
     Completed,

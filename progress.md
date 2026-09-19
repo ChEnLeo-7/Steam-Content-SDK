@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Checkpoint recovery now handles a torn tail instead of failing the whole journal. A crash that
+  leaves a partially written trailing record previously made the journal unreadable, so committed
+  Chunks could not be resumed. `CheckpointReplay` now discards only the uncommitted trailing bytes,
+  truncates the journal back to the last complete record boundary so the next append starts clean, and
+  reports how many bytes were discarded; the download engine surfaces
+  `TaskEvent::CheckpointRecovered` and reuses the committed Chunk instead of refetching it. A complete
+  record whose checksum is wrong is still a hard `CheckpointInvalid` error, so real corruption is not
+  hidden behind recovery. Windows atomic replacement and multi-file consistency remain open.
 - Capability reporting is now tri-state instead of a bare boolean. `CapabilityState` separates
   engine-implemented behavior, host-configured provider composition, and blocked control planes;
   constructors and `set_configured` keep `available` consistent with the state and `is_consistent`
@@ -330,7 +338,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 334 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 336 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

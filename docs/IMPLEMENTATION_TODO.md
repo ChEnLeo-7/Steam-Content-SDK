@@ -277,7 +277,12 @@ Status: `[~]`
 - [ ] Connect real chunk metadata to decrypt/decompress/checksum verification.
 - [x] Persist bounded Manifest and encoded Chunk cache entries with versioned identity/checksum
   records, atomic replacement, and corruption recovery.
-- [ ] Handle checkpoint torn tails, Windows atomic replacement, and multi-file consistency.
+- [x] Handle checkpoint torn tails. `CheckpointReplay` discards an uncommitted partially written
+  trailing record, truncates the journal back to the last complete record boundary, keeps every
+  committed record, and reports the discarded byte count; the download engine emits
+  `TaskEvent::CheckpointRecovered` and reuses the committed chunk instead of refetching it. A complete
+  record with a bad checksum remains a hard `CheckpointInvalid` error rather than being truncated.
+- [ ] Handle Windows atomic replacement and multi-file consistency.
 - [ ] Add permitted real-content download and restart evidence.
 - [ ] Add Linux, Windows, and Android ARM64 byte-identical output evidence.
 

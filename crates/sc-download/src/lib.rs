@@ -520,14 +520,19 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             manifest_id: request.plan.manifest.manifest_id,
         });
 
-        let (mut journal, records) = CheckpointJournal::open(
+        let (mut journal, replay) = CheckpointJournal::open(
             &request.checkpoint_path,
             request.plan.manifest.app_id,
             request.plan.manifest.depot_id,
             request.plan.manifest.manifest_id,
         )?;
+        if replay.recovered_torn_tail() {
+            task.events.push(TaskEvent::CheckpointRecovered {
+                discarded_tail_bytes: replay.discarded_tail_bytes,
+            });
+        }
         let mut durable = BTreeMap::new();
-        for record in records {
+        for record in replay.records {
             let key = ChunkKey {
                 file_index: record.identity.file_index,
                 chunk_index: record.identity.chunk_index,
@@ -1889,6 +1894,50 @@ mod tests {
         let restarted = engine.run(&request, &mut source, &control).unwrap();
         assert_eq!(restarted.outcome, DownloadOutcome::Completed);
         assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 2);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn torn_checkpoint_tail_is_recovered_and_committed_chunks_are_reused() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let control = TaskControl::default();
+        let mut source = ProcessLikeInterruptSource {
+            source,
+            control: control.clone(),
+            boundary: 1,
+            fetches: 0,
+            interrupted: false,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let interrupted = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+
+        // Simulate a crash that left a partially written trailing record.
+        let mut journal = fs::read(&request.checkpoint_path).unwrap();
+        journal.extend_from_slice(&[0x20, 0x00, 0x00, 0x00, 0xAA]);
+        fs::write(&request.checkpoint_path, journal).unwrap();
+        control.resume();
+
+        let resumed = engine.run(&request, &mut source, &control).unwrap();
+        assert_eq!(resumed.outcome, DownloadOutcome::Completed);
+        assert!(
+            resumed.task.events().iter().any(|event| matches!(
+                event,
+                TaskEvent::CheckpointRecovered {
+                    discarded_tail_bytes: 5
+                }
+            )),
+            "recovery must be observable: {:?}",
+            resumed.task.events()
+        );
+        // The chunk committed before the crash is reused instead of being fetched again.
+        assert_eq!(source.source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
         assert_eq!(source.source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
         assert_eq!(source.source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
         let _ = fs::remove_dir_all(root);
