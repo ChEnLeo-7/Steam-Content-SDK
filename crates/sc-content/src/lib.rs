@@ -7,6 +7,7 @@
 mod account_session;
 mod anonymous_session;
 mod device_identity;
+mod host_ports;
 
 pub use sc_runtime::{
     CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
@@ -47,6 +48,9 @@ pub use account_session::{
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
+pub use host_ports::{
+    HostPortError, HostProxyPolicy, HostTrustRoots, MAX_TRUST_ROOTS, MAX_TRUST_ROOT_BYTES,
+};
 pub use sc_protocol::CmClientCounters;
 
 /// A boxed asynchronous operation used by injected providers.
@@ -101,17 +105,69 @@ impl PlatformPort {
     }
 }
 
-/// Configuration snapshot used to reject incomplete platform wiring before network work starts.
+/// Configuration snapshot used to reject incomplete or unbacked platform wiring before network work
+/// starts.
+///
+/// Declaring a port is a promise. A port that needs material must carry it: a `TrustRoots` port
+/// without a validated root bundle, or a `ProxyRequired` policy that this build cannot honor, is
+/// rejected rather than accepted as a label.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlatformPortReport {
     configured: Vec<PlatformPort>,
+    trust_roots: Option<HostTrustRoots>,
+    proxy_policy: Option<HostProxyPolicy>,
 }
 
 impl PlatformPortReport {
     pub fn new(mut configured: Vec<PlatformPort>) -> Self {
         configured.sort_by_key(|port| port.as_str());
         configured.dedup();
-        Self { configured }
+        Self {
+            configured,
+            trust_roots: None,
+            proxy_policy: None,
+        }
+    }
+
+    /// Attaches a validated trust-root bundle and marks the `TrustRoots` port configured.
+    pub fn with_trust_roots(mut self, roots: HostTrustRoots) -> Self {
+        if !self.configured.contains(&PlatformPort::TrustRoots) {
+            self.configured.push(PlatformPort::TrustRoots);
+            self.configured.sort_by_key(|port| port.as_str());
+        }
+        self.trust_roots = Some(roots);
+        self
+    }
+
+    /// Records the host's proxy policy.
+    pub fn with_proxy_policy(mut self, policy: HostProxyPolicy) -> Self {
+        self.proxy_policy = Some(policy);
+        self
+    }
+
+    /// Returns the validated trust roots, when the host supplied them.
+    pub fn trust_roots(&self) -> Option<&HostTrustRoots> {
+        self.trust_roots.as_ref()
+    }
+
+    /// Returns the host proxy policy, when the host declared one.
+    pub const fn proxy_policy(&self) -> Option<HostProxyPolicy> {
+        self.proxy_policy
+    }
+
+    /// Returns why this wiring cannot be honored, if it cannot.
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        if self.is_configured(PlatformPort::TrustRoots) && self.trust_roots.is_none() {
+            return Some("the trust_roots port is declared without a validated trust root bundle");
+        }
+        if let Some(policy) = self.proxy_policy {
+            if policy.requires_proxy() {
+                return Some(
+                    "this build has no proxy adapter, so a required proxy cannot be honored",
+                );
+            }
+        }
+        None
     }
 
     pub fn is_configured(&self, port: PlatformPort) -> bool {
@@ -1295,6 +1351,12 @@ impl ContentEngine {
     /// Creates an engine in the `Created` state without contacting Steam.
     pub fn new(options: ContentEngineOptions) -> Result<Self, ContentError> {
         if let Some(ports) = &options.platform_ports {
+            if let Some(reason) = ports.unsupported_reason() {
+                return Err(ContentError::Sdk(SdkError::new(
+                    ErrorCode::InvalidInput,
+                    format!("platform port configuration cannot be honored: {reason}"),
+                )));
+            }
             let missing = ports.missing_required();
             if !missing.is_empty() {
                 return Err(ContentError::Sdk(SdkError::new(
@@ -3004,6 +3066,70 @@ mod tests {
         assert!(
             matches!(result, Err(ContentError::Sdk(error)) if error.code == ErrorCode::InvalidInput)
         );
+    }
+
+    fn fully_configured_ports() -> PlatformPortReport {
+        PlatformPortReport::new(vec![
+            PlatformPort::SecureStore,
+            PlatformPort::DeviceIdentity,
+            PlatformPort::NetworkMonitor,
+            PlatformPort::StorageRoot,
+        ])
+    }
+
+    #[test]
+    fn a_declared_port_without_its_material_is_rejected() {
+        // The trust_roots port is a promise; declaring it without the bundle is a wiring lie.
+        let declared_only = fully_configured_ports().with_proxy_policy(HostProxyPolicy::Direct);
+        let mut ports = declared_only.clone();
+        let mut configured = ports.configured().to_vec();
+        configured.push(PlatformPort::TrustRoots);
+        ports = PlatformPortReport::new(configured);
+
+        let result = ContentEngine::new(ContentEngineOptions::default().with_platform_ports(ports));
+        let error = match result {
+            Ok(_) => panic!("a declared but unbacked trust port must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("trust_roots"),
+            "the rejection must name the port: {error}"
+        );
+
+        // Supplying validated material makes the same wiring acceptable and inspectable.
+        let roots = HostTrustRoots::from_der([vec![7_u8; 48]]).unwrap();
+        let ports = fully_configured_ports()
+            .with_trust_roots(roots)
+            .with_proxy_policy(HostProxyPolicy::Direct);
+        let engine =
+            ContentEngine::new(ContentEngineOptions::default().with_platform_ports(ports.clone()))
+                .unwrap();
+        let reported = engine.platform_ports().expect("ports are reported");
+        assert_eq!(reported.trust_roots().map(HostTrustRoots::len), Some(1));
+        assert!(reported.is_configured(PlatformPort::TrustRoots));
+        assert_eq!(reported.proxy_policy(), Some(HostProxyPolicy::Direct));
+        assert!(reported.unsupported_reason().is_none());
+    }
+
+    #[test]
+    fn a_required_proxy_is_refused_instead_of_connecting_directly() {
+        // Silently ignoring the policy would send traffic outside the host's network boundary.
+        let ports = fully_configured_ports()
+            .with_trust_roots(HostTrustRoots::from_der([vec![3_u8; 32]]).unwrap())
+            .with_proxy_policy(HostProxyPolicy::ProxyRequired);
+        let error =
+            match ContentEngine::new(ContentEngineOptions::default().with_platform_ports(ports)) {
+                Ok(_) => panic!("a required proxy must not be silently ignored"),
+                Err(error) => error,
+            };
+        assert!(
+            error.to_string().contains("proxy"),
+            "the rejection must name the proxy requirement: {error}"
+        );
+        assert!(matches!(
+            error,
+            ContentError::Sdk(ref sdk) if sdk.code == ErrorCode::InvalidInput
+        ));
     }
 
     #[test]

@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Platform ports are now promises with material rather than labels. `HostTrustRoots` validates an
+  explicit DER bundle (non-empty, per-root and total bounds, no duplicates) and reports only counts and
+  sizes; a `TrustRoots` port declared without that material is refused at engine construction, and a
+  `ProxyRequired` policy is refused because this build has no proxy adapter, so a host that requires a
+  proxy can never be silently connected directly. A `Direct` policy and a validated bundle are
+  inspectable through `ContentEngine::platform_ports`. The system trust store and a proxy adapter remain
+  open.
 - Chunk fetching can now overlap without weakening durability. A new `SharedChunkSource` boundary
   (with `MutexChunkSource` adapting an exclusive source) lets `DownloadEngine::run_concurrent` prefetch
   bounded waves on scoped worker threads while decode, write, journal append, verification, and
@@ -445,7 +452,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 374 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 378 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

@@ -393,7 +393,13 @@ Status: `[~]`
   before task producers, closes each group in ascending creation order, publishes one cancel and one
   close event per handle, and runs the engine-owned provider close hook only after every child has
   stopped. Per-task completion is still awaited through the task handle rather than a global barrier.
-- [ ] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock.
+- [~] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock. The seams
+  exist (`CredentialStore`, `DeviceIdentityProvider`, `StorageProvider`, `TrustProvider`,
+  `HttpClient`, `Clock`) and the trust and proxy ports now carry validated material instead of a label:
+  `HostTrustRoots` rejects an empty, oversized, or duplicate bundle, a declared `TrustRoots` port
+  without material is refused, and a `ProxyRequired` policy is refused because this build has no proxy
+  adapter, so traffic can never silently leave the host's network boundary. The system trust store, a
+  proxy adapter, and the platform filesystem adapters remain open.
 - [~] Add high-level Rust examples for login, account data, content resolution, download, resume, and
   Range reads. Runnable, network-free examples now cover the parts that exist offline:
   `sc-download/examples/resume_after_interruption.rs` (plan, interrupt, durable task record,
