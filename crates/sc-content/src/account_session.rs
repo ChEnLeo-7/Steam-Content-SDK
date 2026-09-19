@@ -5,8 +5,9 @@ use crate::{
 use sc_protocol::{
     encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
     AuthSessionGuardType, AuthTokenPlatformType, AuthenticationDeviceDetails,
-    BeginAuthSessionViaCredentialsRequest, CmClientConfig, CmDiscovery, DiscoveryConnectPolicy,
-    PicsProductInfoDiagnostics, PollAuthSessionStatusRequest, SessionPersistence,
+    BeginAuthSessionViaCredentialsRequest, CmClientConfig, CmClientCounters, CmDiscovery,
+    DiscoveryConnectPolicy, PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
+    SessionPersistence,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -482,6 +483,61 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     }
 }
 
+/// One step of a bounded, redacted PICS interoperability diagnosis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProductInfoDiagnosisKind {
+    /// Control request that this live session has already answered successfully.
+    AccessTokenControlBefore,
+    /// PICS product info for a known public App.
+    ProductInfoKnownPublicApp,
+    /// PICS product info for the target App.
+    ProductInfoTargetApp,
+    /// Repeated control request, to prove the connection survived the product-info attempts.
+    AccessTokenControlAfter,
+}
+
+impl ProductInfoDiagnosisKind {
+    /// Returns a stable, log-safe label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessTokenControlBefore => "access_token_control_before",
+            Self::ProductInfoKnownPublicApp => "product_info_known_public_app",
+            Self::ProductInfoTargetApp => "product_info_target_app",
+            Self::AccessTokenControlAfter => "access_token_control_after",
+        }
+    }
+
+    /// Returns whether this step requests PICS product info rather than access tokens.
+    pub const fn is_product_info(self) -> bool {
+        matches!(
+            self,
+            Self::ProductInfoKnownPublicApp | Self::ProductInfoTargetApp
+        )
+    }
+}
+
+/// Redacted outcome of one diagnosis step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductInfoDiagnosisStep {
+    pub kind: ProductInfoDiagnosisKind,
+    pub app_id: u32,
+    pub succeeded: bool,
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    pub pages_received: Option<u32>,
+    pub response_pending: Option<bool>,
+    pub app_entries: u32,
+    pub counters: CmClientCounters,
+}
+
+/// Redacted result of one bounded PICS diagnosis run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductInfoDiagnosis {
+    pub target_app_id: u32,
+    pub known_public_app_id: u32,
+    pub steps: Vec<ProductInfoDiagnosisStep>,
+}
+
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     AccountSessionProvider<C, P>
 {
@@ -567,6 +623,145 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_buffer_bytes,
             app_size: app.and_then(|value| value.size),
         })
+    }
+
+    /// Runs one bounded, redacted PICS interoperability diagnosis on the current authenticated
+    /// session.
+    ///
+    /// The sequence issues a control request that this session has already answered, then PICS
+    /// product info for a known public App, then for the target App, then the control request
+    /// again. It never changes wire semantics and never guesses protocol behavior: it only records
+    /// which requests this session actually receives an answer for, so the failure can be
+    /// localized to the App, to the message, or to the session.
+    pub async fn diagnose_pics_product_info(
+        &self,
+        target_app_id: u32,
+        known_public_app_id: u32,
+    ) -> Result<ProductInfoDiagnosis, AccountContentProbeError> {
+        if target_app_id == 0 || known_public_app_id == 0 {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::InvalidInput,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let mut steps = Vec::with_capacity(4);
+        for (kind, app_id) in [
+            (
+                ProductInfoDiagnosisKind::AccessTokenControlBefore,
+                target_app_id,
+            ),
+            (
+                ProductInfoDiagnosisKind::ProductInfoKnownPublicApp,
+                known_public_app_id,
+            ),
+            (
+                ProductInfoDiagnosisKind::ProductInfoTargetApp,
+                target_app_id,
+            ),
+            (
+                ProductInfoDiagnosisKind::AccessTokenControlAfter,
+                target_app_id,
+            ),
+        ] {
+            let step = if kind.is_product_info() {
+                diagnose_product_info_step(&mut client, kind, app_id).await
+            } else {
+                diagnose_access_token_step(&mut client, kind, app_id).await
+            };
+            steps.push(step);
+        }
+        Ok(ProductInfoDiagnosis {
+            target_app_id,
+            known_public_app_id,
+            steps,
+        })
+    }
+}
+
+async fn diagnose_access_token_step<C: AsyncCmChannel>(
+    client: &mut AsyncCmClient<C>,
+    kind: ProductInfoDiagnosisKind,
+    app_id: u32,
+) -> ProductInfoDiagnosisStep {
+    match client
+        .get_pics_access_tokens_unvalidated(&[], &[app_id])
+        .await
+    {
+        Ok(tokens) => ProductInfoDiagnosisStep {
+            kind,
+            app_id,
+            succeeded: true,
+            cause: None,
+            result: None,
+            pages_received: None,
+            response_pending: None,
+            app_entries: u32::try_from(tokens.app_access_tokens.len()).unwrap_or(u32::MAX),
+            counters: client.counters(),
+        },
+        Err(error) => {
+            let mapped = map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+            ProductInfoDiagnosisStep {
+                kind,
+                app_id,
+                succeeded: false,
+                cause: Some(mapped.cause),
+                result: mapped.result,
+                pages_received: mapped.product_info_pages_received,
+                response_pending: mapped.product_info_response_pending,
+                app_entries: 0,
+                counters: client.counters(),
+            }
+        }
+    }
+}
+
+async fn diagnose_product_info_step<C: AsyncCmChannel>(
+    client: &mut AsyncCmClient<C>,
+    kind: ProductInfoDiagnosisKind,
+    app_id: u32,
+) -> ProductInfoDiagnosisStep {
+    match client.get_pics_public_product_info(app_id).await {
+        Ok(product) => ProductInfoDiagnosisStep {
+            kind,
+            app_id,
+            succeeded: true,
+            cause: None,
+            result: None,
+            pages_received: None,
+            response_pending: product.response_pending,
+            app_entries: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
+            counters: client.counters(),
+        },
+        Err(error) => {
+            let mapped = map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+            ProductInfoDiagnosisStep {
+                kind,
+                app_id,
+                succeeded: false,
+                cause: Some(mapped.cause),
+                result: mapped.result,
+                pages_received: mapped.product_info_pages_received,
+                response_pending: mapped.product_info_response_pending,
+                app_entries: 0,
+                counters: client.counters(),
+            }
+        }
     }
 }
 
@@ -1025,6 +1220,102 @@ impl From<EventBusError> for AccountSessionProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_info_diagnosis_labels_and_classification_are_stable() {
+        assert_eq!(
+            ProductInfoDiagnosisKind::AccessTokenControlBefore.as_str(),
+            "access_token_control_before"
+        );
+        assert_eq!(
+            ProductInfoDiagnosisKind::ProductInfoKnownPublicApp.as_str(),
+            "product_info_known_public_app"
+        );
+        assert_eq!(
+            ProductInfoDiagnosisKind::ProductInfoTargetApp.as_str(),
+            "product_info_target_app"
+        );
+        assert_eq!(
+            ProductInfoDiagnosisKind::AccessTokenControlAfter.as_str(),
+            "access_token_control_after"
+        );
+        assert!(ProductInfoDiagnosisKind::ProductInfoKnownPublicApp.is_product_info());
+        assert!(ProductInfoDiagnosisKind::ProductInfoTargetApp.is_product_info());
+        assert!(!ProductInfoDiagnosisKind::AccessTokenControlBefore.is_product_info());
+        assert!(!ProductInfoDiagnosisKind::AccessTokenControlAfter.is_product_info());
+    }
+
+    #[test]
+    fn product_info_diagnosis_step_debug_has_no_secret_material() {
+        let step = ProductInfoDiagnosisStep {
+            kind: ProductInfoDiagnosisKind::ProductInfoTargetApp,
+            app_id: 431_960,
+            succeeded: false,
+            cause: Some(AccountContentProbeCause::ReadTimeout),
+            result: None,
+            pages_received: Some(0),
+            response_pending: None,
+            app_entries: 0,
+            counters: CmClientCounters {
+                sent_payload_bytes: 42,
+                received_bytes: 7,
+                completed_envelopes: 1,
+                decoded_emsgs: 1,
+                channel_bytes_received: Some(7),
+                last_failure_stage: Some("pics_product_info"),
+            },
+        };
+        let rendered = format!("{step:?}");
+        for forbidden in ["password", "token", "secret", "refresh"] {
+            assert!(
+                !rendered.to_lowercase().contains(forbidden),
+                "diagnosis Debug output must not contain {forbidden}: {rendered}"
+            );
+        }
+        assert!(rendered.contains("431960"));
+    }
+
+    #[tokio::test]
+    async fn product_info_diagnosis_rejects_zero_ids_and_unauthenticated_sessions() {
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        let provider = AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider");
+
+        for (target, public) in [(0_u32, 480_u32), (431_960, 0), (0, 0)] {
+            let error = provider
+                .diagnose_pics_product_info(target, public)
+                .await
+                .expect_err("zero ids must be rejected before any network work");
+            assert_eq!(error.cause, AccountContentProbeCause::InvalidInput);
+        }
+
+        let error = provider
+            .diagnose_pics_product_info(431_960, 480)
+            .await
+            .expect_err("an unauthenticated session must not start the sequence");
+        assert_eq!(error.cause, AccountContentProbeCause::Protocol);
+    }
 
     #[test]
     fn authentication_service_failure_preserves_only_stage_and_result() {

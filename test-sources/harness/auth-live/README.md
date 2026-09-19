@@ -38,6 +38,37 @@ automatically approve such a challenge. Do not place credentials in shell histor
 fixtures, logs, environment snapshots, or CI configuration. Never paste a password, Guard code,
 Refresh Token, CDN token, signed URL, or raw response into chat.
 
+Content mode performs one bounded authenticated PICS probe for AppID `431960` and prints only token
+grant state, entry counts, and bounded buffer sizes:
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  content --account account-name
+```
+
+PICS interoperability diagnosis mode runs four bounded steps on the same authenticated session to
+localize a ProductInfo failure without changing any wire semantics: an access-token control request,
+PICS product info for the public test App `480`, PICS product info for the target App `431960`, and
+the control request again. It prints one redacted `SC_PICS_DIAG` line per step with the outcome, the
+typed cause, page/pending state, and cumulative transport counters:
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  pics-diagnose --account account-name
+```
+
+Interpretation, in the order the steps appear:
+
+| Observed pattern | Reading |
+|---|---|
+| Control before and after both succeed, public App succeeds, target App fails | App-specific visibility or entitlement, not a framing defect |
+| Controls succeed but both product-info steps fail | ProductInfo is not served to this session; keep the path stopped and record the observation |
+| Control before succeeds, everything after fails, control after fails too | The failed request is killing the physical connection; treat as a transport/session-level result |
+| Every step succeeds | The earlier failure was transient; re-run `content` mode once before changing anything |
+
+The sequence never retries a failed step beyond its own single attempt, never broadens limits, and
+never reports a ProductInfo failure as proof of missing entitlement.
+
 Public Workshop metadata mode is credential-free and deliberately separate from account/content mode:
 
 ```sh

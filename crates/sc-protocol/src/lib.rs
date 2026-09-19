@@ -264,8 +264,8 @@ mod wslink;
 
 pub use async_client::{
     AnonymousLogonResult, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
-    AsyncHeartbeatDecision, AsyncHeartbeatPolicy, AsyncReceivedCmMessage, DiscoveryConnectPolicy,
-    PicsProductInfoDiagnostics, ServiceMethodResponse,
+    AsyncHeartbeatDecision, AsyncHeartbeatPolicy, AsyncReceivedCmMessage, CmClientCounters,
+    DiscoveryConnectPolicy, PicsProductInfoDiagnostics, ServiceMethodResponse,
 };
 #[cfg(feature = "tls")]
 pub use async_cm_directory::{fetch_cm_directory, AsyncCmDirectoryConfig, AsyncCmDirectoryError};

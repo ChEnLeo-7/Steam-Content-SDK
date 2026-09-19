@@ -41,6 +41,7 @@ pub use account_session::{
     AccountAppContentProbe, AccountContentProbeCause, AccountContentProbeError,
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
     AccountSessionProvider, AccountSessionProviderError, InMemoryAccountPasswordProvider,
+    ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 

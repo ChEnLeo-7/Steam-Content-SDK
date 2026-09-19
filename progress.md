@@ -249,6 +249,18 @@ gates are documented; the live composition root and product migrations are not y
       as completed and its children were not inspected. The async client now always expands bounded
       Multi children, and a loopback test proves a Job-correlated Multi-wrapped ProductInfo response
       reaches the ProductInfo waiter. This is a local interoperability fix, not live Steam evidence.
+- PICS interoperability diagnosis is now a bounded instrument instead of a wire guess. Static review
+  against the pinned SteamKit2 commit `9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4` confirmed that the
+  reference still sends legacy `CMsgClientPICSProductInfoRequest` (EMsg 8903) with a source Job ID,
+  `only_public_obsolete=false`, and `meta_data_only=false`, so the local request shape, protobuf
+  marker, and Job plumbing match the reference and no construction defect explains the live timeout.
+  The live harness now exposes `pics-diagnose`, which runs four bounded steps on one authenticated
+  session - access-token control, product info for public App `480`, product info for the target App
+  `431960`, and the control again - and reports a per-step typed cause, page/pending state, and
+  cumulative sanitized transport counters (`CmClientCounters`). It never retries beyond one attempt,
+  never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
+  coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
+  ids or an unauthenticated session before any network work. The controlled live run remains open.
 - `sc-cdn`: externally supplied access material, strict HTTPS URL construction, redacted secrets,
   bounded response collection, token-refresh hook, candidate failover/load telemetry, and an
   injected HTTP boundary. It now also exposes a concrete rustls HTTPS client with explicit roots,
@@ -291,7 +303,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 308 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 321 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

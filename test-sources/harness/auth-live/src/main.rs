@@ -30,19 +30,41 @@ const MAX_LIVE_PASSES: u32 = 2;
 const MAX_PROTOCOL_CANDIDATES: u32 = 4;
 const PASS_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+// Bounded PICS interoperability diagnosis targets. App 480 is the long-standing public test app;
+// App 431960 is the approved Wallpaper Engine target.
+const DIAGNOSIS_TARGET_APP_ID: u32 = 431_960;
+const DIAGNOSIS_PUBLIC_APP_ID: u32 = 480;
 
 enum Mode {
     Anonymous { transport: Transport },
     Account {
         account: String,
         transport: Transport,
-        probe_content: bool,
+        probe: AccountProbe,
     },
     Workshop {
         app_id: u32,
         item_id: u64,
         roots: RootCertStore,
     },
+}
+
+/// Which bounded content probe, if any, follows a successful account login.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccountProbe {
+    None,
+    Content,
+    PicsDiagnosis,
+}
+
+impl AccountProbe {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Content => "content",
+            Self::PicsDiagnosis => "pics_diagnosis",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Account {
             account,
             transport,
-            probe_content,
+            probe,
         } => match transport {
             Transport::Tcp => {
                 run_account(
@@ -89,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account,
                     transport,
                     roots,
-                    probe_content,
+                    probe,
                 )
                 .await
             }
@@ -99,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account,
                     transport,
                     roots,
-                    probe_content,
+                    probe,
                 )
                 .await
             }
@@ -132,7 +154,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             Mode::Account {
                 account,
                 transport,
-                probe_content: false,
+                probe: AccountProbe::None,
             }
         }
         Some("content") => {
@@ -148,7 +170,23 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             Mode::Account {
                 account,
                 transport,
-                probe_content: true,
+                probe: AccountProbe::Content,
+            }
+        }
+        Some("pics-diagnose") => {
+            let flag = arguments.next().ok_or("pics-diagnose mode requires --account")?;
+            if flag != "--account" {
+                return Err("pics-diagnose mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::PicsDiagnosis,
             }
         }
         Some("workshop") => {
@@ -179,7 +217,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 )?,
             }
         }
-        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
+        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
     };
     Ok(mode)
 }
@@ -567,7 +605,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     account: String,
     transport: Transport,
     roots: RootCertStore,
-    probe_content: bool,
+    probe: AccountProbe,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let password = read_hidden_secret("Steam password: ")?;
     let discovery = discover_cm(&roots, transport).await?;
@@ -605,7 +643,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         provider.respond_to_challenge(response).await?;
         let _ = drain_account_events(&mut events);
     }
-    if probe_content {
+    if probe == AccountProbe::Content {
         let probe = provider
             .probe_app_content(431_960)
             .await
@@ -637,10 +675,47 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             probe.app_size,
         );
     }
+    if probe == AccountProbe::PicsDiagnosis {
+        let diagnosis = provider
+            .diagnose_pics_product_info(DIAGNOSIS_TARGET_APP_ID, DIAGNOSIS_PUBLIC_APP_ID)
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_PICS_DIAG_FAILED stage={:?} cause={:?} result={:?} product_info_diagnostics={:?}",
+                    error.stage, error.cause, error.result, error.product_info_diagnostics,
+                );
+                "PICS diagnosis sequence failed"
+            })?;
+        println!(
+            "SC_PICS_DIAG_BEGIN target_app={} known_public_app={} steps={}",
+            diagnosis.target_app_id,
+            diagnosis.known_public_app_id,
+            diagnosis.steps.len(),
+        );
+        for step in &diagnosis.steps {
+            println!(
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?}",
+                step.kind.as_str(),
+                step.app_id,
+                step.succeeded,
+                step.cause,
+                step.result,
+                step.pages_received,
+                step.response_pending,
+                step.app_entries,
+                step.counters.received_bytes,
+                step.counters.completed_envelopes,
+                step.counters.decoded_emsgs,
+                step.counters.channel_bytes_received,
+                step.counters.last_failure_stage,
+            );
+        }
+    }
     let logout_result = provider.logout().await;
     logout_result.map_err(|_| "account logout failed")?;
     println!(
-        "SC_AUTH_LIVE_OK logged_out=true content_probe={probe_content}"
+        "SC_AUTH_LIVE_OK logged_out=true probe={}",
+        probe.as_str()
     );
     Ok(())
 }

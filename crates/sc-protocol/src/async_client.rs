@@ -520,7 +520,42 @@ impl<C: fmt::Debug> fmt::Debug for AsyncCmClient<C> {
     }
 }
 
+/// Sanitized transport-boundary counters for one CM client.
+///
+/// These counters exist for bounded diagnostics and protocol metrics. They never carry endpoints,
+/// payloads, credentials, or session secrets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CmClientCounters {
+    /// CM payload bytes written by this client, excluding link framing.
+    pub sent_payload_bytes: u64,
+    /// Bytes read from the link.
+    pub received_bytes: u64,
+    /// Complete envelopes decoded by this client.
+    pub completed_envelopes: u64,
+    /// Typed or legacy messages decoded by this client.
+    pub decoded_emsgs: u64,
+    /// Adapter-specific channel bytes received when the adapter can report them.
+    pub channel_bytes_received: Option<u64>,
+    /// Last bounded failure stage recorded by this client.
+    pub last_failure_stage: Option<&'static str>,
+}
+
 impl<C: AsyncCmChannel> AsyncCmClient<C> {
+    /// Returns sanitized counters for bounded diagnostics and protocol metrics.
+    pub fn counters(&self) -> CmClientCounters {
+        CmClientCounters {
+            sent_payload_bytes: self.link.sent_payload_bytes(),
+            received_bytes: self.link.received_bytes(),
+            completed_envelopes: self.link.completed_envelopes(),
+            decoded_emsgs: self.decoded_emsgs,
+            channel_bytes_received: self
+                .link
+                .channel_byte_counters()
+                .map(|counters| counters.bytes_received),
+            last_failure_stage: self.last_failure_stage,
+        }
+    }
+
     pub fn new(channel: C, config: CmClientConfig) -> Result<Self, AsyncCmClientError> {
         if config.receive_buffer_bytes == 0 || config.max_multi_depth == 0 {
             return Err(AsyncCmClientError::InvalidConfig);
