@@ -233,6 +233,73 @@ pub struct ChunkFetch {
     pub duplicate_bytes: u64,
 }
 
+/// A chunk source that may be read concurrently from several workers.
+///
+/// The synchronous engine can prefetch a bounded wave of chunks through this boundary while the
+/// commit path stays serial. Implementations must be safe to call from multiple threads at once; a
+/// source that is genuinely exclusive can be adapted with [`MutexChunkSource`], which serializes it
+/// and therefore gains no throughput from concurrency.
+pub trait SharedChunkSource: Send + Sync {
+    /// Fetches one encoded payload.
+    fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError>;
+
+    /// Fetches a payload with transport accounting when the source can provide it.
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        Ok(ChunkFetch {
+            payload: self.fetch(chunk)?,
+            retry_count: 0,
+            duplicate_bytes: 0,
+        })
+    }
+}
+
+/// Adapts an exclusive [`ChunkSource`] to the shared boundary by serializing access.
+pub struct MutexChunkSource<C> {
+    source: std::sync::Mutex<C>,
+}
+
+impl<C> MutexChunkSource<C> {
+    /// Wraps an exclusive source.
+    pub fn new(source: C) -> Self {
+        Self {
+            source: std::sync::Mutex::new(source),
+        }
+    }
+
+    /// Returns the wrapped source.
+    pub fn into_inner(self) -> C {
+        self.source
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<C> fmt::Debug for MutexChunkSource<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MutexChunkSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: ChunkSource + Send> SharedChunkSource for MutexChunkSource<C> {
+    fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        let mut source = self
+            .source
+            .lock()
+            .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
+        source.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        let mut source = self
+            .source
+            .lock()
+            .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
+        source.fetch_with_telemetry(chunk)
+    }
+}
+
 /// An owned local chunk source for deterministic tests and offline callers.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryChunkSource {
@@ -505,7 +572,8 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         control: &TaskControl,
     ) -> Result<DownloadResult, DownloadError> {
         let order = request.plan.order().to_vec();
-        self.run_with_order(request, source, control, &order)
+        let mut provider = DirectProvider { source };
+        self.run_with_provider(request, control, &order, &mut provider)
     }
 
     /// Runs a request in an explicit chunk order while keeping the same durability semantics.
@@ -522,15 +590,35 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
     ) -> Result<DownloadResult, DownloadError> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
-        self.run_with_order(request, source, control, &order)
+        let mut provider = DirectProvider { source };
+        self.run_with_provider(request, control, &order, &mut provider)
     }
 
-    fn run_with_order<C: ChunkSource>(
+    /// Runs a request with bounded concurrent prefetching in front of the serial commit path.
+    ///
+    /// At most `schedule.max_in_flight()` chunks are in flight and held in memory at once. The
+    /// journal, cancellation, pause, verification, and publication behavior is identical to
+    /// [`DownloadEngine::run_with_schedule`]; only the waiting for network payloads overlaps.
+    pub fn run_concurrent<C: SharedChunkSource>(
         &self,
         request: &DownloadRequest,
-        source: &mut C,
+        source: &C,
+        control: &TaskControl,
+        schedule: &DownloadSchedule,
+    ) -> Result<DownloadResult, DownloadError> {
+        schedule.validate_for(&request.plan)?;
+        let order = schedule.order();
+        let budget = usize::try_from(schedule.max_in_flight()).unwrap_or(usize::MAX);
+        let mut provider = WaveProvider::new(source, control, request.plan.manifest(), budget);
+        self.run_with_provider(request, control, &order, &mut provider)
+    }
+
+    fn run_with_provider<P: PayloadProvider>(
+        &self,
+        request: &DownloadRequest,
         control: &TaskControl,
         order: &[ChunkKey],
+        provider: &mut P,
     ) -> Result<DownloadResult, DownloadError> {
         let task_number = NEXT_TASK_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -622,6 +710,33 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             }
         }
 
+        // Resolve chunk validity once, so a prefetching provider can be told exactly which keys the
+        // run still needs and a resumed chunk is not read twice.
+        let mut valid: BTreeMap<ChunkKey, bool> = BTreeMap::new();
+        let mut pending: Vec<ChunkKey> = Vec::new();
+        for key in order {
+            if published[key.file_index as usize] {
+                continue;
+            }
+            let chunk = &request.plan.manifest.files[key.file_index as usize].chunks
+                [key.chunk_index as usize];
+            let is_valid = checkpoint_is_valid(
+                durable.get(key),
+                request,
+                *key,
+                chunk,
+                &self.config.budgets,
+                sinks[key.file_index as usize]
+                    .as_mut()
+                    .ok_or(DownloadError::PlanInvalid("missing staging sink"))?,
+            )?;
+            if !is_valid {
+                pending.push(*key);
+            }
+            valid.insert(*key, is_valid);
+        }
+        provider.plan_pending(&pending);
+
         phase(&mut task, TaskState::Downloading);
         if task.progress.committed_bytes != 0 {
             task.events.push(TaskEvent::Resumed);
@@ -641,16 +756,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 continue;
             }
             let chunk = &file.chunks[key.chunk_index as usize];
-            if checkpoint_is_valid(
-                durable.get(key),
-                request,
-                *key,
-                chunk,
-                &self.config.budgets,
-                sinks[key.file_index as usize]
-                    .as_mut()
-                    .ok_or(DownloadError::PlanInvalid("missing staging sink"))?,
-            )? {
+            if valid.get(key).copied().unwrap_or(false) {
                 add_progress(&mut task.progress.committed_bytes, chunk.uncompressed_size)?;
                 add_progress(&mut task.progress.decoded_bytes, chunk.uncompressed_size)?;
                 add_progress(&mut task.progress.cache_bytes, chunk.uncompressed_size)?;
@@ -676,7 +782,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             )?;
             let fetched = telemetry
                 .network
-                .observe(&self.clock, || source.fetch_with_telemetry(chunk))?;
+                .observe(&self.clock, || provider.fetch(*key, chunk))?;
             telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
             telemetry.duplicate_bytes =
                 checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
@@ -1034,6 +1140,160 @@ fn checkpoint_identity(
         compressed_size: chunk.compressed_size,
         uncompressed_size: chunk.uncompressed_size,
         checksum: chunk.checksum,
+    }
+}
+
+/// Supplies encoded payloads to the download loop.
+///
+/// The loop asks for a payload only after it has decided the chunk is not already durable, and it
+/// first reports the exact list of keys the run still needs, so an implementation can prefetch them.
+trait PayloadProvider {
+    /// Reports the keys this run still needs, in execution order.
+    fn plan_pending(&mut self, _pending: &[ChunkKey]) {}
+
+    /// Fetches one payload.
+    fn fetch(&mut self, key: ChunkKey, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError>;
+}
+
+/// Fetches each chunk exactly when the loop asks for it.
+struct DirectProvider<'a, C> {
+    source: &'a mut C,
+}
+
+impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
+    fn fetch(
+        &mut self,
+        _key: ChunkKey,
+        chunk: &ManifestChunk,
+    ) -> Result<ChunkFetch, DownloadError> {
+        self.source.fetch_with_telemetry(chunk)
+    }
+}
+
+/// Prefetches bounded waves of pending chunks concurrently and serves them in execution order.
+///
+/// At most one wave (`max_in_flight` chunks) is held in memory, so the memory ceiling is the budget
+/// times the chunk size. A worker that is already fetching is never interrupted; cancellation is
+/// observed between waves and inside the loop, which keeps commit semantics unchanged.
+struct WaveProvider<'a, C: SharedChunkSource> {
+    source: &'a C,
+    control: &'a TaskControl,
+    manifest: &'a DepotManifest,
+    budget: usize,
+    pending: Vec<ChunkKey>,
+    next_wave: usize,
+    ready: BTreeMap<ChunkKey, Result<ChunkFetch, DownloadError>>,
+}
+
+impl<'a, C: SharedChunkSource> WaveProvider<'a, C> {
+    fn new(
+        source: &'a C,
+        control: &'a TaskControl,
+        manifest: &'a DepotManifest,
+        budget: usize,
+    ) -> Self {
+        Self {
+            source,
+            control,
+            manifest,
+            budget: budget.max(1),
+            pending: Vec::new(),
+            next_wave: 0,
+            ready: BTreeMap::new(),
+        }
+    }
+
+    fn chunk(&self, key: ChunkKey) -> Result<&ManifestChunk, DownloadError> {
+        self.manifest
+            .files
+            .get(key.file_index as usize)
+            .and_then(|file| file.chunks.get(key.chunk_index as usize))
+            .ok_or(DownloadError::PlanInvalid(
+                "schedule key is not in the plan",
+            ))
+    }
+
+    /// Fetches the next wave of pending keys, at most `budget` of them, concurrently.
+    fn prefetch_wave(&mut self) -> Result<(), DownloadError> {
+        if self.next_wave >= self.pending.len() {
+            return Ok(());
+        }
+        let start = self.next_wave;
+        let end = start.saturating_add(self.budget).min(self.pending.len());
+        self.next_wave = end;
+        let wave = self.pending[start..end].to_vec();
+
+        let source = self.source;
+        let control = self.control;
+        let manifest = self.manifest;
+        let mut results: Vec<(ChunkKey, Result<ChunkFetch, DownloadError>)> =
+            Vec::with_capacity(wave.len());
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(wave.len());
+            for key in &wave {
+                if control.is_cancelled() {
+                    break;
+                }
+                let key = *key;
+                let chunk = match manifest
+                    .files
+                    .get(key.file_index as usize)
+                    .and_then(|file| file.chunks.get(key.chunk_index as usize))
+                {
+                    Some(chunk) => chunk,
+                    None => {
+                        results.push((
+                            key,
+                            Err(DownloadError::PlanInvalid(
+                                "schedule key is not in the plan",
+                            )),
+                        ));
+                        continue;
+                    }
+                };
+                workers.push((key, scope.spawn(move || source.fetch_with_telemetry(chunk))));
+            }
+            for (key, worker) in workers {
+                let result = worker.join().unwrap_or_else(|_| {
+                    Err(DownloadError::Source("chunk worker panicked".to_owned()))
+                });
+                results.push((key, result));
+            }
+        });
+        for (key, result) in results {
+            self.ready.insert(key, result);
+        }
+        Ok(())
+    }
+
+    /// Fetches one key alone, for work that was not prefetched.
+    fn fetch_single(&mut self, key: ChunkKey) -> Result<ChunkFetch, DownloadError> {
+        let chunk = self.chunk(key)?;
+        self.source.fetch_with_telemetry(chunk)
+    }
+}
+
+impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, C> {
+    fn plan_pending(&mut self, pending: &[ChunkKey]) {
+        self.pending = pending.to_vec();
+    }
+
+    fn fetch(
+        &mut self,
+        key: ChunkKey,
+        _chunk: &ManifestChunk,
+    ) -> Result<ChunkFetch, DownloadError> {
+        if let Some(result) = self.ready.remove(&key) {
+            return result;
+        }
+        // The loop consumes pending keys in order, so an uncached key starts the next wave.
+        if self.pending.get(self.next_wave) == Some(&key) {
+            self.prefetch_wave()?;
+            if let Some(result) = self.ready.remove(&key) {
+                return result;
+            }
+        }
+        self.fetch_single(key)
     }
 }
 
@@ -1565,6 +1825,205 @@ mod tests {
         assert_eq!(source.fetch_count(ChunkId::from_bytes([1; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([2; 20])), 1);
         assert_eq!(source.fetch_count(ChunkId::from_bytes([3; 20])), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A shared source that records which threads fetched what and how many fetches overlapped.
+    struct ObservingSharedSource {
+        payloads: BTreeMap<ChunkId, Vec<u8>>,
+        threads: std::sync::Mutex<Vec<String>>,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+        control: Option<TaskControl>,
+        cancel_after: usize,
+        fetched: AtomicUsize,
+    }
+
+    impl ObservingSharedSource {
+        fn new() -> Self {
+            Self {
+                payloads: BTreeMap::new(),
+                threads: std::sync::Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+                control: None,
+                cancel_after: usize::MAX,
+                fetched: AtomicUsize::new(0),
+            }
+        }
+
+        fn insert(&mut self, id: ChunkId, payload: &[u8]) {
+            self.payloads.insert(id, payload.to_vec());
+        }
+
+        fn distinct_threads(&self) -> usize {
+            let threads = self.threads.lock().unwrap();
+            threads
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        }
+
+        fn peak(&self) -> usize {
+            self.peak_in_flight.load(Ordering::Acquire)
+        }
+    }
+
+    impl SharedChunkSource for ObservingSharedSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_in_flight.fetch_max(current, Ordering::AcqRel);
+            // Give a concurrent worker the chance to overlap before this one finishes.
+            for _ in 0..256 {
+                std::hint::spin_loop();
+            }
+            self.threads
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", std::thread::current().id()));
+            let count = self.fetched.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some(control) = &self.control {
+                if count >= self.cancel_after {
+                    control.cancel();
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    fn shared_fixture_source() -> ObservingSharedSource {
+        let mut source = ObservingSharedSource::new();
+        source.insert(ChunkId::from_bytes([1; 20]), b"alpha");
+        source.insert(ChunkId::from_bytes([2; 20]), b"bravo!");
+        source.insert(ChunkId::from_bytes([3; 20]), b"charlie");
+        source
+    }
+
+    #[test]
+    fn concurrent_execution_prefetches_within_budget_and_publishes_identical_bytes() {
+        let serial_root = root();
+        let (manifest, mut serial_source) = fixture();
+        let serial_request = request(&serial_root, manifest.clone());
+        let serial = DownloadEngine::new(
+            FileStorage::new(&serial_root).unwrap(),
+            DownloadConfig::default(),
+        )
+        .run(&serial_request, &mut serial_source, &TaskControl::default())
+        .unwrap();
+        assert_eq!(serial.outcome, DownloadOutcome::Completed);
+
+        let concurrent_root = root();
+        let concurrent_request = request(&concurrent_root, manifest);
+        let schedule = concurrent_request
+            .plan
+            .schedule(SchedulePolicy {
+                max_in_flight: 2,
+                interleave: true,
+            })
+            .unwrap();
+        let source = shared_fixture_source();
+        let result = DownloadEngine::new(
+            FileStorage::new(&concurrent_root).unwrap(),
+            DownloadConfig::default(),
+        )
+        .run_concurrent(
+            &concurrent_request,
+            &source,
+            &TaskControl::default(),
+            &schedule,
+        )
+        .unwrap();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        // Concurrency changes only the waiting: the published tree is byte-identical to the serial run.
+        for relative in ["output/one.txt", "output/nested/two.txt"] {
+            assert_eq!(
+                fs::read(serial_root.join(relative)).unwrap(),
+                fs::read(concurrent_root.join(relative)).unwrap()
+            );
+        }
+        assert!(!concurrent_request.checkpoint_path.exists());
+        // Work really was dispatched to more than one worker (a serial implementation would use
+        // exactly one thread), and the in-flight budget was never exceeded.
+        assert!(
+            source.distinct_threads() >= 2,
+            "expected concurrent workers, saw {}",
+            source.distinct_threads()
+        );
+        assert!(source.peak() >= 1);
+        assert!(
+            source.peak() <= 2,
+            "peak {} exceeded the budget",
+            source.peak()
+        );
+
+        // The exclusive-source adapter works through the same path.
+        let adapted_root = root();
+        let (manifest, exclusive) = fixture();
+        let adapted_request = request(&adapted_root, manifest);
+        let adapted = DownloadEngine::new(
+            FileStorage::new(&adapted_root).unwrap(),
+            DownloadConfig::default(),
+        )
+        .run_concurrent(
+            &adapted_request,
+            &MutexChunkSource::new(exclusive),
+            &TaskControl::default(),
+            &schedule_from(&adapted_request),
+        )
+        .unwrap();
+        assert_eq!(adapted.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(adapted_root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        let _ = fs::remove_dir_all(serial_root);
+        let _ = fs::remove_dir_all(concurrent_root);
+        let _ = fs::remove_dir_all(adapted_root);
+    }
+
+    fn schedule_from(request: &DownloadRequest) -> DownloadSchedule {
+        request
+            .plan
+            .schedule(SchedulePolicy {
+                max_in_flight: 3,
+                interleave: true,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn concurrent_execution_still_honours_cancellation() {
+        let root = root();
+        let (manifest, _) = fixture();
+        let download = request(&root, manifest);
+        let schedule = schedule_from(&download);
+        let control = TaskControl::default();
+        let mut source = shared_fixture_source();
+        source.control = Some(control.clone());
+        source.cancel_after = 1;
+
+        let result =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default())
+                .run_concurrent(&download, &source, &control, &schedule)
+                .unwrap();
+        assert_eq!(result.outcome, DownloadOutcome::Cancelled);
+        // Cancellation is still observed at a durable chunk boundary, and resuming completes.
+        assert!(download.checkpoint_path.exists());
+        control.resume();
+        let resumed =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default())
+                .run_concurrent(&download, &shared_fixture_source(), &control, &schedule)
+                .unwrap();
+        assert_eq!(resumed.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output/nested/two.txt")).unwrap(),
+            b"charlie"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

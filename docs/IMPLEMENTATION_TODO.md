@@ -335,15 +335,16 @@ Status: `[~]`
   byte budget. A validated read refreshes an entry's recency, a pass already within budget changes
   nothing, the scan limit is enforced with a typed error instead of unbounded memory, and eviction
   never follows a symlink or touches staging, published content, or checkpoint state.
-- [~] Implement asynchronous concurrent downloads with bounded fairness and cancellation. The
-  fairness half is implemented: `SchedulePolicy` and `DownloadSchedule` build a deterministic
-  round-robin order across files so every file progresses and small files finish early, expose the
-  `max_in_flight` budget an executor must honor, and refuse zero budgets or a schedule that does not
-  cover exactly the plan's chunks. `DownloadEngine::run_with_schedule` executes that order with
-  unchanged durability semantics, cancellation, and pause behavior, and a test proves the fetch
-  sequence follows the schedule while the published bytes stay identical. The asynchronous executor
-  that actually keeps `max_in_flight` chunks in flight remains open, because the chunk source seam is
-  exclusive and a real CDN source must first supply a shared read boundary.
+- [x] Implement bounded concurrent downloads with fairness and cancellation. `SchedulePolicy` and
+  `DownloadSchedule` build a deterministic round-robin order across files so every file progresses and
+  small files finish early, expose the `max_in_flight` budget, and refuse a zero budget or a schedule
+  that does not cover exactly the plan's chunks. `DownloadEngine::run_concurrent` prefetches bounded
+  waves through the new `SharedChunkSource` boundary (with `MutexChunkSource` adapting an exclusive
+  source) on scoped worker threads while the decode, write, journal, and publication path stays serial,
+  so at most one wave is in memory and durability semantics are unchanged. Cancellation is still
+  observed between waves and at the loop's durable boundary, and tests prove the published tree is
+  byte-identical to a serial run and that resuming after a concurrent cancellation completes. The
+  boundary is thread-scoped rather than an async task pool; the synchronous engine needs no runtime.
 - [x] Implement restart reconciliation and orphan staging cleanup.
   `DownloadEngine::reconcile` judges durable staging by whether a valid checkpoint journal still
   covers it instead of by age alone: a valid journal with staged files stays resumable, a valid

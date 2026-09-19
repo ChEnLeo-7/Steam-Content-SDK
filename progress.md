@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Chunk fetching can now overlap without weakening durability. A new `SharedChunkSource` boundary
+  (with `MutexChunkSource` adapting an exclusive source) lets `DownloadEngine::run_concurrent` prefetch
+  bounded waves on scoped worker threads while decode, write, journal append, verification, and
+  publication stay serial, so at most one wave is in memory and the durable record is never ahead of
+  what was written. A resumed chunk is now validated once per run instead of twice. Tests prove the
+  published tree is byte-identical to a serial run, that more than one worker was used, that the
+  in-flight budget was never exceeded, and that a concurrent cancellation still stops at a durable
+  boundary and resumes to completion.
 - Download scheduling is now fair and bounded instead of strictly file-by-file. `SchedulePolicy` and
   `DownloadSchedule` produce a deterministic round-robin order across a plan's files, so every file
   progresses and a small file finishes in the first round instead of waiting behind the largest one,
@@ -437,7 +445,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 372 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 374 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
