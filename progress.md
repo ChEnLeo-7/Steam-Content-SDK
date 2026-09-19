@@ -261,6 +261,12 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Shutdown ordering across child tasks is now deterministic instead of hash-map order. The engine
+  rejects new tasks and streams as soon as it leaves `Running`, closes stream consumers before task
+  producers, and closes each group in ascending creation order, publishing one cancel and one close
+  event per handle. The `ContentEngine` provider close hook runs only after every child handle has
+  stopped; a test observes the child's cancellation state from inside the hook. Per-task completion is
+  still awaited through the task handle rather than a global barrier.
 - Checkpoint recovery now handles a torn tail instead of failing the whole journal. A crash that
   leaves a partially written trailing record previously made the journal unreadable, so committed
   Chunks could not be resumed. `CheckpointReplay` now discards only the uncommitted trailing bytes,
@@ -338,7 +344,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 336 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 338 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

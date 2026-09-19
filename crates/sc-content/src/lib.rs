@@ -1277,6 +1277,11 @@ impl ContentEngine {
     }
 
     /// Closes the engine and propagates cancellation to child tasks and streams.
+    ///
+    /// Ordering is explicit: the runtime first rejects new work and closes child handles in their
+    /// deterministic order (stream consumers before task producers), and only then does the
+    /// engine-owned provider close hook run. Provider work therefore observes cancellation after the
+    /// children that may depend on it have already stopped.
     pub fn close(&self) -> Result<(), ContentError> {
         let first_close = self.lifecycle.begin_close();
         let result = self.runtime.close().map_err(ContentError::Sdk);
@@ -2201,6 +2206,47 @@ mod tests {
         second.join().unwrap();
 
         assert_eq!(hook.0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn engine_cancels_child_work_before_running_provider_close_hooks() {
+        struct ObservingHook {
+            task: Arc<Mutex<Option<DownloadTask>>>,
+            cancelled_at_hook: Arc<Mutex<Option<bool>>>,
+        }
+
+        impl ProviderCloseHook for ObservingHook {
+            fn close(&self) {
+                let guard = self.task.lock().unwrap();
+                let cancelled = guard.as_ref().map(DownloadTask::is_cancelled);
+                *self.cancelled_at_hook.lock().unwrap() = cancelled;
+            }
+        }
+
+        runtime().block_on(async {
+            let slot = Arc::new(Mutex::new(None));
+            let observed = Arc::new(Mutex::new(None));
+            let options = ContentEngineOptions::default()
+                .with_download_provider(Arc::new(BlockingDownloadProvider {
+                    observed_cancel: Arc::new(AtomicBool::new(false)),
+                }))
+                .with_provider_close_hook(Arc::new(ObservingHook {
+                    task: Arc::clone(&slot),
+                    cancelled_at_hook: Arc::clone(&observed),
+                }));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let task = engine.downloads().start(request()).await.unwrap();
+            *slot.lock().unwrap() = Some(task);
+
+            engine.close().unwrap();
+
+            assert_eq!(
+                *observed.lock().unwrap(),
+                Some(true),
+                "the child task must already be cancelled when the provider close hook runs"
+            );
+        });
     }
 
     #[test]

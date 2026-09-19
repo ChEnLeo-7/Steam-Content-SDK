@@ -500,6 +500,19 @@ impl HandleKind {
             Self::Stream(stream_id) => RuntimeEvent::StreamClosed { stream_id },
         }
     }
+
+    /// Returns the deterministic shutdown rank of this child handle.
+    ///
+    /// Streams are consumers and are stopped before tasks, which are producers: a consumer must not
+    /// keep asking a producer for work while shutdown is in progress. Within a kind, children stop
+    /// in ascending creation order so the sequence is reproducible instead of depending on hash-map
+    /// iteration order.
+    fn shutdown_rank(self) -> (u8, u64) {
+        match self {
+            Self::Stream(stream_id) => (0, stream_id.get()),
+            Self::Task(task_id) => (1, task_id.get()),
+        }
+    }
 }
 
 struct HandleState {
@@ -792,6 +805,10 @@ impl Engine {
     }
 
     /// Closes the engine and all child handles.  Repeated calls are harmless.
+    ///
+    /// Shutdown order is deterministic: stream consumers are cancelled and closed before task
+    /// producers, and each group closes in ascending creation order. New tasks and streams are
+    /// rejected as soon as the engine leaves `Running`.
     pub fn close(&self) -> Result<(), SdkError> {
         loop {
             let state = self.state();
@@ -812,7 +829,7 @@ impl Engine {
             }
         }
 
-        let handles = self
+        let mut handles = self
             .inner
             .children
             .lock()
@@ -820,6 +837,7 @@ impl Engine {
             .values()
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
+        handles.sort_by_key(|handle| handle.kind.shutdown_rank());
         for handle in handles {
             handle.close();
         }
@@ -1017,6 +1035,50 @@ mod tests {
         descriptor.set_configured(false);
         assert!(!descriptor.available);
         assert!(descriptor.is_consistent());
+    }
+
+    #[test]
+    fn shutdown_order_is_deterministic_and_consumers_stop_first() {
+        let engine = Engine::new(EngineOptions::default()).unwrap();
+        let mut events = engine.events();
+        engine.start().unwrap();
+
+        // Create children in a deliberately interleaved order.
+        let task_a = engine.create_task().unwrap();
+        let stream_a = engine.create_stream().unwrap();
+        let task_b = engine.create_task().unwrap();
+        let stream_b = engine.create_stream().unwrap();
+        let (task_a_id, task_b_id) = (task_a.id().get(), task_b.id().get());
+        let (stream_a_id, stream_b_id) = (stream_a.id().get(), stream_b.id().get());
+
+        // New work is rejected as soon as shutdown starts, before any handle is closed.
+        engine.close().unwrap();
+        assert!(engine.create_task().is_err());
+        assert!(engine.create_stream().is_err());
+
+        let mut closed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                RuntimeEvent::StreamClosed { stream_id } => {
+                    closed.push(("stream", stream_id.get()))
+                }
+                RuntimeEvent::TaskClosed { task_id } => closed.push(("task", task_id.get())),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            closed,
+            vec![
+                ("stream", stream_a_id),
+                ("stream", stream_b_id),
+                ("task", task_a_id),
+                ("task", task_b_id),
+            ]
+        );
+
+        // Repeated shutdown is harmless and publishes nothing further.
+        engine.close().unwrap();
+        assert_eq!(events.try_recv(), Err(EventBusError::Closed));
     }
 
     #[tokio::test]

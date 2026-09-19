@@ -324,7 +324,11 @@ Status: `[~]`
   `is_consistent` asserts the invariant, and a bare engine now reports provider-backed capabilities as
   configured-but-unavailable instead of available.
 - [ ] Add structured session, authorization, download, recovery, cache, and stream events.
-- [ ] Add cancellation and shutdown ordering across all child tasks.
+- [x] Add cancellation and shutdown ordering across all child tasks. Shutdown is now deterministic:
+  the engine rejects new tasks and streams as soon as it leaves `Running`, closes stream consumers
+  before task producers, closes each group in ascending creation order, publishes one cancel and one
+  close event per handle, and runs the engine-owned provider close hook only after every child has
+  stopped. Per-task completion is still awaited through the task handle rather than a global barrier.
 - [ ] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock.
 - [ ] Add high-level Rust examples for login, account data, content resolution, download, resume, and
   Range reads.
