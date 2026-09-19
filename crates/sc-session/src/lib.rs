@@ -10,6 +10,10 @@
 mod controller;
 
 use sc_transport::{CorrelationTable, JobId, RequestId};
+
+mod credential_store;
+
+pub use credential_store::{MemoryCredentialStore, MemoryCredentialStoreError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;

@@ -191,9 +191,20 @@ Status: `[~]`
   provider drops and zeroizes the token on logout or a rejected logon; the token is never written to
   durable storage. A platform secure-store adapter for durable persistence, cross-restart restore, and
   explicit remote revocation remain.
-- [ ] Implement Android Keystore, Windows Credential Manager, and Linux Secret Service adapters.
-- [ ] Implement device identity providers and redaction tests.
-- [ ] Add account switching, expired/revoked token, reconnect, and logout tests.
+- [~] Implement Android Keystore, Windows Credential Manager, and Linux Secret Service adapters.
+  `MemoryCredentialStore` implements the same `CredentialStore` seam behind a validated, redacted,
+  process-lifetime-only store so a desktop or test host can run without a platform store; it is
+  explicitly not durable and must not be described as persistence or a secure store. The three
+  platform adapters remain open.
+- [x] Implement device identity providers and redaction tests. `SeedDeviceIdentity` derives a bounded,
+  deterministic `machine_id` MessageObject from a host-owned stable seed, rejects an empty or oversized
+  seed with a typed error, and never renders the seed in diagnostics. Platform identity sources remain
+  part of the platform-adapter work.
+- [x] Add account switching, expired/revoked token, reconnect, and logout tests. A loopback CM server
+  serves consecutive token logons and asserts the account and token each one carries: restoring a
+  second account replaces the retained session instead of stacking one, a rejected token is not
+  retained and reports its numeric result, and a later reconnect fails before opening a connection.
+  Restore, reconnect, and post-logout behavior are covered alongside the anonymous reconnect test.
 
 Local live-smoke gate: use an account owned by or explicitly authorized to the developer, keep all
 credentials and raw responses outside the repository, and rate-limit the test. Release support remains

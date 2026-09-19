@@ -803,7 +803,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         let _operation = self.operation.lock().await;
         let mut client = self.client.lock().await;
+        // Restoring is an explicit host action that replaces any current session, so the previous
+        // physical connection and its pending correlation are torn down first. Nothing is replayed.
+        let _ = client.abandon_pending();
+        client.close();
         *self.session_token.lock().await = None;
+        self.transition(ConnectionState::Disconnected);
         self.transition(ConnectionState::Connecting);
         let mut discovery = self.discovery.lock().await;
         if let Err(error) = client

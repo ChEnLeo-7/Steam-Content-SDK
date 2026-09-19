@@ -6,6 +6,7 @@
 
 mod account_session;
 mod anonymous_session;
+mod device_identity;
 
 pub use sc_runtime::{
     CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
@@ -45,6 +46,7 @@ pub use account_session::{
     ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
+pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use sc_protocol::CmClientCounters;
 
 /// A boxed asynchronous operation used by injected providers.
@@ -2243,6 +2245,159 @@ mod tests {
                 ))
             ));
             assert_eq!(session.state().unwrap(), SessionState::Disconnected);
+
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn account_restore_switches_accounts_and_clears_a_rejected_token() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader, ProtoClientLogon,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            // Each restored session is expected to log on with the account and token that the host
+            // supplied. The third attempt is rejected the way an expired token would be.
+            let expectations = [
+                ("alice", "token-a", 1_i32),
+                ("bob", "token-b", 1),
+                ("alice", "expired-token", 5),
+            ];
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for (account, token, eresult) in expectations {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    for expected_emsg in [message_ids::CLIENT_HELLO, message_ids::CLIENT_LOGON] {
+                        let mut prefix = [0_u8; 8];
+                        stream.read_exact(&mut prefix).await.unwrap();
+                        let payload_len =
+                            usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                                .unwrap();
+                        let mut payload = vec![0_u8; payload_len];
+                        stream.read_exact(&mut payload).await.unwrap();
+                        let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                        let payload =
+                            decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                        let request =
+                            decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                                .unwrap();
+                        assert_eq!(request.emsg.value(), expected_emsg);
+                        if expected_emsg == message_ids::CLIENT_HELLO {
+                            continue;
+                        }
+                        let MessageHeader::Protobuf { fields, .. } = request.header else {
+                            panic!("expected protobuf logon request")
+                        };
+                        let logon =
+                            ProtoClientLogon::decode(request.body, config.proto_limits).unwrap();
+                        assert_eq!(logon.account_name.as_deref(), Some(account));
+                        assert_eq!(
+                            logon
+                                .access_token
+                                .as_ref()
+                                .map(|value| value.expose_secret()),
+                            Some(token)
+                        );
+                        let body = ProtoClientLogonResponse {
+                            eresult: Some(eresult),
+                            heartbeat_seconds: Some(30),
+                            cell_id: Some(211),
+                            ..ProtoClientLogonResponse::default()
+                        }
+                        .encode(config.proto_limits)
+                        .unwrap();
+                        let response = encode_protobuf_message_with_header(
+                            EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                            &ProtoHeaderFields {
+                                target_job: fields.source_job,
+                                source_job: WireJobId::new(99),
+                                ..ProtoHeaderFields::default()
+                            },
+                            &body,
+                            config.message_limits,
+                        )
+                        .unwrap();
+                        let response =
+                            encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                        stream.write_all(&response).await.unwrap();
+                    }
+                }
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine =
+                ContentEngine::new(ContentEngineOptions::default().with_session_provider(provider))
+                    .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+
+            // Account switching replaces the retained token rather than stacking sessions.
+            session
+                .restore_session("alice", SecretText::new("token-a".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+            session
+                .restore_session("bob", SecretText::new("token-b".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // A rejected token must not be retained, and it must be reported with its result.
+            let error = session
+                .restore_session("alice", SecretText::new("expired-token".to_owned()))
+                .await
+                .expect_err("a rejected token must not be accepted");
+            assert!(matches!(
+                error,
+                ContentError::Session(SessionError::AuthenticationFailure {
+                    stage: AuthenticationFailureStage::AccessTokenLogon,
+                    cause: AuthenticationFailureCause::RemoteResult,
+                    result: Some(5),
+                })
+            ));
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
+            // Nothing was retained, so a later reconnect fails without opening another connection.
+            assert!(matches!(
+                session.reconnect().await,
+                Err(ContentError::Session(SessionError::AuthenticationFailure {
+                    cause: AuthenticationFailureCause::InvalidInput,
+                    ..
+                }))
+            ));
 
             server.await.unwrap();
         });

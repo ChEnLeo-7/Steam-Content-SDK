@@ -261,6 +261,14 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Host adapters for credentials and device identity now exist behind the existing seams.
+  `MemoryCredentialStore` implements `CredentialStore` with validated account names and redacted
+  diagnostics, and is explicitly process-lifetime-only rather than durable; the three platform secure
+  stores remain open. `SeedDeviceIdentity` derives a bounded, deterministic `machine_id` MessageObject
+  from a host-owned seed, rejects an invalid seed with a typed error, and never renders the seed.
+  Account switching and rejected-token behavior are covered end to end: restoring a second account
+  replaces the session instead of stacking one, a rejected token is dropped and reports its numeric
+  result, and a later reconnect fails before opening a connection.
 - Account sessions can be restored and reconnected without a password prompt. A password login now
   retains the refresh token in memory only, `Session::restore_session` re-establishes a session from a
   host-retained token behind a `SessionRestore` capability, and `AccountSessionProvider::reconnect`
@@ -420,7 +428,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 362 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 367 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
