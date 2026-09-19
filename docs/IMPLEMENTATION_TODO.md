@@ -420,7 +420,13 @@ Status: `[~]`
   hold), every sampled truncation of a committed journal recovers its surviving prefix at exact record
   boundaries, and arbitrary path input never panics, stays normalized, and is idempotent under
   re-normalization.
-- [ ] Run bounded fuzz/property tests for the preview C ABI surface.
+- [x] Run bounded fuzz/property tests for the preview C ABI surface. Arbitrary handle tokens outside
+  any live range are swept through every handle-taking entry point and must be rejected with a typed
+  status instead of a panic; the error-message copy is checked against every buffer capacity with
+  canaries so a one-byte overflow would fail; and preview stream reads are clamped for arbitrary
+  positions and capacities with canaries past the reported length. Because the handle registry is
+  process-wide and the other ABI tests run in parallel, the sweep deliberately uses tokens outside the
+  live range and asserts they never enter a registry.
 - [ ] Generate SBOM, checksums, symbols, notices, and reproducible-build metadata.
 
 Local evidence gate: Windows runtime and Android device items require corresponding hosts. Publication

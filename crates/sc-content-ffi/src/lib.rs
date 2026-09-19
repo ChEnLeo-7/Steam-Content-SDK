@@ -915,6 +915,192 @@ mod tests {
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 
+    // Bounded, dependency-free property coverage for the preview ABI. Handles are numeric registry
+    // tokens, so arbitrary tokens can be fuzzed in-process without dereferencing caller memory: the
+    // contract is that they are validated and reported, never trusted.
+
+    struct AbiRng(u64);
+
+    impl AbiRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next_u64() % bound
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_handle_tokens_are_rejected_without_a_panic() {
+        // Only tokens outside any live range are used: this test shares one process-wide registry
+        // with the other tests running in parallel, and a token that matches a live handle is a
+        // legitimate call rather than a fuzz case.
+        const LIVE_HANDLE_CEILING: u64 = 1 << 40;
+        let handles = [0_u64, u64::MAX, u64::MAX - 1, LIVE_HANDLE_CEILING + 1];
+        let mut rng = AbiRng::new(0xfeed_face_cafe_beef);
+        for index in 0..2_000 {
+            let handle = if index < handles.len() {
+                handles[index]
+            } else {
+                rng.next_u64() | LIVE_HANDLE_CEILING
+            };
+            let mut state = 0_u32;
+            let mut written = 0_usize;
+            let mut buffer = [0_u8; 4];
+            let statuses = [
+                unsafe { sc_task_cancel(handle) },
+                unsafe { sc_task_release(handle) },
+                unsafe { sc_engine_start(handle) },
+                unsafe { sc_engine_state(handle, &mut state) },
+                unsafe { sc_engine_close(handle) },
+                unsafe { sc_engine_release(handle) },
+                unsafe { sc_stream_cancel(handle) },
+                unsafe { sc_stream_close(handle) },
+                unsafe { sc_stream_release(handle) },
+                unsafe {
+                    sc_stream_read(handle, 0, buffer.as_mut_ptr(), buffer.len(), &mut written)
+                },
+                unsafe { sc_handle_release(handle, 1) },
+            ];
+            for status in statuses {
+                assert_ne!(status, ScStatus::Panic, "handle {handle} panicked");
+                assert!(
+                    matches!(
+                        status,
+                        ScStatus::InvalidHandle | ScStatus::InvalidArgument | ScStatus::Closed
+                    ),
+                    "handle {handle} produced {status:?}"
+                );
+            }
+            // An unknown handle kind is rejected before any registry lookup.
+            assert_eq!(
+                unsafe { sc_handle_release(handle, 99) },
+                ScStatus::InvalidArgument
+            );
+        }
+        // The fuzzed tokens never entered a registry, so they stay invalid after the sweep.
+        assert_eq!(
+            unsafe { sc_task_release(u64::MAX) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(
+            unsafe { sc_stream_release(u64::MAX) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    #[test]
+    fn error_message_copy_never_writes_past_capacity() {
+        // Provoke a real error message, then copy it into buffers of every interesting capacity.
+        assert_eq!(
+            unsafe { sc_task_cancel(123_456_789) },
+            ScStatus::InvalidHandle
+        );
+        let mut full = vec![0_u8; 256];
+        let mut length = 0_usize;
+        assert_eq!(
+            unsafe { sc_last_error_message(full.as_mut_ptr(), full.len(), &mut length) },
+            ScStatus::Ok
+        );
+        assert!(length > 0 && length <= full.len());
+
+        for capacity in 0..=length + 2 {
+            // `0xAA` canaries make a one-byte overflow visible in the assertion below.
+            let mut buffer = vec![0xAA_u8; capacity + 8];
+            let mut reported = 0_usize;
+            let status =
+                unsafe { sc_last_error_message(buffer.as_mut_ptr(), capacity, &mut reported) };
+            assert_eq!(
+                reported, length,
+                "capacity {capacity} reported the wrong length"
+            );
+            if capacity < length {
+                assert_eq!(status, ScStatus::InvalidArgument);
+            } else {
+                assert_eq!(status, ScStatus::Ok);
+                assert_eq!(&buffer[..length], &full[..length]);
+            }
+            for byte in &buffer[capacity..] {
+                assert_eq!(*byte, 0xAA, "capacity {capacity} wrote past its buffer");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_stream_reads_are_clamped_for_arbitrary_positions() {
+        let payload = b"abcdefghij";
+        let mut stream = 0;
+        assert_eq!(
+            unsafe { sc_stream_preview_create(payload.as_ptr(), payload.len(), &mut stream) },
+            ScStatus::Ok
+        );
+
+        let mut rng = AbiRng::new(0x0bad_c0de_dead_1234);
+        for _ in 0..1_500 {
+            let position = rng.below(32);
+            let capacity = usize::try_from(rng.below(24)).unwrap_or(0);
+            let mut buffer = vec![0xAA_u8; capacity + 4];
+            let mut written = usize::MAX;
+            let status = unsafe {
+                sc_stream_read(
+                    stream,
+                    position,
+                    buffer.as_mut_ptr(),
+                    capacity,
+                    &mut written,
+                )
+            };
+            assert_eq!(status, ScStatus::Ok);
+            assert!(
+                written <= capacity,
+                "wrote {written} into a {capacity}-byte buffer"
+            );
+            let expected_start = usize::try_from(position).unwrap_or(usize::MAX);
+            let expected = payload.len().saturating_sub(expected_start).min(capacity);
+            assert_eq!(written, expected);
+            if written != 0 {
+                assert_eq!(
+                    &buffer[..written],
+                    &payload[expected_start..expected_start + written]
+                );
+            }
+            for byte in &buffer[capacity..] {
+                assert_eq!(*byte, 0xAA, "read wrote past its buffer");
+            }
+        }
+
+        // A position that cannot be represented is rejected rather than wrapped.
+        let mut written = 0_usize;
+        let mut buffer = [0_u8; 4];
+        assert_eq!(
+            unsafe {
+                sc_stream_read(
+                    stream,
+                    u64::MAX,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
+    }
+
     #[test]
     fn event_overflow_has_a_distinct_status() {
         let options = ScEngineOptions { event_capacity: 1 };
