@@ -16,6 +16,10 @@ The end-state architecture and the separate Android/Webview migration boundaries
 Steam backend plus thin platform adapters, not two long-lived WallHub backend implementations.
 ADR 0016 is the authoritative topology decision.
 
+[`GAP_ANALYSIS.md`](GAP_ANALYSIS.md) is the convergence view: it maps every remaining difference to a
+verifiable exit condition and an evidence class. This queue defines the next executable item; that file
+defines what remains. When the two disagree, follow this queue and correct the other file.
+
 ## Product Goal Gates
 
 - [x] Record the authoritative topology: two graphical frontends, one Rust application service, one

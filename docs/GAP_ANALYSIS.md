@@ -1,0 +1,171 @@
+# Steam Content SDK Gap Analysis
+
+This document is the convergence view of the work required to reach the end state defined by
+[`ADR 0016`](adr/0016-unified-application-service-topology.md),
+[`ADR 0020`](adr/0020-live-development-and-wallhub-integration-contract.md), and
+[`UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](UNIFIED_WALLHUB_BACKEND_ROADMAP.md).
+
+[`IMPLEMENTATION_TODO.md`](IMPLEMENTATION_TODO.md) remains the dependency-ordered work queue. This file
+answers one different question: **what exactly still separates the current implementation from the
+final architecture, and what would verifiably close each difference.** Every row must be closable by a
+command, a controlled live run, a device run, or a recorded review decision — never by an opinion.
+
+Related baseline: `progress.md` plus the first repository commit (`chore: baseline independent Steam
+Content SDK`), which records 318 passing offline tests and a green `./scripts/check.sh`.
+
+## Evidence Classes
+
+An item may only be closed by evidence of its own class.
+
+| Class | Meaning | May close |
+|---|---|---|
+| `synthetic` | Bounded fixture, loopback, or fault-injection test in this repository. | local behavior, bounds, validation |
+| `build` | Compilation, linkage, package/ELF inspection, cross-compilation. | nothing beyond "it builds" |
+| `live` | Controlled real Steam/CDN run inside the ADR 0020 envelope (one process/session, <=30 min, <=2 GiB, <=4 concurrent transfers, <=2 retries per failed operation). | live interoperability |
+| `device` | Runtime evidence on a claimed platform (Android ARM64 device, Windows x64 host). | platform support claims |
+| `review` | Recorded legal, provenance, supply-chain, or trademark decision. | publication and release gates |
+
+The evidence-driven stop rule in ADR 0020 applies to every `live` row: when real behavior contradicts
+the model, stop the affected path, retain only a redacted observation, update the model and its
+regression tests, and resume only after review. Guessing signature coverage, filename encryption,
+compression, CRC semantics, or authorization behavior is forbidden, as is disabling TLS verification,
+broadening limits, or bypassing entitlement.
+
+## Status Snapshot
+
+Stage numbering follows the roadmap's nine stages; phase numbering follows `IMPLEMENTATION_TODO.md`.
+Percentages are an assessment of implemented scope, not repository-recorded facts.
+
+| Roadmap stage | TODO phase | Assessment | Principal gap rows |
+|---|---|---|---|
+| 1 Protocol bootstrap | 1, 2 | ~90% | W1-2, W1-3, W1-4, W1-7 |
+| 2 Authentication and account | 3, 4 | ~60% | W1-6, W3-3, W4-1 |
+| 3 Workshop and content resolution | 4, 5, 9 | ~25% | W1-1, W1-5, W3-4 |
+| 4 Real Depot data plane | 6 | ~30% | W2-1..W2-7 |
+| 5 Shared Range streaming | 7 | ~50% | W2-8, W2-9 |
+| 6 Rust composition and stable ABI | 8, 10 | ~20% | W3-1, W3-2, W3-5, W3-6, W3-7 |
+| 7 Android migration | 11 | 0% | W5-1, W5-4 |
+| 8 Webview migration | 11 | 0% | W5-2, W5-3, W5-4 |
+| 9 Consolidation and release | 0, 11 | 0% | W0-4, W4-2, W4-3, W6-1..W6-5 |
+
+## Wave 0: Baseline And Convergence Control
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W0-1 | Repository had no commit history. | Commit `chore: baseline independent Steam Content SDK`; `./scripts/check.sh` green. | `git log` shows the baseline and `git status` is clean. | `synthetic` | none |
+| W0-2 | No single convergence board. | This document. | Every remaining row has an exit condition and a class. | `synthetic` | none |
+| W0-3 | Roadmap stages and TODO phases use different numbering. | Mapping table above. | `IMPLEMENTATION_TODO.md` points at this file and the mapping stays consistent. | `synthetic` | none |
+| W0-4 | Rust compiler channel is stable, not exact-pinned. | `rust-toolchain.toml`; MSRV policy recorded. | An exact channel plus lockfile reproduces a byte-stable build on a clean checkout. | `synthetic` | none |
+| W0-5 | External inputs are not tracked as an explicit register. | "Input Register" section below. | Each `live`/`device`/`review` row names who supplies what, and in what form. | `synthetic` | none |
+
+## Wave 1: Protocol And Service Interoperability
+
+This wave is the critical path: content resolution cannot advance until it closes.
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W1-1 | `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. Path is frozen by the stop rule. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). | A controlled live run returns a terminal ProductInfo page and the harness records page counts and metadata sizes only. | `live` | authorized account (local prompt), permitted App |
+| W1-2 | WSS path has never passed live: `PasswordRsaPublicKey` read timeout. | Direct bounded WSS adapter, loopback upgrade/masking/control-frame tests. | A controlled live WSS session authenticates and completes one bounded request. | `live` | authorized account |
+| W1-3 | Only explicit-root trust is usable; system trust store, proxy, and DNS/network-change ports are absent. | Loopback TLS with explicit roots; `TrustProvider` seam; `PlatformPort` vocabulary. | Host ports exist, are validated, and one live run uses the system trust path. | `synthetic` + `live` | host platform |
+| W1-4 | No CM protocol probing; physical connect success does not imply protocol validity. | Candidate failover and cooldown. | Probe result feeds candidate health; a rejected candidate is quarantined. | `synthetic` | none |
+| W1-5 | No App-to-Package mapping; ProductInfo buffer semantics are uninterpreted. | PICS access-token slice; license list; package-entitlement gate. | `WorkshopId -> AppId -> PackageId -> DepotId` resolves through reviewed field semantics, covered by fixtures plus one live run. | `synthetic` + `live` | reviewed schema/fixture |
+| W1-6 | No protocol metrics, and heartbeat/reconnect idempotent replay policy is partial. | Retry classes, no-replay default, pending-rollback tests. | Bounded secret-free metrics plus an explicit idempotent replay policy with tests. | `synthetic` | none |
+| W1-7 | Typed authorization errors are missing. | Generic `SessionError`/`ContentError` categories. | Distinct typed errors for missing license, key, request code, depot, and CDN authorization. | `synthetic` | none |
+
+## Wave 2: Real Manifest, CDN, Download, And Range
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W2-1 | Manifest signature verification algorithm and key policy are undecided. | Known protobuf metadata/payload/signature sections decode into a bounded intermediate model. | A recorded provenance decision names the algorithm and key source; the verifier rejects altered fixtures. | `review` + `synthetic` | provenance review |
+| W2-2 | Encrypted filenames are conservatively rejected, not decrypted. | `ContentManifestError::UnsupportedLinkTarget`; portable-path rules. | Reviewed filename decryption with Unicode-safe output and fixtures. | `review` + `synthetic` | reviewed schema |
+| W2-3 | CDN ZIP extraction and compression/CRC semantics are unimplemented. | Bounded VZstd, VZip/LZMA, and stored ZIP decoders for the synthetic format. | Real manifest ZIP extraction mapped onto the existing decoders with CRC/length checks. | `synthetic` + `live` | real manifest material (local, temporary) |
+| W2-4 | No conversion from the intermediate manifest model into the download plan. | `sc-download` consumes the synthetic `DepotManifest`; checkpoint/verification/publication are complete. | A real manifest produces a validated plan and drives the existing download engine. | `synthetic` + `live` | real manifest material |
+| W2-5 | Signed/authorized URL construction is missing; CDN token refresh is reactive only. | Secret-safe token types, per-host authorization records, candidate-scoped refresh. | Reviewed URL construction plus proactive expiry policy with tests. | `synthetic` + `live` | real access material |
+| W2-6 | No real CDN HTTP chunk retrieval. | Concrete rustls HTTPS client, chunk-range requests, loopback phase deadlines. | One permitted chunk is fetched, decoded, and verified against its manifest hash. | `live` | permitted content |
+| W2-7 | No real content end-to-end evidence. | SIGKILL checkpoint recovery on synthetic data; atomic publication. | One permitted Depot downloads, verifies, is interrupted, resumes without re-downloading committed chunks, and publishes atomically. | `live` | permitted content |
+| W2-8 | Real Range path is not connected to the real Manifest/CDN/cache path. | `read_at`, chunk mapping, bounded LRU, prefetch metadata, seek generations. | Playback stream reads use real chunks and the shared durable cache. | `live` | permitted content |
+| W2-9 | No player adapters and no real rebuffer/seek tests. | Node HTTP Range sample; `PlaybackStream` API. | Media3, Windows, and Linux adapters pass seek/rebuffer/cancel/cache-reuse evidence. | `device` | platform hosts |
+
+## Wave 3: Composition Root, Codec, Workshop, And ABI
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W3-1 | `ContentEngine` is still provider aggregation: download, stream, and Workshop providers are host-injected; only session providers are internally constructed. | `ContentEngineOptions` with `with_anonymous_session`/`with_account_session`; `ContentError::Unsupported` when a provider is absent. | The engine constructs session, control plane, CDN, download, storage, stream, and Workshop itself; the host supplies platform ports only. | `synthetic` | none |
+| W3-2 | Cancellation/shutdown ordering across child tasks is incomplete; capabilities are not tri-stated. | Lifecycle, bounded events, `ControlPlaneLifecycle`, close hook. | Ordered shutdown with tests; implemented/configured/blocked reported distinctly. | `synthetic` | none |
+| W3-3 | Complete generated protobuf codecs are deferred; bounded hand-written codecs are consumed through a partially generated metadata path. | Pinned generator/runtime/formatter, drift check, first generated field metadata. | Generator, runtime, and compiler policy locked; complete generated types replace hand-written codecs with drift enforcement. | `synthetic` | offline generator deps |
+| W3-4 | Workshop has seams but no live typed dispatch. | `WorkshopProvider`, models, pagination, degradation reporting. | Details, search, comments, author, personal lists, subscribe, and favorite serve through the real session with rate-limit/retry semantics. | `live` | authorized account |
+| W3-5 | No stable C ABI ADR, no version negotiation. | Preview C ABI with opaque handles, panic containment, event polling. | A stable-ABI ADR plus version negotiation, ownership, and thread-safety contracts. | `review` + `synthetic` | none |
+| W3-6 | No packaged bindings. | Preview C/C++, C#, Node, Kotlin/Java consumers under `target/bindings-clean/`. | Packaged NuGet, npm, AAR/Maven, and C/C++ artifacts with clean consumer install/build/runtime tests. | `build` + `device` | packaging toolchains |
+| W3-7 | No fuzz/property coverage. | Deterministic unit and fault-injection tests. | Bounded fuzz/property suites for protocol, manifest, checkpoint, paths, and FFI. | `synthetic` | none |
+
+## Wave 4: Platform Evidence
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W4-1 | Android device runtime evidence is historical only; the current device endpoint is unavailable; process-death recovery unverified. | ARM64 AAR/APK build and package inspection; isolated device harness. | Exactly one ARM64 device installs, runs, and uninstalls the conformance package, including lifecycle/process-death recovery. | `device` | one authorized ARM64 device |
+| W4-2 | No Windows x86_64 runtime or filesystem verification. | CI build stage only. | Windows runtime and filesystem conformance recorded. | `device` | Windows host |
+| W4-3 | No cross-platform byte-identical output evidence. | Synthetic hash equality on one host. | Linux/Windows/Android produce identical file trees and hashes for one permitted item. | `device` + `live` | all hosts plus permitted content |
+
+## Wave 5: WallHub Migration And Deletion
+
+No item in this wave may start before its Wave 1-4 prerequisites pass.
+
+| ID | Gap | Current evidence | Exit condition | Class | Inputs |
+|---|---|---|---|---|---|
+| W5-1 | Android still combines kSteam, Kotlin content orchestration, and `wallhub-rust`. | SDK-side preview AAR; no integration. | An opt-in SDK backend sits behind existing repository interfaces, migrated data plane -> Range -> session -> Workshop -> account services with A/B parity. | `device` | Android repo, device |
+| W5-2 | Webview still runs Node orchestration plus patched SteamKit2/DepotDownloader child processes. | SDK-side Node N-API preview. | One `SteamContentCore` adapter preserves `/api/*` contracts with A/B parity. | `device` | Webview repo, desktop host |
+| W5-3 | Desktop end state is not Rust-owned. | None. | A Rust host embeds the same application service and preserves React UI HTTP contracts; Node/N-API is no longer a backend. | `device` | desktop host |
+| W5-4 | Old backends still exist. | None. | After stability, kSteam, SteamKit2, DepotDownloader, duplicated Kotlin/Node/`wallhub-rust` Steam code, and the .NET runtime dependency are deleted; rollback adapters removed. | `review` + `device` | both product repos |
+
+## Wave 6: Release Gates
+
+| ID | Gap | Exit condition | Class |
+|---|---|---|---|
+| W6-1 | Steam terms, privacy, and trademark review outstanding. | Recorded decisions covering terms, privacy, and naming. | `review` |
+| W6-2 | Schema/source provenance and fixture review outstanding. | Every locked schema path and fixture has a recorded provenance decision. | `review` |
+| W6-3 | No vulnerability audit; license inventory is not an approval. | Completed vulnerability and dependency/license audit with SBOM. | `review` |
+| W6-4 | No published packaging, docs, or capability matrix. | Release artifacts, API reference, examples, migration guide, changelog, capability matrix. | `review` + `build` |
+| W6-5 | v1.0 publication. | Every claim backed by runtime evidence; publication gates closed. | `review` |
+
+## Critical Path
+
+```text
+W1-1 ProductInfo live  ->  W1-5 App/Package mapping  ->  W1-7 typed errors
+      |
+      v
+W2-1..W2-7 real manifest/CDN/download (Linux)  ->  W2-8 Range  ->  W2-9 adapters
+      |
+      v
+W3-1 composition root  ->  W3-2 lifecycle/capabilities  ->  W3-5/W3-6 ABI and packaging
+      |
+      v
+W4-3 byte identity  ->  W5-1 Android migration  ->  W5-2 Webview migration  ->  W5-4 deletion
+      |
+      v
+W6-1..W6-5 release gates
+```
+
+Offline-parallel work that never waits on live inputs: W0-* , W1-3, W1-4, W1-6, W1-7, W2-1 (policy
+draft), W2-3/W2-4 pipeline against synthetic fixtures, W3-1, W3-2, W3-3, W3-5, W3-7.
+
+## Input Register
+
+Inputs are supplied by the operator out of band. None of the following may be pasted into chat, source,
+fixtures, logs, or generated reports:
+
+| Input | Form | Needed by |
+|---|---|---|
+| Authorized Steam account | Local echo-disabled prompt or operator-owned secure store; Guard/device confirmation approved locally | W1-1, W1-2, W3-4 |
+| Permitted real content (App/Workshop item the developer is entitled to) | Local temporary working area outside the repository | W2-3..W2-8 |
+| One ARM64 Android device | Reachable `adb devices -l` endpoint, disposable test target | W4-1, W5-1 |
+| Windows x86_64 host | Reachable build/runtime host | W4-2, W4-3 |
+| Reviewed schema/fixture material | Exact locked path plus review decision | W1-5, W2-1, W2-2 |
+| Legal/provenance/supply-chain review | Recorded decisions | W6-* |
+
+## Maintenance
+
+- Close a row only with the evidence class it requires, and cite the concrete command or run in
+  `progress.md`.
+- When live behavior contradicts the model, add a row rather than editing a closed one.
+- Keep this file's wave status consistent with `IMPLEMENTATION_TODO.md`; when they disagree, the TODO
+  queue defines the next executable item and this file defines what remains.
