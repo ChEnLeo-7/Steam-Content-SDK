@@ -8,9 +8,9 @@ mod account_session;
 mod anonymous_session;
 
 pub use sc_runtime::{
-    CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, EngineOptions,
-    EngineState, EventBus, EventBusError, EventReceiver, Maturity, RuntimeEvent, StreamHandle,
-    StreamId, TaskHandle,
+    CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
+    EngineOptions, EngineState, EventBus, EventBusError, EventReceiver, Maturity, RuntimeEvent,
+    StreamHandle, StreamId, TaskHandle,
 };
 use sc_runtime::{CapabilityReport as RuntimeCapabilityReport, Engine};
 pub use sc_session::{
@@ -1305,7 +1305,7 @@ impl ContentEngine {
             .iter_mut()
             .find(|descriptor| descriptor.capability == Capability::DownloadProviderComposition)
         {
-            descriptor.available = self.download_provider.is_some();
+            descriptor.set_configured(self.download_provider.is_some());
         }
         if let Some(descriptor) = report
             .capabilities
@@ -1318,7 +1318,7 @@ impl ContentEngine {
                     .as_ref()
                     .is_some_and(SessionCapabilityReport::any_available)
             {
-                descriptor.available = true;
+                descriptor.set_configured(true);
                 descriptor.maturity = Maturity::Preview;
                 descriptor.note = "available for operations advertised by the session provider";
             }
@@ -1343,7 +1343,7 @@ impl ContentEngine {
                     .any(|capability| report.supports(capability))
                 })
             {
-                descriptor.available = true;
+                descriptor.set_configured(true);
                 descriptor.maturity = Maturity::Preview;
                 descriptor.note = "available for operations advertised by the Workshop provider";
             }
@@ -1353,7 +1353,7 @@ impl ContentEngine {
             .iter_mut()
             .find(|descriptor| descriptor.capability == Capability::StreamProviderComposition)
         {
-            descriptor.available = self.stream_provider.is_some();
+            descriptor.set_configured(self.stream_provider.is_some());
         }
         report
     }
@@ -2249,6 +2249,47 @@ mod tests {
                     ..
                 }))
             ));
+        });
+    }
+
+    #[test]
+    fn engine_capabilities_distinguish_implemented_configured_and_blocked() {
+        runtime().block_on(async {
+            // A bare engine implements its own lifecycle and reports provider-backed control planes
+            // as configured-but-unavailable rather than silently available.
+            let bare = ContentEngine::new(ContentEngineOptions::default()).unwrap();
+            let capabilities = bare.capabilities();
+            let download = capabilities
+                .get(Capability::DownloadProviderComposition)
+                .expect("download composition descriptor");
+            assert_eq!(download.state, CapabilityState::Configured);
+            assert!(!download.available);
+            let session = capabilities
+                .get(Capability::SessionControlPlane)
+                .expect("session descriptor");
+            assert_eq!(session.state, CapabilityState::Blocked);
+
+            // Injecting a provider turns the same capability into a configured-and-available one.
+            let configured = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::new(StateOnlySessionProvider)),
+            )
+            .unwrap();
+            let capabilities = configured.capabilities();
+            let session = capabilities
+                .get(Capability::SessionControlPlane)
+                .expect("session descriptor");
+            assert_eq!(session.state, CapabilityState::Configured);
+            assert!(session.available);
+            assert!(session.state.requires_host_configuration());
+            assert_eq!(session.maturity, Maturity::Preview);
+
+            for descriptor in &capabilities.capabilities {
+                assert!(
+                    descriptor.is_consistent(),
+                    "inconsistent descriptor: {descriptor:?}"
+                );
+            }
         });
     }
 

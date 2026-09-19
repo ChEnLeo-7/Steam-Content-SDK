@@ -313,7 +313,11 @@ Status: `[~]`
   logout through the high-level `ContentEngine`. `ContentEngineOptions` can construct this provider
   internally and reject incomplete required platform ports before any network action; real
   account/control/data-plane providers remain.
-- [ ] Report implemented/configured/blocked capabilities distinctly.
+- [x] Report implemented/configured/blocked capabilities distinctly. `CapabilityState` separates
+  engine-implemented behavior, host-configured provider composition, and blocked control planes;
+  `CapabilityDescriptor` constructors and `set_configured` keep `available` consistent with the state,
+  `is_consistent` asserts the invariant, and a bare engine now reports provider-backed capabilities as
+  configured-but-unavailable instead of available.
 - [ ] Add structured session, authorization, download, recovery, cache, and stream events.
 - [ ] Add cancellation and shutdown ordering across all child tasks.
 - [ ] Add host interfaces for secure store, trust provider, filesystem, HTTP, and clock.

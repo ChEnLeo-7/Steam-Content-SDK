@@ -79,19 +79,127 @@ impl fmt::Display for Capability {
     }
 }
 
-/// One capability and its explicit availability/maturity information.
+/// Whether a capability is engine-implemented, host-configured, or blocked.
+///
+/// A caller must be able to tell "this build does not implement it" apart from "it is implemented
+/// but this host has not configured it" without probing Steam or guessing from a bare boolean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CapabilityState {
+    /// Implemented and owned by the engine; usable without host configuration.
+    Implemented,
+    /// Implemented, but the host must supply configuration or provider wiring first.
+    Configured,
+    /// Not implemented in this build, or intentionally unavailable.
+    Blocked,
+}
+
+impl CapabilityState {
+    /// Returns the stable label used by reports and bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implemented => "implemented",
+            Self::Configured => "configured",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// Returns whether a capability needs host configuration to become usable.
+    pub const fn requires_host_configuration(self) -> bool {
+        matches!(self, Self::Configured)
+    }
+}
+
+impl fmt::Display for CapabilityState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One capability and its explicit availability, state, and maturity information.
+///
+/// The `available` field is kept consistent with `state` by the constructors and
+/// [`CapabilityDescriptor::set_configured`]: `Implemented` is always available and `Blocked` is
+/// never available, while a `Configured` capability reports whether this host configured it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CapabilityDescriptor {
     pub capability: Capability,
     pub maturity: Maturity,
+    pub state: CapabilityState,
     pub available: bool,
     pub note: &'static str,
 }
 
 impl CapabilityDescriptor {
+    /// Describes an engine-implemented capability that is usable now.
+    pub const fn implemented(
+        capability: Capability,
+        maturity: Maturity,
+        note: &'static str,
+    ) -> Self {
+        Self {
+            capability,
+            maturity,
+            state: CapabilityState::Implemented,
+            available: true,
+            note,
+        }
+    }
+
+    /// Describes an implemented capability that requires host configuration.
+    pub const fn configured(
+        capability: Capability,
+        maturity: Maturity,
+        configured: bool,
+        note: &'static str,
+    ) -> Self {
+        Self {
+            capability,
+            maturity,
+            state: CapabilityState::Configured,
+            available: configured,
+            note,
+        }
+    }
+
+    /// Describes a capability this build does not implement.
+    pub const fn blocked(capability: Capability, maturity: Maturity, note: &'static str) -> Self {
+        Self {
+            capability,
+            maturity,
+            state: CapabilityState::Blocked,
+            available: false,
+            note,
+        }
+    }
+
+    /// Marks a host-configured capability and keeps availability consistent with the state.
+    pub fn set_configured(&mut self, configured: bool) {
+        self.state = CapabilityState::Configured;
+        self.available = configured;
+    }
+
+    /// Returns whether the capability is usable right now.
+    pub const fn is_available(&self) -> bool {
+        self.available
+    }
+
+    /// Returns whether the descriptor is internally consistent.
+    pub const fn is_consistent(&self) -> bool {
+        match self.state {
+            CapabilityState::Implemented => self.available,
+            CapabilityState::Configured => true,
+            CapabilityState::Blocked => !self.available,
+        }
+    }
+
     /// Returns the maturity label without requiring callers to format the enum.
     pub const fn maturity_label(&self) -> &'static str {
         self.maturity.as_str()
+    }
+
+    /// Returns the state label without requiring callers to format the enum.
+    pub const fn state_label(&self) -> &'static str {
+        self.state.as_str()
     }
 }
 
@@ -122,60 +230,53 @@ fn capability_report() -> CapabilityReport {
     CapabilityReport {
         api_version: "0.1",
         capabilities: vec![
-            CapabilityDescriptor {
-                capability: Capability::EngineLifecycle,
-                maturity: Maturity::Supported,
-                available: true,
-                note: "synchronous lifecycle and deterministic shutdown",
-            },
-            CapabilityDescriptor {
-                capability: Capability::CapabilityQuery,
-                maturity: Maturity::Supported,
-                available: true,
-                note: "reports availability without probing Steam",
-            },
-            CapabilityDescriptor {
-                capability: Capability::TypedEventBus,
-                maturity: Maturity::Supported,
-                available: true,
-                note: "bounded typed events with explicit lag reporting",
-            },
-            CapabilityDescriptor {
-                capability: Capability::TaskCancellation,
-                maturity: Maturity::Supported,
-                available: true,
-                note: "idempotent cooperative task cancellation",
-            },
-            CapabilityDescriptor {
-                capability: Capability::StreamCancellation,
-                maturity: Maturity::Supported,
-                available: true,
-                note: "idempotent cooperative stream cancellation",
-            },
-            CapabilityDescriptor {
-                capability: Capability::SessionControlPlane,
-                maturity: Maturity::Experimental,
-                available: false,
-                note: "Steam authentication is intentionally not implemented",
-            },
-            CapabilityDescriptor {
-                capability: Capability::WorkshopControlPlane,
-                maturity: Maturity::Experimental,
-                available: false,
-                note: "Workshop service access is intentionally not implemented",
-            },
-            CapabilityDescriptor {
-                capability: Capability::DownloadProviderComposition,
-                maturity: Maturity::Preview,
-                available: true,
-                note: "available when an application injects a data-plane provider",
-            },
-            CapabilityDescriptor {
-                capability: Capability::StreamProviderComposition,
-                maturity: Maturity::Preview,
-                available: true,
-                note: "available when an application injects a range provider",
-            },
+            CapabilityDescriptor::implemented(
+                Capability::EngineLifecycle,
+                Maturity::Supported,
+                "synchronous lifecycle and deterministic shutdown",
+            ),
+            CapabilityDescriptor::implemented(
+                Capability::CapabilityQuery,
+                Maturity::Supported,
+                "reports availability without probing Steam",
+            ),
+            CapabilityDescriptor::implemented(
+                Capability::TypedEventBus,
+                Maturity::Supported,
+                "bounded typed events with explicit lag reporting",
+            ),
+            CapabilityDescriptor::implemented(
+                Capability::TaskCancellation,
+                Maturity::Supported,
+                "idempotent cooperative task cancellation",
+            ),
+            CapabilityDescriptor::implemented(
+                Capability::StreamCancellation,
+                Maturity::Supported,
+                "idempotent cooperative stream cancellation",
+            ),
+            CapabilityDescriptor::blocked(
+                Capability::SessionControlPlane,
+                Maturity::Experimental,
+                "requires a host session provider; no provider is configured",
+            ),
+            CapabilityDescriptor::blocked(
+                Capability::WorkshopControlPlane,
+                Maturity::Experimental,
+                "requires a host Workshop provider; no provider is configured",
+            ),
+            CapabilityDescriptor::configured(
+                Capability::DownloadProviderComposition,
+                Maturity::Preview,
+                false,
+                "implemented, usable once an application injects a data-plane provider",
+            ),
+            CapabilityDescriptor::configured(
+                Capability::StreamProviderComposition,
+                Maturity::Preview,
+                false,
+                "implemented, usable once an application injects a range provider",
+            ),
         ],
     }
 }
@@ -864,6 +965,58 @@ mod tests {
         assert!(!session.available);
         assert_eq!(session.maturity_label(), "experimental");
         assert!(report.is_available(Capability::TaskCancellation));
+    }
+
+    #[test]
+    fn capability_report_distinguishes_implemented_configured_and_blocked() {
+        let engine = Engine::new(EngineOptions::default()).unwrap();
+        let report = engine.capabilities();
+
+        // Engine-owned behavior is implemented and usable without host configuration.
+        let lifecycle = report.get(Capability::EngineLifecycle).unwrap();
+        assert_eq!(lifecycle.state, CapabilityState::Implemented);
+        assert!(lifecycle.available);
+        assert!(!lifecycle.state.requires_host_configuration());
+        assert_eq!(lifecycle.state_label(), "implemented");
+
+        // Provider composition is implemented but unusable until the host injects a provider.
+        let download = report.get(Capability::DownloadProviderComposition).unwrap();
+        assert_eq!(download.state, CapabilityState::Configured);
+        assert!(download.state.requires_host_configuration());
+        assert!(!download.available);
+        assert!(!report.is_available(Capability::DownloadProviderComposition));
+
+        // A missing control plane is reported as blocked rather than merely unavailable.
+        let session = report.get(Capability::SessionControlPlane).unwrap();
+        assert_eq!(session.state, CapabilityState::Blocked);
+        assert!(!session.available);
+        assert_eq!(session.state_label(), "blocked");
+
+        // Every descriptor in the report keeps state and availability consistent.
+        for descriptor in &report.capabilities {
+            assert!(
+                descriptor.is_consistent(),
+                "inconsistent descriptor: {descriptor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_configured_keeps_state_and_availability_consistent() {
+        let mut descriptor = CapabilityDescriptor::configured(
+            Capability::StreamProviderComposition,
+            Maturity::Preview,
+            false,
+            "synthetic",
+        );
+        assert!(!descriptor.available);
+        descriptor.set_configured(true);
+        assert_eq!(descriptor.state, CapabilityState::Configured);
+        assert!(descriptor.available);
+        assert!(descriptor.is_consistent());
+        descriptor.set_configured(false);
+        assert!(!descriptor.available);
+        assert!(descriptor.is_consistent());
     }
 
     #[tokio::test]

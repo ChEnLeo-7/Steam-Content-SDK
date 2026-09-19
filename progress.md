@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- Capability reporting is now tri-state instead of a bare boolean. `CapabilityState` separates
+  engine-implemented behavior, host-configured provider composition, and blocked control planes;
+  constructors and `set_configured` keep `available` consistent with the state and `is_consistent`
+  asserts the invariant. A bare engine now reports provider-backed capabilities as
+  configured-but-unavailable rather than available, so a caller can tell "not implemented" apart from
+  "implemented but not wired on this host" without probing Steam. Cancellation and shutdown ordering
+  across child tasks remains open.
 - Protocol metrics are now available without secrets. `CmClientCounters` reports payload, envelope,
   message, and adapter byte counts plus the last bounded failure stage; `SessionProvider::metrics`
   exposes a non-blocking `SessionMetrics` snapshot from the anonymous and account providers, and
@@ -323,7 +330,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 331 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 334 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
