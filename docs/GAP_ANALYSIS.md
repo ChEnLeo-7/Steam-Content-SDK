@@ -48,6 +48,16 @@ Percentages are an assessment of implemented scope, not repository-recorded fact
 | 8 Webview migration | 11 | 0% | W5-2, W5-3, W5-4 |
 | 9 Consolidation and release | 0, 11 | 0% | W0-4, W4-2, W4-3, W6-1..W6-5 |
 
+## Closed Rows
+
+| ID | Closed | Evidence |
+|---|---|---|
+| W0-1 | 2026-09-19 | Baseline commit `chore: baseline independent Steam Content SDK`; `./scripts/check.sh` green. |
+| W0-2 | 2026-09-19 | This document; every remaining row has an exit condition and a class. |
+| W0-3 | 2026-09-19 | `IMPLEMENTATION_TODO.md` points at this board and states the precedence rule. |
+| W0-5 | 2026-09-19 | "Input Register" below names each external input and the rows that need it. |
+| W1-7 | 2026-09-19 | `ContentAccessFailure` typed `Missing*` variants, resolver checks for entitlement, all-zero Depot Key, and empty candidate list; `cargo test -p sc-services` covers classification, empty-directory typing, and secret-free display. |
+
 ## Wave 0: Baseline And Convergence Control
 
 | ID | Gap | Current evidence | Exit condition | Class | Inputs |
@@ -55,7 +65,7 @@ Percentages are an assessment of implemented scope, not repository-recorded fact
 | W0-1 | Repository had no commit history. | Commit `chore: baseline independent Steam Content SDK`; `./scripts/check.sh` green. | `git log` shows the baseline and `git status` is clean. | `synthetic` | none |
 | W0-2 | No single convergence board. | This document. | Every remaining row has an exit condition and a class. | `synthetic` | none |
 | W0-3 | Roadmap stages and TODO phases use different numbering. | Mapping table above. | `IMPLEMENTATION_TODO.md` points at this file and the mapping stays consistent. | `synthetic` | none |
-| W0-4 | Rust compiler channel is stable, not exact-pinned. | `rust-toolchain.toml`; MSRV policy recorded. | An exact channel plus lockfile reproduces a byte-stable build on a clean checkout. | `synthetic` | none |
+| W0-4 | Rust compiler channel is stable, not exact-pinned. | `rust-toolchain.toml` declares `stable`; the installed toolchain is `rustc 1.98.0 (88d9e12ae 2026-08-18)`; `~/.rustup/downloads` holds no cached archive, so an exact channel cannot be installed offline. | An exact channel plus lockfile reproduces a byte-stable build on a clean checkout. | `synthetic` | networked `rustup toolchain install` or a vendored toolchain archive |
 | W0-5 | External inputs are not tracked as an explicit register. | "Input Register" section below. | Each `live`/`device`/`review` row names who supplies what, and in what form. | `synthetic` | none |
 
 ## Wave 1: Protocol And Service Interoperability
@@ -160,6 +170,7 @@ fixtures, logs, or generated reports:
 | One ARM64 Android device | Reachable `adb devices -l` endpoint, disposable test target | W4-1, W5-1 |
 | Windows x86_64 host | Reachable build/runtime host | W4-2, W4-3 |
 | Reviewed schema/fixture material | Exact locked path plus review decision | W1-5, W2-1, W2-2 |
+| Exact Rust toolchain channel | Networked `rustup toolchain install <version>` or a vendored toolchain archive; only `stable` (1.98.0) is installed and no archive is cached locally | W0-4 |
 | Legal/provenance/supply-chain review | Recorded decisions | W6-* |
 
 ## Maintenance

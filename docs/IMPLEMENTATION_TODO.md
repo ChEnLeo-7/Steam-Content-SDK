@@ -231,7 +231,12 @@ Status: `[~]`
   `AsyncContentAccessClient`/`AsyncContentAccessResolver` now composes License entitlement, Depot
   Key, Manifest Code, Content Directory, and per-host CDN authorization into a validated grant;
   proactive token expiry, failover policy refinement, and live evidence remain.
-- [ ] Add typed missing-license/key/code/depot/CDN-auth errors.
+- [x] Add typed missing-license/key/code/depot/CDN-auth errors. `ContentAccessFailure` now separates
+  `PackageEntitlementRequired`, `MissingPackageLicense`, `MissingDepotKey`,
+  `MissingManifestRequestCode`, `MissingContentDirectoryEntry`, and `MissingCdnAuthorization` from a
+  genuine `Unauthorized` refusal and from a protocol/transport defect; the async resolver checks the
+  package entitlement, an all-zero Depot Key, and an empty eligible candidate list before returning a
+  grant.
 - [ ] Add sanitized control-plane fixtures and replay tests.
 
 Local live-smoke gate: use only content the developer is entitled to test and keep access material

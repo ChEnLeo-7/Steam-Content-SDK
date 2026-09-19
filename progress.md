@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- `sc-services` content access now reports typed missing-material failures instead of one generic
+  refusal. `ContentAccessFailure` separates a missing package entitlement, a missing package license,
+  a missing Depot Key, a missing Manifest Request Code, a missing content-directory entry, and missing
+  CDN authorization from a genuine `Unauthorized` result and from a protocol or transport defect. The
+  async resolver rejects a zero package identity, an all-zero Depot Key, and an empty eligible
+  candidate list at the stage that produced them. Unit coverage asserts the classification, the empty
+  directory case, and secret-free display.
 - `sc-cdn`: externally supplied access material, strict HTTPS URL construction, redacted secrets,
   bounded response collection, token-refresh hook, candidate failover/load telemetry, and an
   injected HTTP boundary. It now also exposes a concrete rustls HTTPS client with explicit roots,
@@ -303,7 +310,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 321 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 324 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

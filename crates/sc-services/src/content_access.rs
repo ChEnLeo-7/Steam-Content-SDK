@@ -82,10 +82,27 @@ pub enum ContentAccessStage {
 }
 
 /// Sanitized provider failure categories. No provider diagnostic text or secret is retained.
+///
+/// The `Missing*` variants exist so a caller can tell "this account or response does not carry the
+/// material" apart from "the control plane refused the request" and from a transport/protocol
+/// defect. None of them asserts that content is unavailable for reasons the SDK cannot observe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentAccessFailure {
     UnsupportedSchema,
+    /// The control plane rejected the request as not authorized.
     Unauthorized,
+    /// The request did not name the package entitlement required to resolve it.
+    PackageEntitlementRequired,
+    /// The authenticated account holds no license for the requested package.
+    MissingPackageLicense,
+    /// The control plane returned no usable Depot Key for the requested depot.
+    MissingDepotKey,
+    /// The control plane returned no Manifest Request Code for the requested Manifest.
+    MissingManifestRequestCode,
+    /// The content directory returned no eligible CDN candidate.
+    MissingContentDirectoryEntry,
+    /// No CDN authorization material was returned for an eligible candidate.
+    MissingCdnAuthorization,
     RequiresCallerAction,
     Transport,
     InvalidResponse,
@@ -225,7 +242,7 @@ impl<C: AsyncCmChannel + 'static> AsyncContentAccessProvider for AsyncContentAcc
                 })?;
             let package_id = request.package_id.ok_or(ContentAccessProviderError {
                 stage: ContentAccessStage::License,
-                failure: ContentAccessFailure::RequiresCallerAction,
+                failure: ContentAccessFailure::PackageEntitlementRequired,
             })?;
             let package_id =
                 u32::try_from(package_id.get()).map_err(|_| ContentAccessProviderError {
@@ -242,7 +259,7 @@ impl<C: AsyncCmChannel + 'static> AsyncContentAccessProvider for AsyncContentAcc
             {
                 return Err(ContentAccessProviderError {
                     stage: ContentAccessStage::License,
-                    failure: ContentAccessFailure::Unauthorized,
+                    failure: ContentAccessFailure::MissingPackageLicense,
                 });
             }
             let manifest_id = request.manifest_id.get();
@@ -250,6 +267,12 @@ impl<C: AsyncCmChannel + 'static> AsyncContentAccessProvider for AsyncContentAcc
                 .get_depot_decryption_key(app_id, depot_id)
                 .await
                 .map_err(|error| map_async_provider_error(ContentAccessStage::DepotKey, error))?;
+            if depot_key.iter().all(|byte| *byte == 0) {
+                return Err(ContentAccessProviderError {
+                    stage: ContentAccessStage::DepotKey,
+                    failure: ContentAccessFailure::MissingDepotKey,
+                });
+            }
             let manifest_request_code = client
                 .get_manifest_request_code(app_id, depot_id, manifest_id)
                 .await
@@ -317,24 +340,23 @@ fn map_async_provider_error(
     error: AsyncCmClientError,
 ) -> ContentAccessProviderError {
     let failure = match error {
-        AsyncCmClientError::InvalidDepotKeyRequest
-        | AsyncCmClientError::InvalidManifestRequest
-        | AsyncCmClientError::InvalidCdnAuthToken
-        | AsyncCmClientError::InvalidContentServerRequest
-        | AsyncCmClientError::InvalidManifestRequestCode
-        | AsyncCmClientError::InvalidDepotKeyLength { .. }
-        | AsyncCmClientError::ContentServerListTooLarge { .. } => {
-            ContentAccessFailure::InvalidResponse
-        }
         AsyncCmClientError::DepotKeyFailed { .. }
-        | AsyncCmClientError::LicenseListFailed { .. }
+        | AsyncCmClientError::InvalidDepotKeyLength { .. } => ContentAccessFailure::MissingDepotKey,
+        AsyncCmClientError::InvalidManifestRequestCode => {
+            ContentAccessFailure::MissingManifestRequestCode
+        }
+        AsyncCmClientError::InvalidCdnAuthToken => ContentAccessFailure::MissingCdnAuthorization,
+        AsyncCmClientError::LicenseListFailed { .. }
         | AsyncCmClientError::PicsTokenDenied { .. }
         | AsyncCmClientError::PicsTokenMissing { .. }
         | AsyncCmClientError::ServiceMethodFailed { .. } => ContentAccessFailure::Unauthorized,
-        AsyncCmClientError::Typed(_) => ContentAccessFailure::InvalidResponse,
-        AsyncCmClientError::LicensePackageIdInvalid | AsyncCmClientError::InvalidLegacyRequest => {
-            ContentAccessFailure::InvalidResponse
-        }
+        AsyncCmClientError::InvalidDepotKeyRequest
+        | AsyncCmClientError::InvalidManifestRequest
+        | AsyncCmClientError::InvalidContentServerRequest
+        | AsyncCmClientError::ContentServerListTooLarge { .. }
+        | AsyncCmClientError::Typed(_)
+        | AsyncCmClientError::LicensePackageIdInvalid
+        | AsyncCmClientError::InvalidLegacyRequest => ContentAccessFailure::InvalidResponse,
         _ => ContentAccessFailure::Transport,
     };
     ContentAccessProviderError { stage, failure }
@@ -369,7 +391,7 @@ fn select_cdn_candidates(
         candidates.push(candidate);
     }
     if candidates.is_empty() {
-        return Err(ContentAccessFailure::InvalidResponse);
+        return Err(ContentAccessFailure::MissingContentDirectoryEntry);
     }
     Ok(candidates)
 }
@@ -668,5 +690,97 @@ mod tests {
             .unwrap();
         assert_eq!(grant.access().manifest_request_code, 40);
         assert!(!format!("{grant:?}").contains("synthetic-token"));
+    }
+
+    #[test]
+    fn missing_material_is_typed_apart_from_refusals_and_defects() {
+        let cases = [
+            (
+                AsyncCmClientError::DepotKeyFailed { result: 15 },
+                ContentAccessStage::DepotKey,
+                ContentAccessFailure::MissingDepotKey,
+            ),
+            (
+                AsyncCmClientError::InvalidDepotKeyLength { actual: 31 },
+                ContentAccessStage::DepotKey,
+                ContentAccessFailure::MissingDepotKey,
+            ),
+            (
+                AsyncCmClientError::InvalidManifestRequestCode,
+                ContentAccessStage::ManifestRequestCode,
+                ContentAccessFailure::MissingManifestRequestCode,
+            ),
+            (
+                AsyncCmClientError::InvalidCdnAuthToken,
+                ContentAccessStage::CdnAuthorization,
+                ContentAccessFailure::MissingCdnAuthorization,
+            ),
+            (
+                AsyncCmClientError::ServiceMethodFailed { result: Some(5) },
+                ContentAccessStage::License,
+                ContentAccessFailure::Unauthorized,
+            ),
+            (
+                AsyncCmClientError::LicenseListFailed { result: 2 },
+                ContentAccessStage::License,
+                ContentAccessFailure::Unauthorized,
+            ),
+            (
+                AsyncCmClientError::InvalidDepotKeyRequest,
+                ContentAccessStage::DepotKey,
+                ContentAccessFailure::InvalidResponse,
+            ),
+        ];
+
+        for (error, stage, failure) in cases {
+            assert_eq!(
+                map_async_provider_error(stage, error),
+                ContentAccessProviderError { stage, failure }
+            );
+        }
+    }
+
+    #[test]
+    fn empty_content_directory_is_a_typed_missing_entry() {
+        assert!(matches!(
+            select_cdn_candidates(&[]),
+            Err(ContentAccessFailure::MissingContentDirectoryEntry)
+        ));
+
+        let proxy_only = vec![ProtoContentServerInfo {
+            host: Some("proxy.example".to_owned()),
+            use_as_proxy: Some(true),
+            https_support: Some("443".to_owned()),
+            ..ProtoContentServerInfo::default()
+        }];
+        assert!(matches!(
+            select_cdn_candidates(&proxy_only),
+            Err(ContentAccessFailure::MissingContentDirectoryEntry)
+        ));
+    }
+
+    #[test]
+    fn typed_failure_display_is_stable_and_secret_free() {
+        for failure in [
+            ContentAccessFailure::PackageEntitlementRequired,
+            ContentAccessFailure::MissingPackageLicense,
+            ContentAccessFailure::MissingDepotKey,
+            ContentAccessFailure::MissingManifestRequestCode,
+            ContentAccessFailure::MissingContentDirectoryEntry,
+            ContentAccessFailure::MissingCdnAuthorization,
+        ] {
+            let error = ContentAccessProviderError {
+                stage: ContentAccessStage::License,
+                failure,
+            };
+            let rendered = format!("{error}");
+            assert!(rendered.contains("License"));
+            for forbidden in ["token", "key=", "password", "http"] {
+                assert!(
+                    !rendered.to_lowercase().contains(forbidden),
+                    "provider error must not leak {forbidden}: {rendered}"
+                );
+            }
+        }
     }
 }
