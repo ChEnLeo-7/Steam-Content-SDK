@@ -36,8 +36,16 @@ pub enum StorageError {
     CheckpointIdentityMismatch,
     RecordTooLarge(u64),
     ArithmeticOverflow,
-    StorageFull { required: u64, available: u64 },
+    StorageFull {
+        required: u64,
+        available: u64,
+    },
     Unsupported(&'static str),
+    /// A content-cache scan found more entries than the caller's limit allows.
+    CacheIndexTooLarge {
+        entries: u64,
+        limit: u32,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -62,6 +70,10 @@ impl fmt::Display for StorageError {
             Self::Unsupported(operation) => {
                 write!(formatter, "storage operation is unsupported: {operation}")
             }
+            Self::CacheIndexTooLarge { entries, limit } => write!(
+                formatter,
+                "content cache has {entries} entries, above the {limit}-entry scan limit"
+            ),
         }
     }
 }
@@ -303,6 +315,61 @@ pub struct ChunkCacheKey {
     pub chunk_id: ChunkId,
 }
 
+/// Whether one durable cache entry holds a Manifest or an encoded Chunk.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CacheEntryKind {
+    Manifest,
+    Chunk,
+}
+
+/// One entry observed while scanning the durable content cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContentCacheEntry {
+    pub kind: CacheEntryKind,
+    pub bytes: u64,
+    /// Last-use time, updated when a live read validates this entry.
+    pub modified: SystemTime,
+    /// Path relative to the cache root, for diagnostics and targeted removal.
+    pub path: String,
+}
+
+/// A bounded scan of the durable content cache.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContentCacheIndex {
+    /// Entries ordered by path, so a scan is reproducible.
+    pub entries: Vec<ContentCacheEntry>,
+    pub total_bytes: u64,
+}
+
+impl ContentCacheIndex {
+    /// Returns whether the scan observed any entry.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Bounds for one cache scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentCacheLimits {
+    pub max_entries: u32,
+}
+
+impl Default for ContentCacheLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+        }
+    }
+}
+
+/// What one eviction pass removed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheEvictionReport {
+    pub removed_files: u32,
+    pub removed_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
 /// A bounded, atomically replaced cache for validated Manifest bytes and encoded Chunk bytes.
 ///
 /// Cache entries are integrity-checked storage artifacts, not authenticity or authorization
@@ -412,12 +479,105 @@ impl ContentCache {
             chunk_id,
             self.max_entry_bytes,
         ) {
-            Ok(payload) => Ok(Some(payload)),
+            Ok(payload) => {
+                self.touch_recency(path);
+                Ok(Some(payload))
+            }
             Err(_) => {
                 self.storage.remove_published(path)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Marks a validated entry as recently used so eviction can prefer colder entries.
+    ///
+    /// Recency is best effort: a failure to update the timestamp must never fail a cache read.
+    fn touch_recency(&self, path: &RelativePath) {
+        let full = self.storage.root().join(path.as_str());
+        if let Ok(file) = File::open(&full) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+
+    /// Returns a bounded scan of the durable cache, ordered by path.
+    pub fn index(&self) -> Result<ContentCacheIndex, StorageError> {
+        self.index_with_limits(ContentCacheLimits::default())
+    }
+
+    /// Returns a bounded scan of the durable cache with explicit limits.
+    pub fn index_with_limits(
+        &self,
+        limits: ContentCacheLimits,
+    ) -> Result<ContentCacheIndex, StorageError> {
+        if limits.max_entries == 0 {
+            return Err(StorageError::InvalidCache("scan limit must be non-zero"));
+        }
+        let root = self.storage.root().to_path_buf();
+        let mut index = ContentCacheIndex::default();
+        for (directory, kind) in [
+            ("manifests", CacheEntryKind::Manifest),
+            ("chunks", CacheEntryKind::Chunk),
+        ] {
+            let base = root.join(directory);
+            if base.is_dir() {
+                scan_cache_directory(&base, &root, kind, limits, &mut index)?;
+            }
+        }
+        index
+            .entries
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(index)
+    }
+
+    /// Removes least-recently-used entries until the cache fits `max_bytes`.
+    ///
+    /// A pass within budget removes nothing. Eviction only deletes cache entries; it never touches
+    /// staging, published content, or checkpoint state, and it never follows a symlink.
+    pub fn evict_to_budget(
+        &self,
+        max_bytes: u64,
+        limits: ContentCacheLimits,
+    ) -> Result<CacheEvictionReport, StorageError> {
+        let index = self.index_with_limits(limits)?;
+        let mut report = CacheEvictionReport {
+            remaining_bytes: index.total_bytes,
+            ..CacheEvictionReport::default()
+        };
+        if index.total_bytes <= max_bytes {
+            return Ok(report);
+        }
+        let mut entries = index.entries;
+        entries.sort_by(|left, right| {
+            left.modified
+                .cmp(&right.modified)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        let root = self.storage.root().to_path_buf();
+        for entry in entries {
+            if report.remaining_bytes <= max_bytes {
+                break;
+            }
+            let path = root.join(&entry.path);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
+                {
+                    continue
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    report.remaining_bytes = report.remaining_bytes.saturating_sub(entry.bytes);
+                    continue;
+                }
+                Err(error) => return Err(StorageError::Io(error)),
+            }
+            fs::remove_file(&path)?;
+            report.removed_files = report.removed_files.saturating_add(1);
+            report.removed_bytes = report.removed_bytes.saturating_add(entry.bytes);
+            report.remaining_bytes = report.remaining_bytes.saturating_sub(entry.bytes);
+        }
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -460,6 +620,56 @@ impl ContentCache {
         }
         result
     }
+}
+
+fn scan_cache_directory(
+    directory: &Path,
+    root: &Path,
+    kind: CacheEntryKind,
+    limits: ContentCacheLimits,
+    index: &mut ContentCacheIndex,
+) -> Result<(), StorageError> {
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.file_type().is_dir() {
+            scan_cache_directory(&path, root, kind, limits, index)?;
+            continue;
+        }
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let entries = u64::try_from(index.entries.len())
+            .map_err(|_| StorageError::ArithmeticOverflow)?
+            .checked_add(1)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        if entries > u64::from(limits.max_entries) {
+            return Err(StorageError::CacheIndexTooLarge {
+                entries,
+                limit: limits.max_entries,
+            });
+        }
+        let bytes = metadata.len();
+        index.total_bytes = index
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or(StorageError::ArithmeticOverflow)?;
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        index.entries.push(ContentCacheEntry {
+            kind,
+            bytes,
+            modified: metadata.modified()?,
+            path: relative,
+        });
+    }
+    Ok(())
 }
 
 fn manifest_cache_path(key: ManifestCacheKey) -> Result<RelativePath, StorageError> {
@@ -1406,6 +1616,141 @@ mod tests {
             Some(b"encoded-chunk".to_vec())
         );
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    use std::time::Duration;
+
+    fn cache_root_entry(root: &Path, relative: &RelativePath) -> PathBuf {
+        root.join(relative.as_str())
+    }
+
+    #[test]
+    fn cache_index_reports_entries_and_total_bytes() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 1024).unwrap();
+        assert!(cache.index().unwrap().is_empty());
+
+        let manifest_key = ManifestCacheKey {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+        };
+        let chunk_key = ChunkCacheKey {
+            chunk_id: ChunkId::from_bytes([4; 20]),
+            ..ChunkCacheKey {
+                app_id: manifest_key.app_id,
+                depot_id: manifest_key.depot_id,
+                manifest_id: manifest_key.manifest_id,
+                chunk_id: ChunkId::zero(),
+            }
+        };
+        cache
+            .store_manifest(manifest_key, b"manifest-bytes")
+            .unwrap();
+        cache.store_chunk(chunk_key, b"encoded-chunk").unwrap();
+
+        let index = cache.index().unwrap();
+        assert_eq!(index.entries.len(), 2);
+        // Entries are ordered by path, so the chunk tree sorts before the manifest tree.
+        assert_eq!(index.entries[0].kind, CacheEntryKind::Chunk);
+        assert_eq!(index.entries[1].kind, CacheEntryKind::Manifest);
+        let expected: u64 = index.entries.iter().map(|entry| entry.bytes).sum();
+        assert_eq!(index.total_bytes, expected);
+        assert_eq!(index.entries[1].path, "manifests/1/2/3.manifest");
+        assert!(index.entries[0].path.starts_with("chunks/1/2/3/"));
+
+        let limited = cache
+            .index_with_limits(ContentCacheLimits { max_entries: 1 })
+            .unwrap_err();
+        assert!(matches!(
+            limited,
+            StorageError::CacheIndexTooLarge { limit: 1, .. }
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_eviction_removes_the_least_recently_used_entries_to_a_budget() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 4096).unwrap();
+        let key = |id: u8| ChunkCacheKey {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+            chunk_id: ChunkId::from_bytes([id; 20]),
+        };
+        for id in [1_u8, 2, 3] {
+            cache.store_chunk(key(id), b"payload").unwrap();
+        }
+
+        // Pin recency deterministically instead of relying on filesystem timestamp resolution.
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for (id, age) in [(1_u8, 30_u64), (2, 20), (3, 0)] {
+            let path = cache_root_entry(&root, &chunk_cache_path(key(id)).unwrap());
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(base - Duration::from_secs(age)).unwrap();
+        }
+
+        let index = cache.index().unwrap();
+        let total = index.total_bytes;
+        let single = index.entries[0].bytes;
+
+        // A budget that fits one entry evicts the two coldest ones.
+        let report = cache
+            .evict_to_budget(single, ContentCacheLimits::default())
+            .unwrap();
+        assert_eq!(report.removed_files, 2);
+        assert_eq!(report.removed_bytes, total - single);
+        assert_eq!(report.remaining_bytes, single);
+        assert!(report.remaining_bytes <= single);
+        assert!(cache.load_chunk(key(1)).unwrap().is_none());
+        assert!(cache.load_chunk(key(2)).unwrap().is_none());
+        assert_eq!(cache.load_chunk(key(3)).unwrap(), Some(b"payload".to_vec()));
+
+        // A pass that already fits the budget removes nothing.
+        let noop = cache
+            .evict_to_budget(single, ContentCacheLimits::default())
+            .unwrap();
+        assert_eq!(noop.removed_files, 0);
+        assert_eq!(noop.remaining_bytes, single);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_recency_keeps_a_recently_read_entry_during_eviction() {
+        let root = temp_root();
+        let cache = ContentCache::new(&root, 4096).unwrap();
+        let key = |id: u8| ChunkCacheKey {
+            app_id: AppId::new(1),
+            depot_id: DepotId::new(2),
+            manifest_id: ManifestId::new(3),
+            chunk_id: ChunkId::from_bytes([id; 20]),
+        };
+        for id in [1_u8, 2] {
+            cache.store_chunk(key(id), b"payload").unwrap();
+        }
+        // Age both entries to the same past instant, then let a live read refresh one of them.
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for id in [1_u8, 2] {
+            let path = cache_root_entry(&root, &chunk_cache_path(key(id)).unwrap());
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base)
+                .unwrap();
+        }
+        assert_eq!(cache.load_chunk(key(2)).unwrap(), Some(b"payload".to_vec()));
+
+        let single = cache.index().unwrap().entries[0].bytes;
+        let report = cache
+            .evict_to_budget(single, ContentCacheLimits::default())
+            .unwrap();
+        assert_eq!(report.removed_files, 1);
+        // The entry that was read is the one kept.
+        assert!(cache.load_chunk(key(1)).unwrap().is_none());
+        assert_eq!(cache.load_chunk(key(2)).unwrap(), Some(b"payload".to_vec()));
         let _ = fs::remove_dir_all(root);
     }
 

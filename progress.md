@@ -261,6 +261,13 @@ gates are documented; the live composition root and product migrations are not y
   never broadens limits, and never treats a ProductInfo failure as missing entitlement. Offline
   coverage asserts the label/classification mapping, secret-free diagnostics, and rejection of zero
   ids or an unauthenticated session before any network work. The controlled live run remains open.
+- The durable content cache now has an index and a bounded eviction policy. `ContentCache::index`
+  returns a path-ordered, entry-limited scan of cached Manifests and encoded Chunks with per-entry size
+  and last-use time, and `evict_to_budget` removes least-recently-used entries until the cache fits its
+  byte budget. A validated read refreshes recency, so an entry that is actually being used survives a
+  pass, and a pass already within budget changes nothing. Eviction never follows a symlink and never
+  touches staging, published content, or checkpoint state; the scan limit is enforced with a typed
+  error rather than unbounded memory.
 - Resumable work is now discoverable across a restart. `TaskRegistry` is a bounded, versioned,
   checksummed index of download task records keyed by manifest and destination, with no absolute host
   path and no credential in it. `DownloadEngine::run_registered` records the task before chunk work and
@@ -381,7 +388,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 350 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 353 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

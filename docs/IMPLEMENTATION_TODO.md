@@ -313,7 +313,12 @@ Status: `[~]`
   and synthetic fault recovery.
 - [x] Implement bounded Range reads, cache, prefetch, seek generation, and stale-work cancellation.
 - [ ] Replace provider seams with Rust-owned session/control/CDN/download/storage/stream composition.
-- [ ] Implement durable real-content cache index and eviction.
+- [x] Implement durable real-content cache index and eviction. `ContentCache::index` returns a
+  bounded, path-ordered scan of the durable Manifest and encoded-Chunk entries with per-entry size and
+  last-use time, and `evict_to_budget` removes least-recently-used entries until the cache fits the
+  byte budget. A validated read refreshes an entry's recency, a pass already within budget changes
+  nothing, the scan limit is enforced with a typed error instead of unbounded memory, and eviction
+  never follows a symlink or touches staging, published content, or checkpoint state.
 - [ ] Implement asynchronous concurrent downloads with bounded fairness and cancellation.
 - [x] Implement restart reconciliation and orphan staging cleanup.
   `DownloadEngine::reconcile` judges durable staging by whether a valid checkpoint journal still
