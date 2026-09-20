@@ -8,6 +8,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+sc-cdn.workspace = true
+sc-depot.workspace = true
 sc-protocol.workspace = true
 sc-runtime.workspace = true
 sc-session.workspace = true

@@ -532,6 +532,8 @@ dependencies = [
 name = "sc-content"
 version = "0.1.0"
 dependencies = [
+ "sc-cdn",
+ "sc-depot",
  "sc-protocol",
  "sc-runtime",
  "sc-session",
