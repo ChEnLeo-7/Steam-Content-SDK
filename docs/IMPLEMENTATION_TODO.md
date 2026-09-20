@@ -176,6 +176,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   content and is not suitable for a bounded metadata comparison.
 
 
+
+  **RESOLVED (probe) / ROOT CAUSE FOUND.** The black-box reference run succeeded on the same account,
+  depot and manifest: `REF_CODE granted=True`, `REF_TOKEN granted=True`,
+  `REF_MANIFEST ok=True files=6301 encrypted=True uncompressed=826275581`, and the server it used reports
+  `port=80 protocol=HTTP`. So the account and environment are fine, and the difference is ours: `build_url`
+  always constructs `https://<host>/...` and ignores the server record, while the reference honours that
+  record. Two fixes follow, in order: (a) let a candidate carry the scheme and port the server record
+  reports and build the URL from them, defaulting to HTTPS/443 when absent; (b) fail over to the next
+  candidate on `Unauthorized` and `InvalidResponse`, because the farm is heterogeneous (one host answered
+  401 while another returned an unparseable head in the same run) and each candidate already has its own
+  token. Sending the CDN token over plain HTTP is a security question for the owner, so prefer HTTPS
+  candidates when any exist and record the choice rather than silently downgrading.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
