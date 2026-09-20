@@ -792,6 +792,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn connect(&mut self, endpoint: &CmEndpoint) -> Result<(), AsyncCmClientError> {
         self.router.clear_pending();
         self.replayable_ids.clear();
+        self.reset_session_end();
         self.link.connect(endpoint).await?;
         self.reset_heartbeat();
         Ok(())
@@ -974,6 +975,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         emsg: EMsg,
         body: &[u8],
     ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        self.ensure_session_alive()?;
         if emsg.is_protobuf() {
             return Err(AsyncCmClientError::InvalidLegacyRequest);
         }
@@ -1022,6 +1024,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         mut fields: ProtoHeaderFields,
         safety: ReplaySafety,
     ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
+        self.ensure_session_alive()?;
         let (emsg_value, body) = super::encode_proto_body(message, self.config.proto_limits)?;
         let emsg = EMsg::new(emsg_value);
         let job = self.allocate_wire_job()?;
@@ -1919,6 +1922,13 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         let mut encoded_bytes = 0_u64;
         loop {
             let received_messages = self.receive_typed().await?;
+            // A server-side logoff ends this request's chances; reporting it now gives a precise
+            // reason instead of waiting for the peer to close and reporting a bare remote close.
+            if self.observations.logged_off_seen != 0 {
+                return Err(AsyncCmClientError::ClientLoggedOff {
+                    result: self.observations.logged_off_result,
+                });
+            }
             for received in received_messages {
                 diagnostics.messages_received = diagnostics.messages_received.saturating_add(1);
                 diagnostics.last_emsg = Some(received.typed.emsg.value());
@@ -2220,6 +2230,22 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         self.router.clear_pending();
         self.replayable_ids.clear();
         self.link.shutdown().await.map_err(Into::into)
+    }
+
+    /// Refuses to send into a session Steam has already ended.
+    fn ensure_session_alive(&self) -> Result<(), AsyncCmClientError> {
+        if self.observations.logged_off_seen != 0 {
+            return Err(AsyncCmClientError::ClientLoggedOff {
+                result: self.observations.logged_off_result,
+            });
+        }
+        Ok(())
+    }
+
+    /// Forgets a logoff because a new physical connection starts a new session.
+    fn reset_session_end(&mut self) {
+        self.observations.logged_off_seen = 0;
+        self.observations.logged_off_result = None;
     }
 
     fn allocate_wire_job(&mut self) -> Result<WireJobId, AsyncCmClientError> {
@@ -3242,6 +3268,99 @@ mod tests {
             "the histogram must name both delivered children: {emsgs:?}"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_logoff_during_a_pending_request_fails_it_with_a_typed_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_envelope(&mut stream).await;
+            let body = super::super::ProtoClientLoggedOff { eresult: Some(6) }
+                .encode(limits.proto_limits)
+                .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LOGGED_OFF),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(4_244),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+            // Deliberately keep the connection open: the client must fail on the logoff itself and
+            // not merely report the peer's close.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+
+        let error = match client
+            .request_pics_product_info(&product_info_request())
+            .await
+        {
+            Ok(_) => panic!("a logged-off session must not answer a ProductInfo request"),
+            Err(error) => error,
+        };
+        let AsyncCmClientError::PicsProductInfoCollectionFailed {
+            source,
+            diagnostics,
+        } = error
+        else {
+            panic!("expected a typed collection failure, got {error:?}")
+        };
+        assert!(
+            matches!(
+                *source,
+                AsyncCmClientError::ClientLoggedOff { result: Some(6) }
+            ),
+            "expected a typed logoff, got {source:?}"
+        );
+        // The diagnostics must name the logoff EMsg rather than leaving the caller to guess.
+        assert_eq!(diagnostics.last_emsg, Some(message_ids::CLIENT_LOGGED_OFF));
+        assert_eq!(diagnostics.logged_off_seen, 1);
+        assert_eq!(diagnostics.pages_received, 0);
+
+        // A session Steam has ended must not accept new work.
+        assert!(matches!(
+            client.send_typed_request(&product_info_request()).await,
+            Err(AsyncCmClientError::ClientLoggedOff { result: Some(6) })
+        ));
+
+        // A fresh physical connection starts a new session and clears the guard.
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second.local_addr().unwrap();
+        let second_server = tokio::spawn(async move {
+            let (mut stream, _) = second.accept().await.unwrap();
+            read_request_envelope(&mut stream).await;
+        });
+        let second_endpoint = CmEndpoint::new(
+            second_address.ip().to_string(),
+            second_address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        client.connect(&second_endpoint).await.unwrap();
+        assert!(client
+            .send_typed_request(&product_info_request())
+            .await
+            .is_ok());
+
+        server.await.unwrap();
+        second_server.await.unwrap();
     }
 
     #[tokio::test]

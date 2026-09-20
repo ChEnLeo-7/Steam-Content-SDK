@@ -487,6 +487,13 @@ loopback test reproduces both signatures offline (a delivered ProductInfo answer
 accepted; a logged-off answer is observed while the waiter reports zero pages), so the next live run
 will distinguish "Steam refused" from "this client did not accept the answer".
 
+A pending request now also fails fast when Steam ends the session: the ProductInfo waiter returns
+`ClientLoggedOff { result }` as soon as a logoff is decoded, instead of waiting for the peer to close
+and reporting a bare remote close, and the send path refuses to start new work on a session Steam has
+already ended (a fresh physical connection clears that state). The liveness rounds report the numeric
+EResult, so a live failure will read `cause=RemoteResult result=Some(n)` rather than an opaque
+transport error.
+
 A characterization test then narrowed the live ProductInfo evidence further: a `CMsgMulti` carrying a
 `response_pending` ProductInfo page plus unrelated traffic, followed by a close with no terminal page,
 is counted correctly (`pages_received >= 1` with `response_pending == Some(true)`). Because the live
@@ -512,7 +519,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 388 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 389 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

@@ -61,6 +61,8 @@ pub struct SessionLivenessRound {
     pub connected: bool,
     pub succeeded: bool,
     pub cause: Option<AccountContentProbeCause>,
+    /// The numeric EResult when the failure carried one, such as a server-side logoff.
+    pub result: Option<i32>,
     pub counters: CmClientCounters,
     /// ProductInfo responses delivered so far, which must stay zero for this probe.
     pub product_info_responses_seen: u64,
@@ -659,12 +661,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .get_pics_access_tokens_unvalidated(&[], &[app_id])
                 .await;
             let observations = client.response_observations();
-            let (succeeded, cause) = match outcome {
-                Ok(_) => (true, None),
+            let (succeeded, cause, result) = match outcome {
+                Ok(_) => (true, None, None),
                 Err(error) => {
                     let mapped =
                         map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
-                    (false, Some(mapped.cause))
+                    (false, Some(mapped.cause), mapped.result)
                 }
             };
             reported.push(SessionLivenessRound {
@@ -672,6 +674,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 connected,
                 succeeded,
                 cause,
+                result,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
