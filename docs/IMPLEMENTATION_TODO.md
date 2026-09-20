@@ -140,6 +140,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   field is what failed the gate twice, and inserting by brace counting alone put it after the closing brace.
   Finally the probe selects `sc_cdn::AuthPlacement::Query` in its `CdnConfig`.
 
+
+  **Live status after the head fix.** The CDN now answers with a parseable head and the status check runs:
+  depot 431961 reports `cdn_error=unauthorized` (HTTP 401) for the raw-query form the reference uses, and
+  431966 ran after the session closed (`manifest_id=0`, `RemoteClosed`) so it carries no information. Two
+  cheap discriminators remain - `?t=<token>` and header-plus-query - and `AuthPlacement` should gain
+  `QueryToken` and `HeaderAndQueryToken` for them. When editing the request post-processing, match the text
+  exactly as rustfmt left it (`request.url = format!("{}?{}", request.url, encode_query_value(token.expose()));`
+  on one line); a multi-line anchor fails to match after formatting and the write is skipped, which is how
+  the last attempt left the enum unpatched while the probe referenced it.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
