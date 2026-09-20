@@ -128,6 +128,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   receipt with `parse_downloaded_manifest`, `received_bytes_sha256` and `hex_lower`. Secrets stay inside this call;
   the receipt carries no URL, token or request code.
 
+
+  **Exact anchors for the placement change.** Three edits land together: (a) insert the
+  `AuthPlacement` enum before `/// Trust configuration supplied to every injected request.`; (b) add
+  `pub auth_placement: AuthPlacement,` to `CdnConfig` and `auth_placement: AuthPlacement::Header,` after the
+  unique `use_chunk_ranges: true,` line inside `impl Default for CdnConfig`; (c) after the request binding
+  `let request = HttpRequest {`, post-process with `let mut request = request;` and, when the placement is
+  `Query`, `if let Some(token) = request.authorization.take() { request.url = format!("{}?{}", request.url, token.expose()); }`.
+  Then the one fixture that lists every field, `fn config(max_body_bytes: u64) -> CdnConfig`, needs
+  `auth_placement: AuthPlacement::Header,` after its unique `use_chunk_ranges: false,` line - that missing
+  field is what failed the gate twice, and inserting by brace counting alone put it after the closing brace.
+  Finally the probe selects `sc_cdn::AuthPlacement::Query` in its `CdnConfig`.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
