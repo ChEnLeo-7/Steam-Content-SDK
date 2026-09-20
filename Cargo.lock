@@ -557,6 +557,7 @@ dependencies = [
  "base64",
  "flate2",
  "lzma-rs",
+ "ring",
  "ruzstd",
  "sc-proto",
  "sc-types",

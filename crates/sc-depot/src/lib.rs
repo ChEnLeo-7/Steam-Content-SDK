@@ -2393,6 +2393,25 @@ fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Ve
     exact_output(output.finish(), expected)
 }
 
+/// SHA-256 of the bytes one manifest fetch received, for the probe's receipt.
+///
+/// The digest is the only thing reported about the payload: the bytes themselves never leave the caller.
+pub fn received_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Lowercase hexadecimal form of a digest, for redacted reporting.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// Bounds for one manifest container.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManifestContainerLimits {
@@ -3701,6 +3720,19 @@ mod tests {
         assert_eq!(validated.signature().len(), 128);
     }
 
+    #[test]
+    fn hashes_received_bytes_with_the_published_sha256_vectors() {
+        // Published SHA-256 vectors, so the receipt is checked against an external standard rather than
+        // against this implementation.
+        assert_eq!(
+            hex_lower(&received_bytes_sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_lower(&received_bytes_sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
     #[test]
     fn parses_a_downloaded_manifest_from_its_container() {
         let envelope = real_manifest_envelope();
