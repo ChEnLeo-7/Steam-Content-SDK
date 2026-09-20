@@ -501,6 +501,8 @@ pub enum ContentManifestError {
     },
     MissingMetadata(&'static str),
     MissingSignature,
+    /// A declared-encrypted filename could not be decrypted with the supplied key.
+    FilenameDecryption(FilenameDecryptError),
     IdentityMismatch(&'static str),
     FilenamesEncrypted,
     TooManyFiles {
@@ -603,6 +605,9 @@ impl fmt::Display for ContentManifestError {
                 write!(formatter, "Manifest metadata is missing {field}")
             }
             Self::MissingSignature => formatter.write_str("Manifest signature is missing"),
+            Self::FilenameDecryption(_) => {
+                formatter.write_str("Manifest filename could not be decrypted")
+            }
             Self::IdentityMismatch(field) => write!(
                 formatter,
                 "Manifest {field} does not match the requested identity"
@@ -1088,6 +1093,23 @@ pub fn decode_content_manifest_envelope(
     decode_limits: ContentManifestDecodeLimits,
     limits: ContentManifestLimits,
 ) -> Result<StructurallyValidatedContentManifest, ContentManifestError> {
+    decode_content_manifest_envelope_with_key(identity, input, decode_limits, limits, None)
+}
+
+/// Decodes the raw Steam Manifest envelope, decrypting declared-encrypted filenames when a key is given.
+///
+/// A manifest whose metadata declares encrypted names cannot be validated directly, because every name
+/// must pass the model's single validated path constructor. Supplying the Depot key lets this entry
+/// decrypt those names first, so validation sees plaintext; without a key the previous rejection stands.
+/// When names are decrypted the validated model reports `filenames_encrypted` as false, because that flag
+/// describes the names the model holds rather than what the wire declared.
+pub fn decode_content_manifest_envelope_with_key(
+    identity: ContentManifestIdentity,
+    input: &[u8],
+    decode_limits: ContentManifestDecodeLimits,
+    limits: ContentManifestLimits,
+    depot_key: Option<&[u8]>,
+) -> Result<StructurallyValidatedContentManifest, ContentManifestError> {
     validate_content_manifest_limits(limits)?;
     decode_limits.to_proto_limits(limits)?;
     let input_length =
@@ -1157,6 +1179,7 @@ pub fn decode_content_manifest_envelope(
         signature,
         decode_limits,
         limits,
+        depot_key,
     )
 }
 
@@ -1169,6 +1192,7 @@ pub fn decode_content_manifest_parts(
     signature_bytes: &[u8],
     decode_limits: ContentManifestDecodeLimits,
     limits: ContentManifestLimits,
+    depot_key: Option<&[u8]>,
 ) -> Result<StructurallyValidatedContentManifest, ContentManifestError> {
     validate_content_manifest_limits(limits)?;
     let proto_limits = decode_limits.to_proto_limits(limits)?;
@@ -1214,12 +1238,12 @@ pub fn decode_content_manifest_parts(
             limit: decode_limits.max_decoded_memory_estimate,
         });
     }
-    let metadata = content_manifest_metadata_from_wire(
+    let mut metadata = content_manifest_metadata_from_wire(
         WireContentManifestMetadata::decode(metadata_bytes, proto_limits)
             .map_err(map_content_manifest_decode_error)?,
     );
-    let payload = try_content_manifest_payload_from_wire(
-        WireContentManifestPayload::decode_with_manifest_limits_and_memory_strict(
+    let payload = try_content_manifest_payload_from_wire({
+        let mut wire = WireContentManifestPayload::decode_with_manifest_limits_and_memory_strict(
             payload_bytes,
             proto_limits,
             limits.max_files,
@@ -1228,8 +1252,10 @@ pub fn decode_content_manifest_parts(
             limits.max_total_chunks,
             decode_limits.max_decoded_memory_estimate,
         )
-        .map_err(map_content_manifest_decode_error)?,
-    )?;
+        .map_err(map_content_manifest_decode_error)?;
+        decrypt_manifest_payload_names(&mut metadata, &mut wire, depot_key)?;
+        wire
+    })?;
     let signature = content_manifest_signature_from_wire(
         WireContentManifestSignature::decode_with_signature_limit_and_memory(
             signature_bytes,
@@ -1240,6 +1266,27 @@ pub fn decode_content_manifest_parts(
         .map_err(map_content_manifest_decode_error)?,
     );
     validate_content_manifest(identity, &metadata, &payload, &signature, limits)
+}
+
+/// Decrypts the names a payload holds when the manifest declares them encrypted.
+///
+/// Returns how many names were decrypted. With no key the declaration is left for validation to reject,
+/// so the model never silently accepts ciphertext as a path.
+fn decrypt_manifest_payload_names(
+    metadata: &mut ContentManifestMetadata,
+    payload: &mut WireContentManifestPayload,
+    depot_key: Option<&[u8]>,
+) -> Result<u32, ContentManifestError> {
+    if metadata.filenames_encrypted != Some(true) {
+        return Ok(0);
+    }
+    let Some(key) = depot_key else {
+        return Ok(0);
+    };
+    let decrypted = filename::decrypt_payload_filenames(payload, key)
+        .map_err(ContentManifestError::FilenameDecryption)?;
+    metadata.filenames_encrypted = Some(false);
+    Ok(decrypted)
 }
 
 fn map_content_manifest_decode_error(error: ProtoError) -> ContentManifestError {
@@ -3547,6 +3594,7 @@ mod tests {
                 .unwrap(),
             ContentManifestDecodeLimits::default(),
             ContentManifestLimits::default(),
+            None,
         )
         .unwrap();
         assert_eq!(validated.files().len(), 1);
@@ -3867,6 +3915,7 @@ mod tests {
                     max_encoded_bytes: u64::try_from(encoded_bytes - 1).unwrap(),
                     ..ContentManifestLimits::default()
                 },
+                None,
             ),
             Err(ContentManifestError::SizeLimitExceeded {
                 kind: SizeKind::Manifest,
