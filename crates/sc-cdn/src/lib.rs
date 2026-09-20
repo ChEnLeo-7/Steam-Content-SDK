@@ -10,6 +10,9 @@ mod http;
 
 pub use http::{HttpClientConfigError, TlsHttpClient, TlsHttpClientConfig};
 
+pub mod pem;
+pub use pem::{pem_certificates, PemError};
+
 use sc_download::{ChunkSource, DownloadError};
 use sc_transport::{
     BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass, RetryFailure,

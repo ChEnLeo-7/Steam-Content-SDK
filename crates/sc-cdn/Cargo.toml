@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 rustls.workspace = true
 sc-download.workspace = true
 sc-transport.workspace = true
