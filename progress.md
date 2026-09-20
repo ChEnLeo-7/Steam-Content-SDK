@@ -521,21 +521,43 @@ Latest local evidence:
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
 | Rust tests | `./scripts/check.sh` passed 389 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
-| Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
+| Android build | `./scripts/check-android.sh` **cannot run in this environment**: the Android NDK toolchain (`aarch64-linux-android-clang`) is absent, so the recorded claim that it passed is not reproducible here |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
 | C ABI | `./scripts/check-c.sh` builds and links `test-sources/native/c/c_smoke.c` against `sc-content-ffi` |
 | Java/Kotlin | Java consumer compilation and offline ARM64 AAR/Kotlin unit build passed |
 | C# | clean offline restore, Release build and native runtime conformance passed |
 | Node | N-API addon, Promise/iterator/AbortSignal/Buffer runtime and HTTP Range tests passed |
 | Android AAR | ARM64 AAR/APK build, JNI linkage, ELF and package inspection passed; device runtime was not run because no Android device was connected |
-| HTTP fault | `./scripts/check-http-fault.sh` passed Node and Rust loopback fault scenarios |
+| HTTP fault | `./scripts/check-http-fault.sh` passes after regenerating an incomplete standalone lock file (see the full-suite note below); this check could not run at the baseline commit |
 | Schema policy | `./scripts/check-schema.sh` passed; twelve exact CM/login/auth/content-manifest/content-system/appinfo/license schema paths and imports locked, including generated `ContentManifestSignature` metadata; release/legal status is separate from local development |
-| Supply chain | Locked offline inventory is configured for the RSA authentication dependency closure; duplicate versions are explicitly allowlisted and this remains an inventory, not a vulnerability audit |
-| Process recovery | `./scripts/check-process-resume.sh` passed twice; SIGKILL resume skipped committed Chunk |
+| Supply chain | `./scripts/check-supply-chain.sh` **fails** in this environment and at the baseline commit on two policy findings: unexpected duplicate versions for `getrandom` (0.2.17, 0.4.3) and `windows-sys` (0.52.0, 0.61.2). Allowlisting a duplicate requires a narrow reviewed policy change, so this is recorded as an open owner decision rather than fixed here; the earlier claim that duplicates were allowlisted was inaccurate |
+| Process recovery | `./scripts/check-process-resume.sh` passes after regenerating an incomplete standalone lock file (see the full-suite note below); this check could not run at the baseline commit |
 | Protocol wire | `./scripts/check.sh` passed the canonical protocol checks; all-feature protocol runs passed 126 `sc-protocol` tests and 20 `sc-proto` tests, doc-tests, and Clippy with warnings denied, including ProductInfo transport-boundary diagnostics, partial Steam3 timeout byte reporting, Steam3 handshake, compressed `CMsgMulti`, Basic/Extended legacy children inside `CMsgMulti`, Job-correlated and multi-page ProductInfo response handling, uncorrelated nested logon response handling, normalized nested logon response matching, encrypted framing conformance, standard Authentication service framing, access-token CM logon, and bounded machine identity encoding |
 | Content control-plane seam | `./scripts/check-services.sh` passed with 14 tests, doc-tests, and Clippy; the async grant seam now requires an explicit package entitlement and produces per-host CDN authorization records, while live Steam/PICS/license resolution remains open. `sc-content` additionally passes 25 tests including Rust-owned anonymous-session composition, platform-port validation, credential-safe account-auth failure classification, refresh-token CM-logon selection, Steam3 cause mapping, CM typed-message classification, bounded authenticated PICS probing, and content-probe error taxonomy |
 | Diff hygiene | `git diff --check` passed |
 | Secret scan | `./scripts/check-secrets.sh` is part of `./scripts/check.sh` and passed |
+
+### Full Suite Re-Verification (round 26)
+
+Every specialized check script was run, not only `./scripts/check.sh`. Ten pass: `check-secrets`,
+`check-abi`, `check-protocol`, `check-services`, `check-c`, `check-cpp`, `check-schema`,
+`check-node`, `check-node-range`, `check-dotnet`, plus `check-http-fault` and `check-process-resume`
+after the fix below. Four findings:
+
+- `check-http-fault` and `check-process-resume` failed with "cannot update the lock file ... because
+  --locked was passed": their standalone lock files were incomplete. No manifest or lock file in this
+  repository was changed by any commit of this session (verified with `git diff --stat`), and both
+  failures reproduce identically in a worktree checked out at the baseline commit `e99b37f`, so this
+  was a pre-existing defect rather than a regression. Regenerating both lock files offline made both
+  harnesses pass.
+- `check-supply-chain` fails on the two duplicate-version findings above, at the baseline too.
+- `check-android` cannot run because the NDK is absent; `check-c`, `check-cpp`, `check-node`,
+  `check-node-range`, `check-dotnet`, `check-abi`, `check-protocol`, `check-services`, and
+  `check-schema` all pass, so the local C/C++/managed/Node surfaces are unaffected.
+
+This means several verification rows recorded earlier in this table were **overstated**, and they are
+corrected above. Nothing in the repository may be reported as verified here unless the listed command
+was actually run in this environment and passed.
 
 The workspace can prove Linux host behavior and Android ARM64 cross-compilation. Historical local
 evidence records Android device runtime conformance, but no Windows host or live Steam test is

@@ -68,6 +68,8 @@ Percentages are an assessment of implemented scope, not repository-recorded fact
 | W0-3 | Roadmap stages and TODO phases use different numbering. | Mapping table above. | `IMPLEMENTATION_TODO.md` points at this file and the mapping stays consistent. | `synthetic` | none |
 | W0-4 | Rust compiler channel is stable, not exact-pinned. | `rust-toolchain.toml` declares `stable`; the installed toolchain is `rustc 1.98.0 (88d9e12ae 2026-08-18)`; `~/.rustup/downloads` holds no cached archive, so an exact channel cannot be installed offline. | An exact channel plus lockfile reproduces a byte-stable build on a clean checkout. | `synthetic` | networked `rustup toolchain install` or a vendored toolchain archive |
 | W0-5 | External inputs are not tracked as an explicit register. | "Input Register" section below. | Each `live`/`device`/`review` row names who supplies what, and in what form. | `synthetic` | none |
+| W0-6 | Recorded verification evidence was overstated: two harnesses could not run at all, one fails on policy, one needs an absent toolchain. | A full-suite run showed `check-http-fault` and `check-process-resume` refusing to build with `--locked` because their standalone lock files were incomplete, `check-supply-chain` failing on two unallowlisted duplicate versions, and `check-android` unable to find the NDK. All four were reproduced in a worktree at baseline commit `e99b37f`, so none is a regression from this session's commits. | Every verification row names a command that was actually run in this environment, and rows that cannot run say so with the reason. | `synthetic` | none |
+| W0-7 | The supply-chain policy does not allowlist the duplicate versions this lock file resolves. | `check-supply-chain` reports `getrandom` 0.2.17/0.4.3 and `windows-sys` 0.52.0/0.61.2. | A narrow, reviewed policy decision either allowlists them with a recorded reason or removes the duplication. | `review` | owner review |
 
 ## Wave 1: Protocol And Service Interoperability
 
@@ -171,6 +173,8 @@ fixtures, logs, or generated reports:
 | One ARM64 Android device | Reachable `adb devices -l` endpoint, disposable test target | W4-1, W5-1 |
 | Windows x86_64 host | Reachable build/runtime host | W4-2, W4-3 |
 | Reviewed schema/fixture material | Exact locked path plus review decision | W1-5, W2-1, W2-2 |
+| Supply-chain duplicate-version decision | Owner review of `getrandom` 0.2.17/0.4.3 and `windows-sys` 0.52.0/0.61.2, either as a narrow allowlist entry or by removing the duplication | W0-7 |
+| Android NDK toolchain | An installed NDK providing `aarch64-linux-android-clang` on the build host | W0-6, Android build evidence |
 | Exact Rust toolchain channel | Networked `rustup toolchain install <version>` or a vendored toolchain archive; only `stable` (1.98.0) is installed and no archive is cached locally | W0-4 |
 | Legal/provenance/supply-chain review | Recorded decisions | W6-* |
 
