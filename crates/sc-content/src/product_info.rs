@@ -355,7 +355,13 @@ pub fn fingerprint(buffer: &[u8], max_tags: usize) -> ProductInfoFingerprint {
     }
     out.bkv_nodes_before_failure = u32::try_from(walker.nodes()).unwrap_or(u32::MAX);
 
-    if matches!(out.first_byte, b'"' | b'{') {
+    // The encoding is chosen from the first non-whitespace byte, exactly as `read_product_info` does,
+    // so a document that merely begins with a newline is still fingerprinted on its text path.
+    let leading = buffer
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c));
+    if matches!(leading, Some(b'"') | Some(b'{')) {
         let mut reader = TextKeyValues::new(buffer);
         if read_text_with(&mut reader, 8).is_err() {
             out.text_failed_at = u32::try_from(reader.cursor()).unwrap_or(u32::MAX);
@@ -448,6 +454,9 @@ impl<'a> TextKeyValues<'a> {
                         self.cursor = self.cursor.saturating_add(1);
                     }
                 }
+                // Every live buffer ended with one NUL byte after complete text: the terminator is the
+                // end of the document, not an unexpected token.
+                0 => return Ok(None),
                 b'{' => {
                     self.cursor = self.cursor.saturating_add(1);
                     self.tokens = self.tokens.saturating_add(1);
@@ -911,6 +920,33 @@ mod tests {
 "#;
         let (structure, _names) = read_product_info(document, 8).expect("valid text document");
         assert_eq!(structure.depot_ids, vec![1, 228_990]);
+    }
+
+    #[test]
+    fn accepts_a_nul_terminated_text_document() {
+        // Every live buffer ended this way: complete text, then one NUL byte.
+        let mut document = br#"
+"appinfo"
+{
+	"appid"		"480"
+	"depots"
+	{
+		"1"
+		{
+			"depotid"		"1"
+		}
+		"228990"
+		{
+			"depotid"		"228990"
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        let (structure, names) = read_product_info(&document, 12).expect("valid text document");
+        assert_eq!(structure.depot_ids, vec![1, 228_990]);
+        assert!(!names.is_empty());
     }
 
     #[test]
