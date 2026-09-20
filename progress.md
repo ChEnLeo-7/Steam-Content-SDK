@@ -672,6 +672,27 @@ what closed W1-1, and every earlier reading of the silence ("EMsg not served", "
 access token") was withdrawn in turn as the reference contract was read. W1-5 (App-to-Package mapping
 from the ProductInfo buffer) is the next open row.
 
+**W1-5 App-to-Depot resolution confirmed live.** The text ProductInfo buffer now reads end to end:
+both App entries parsed cleanly (`product_error=None`, 82 and 289 nodes, depth 6), the `depots`
+section was found in both (`product_has_depots=true`, `missing_access=Some(false)`, so the section
+exists and Steam did not withhold it), and the depot identities came from the section's numeric keys:
+
+```text
+app_id=480    buffer_bytes=3031  product_nodes=82  product_depots=2 depot_keys=6 depot_keys_numeric=2
+              sample_depot_keys=[229006,481,workshopdepot,baselanguages,privatebranches,branches]
+app_id=431960 buffer_bytes=12821 product_nodes=289 product_depots=2 depot_keys=7 depot_keys_numeric=2
+              sample_depot_keys=[workshopdepot,baselanguages,hasdepotsindlc,431961,431966,branches]
+```
+
+So `480 -> {481, 229006}` and the WallHub target App `431960 -> {431961, 431966}`. The samples also
+show why the numeric filter is required: the section mixes real identities with descriptive keys
+(`workshopdepot`, `baselanguages`, `branches`, `hasdepotsindlc`). Getting there took the encoding
+itself, not the rules: the buffer is text KeyValues terminated by one NUL byte, which the earlier
+binary reader and the earlier text reader both rejected, and each rejection was resolved from observed
+coordinates (byte offsets, the byte at the stop, token counts, partial field names) rather than by
+trying another layout. What remains for W1-5 is the Package half: App-to-Package from the license
+list, then Package-to-Depot from a PackageInfo entry's `depotids`, which the reader already handles.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
