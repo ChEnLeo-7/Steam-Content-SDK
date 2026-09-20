@@ -1,6 +1,6 @@
 # ADR 0021: PICS ProductInfo Live Interoperability Gate
 
-Status: accepted (live finding; local defect identified by black-box comparison and fixed)
+Status: closed (root cause fixed; live confirmation passed on an authorized session)
 
 ## Context
 
@@ -125,7 +125,9 @@ identity a logon response delivers and stamps it into the protobuf header of eve
 unless the caller set the field explicitly. A regression test drives a real logon response carrying
 `steam_id` and `client_session_id = 42` and asserts that the next request carries both on the wire.
 
-Status: closed for the W1-1 question; the live confirmation run is the remaining step.
+Status: **closed**. The confirmation run returned all four steps `ok=true` with `app_entries=1` for both the public App
+`480` and the target App `431960`, `pending=Some(false)`, two decoded `8904` responses, and a healthy control afterwards.
+The live ProductInfo round trip now works, so W1-5 (App-to-Package mapping) is the next open row.
 
 ## Consequences
 

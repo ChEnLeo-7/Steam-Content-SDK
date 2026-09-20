@@ -58,6 +58,7 @@ Percentages are an assessment of implemented scope, not repository-recorded fact
 | W0-5 | 2026-09-19 | "Input Register" below names each external input and the rows that need it. |
 | W1-7 | 2026-09-19 | `ContentAccessFailure` typed `Missing*` variants, resolver checks for entitlement, all-zero Depot Key, and empty candidate list; `cargo test -p sc-services` covers classification, empty-directory typing, and secret-free display. |
 | W3-2 | 2026-09-19 | `CapabilityState` tri-state with a consistency invariant, plus deterministic shutdown ordering; `cargo test -p sc-runtime -p sc-content` asserts the close sequence, rejected work during closing, and that the provider hook runs after children stop. |
+| W1-1 | live | `pics-diagnose` on an authorized session returned all four steps `ok=true`: `product_info_known_public_app app_id=480 ok=true pending=Some(false) app_entries=1 pi_responses=1` and `product_info_target_app app_id=431960 ok=true pending=Some(false) app_entries=1 pi_responses=2`, with `8904:2` in `top_emsgs` and the closing `access_token_control_after ok=true`. Root cause was local and is fixed: outgoing requests carried no session identity while the pinned reference stamps `steamid`/`client_sessionid` on every message (`6934ff1`, regression-tested). See ADR 0021. |
 
 ## Wave 0: Baseline And Convergence Control
 
@@ -77,7 +78,6 @@ This wave is the critical path: content resolution cannot advance until it close
 
 | ID | Gap | Current evidence | Exit condition | Class | Inputs |
 |---|---|---|---|---|---|
-| W1-1 | **Root cause found (black-box comparison) and fixed; live confirmation pending.** Six bounded runs never produced an `8904`. The reference implementation (used only through its public API) authenticated the same account the same way and received a complete answer for App `480` on this host (`apps=1`, `missing_token=False`), so the environment and the account are excluded. The local defect matched the difference already visible in the reference source: `CMClient.Send` stamps the session SteamID and session id on every outgoing message, while this client sent `ProtoHeaderFields::default()` and stored no identity at all. Earlier readings of the live silence - "the EMsg is not served", "the request body is wrong", "no access token" - were each withdrawn after a reference contract check. | `AsyncCmClient` now remembers the identity from the logon response and stamps it on every typed request, with a regression test that asserts both values reach the wire; plus the token-carrying diagnosis step and the bounded counters/fingerprints. | A live `pics-diagnose`/`content` run returns a terminal ProductInfo page. | `live` | authorized account (local prompt), permitted App |
 | W1-2 | WSS path has never passed live: `PasswordRsaPublicKey` read timeout. | Direct bounded WSS adapter, loopback upgrade/masking/control-frame tests. | A controlled live WSS session authenticates and completes one bounded request. | `live` | authorized account |
 | W1-3 | Only explicit-root trust is usable; system trust store, proxy, and DNS/network-change ports are absent. | Loopback TLS with explicit roots; `TrustProvider` seam; `PlatformPort` vocabulary now carries validated `HostTrustRoots` material and refuses a declared-but-unbacked trust port or an unhonorable `ProxyRequired` policy. | Host ports exist, are validated, and one live run uses the system trust path. | `synthetic` + `live` | host platform |
 | W1-4 | No CM protocol probing; physical connect success does not imply protocol validity. | Candidate failover and cooldown. | Probe result feeds candidate health; a rejected candidate is quarantined. | `synthetic` | none |
@@ -213,7 +213,7 @@ duplicate-version allowlist (W0-7) and an installed Gradle 8.12.1 if the Java/AA
 ## Critical Path
 
 ```text
-W1-1 ProductInfo live  ->  W1-5 App/Package mapping  ->  W1-7 typed errors
+W1-1 ProductInfo live [closed]  ->  W1-5 App/Package mapping [next]  ->  W1-7 typed errors [closed, test-class]
       |
       v
 W2-1..W2-7 real manifest/CDN/download (Linux)  ->  W2-8 Range  ->  W2-9 adapters

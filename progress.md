@@ -655,6 +655,23 @@ every typed request header unless the caller set the field explicitly, and
 wire after a logon response carrying `steam_id` and `client_session_id = 42`. The canonical gate
 passes; the live confirmation run is the remaining step.
 
+**W1-1 closed: the live ProductInfo round trip now works.** The confirmation run on an authorized
+session returned every step `ok=true` - the first time any ProductInfo step has succeeded here:
+
+```text
+SC_PICS_DIAG step=access_token_control_before   app_id=431960 ok=true cause=None app_entries=1
+SC_PICS_DIAG step=product_info_known_public_app app_id=480    ok=true cause=None pending=Some(false) app_entries=1 pi_responses=1
+SC_PICS_DIAG step=product_info_target_app       app_id=431960 ok=true cause=None pending=Some(false) app_entries=1 pi_responses=2
+SC_PICS_DIAG step=access_token_control_after    app_id=431960 ok=true cause=None app_entries=1
+SC_AUTH_LIVE_OK logged_out=true probe=pics_diagnosis
+```
+
+`8904:2` appears in the later `top_emsgs` lists, `pending=Some(false)` shows the terminal page arrived,
+and the session stayed healthy through the closing control. So the session-identity stamping fix is
+what closed W1-1, and every earlier reading of the silence ("EMsg not served", "body wrong", "no
+access token") was withdrawn in turn as the reference contract was read. W1-5 (App-to-Package mapping
+from the ProductInfo buffer) is the next open row.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
