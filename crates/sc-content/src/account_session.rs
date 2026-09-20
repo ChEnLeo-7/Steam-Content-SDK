@@ -622,6 +622,17 @@ pub struct PackageDepotProbe {
     pub depot_package_ids: Vec<u32>,
     /// Distinct depot identities those packages declared.
     pub depot_ids: Vec<u32>,
+    /// Typed cause when the run stopped early, so a failure still reports what the session delivered.
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    /// Most frequent decoded EMsg values seen during the run, highest first.
+    pub top_emsgs: [(u32, u32); 8],
+    pub top_emsg_count: u8,
+    /// Shape fingerprints of unmodelled messages delivered during the run.
+    pub unknown_shapes: [sc_protocol::UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
+    /// `ClientLoggedOff` messages the connection delivered during the run.
+    pub logged_off_seen: u64,
     pub counters: CmClientCounters,
 }
 
@@ -1053,10 +1064,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             });
         }
         let mut client = self.client.lock().await;
-        let licenses = client
-            .get_licenses()
-            .await
-            .map_err(|error| map_content_probe_error(AccountContentProbeStage::Licenses, error))?;
+        // A failure here still reports the window: which EMsgs arrived, which shapes were unmodelled,
+        // and whether Steam ended the session, so the next step comes from observation rather than a
+        // guess about which message the server is willing to send.
+        let licenses = match client.get_licenses().await {
+            Ok(licenses) => licenses,
+            Err(error) => {
+                let mapped = map_content_probe_error(AccountContentProbeStage::Licenses, error);
+                let observations = client.response_observations();
+                return Ok(PackageDepotProbe {
+                    cause: Some(mapped.cause),
+                    result: mapped.result,
+                    top_emsgs: observations.top_emsgs,
+                    top_emsg_count: observations.top_emsg_count,
+                    unknown_shapes: observations.unknown_shapes,
+                    unknown_shape_count: observations.unknown_shape_count,
+                    logged_off_seen: observations.logged_off_seen,
+                    counters: client.counters(),
+                    ..PackageDepotProbe::default()
+                });
+            }
+        };
         let mut packages: Vec<u32> = licenses
             .iter()
             .filter_map(|license| license.package_id)

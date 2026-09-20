@@ -807,6 +807,27 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 );
                 "license package probe failed"
             })?;
+        if let Some(cause) = report.cause {
+            let top = report
+                .top_emsgs
+                .iter()
+                .take(usize::from(report.top_emsg_count))
+                .map(|(emsg, count)| format!("{emsg}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "SC_PACKAGES_LIVE ok=false cause={:?} result={:?} licenses={} packages={} emsgs={} envelopes={} logged_off={} top_emsgs=[{}] unknown=[{}]",
+                cause,
+                report.result,
+                report.license_count,
+                report.package_count,
+                report.counters.decoded_emsgs,
+                report.counters.completed_envelopes,
+                report.logged_off_seen,
+                top,
+                format_unknown_shapes(&report.unknown_shapes, report.unknown_shape_count),
+            );
+        } else {
         let pairs = report
             .depot_package_ids
             .iter()
@@ -829,6 +850,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             report.counters.decoded_emsgs,
             report.counters.completed_envelopes,
         );
+        }
     }
     if probe == AccountProbe::SessionLiveness {
         // Deliberately sends no ProductInfo request: it answers whether the connection dies on its own.
