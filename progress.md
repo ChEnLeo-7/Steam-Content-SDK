@@ -535,7 +535,8 @@ Latest local evidence:
 | C# | clean offline restore, Release build and native runtime conformance passed |
 | Bindings (clean consumers) | `./scripts/check-bindings.sh` passes for the clean C, C++, .NET, and Node consumers; the Java consumer is skipped with `SC_BINDINGS_JAVA_SKIPPED` because the ARM64 AAR cannot be built without Gradle |
 | Node | N-API addon, Promise/iterator/AbortSignal/Buffer runtime and HTTP Range tests passed |
-| Android AAR | **Not verified in this environment**: `check-android-aar.sh` stops at its precondition with `SC_ANDROID_GRADLE_MISSING`; `check-android-device.sh` reports `expected exactly one connected Android device, found 0`, and `adb devices -l` lists no device |
+| Android device runtime | **Verified on a connected device**: with `192.168.2.234:33445` (OnePlus 5T, ONEPLUS_A5010, arm64-v8a) reachable, `check-android-device.sh` cross-compiled the isolated harness for `aarch64-linux-android`, pushed it to `/data/local/tmp`, ran it there, and it reported `SC_ANDROID_CONFORMANCE_OK checksum=ee9e0d78 manifest_bytes=127` with exit 0. The unblocking fix was pre-existing: the isolated source's `Cargo.lock` was incomplete and `--locked` refused to build until it was regenerated offline |
+| Android AAR (Kotlin/JNI) | **Not verified in this environment**: `check-android-aar.sh` stops at its precondition with `SC_ANDROID_GRADLE_MISSING` (Gradle 8.12.1 is not installed) |
 | HTTP fault | `./scripts/check-http-fault.sh` passes after regenerating an incomplete standalone lock file (see the full-suite note below); this check could not run at the baseline commit |
 | Schema policy | `./scripts/check-schema.sh` passed; twelve exact CM/login/auth/content-manifest/content-system/appinfo/license schema paths and imports locked, including generated `ContentManifestSignature` metadata; release/legal status is separate from local development |
 | Supply chain | `./scripts/check-supply-chain.sh` **fails** in this environment and at the baseline commit on two policy findings: unexpected duplicate versions for `getrandom` (0.2.17, 0.4.3) and `windows-sys` (0.52.0, 0.61.2). Allowlisting a duplicate requires a narrow reviewed policy change, so this is recorded as an open owner decision rather than fixed here; the earlier claim that duplicates were allowlisted was inaccurate |
@@ -736,7 +737,7 @@ Run in this environment against commit `c220522` plus the documentation changes 
 | `check-http-fault`, `check-process-resume`, `check-bindings` | pass (see the note below) |
 | `check-supply-chain` | fail: two duplicate-version policy findings need an owner-reviewed allowlist (W0-7) |
 | `check-android-aar`, `check-android-aar-device` | cannot run: `SC_ANDROID_GRADLE_MISSING` (Gradle 8.12.1 is not installed) |
-| `check-android-device` | cannot run: `expected exactly one connected Android device, found 0`; `adb devices -l` lists none |
+| `check-android-device` | **passes** against the connected ARM64 device; reports `SC_ANDROID_CONFORMANCE_OK checksum=ee9e0d78 manifest_bytes=127` |
 
 Fourteen of the nineteen checks pass; the other four are blocked by an owner decision or by a missing
 local toolchain, never by an unknown failure. No check is recorded as passing without having been
