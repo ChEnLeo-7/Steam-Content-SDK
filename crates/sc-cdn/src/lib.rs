@@ -416,6 +416,22 @@ pub enum ProxyPolicy {
     Profile(String),
 }
 
+/// Percent-encodes one query value, leaving RFC 3986 unreserved characters alone.
+///
+/// A CDN token is opaque: appending it raw lets a `+`, `&` or `=` inside it change the request's
+/// meaning, which is how a query-placed token can still be rejected as unauthorized.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Where a CDN authorization token is carried.
 ///
 /// The pinned reference puts the token in the request's query string rather than an `Authorization`
@@ -787,7 +803,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         let mut request = request;
         if matches!(self.config.auth_placement, AuthPlacement::Query) {
             if let Some(token) = request.authorization.take() {
-                request.url = format!("{}?{}", request.url, token.expose());
+                request.url = format!("{}?{}", request.url, encode_query_value(token.expose()));
             }
         }
         self.begin_request(index)?;
@@ -1319,6 +1335,13 @@ mod tests {
 
     fn candidate(id: &str, host: &str, rank: u32) -> CdnCandidate {
         CdnCandidate::new(id, host, "cache/root", rank).unwrap()
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        assert_eq!(encode_query_value("abc-._~123"), "abc-._~123");
+        assert_eq!(encode_query_value("a+b/c="), "a%2Bb%2Fc%3D");
+        assert_eq!(encode_query_value(""), "");
     }
 
     fn config(max_body_bytes: u64) -> CdnConfig {
