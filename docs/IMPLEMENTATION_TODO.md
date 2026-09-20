@@ -42,6 +42,14 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 - [x] Decrypt Manifest filenames with the Depot key. `sc-depot::decrypt_manifest_filename` implements
   the observed scheme (Base64, AES-256, first block ECB for the IV, remainder CBC/PKCS7, trailing NUL
   dropped, separator normalised) with five tests and no new dependency or feature edge.
+- [ ] **Model change needed for the encrypted-filename case.** The envelope decoder rejects a manifest
+  whose metadata sets `filenames_encrypted` (`ContentManifestError::FilenamesEncrypted`), and every file
+  name must pass `RelativePath::new`, which has no unchecked constructor. Decrypting after validation is
+  therefore impossible without weakening path validation, so the chosen design is to decrypt **in the
+  wire layer**: the envelope decode accepts an optional Depot key, and when the manifest declares
+  encrypted names it Base64-decodes and decrypts each name before `RelativePath::new` sees it. Without a
+  key the current rejection stays. This keeps one validated path constructor, needs no policy flag in the
+  model, and matches the reference order of operations (parse, then decrypt the names).
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).

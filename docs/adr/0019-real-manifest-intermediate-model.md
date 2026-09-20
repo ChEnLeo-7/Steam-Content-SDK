@@ -20,6 +20,24 @@ non-ASCII filenames are also conservatively rejected until portable Unicode norm
 case-folding behavior is specified. CDN ZIP extraction, signature algorithm/key policy and verification,
 filename decryption, compression semantics, and CRC interpretation remain outside this slice.
 
+## Amendment: encrypted filenames and signature policy
+
+Two questions this ADR left open were decided while wiring the manifest data plane.
+
+**Encrypted filenames have an established handling.** The scheme was read from the pinned reference
+(`DepotManifest.DecryptFilenames` at SteamKit2 `9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4`) and
+independently implemented: Base64-decoded ciphertext, AES-256 with the 32-byte Depot key, the first
+block decrypted in ECB with no padding to recover the IV, the remainder in CBC with PKCS#7 under that
+IV, one trailing NUL dropped, and the alternate separator normalised. `sc_depot::decrypt_manifest_filename`
+implements it with synthetic fixtures. The decoder will therefore accept an optional Depot key and
+decrypt names **before** `RelativePath::new` validates them, so exactly one validated path constructor
+remains in the model; without a key the previous rejection is unchanged.
+
+**Signatures are recorded, not verified.** The owner decided that a real Manifest's signature section is
+parsed and its length recorded, but never treated as a trust decision. This matches the reference, which
+parses the section and contains no verification path at all. Verification is not silently skipped: it is
+recorded here and in the release-gate list as a known limitation, so the choice is explicit.
+
 ## Consequences
 
 - Real protobuf payloads cannot be silently treated as synthetic SCMF data.
