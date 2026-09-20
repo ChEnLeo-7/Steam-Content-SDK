@@ -1375,7 +1375,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             config,
         ) {
             Ok(client) => client,
-            Err(_) => {
+            Err(error) => {
+                let (word, status, failure) = describe_cdn_error(&error);
+                receipt.cdn_error = Some(word);
+                receipt.cdn_status = status;
+                receipt.cdn_failure = failure;
                 receipt.cause = Some(AccountContentProbeCause::Protocol);
                 receipt.counters = client.counters();
                 return Ok(receipt);
@@ -1388,7 +1392,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let fetched = tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await;
         let bytes = match fetched {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(error)) => {
+                let (word, status, failure) = describe_cdn_error(&error);
+                receipt.cdn_error = Some(word);
+                receipt.cdn_status = status;
+                receipt.cdn_failure = failure;
+                receipt.cause = Some(AccountContentProbeCause::TransportIo);
+                receipt.counters = client.counters();
+                return Ok(receipt);
+            }
+            Err(_) => {
+                receipt.cdn_error = Some("blocking_task_failed");
                 receipt.cause = Some(AccountContentProbeCause::TransportIo);
                 receipt.counters = client.counters();
                 return Ok(receipt);
@@ -1733,6 +1747,31 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 unknown_shape_count: observations.unknown_shape_count,
             }
         }
+    }
+}
+
+/// Describes a CDN failure as a short word, an optional status and its typed retry failure.
+fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, Option<String>) {
+    use sc_cdn::CdnError;
+    match error {
+        CdnError::HttpStatus {
+            status, failure, ..
+        } => ("http_status", Some(*status), Some(format!("{failure:?}"))),
+        CdnError::Transport { failure, .. } => ("transport", None, Some(format!("{failure:?}"))),
+        CdnError::Unauthorized { .. } => ("unauthorized", None, None),
+        CdnError::Proxy { .. } => ("proxy", None, None),
+        CdnError::InvalidResponse { error, .. } => {
+            ("invalid_response", None, Some(format!("{error:?}")))
+        }
+        CdnError::InvalidRangeResponse { .. } => ("invalid_range_response", None, None),
+        CdnError::NoCandidateAvailable => ("no_candidate", None, None),
+        CdnError::Cancelled { .. } => ("cancelled", None, None),
+        CdnError::ArithmeticOverflow => ("arithmetic_overflow", None, None),
+        CdnError::AuthorizationRefreshFailed => ("authorization_refresh_failed", None, None),
+        CdnError::InvalidAccessMaterial(_) => ("invalid_access_material", None, None),
+        CdnError::InvalidCandidate(_) => ("invalid_candidate", None, None),
+        CdnError::InvalidPolicy(_) => ("invalid_policy", None, None),
+        CdnError::InvalidRange => ("invalid_range", None, None),
     }
 }
 
@@ -2663,6 +2702,12 @@ pub struct ManifestReceipt {
     pub signature_bytes: u64,
     /// Whether the validated model still holds encrypted names.
     pub filenames_encrypted: bool,
+    /// Short stable word for the CDN failure, so a live line separates auth from TLS from network.
+    pub cdn_error: Option<&'static str>,
+    /// HTTP status when the CDN answered with a non-success one.
+    pub cdn_status: Option<u16>,
+    /// Debug form of the typed retry failure, which carries no identifiers of its own.
+    pub cdn_failure: Option<String>,
     /// Typed cause when the fetch or the read stopped early.
     pub cause: Option<AccountContentProbeCause>,
     pub result: Option<i32>,

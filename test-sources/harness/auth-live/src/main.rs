@@ -849,7 +849,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} filenames_encrypted={} cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -861,6 +861,9 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.chunks_without_crc,
                 receipt.signature_bytes,
                 receipt.filenames_encrypted,
+                receipt.cdn_error,
+                receipt.cdn_status,
+                receipt.cdn_failure,
                 receipt.cause,
                 receipt.result,
                 receipt.counters.decoded_emsgs,
