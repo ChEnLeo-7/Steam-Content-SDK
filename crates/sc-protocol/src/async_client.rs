@@ -1661,28 +1661,28 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         let (request_id, _) = self
             .send_legacy_request(EMsg::new(super::message_ids::CLIENT_GET_LICENSES), &[])
             .await?;
+        let expected = EMsg::new(super::message_ids::CLIENT_LICENSE_LIST).with_protobuf(true);
         loop {
             for received in self.receive_typed().await? {
-                let RouteOutcome::Completed {
-                    request_id: completed,
-                    response_emsg,
-                    ..
-                } = received.routed
-                else {
-                    continue;
-                };
-                if completed != request_id {
+                // The typed list is unambiguous, so it is accepted whether or not Steam correlated it to
+                // the local Job. Live sessions have already delivered one response (the logon response)
+                // without a matching target Job, and a waiter that insists on correlation turns that
+                // into a read timeout instead of an answer.
+                let typed = find_typed_message(&received.typed, expected).is_some();
+                let correlated = matches!(
+                    received.routed,
+                    RouteOutcome::Completed { request_id: completed, .. } if completed == request_id
+                );
+                if !typed && !correlated {
                     continue;
                 }
-                let expected =
-                    EMsg::new(super::message_ids::CLIENT_LICENSE_LIST).with_protobuf(true);
-                if response_emsg != expected {
+                if !typed {
                     return Err(AsyncCmClientError::UnexpectedResponse {
                         expected,
-                        actual: response_emsg,
+                        actual: received.typed.emsg,
                     });
                 }
-                let TypedMessage::ClientLicenseList(response) = received.typed.body else {
+                let TypedMessage::ClientLicenseList(response) = &received.typed.body else {
                     return Err(AsyncCmClientError::UnexpectedResponse {
                         expected,
                         actual: received.typed.emsg,
@@ -1692,7 +1692,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 if result != 1 {
                     return Err(AsyncCmClientError::LicenseListFailed { result });
                 }
-                return normalize_license_list(response.licenses);
+                let _ = self.router.cancel(request_id);
+                return normalize_license_list(response.licenses.clone());
             }
         }
     }
@@ -3812,6 +3813,88 @@ mod tests {
                 &ProtoHeaderFields {
                     source_job: WireJobId::new(99),
                     target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let licenses = client.get_licenses().await.unwrap();
+        assert_eq!(licenses.len(), 2);
+        assert_eq!(licenses[0].package_id, Some(20));
+        assert_eq!(licenses[1].package_id, Some(21));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_accepts_an_uncorrelated_license_list() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            // The license request travels under the extended header, which is what can carry the
+            // session identity the pinned reference stamps on every outgoing message.
+            let request =
+                decode_message(payload, LegacyHeaderKind::Extended, limits.message_limits).unwrap();
+            let MessageHeader::Extended(fields) = request.header else {
+                panic!("expected an extended legacy request")
+            };
+            assert_eq!(request.emsg.value(), message_ids::CLIENT_GET_LICENSES);
+            assert!(request.body.is_empty());
+            assert_eq!(fields.steam_id, 0);
+            assert_eq!(fields.session_id, 0);
+
+            let body = ProtoClientLicenseList {
+                eresult: Some(1),
+                licenses: vec![
+                    ProtoClientLicense {
+                        package_id: Some(20),
+                        flags: Some(1),
+                        ..ProtoClientLicense::default()
+                    },
+                    ProtoClientLicense {
+                        package_id: Some(20),
+                        flags: Some(2),
+                        ..ProtoClientLicense::default()
+                    },
+                    ProtoClientLicense {
+                        package_id: Some(21),
+                        ..ProtoClientLicense::default()
+                    },
+                ],
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LICENSE_LIST),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: WireJobId::NONE,
                     ..ProtoHeaderFields::default()
                 },
                 &body,

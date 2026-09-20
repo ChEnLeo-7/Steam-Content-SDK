@@ -152,6 +152,8 @@ pub struct AccountAppContentProbe {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountContentProbeStage {
+    /// The account's license list, which names the packages a depot identity is resolved through.
+    Licenses,
     PicsAccessToken,
     PicsProductInfo,
 }
@@ -1051,9 +1053,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             });
         }
         let mut client = self.client.lock().await;
-        let licenses = client.get_licenses().await.map_err(|error| {
-            map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error)
-        })?;
+        let licenses = client
+            .get_licenses()
+            .await
+            .map_err(|error| map_content_probe_error(AccountContentProbeStage::Licenses, error))?;
         let mut packages: Vec<u32> = licenses
             .iter()
             .filter_map(|license| license.package_id)
