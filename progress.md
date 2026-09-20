@@ -564,6 +564,16 @@ nowhere else in either run and is not in the locked schema. No `8904` was decode
 steps after it reported byte-identical counters, so they ran on a link the client had already closed
 after the read timeout and carry no independent information about ProductInfo.
 
+A third run then showed **no `766` at all**: the unmodelled-message list was byte-identical before and
+after the ProductInfo attempt (only one further `Multi` arrived, two further EMsgs), still with no
+`8904` and the same read timeout on the same healthy session. So `766` is not a deterministic answer
+to `8903`; the earlier burst was most likely unrelated session traffic that coincided with the window.
+
+Across all three runs the invariant is: the session is healthy, the access-token control is answered
+every time, and a ProductInfo request is **never** answered with `8904` - with either a silent read
+timeout or a close. The empty-request probe below exists to separate "the EMsg is not served to this
+session" from "our request body is wrong", because an empty request has no body to be wrong.
+
 Reading: sending EMsg `8903` makes Steam deliver six `766` messages and no ProductInfo response. EMsg
 `766` is unmodelled here, so the client now records a bounded **shape fingerprint** of every unmodelled
 message instead of guessing a name: EMsg, count, body length, and the distinct protobuf field numbers

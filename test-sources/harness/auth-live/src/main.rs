@@ -58,6 +58,7 @@ enum AccountProbe {
     Content,
     PicsDiagnosis,
     SessionLiveness,
+    PicsEmesgProbe,
 }
 
 impl AccountProbe {
@@ -67,6 +68,7 @@ impl AccountProbe {
             Self::Content => "content",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
+            Self::PicsEmesgProbe => "pics_emesg_probe",
         }
     }
 }
@@ -195,6 +197,24 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::SessionLiveness,
             }
         }
+        Some("pics-emesg-probe") => {
+            let flag = arguments
+                .next()
+                .ok_or("pics-emesg-probe mode requires --account")?;
+            if flag != "--account" {
+                return Err("pics-emesg-probe mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::PicsEmesgProbe,
+            }
+        }
         Some("pics-diagnose") => {
             let flag = arguments.next().ok_or("pics-diagnose mode requires --account")?;
             if flag != "--account" {
@@ -239,7 +259,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 )?,
             }
         }
-        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | session-liveness --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
+        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | session-liveness --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
     };
     Ok(mode)
 }
@@ -696,6 +716,59 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             probe.app_missing_token,
             probe.app_buffer_bytes,
             probe.app_size,
+        );
+    }
+    if probe == AccountProbe::PicsEmesgProbe {
+        // Control, then an empty ProductInfo request, then the control again. An empty request has no
+        // body to be wrong, so the middle step answers only one question: is EMsg 8903 served at all?
+        let before = provider
+            .probe_session_liveness(DIAGNOSIS_TARGET_APP_ID, 1, Duration::ZERO)
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_PICS_EMESG_FAILED stage={:?} cause={:?}",
+                    error.stage, error.cause
+                );
+                "control round failed"
+            })?;
+        println!(
+            "SC_PICS_EMESG step=control_before ok={} cause={:?}",
+            before.rounds.first().map(|round| round.succeeded).unwrap_or(false),
+            before.rounds.first().and_then(|round| round.cause),
+        );
+        let empty = provider.probe_pics_empty_request().await.map_err(|error| {
+            println!(
+                "SC_PICS_EMESG_FAILED stage={:?} cause={:?}",
+                error.stage, error.cause
+            );
+            "empty ProductInfo request probe failed"
+        })?;
+        println!(
+            "SC_PICS_EMESG step=empty_product_info sent={} cause={:?} result={:?} messages={} request_completed={} pi_responses={} link_alive_after={} emsgs={} envelopes={}",
+            empty.send_completed,
+            empty.cause,
+            empty.result,
+            empty.messages,
+            empty.request_completed,
+            empty.product_info_responses_seen,
+            empty.link_alive_after,
+            empty.counters.decoded_emsgs,
+            empty.counters.completed_envelopes,
+        );
+        let after = provider
+            .probe_session_liveness(DIAGNOSIS_TARGET_APP_ID, 1, Duration::ZERO)
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_PICS_EMESG_FAILED stage={:?} cause={:?}",
+                    error.stage, error.cause
+                );
+                "control round after the empty request failed"
+            })?;
+        println!(
+            "SC_PICS_EMESG step=control_after ok={} cause={:?}",
+            after.rounds.first().map(|round| round.succeeded).unwrap_or(false),
+            after.rounds.first().and_then(|round| round.cause),
         );
     }
     if probe == AccountProbe::SessionLiveness {

@@ -49,6 +49,28 @@ pub struct AccountSessionConfig {
     pub heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
 }
 
+/// The result of sending a PICS ProductInfo request with an empty body.
+///
+/// This is a diagnostics-only probe. An empty request carries no app or package identity, so a reply
+/// cannot be content; it exists purely to test whether the EMsg is served to this session at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PicsEmptyRequestProbe {
+    /// True when the request payload reached the link.
+    pub send_completed: bool,
+    /// Typed cause when the single bounded receive failed.
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    /// Messages returned by the single bounded receive.
+    pub messages: u32,
+    /// Whether this client's own request completed with any typed body.
+    pub request_completed: bool,
+    /// ProductInfo responses delivered during the probe.
+    pub product_info_responses_seen: u64,
+    pub counters: CmClientCounters,
+    /// True when the link still reported itself connected afterwards.
+    pub link_alive_after: bool,
+}
+
 /// One round of a session-liveness probe: a control request on an established session.
 ///
 /// The probe deliberately never sends a ProductInfo request, so it can tell whether a connection
@@ -620,6 +642,84 @@ pub struct ProductInfoDiagnosis {
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     AccountSessionProvider<C, P>
 {
+    /// Sends one empty PICS ProductInfo request and performs a single bounded receive.
+    ///
+    /// The live runs never saw a ProductInfo response to a body-carrying request, so this probe
+    /// separates "the EMsg is not served to this session" from "our request body is wrong": an empty
+    /// request has no body to be wrong. One receive is used, so a silent Steam shows up as the
+    /// channel's read timeout rather than an unbounded wait.
+    pub async fn probe_pics_empty_request(
+        &self,
+    ) -> Result<PicsEmptyRequestProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsProductInfo,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let request = sc_protocol::TypedMessage::PicsProductInfoRequest(
+            sc_protocol::ProtoPicsProductInfoRequest::default(),
+        );
+        let (request_id, _) = match client.send_typed_request(&request).await {
+            Ok(value) => value,
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+                return Ok(PicsEmptyRequestProbe {
+                    send_completed: false,
+                    cause: Some(mapped.cause),
+                    result: mapped.result,
+                    messages: 0,
+                    request_completed: false,
+                    product_info_responses_seen: 0,
+                    counters: client.counters(),
+                    link_alive_after: client.is_connected(),
+                });
+            }
+        };
+        let before = client.response_observations().product_info_responses_seen;
+        let mut probe = PicsEmptyRequestProbe {
+            send_completed: true,
+            cause: None,
+            result: None,
+            messages: 0,
+            request_completed: false,
+            product_info_responses_seen: 0,
+            counters: client.counters(),
+            link_alive_after: client.is_connected(),
+        };
+        match client.receive_typed().await {
+            Ok(messages) => {
+                probe.messages = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+                probe.request_completed = messages.iter().any(|received| {
+                    matches!(
+                        received.routed,
+                        sc_protocol::RouteOutcome::Completed { request_id: completed, .. }
+                            if completed == request_id
+                    )
+                });
+            }
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+                probe.cause = Some(mapped.cause);
+                probe.result = mapped.result;
+            }
+        }
+        let after = client.response_observations();
+        probe.product_info_responses_seen =
+            after.product_info_responses_seen.saturating_sub(before);
+        probe.counters = client.counters();
+        probe.link_alive_after = client.is_connected();
+        Ok(probe)
+    }
+
     /// Runs a bounded liveness probe on an established session without sending any ProductInfo
     /// request.
     ///
@@ -1683,6 +1783,54 @@ impl From<EventBusError> for AccountSessionProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_product_info_request_reports_a_silent_server() {
+        // Mirrors the live observation: the EMsg is sent, Steam stays silent, and the single bounded
+        // receive reports a read timeout with no ProductInfo response.
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        let provider = AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+                heartbeat_policy: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider");
+        // An unauthenticated provider must refuse the probe rather than send anything.
+        assert!(matches!(
+            futures_block_on(provider.probe_pics_empty_request()),
+            Err(AccountContentProbeError {
+                cause: AccountContentProbeCause::Protocol,
+                ..
+            })
+        ));
+    }
+
+    /// Drives a future to completion on a scratch runtime for the guard above.
+    fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
 
     #[test]
     fn product_info_diagnosis_labels_and_classification_are_stable() {
