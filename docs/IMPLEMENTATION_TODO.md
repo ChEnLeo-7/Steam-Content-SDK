@@ -63,8 +63,11 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   parameter of `parts`, wrap the wire decode in a block that calls `decrypt_manifest_payload_names`
   before `try_content_manifest_payload_from_wire`, pass the key through from a new public
   `decode_content_manifest_envelope_with_key` (the old name delegates with `None`), add the
-  `FilenameDecryption` error variant and display arm, and append `None` to **both** `parts` call sites in
-  the test module (the earlier attempt missed the second one and the gate reverted the change).
+  `FilenameDecryption` error variant and display arm, and append `None` to every `parts` call site.
+  Three attempts failed on the call sites, so do not patch them heuristically: there are **three** `parts`
+  calls in the test module, and inserting by paren counting also matched a position that is not a call,
+  which produced a syntax error. The reliable route is to add the parameter and then fix each call the
+  compiler names, one `cargo check --all-targets` at a time, rather than computing insertion points.
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).
