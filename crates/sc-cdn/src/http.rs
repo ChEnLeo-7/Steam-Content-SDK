@@ -413,8 +413,11 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
     let mut lines = text.split("\r\n");
     let status_line = lines.next().ok_or(HttpError::Other)?;
     let mut status_parts = status_line.split_whitespace();
-    if status_parts.next() != Some("HTTP/1.1") {
-        return Err(HttpError::Other);
+    // Both HTTP/1.0 and HTTP/1.1 are accepted: the CDN is free to answer either, and rejecting one of
+    // them makes a correct response look like a transport failure.
+    match status_parts.next() {
+        Some("HTTP/1.1") | Some("HTTP/1.0") => {}
+        _ => return Err(HttpError::Other),
     }
     let status = status_parts
         .next()
@@ -428,6 +431,11 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
     let mut declared_length = None;
     let mut chunked = false;
     for line in lines {
+        // The head arrives with its terminating blank line, so the empty segment ends the headers rather
+        // than being a malformed one. Treating it as a header rejected every real response.
+        if line.is_empty() {
+            break;
+        }
         let (name, value) = line.split_once(':').ok_or(HttpError::Other)?;
         let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("content-length") {
@@ -849,5 +857,23 @@ mod tests {
             try_decode_chunked(b"3\r\nabcX\r\n0\r\n\r\n", limits),
             Err(HttpError::Other)
         ));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_realistic_head_ending_in_a_blank_line() {
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 12\r\n\r\n";
+        assert_eq!(parse_head(head, 32).unwrap().status, 200);
+    }
+
+    #[test]
+    fn accepts_an_http_1_0_status_line() {
+        let head = b"HTTP/1.0 206 Partial Content\r\nContent-Length: 3\r\n\r\n";
+        assert_eq!(parse_head(head, 32).unwrap().status, 206);
     }
 }
