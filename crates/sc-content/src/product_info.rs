@@ -238,6 +238,16 @@ impl<'a> KeyValuesWalker<'a> {
             .ok_or(ProductInfoError::Truncated)
     }
 
+    /// Byte offset the walk has reached, for structural fingerprints.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Nodes read so far, for structural fingerprints.
+    pub fn nodes(&self) -> usize {
+        self.nodes
+    }
+
     fn count_node(&mut self) -> Result<(), ProductInfoError> {
         self.nodes = self.nodes.saturating_add(1);
         if self.nodes > MAX_NODES {
@@ -270,6 +280,98 @@ impl<'a> KeyValuesWalker<'a> {
         self.cursor = end;
         Ok(out)
     }
+}
+
+/// Structural facts about a buffer that did not parse as binary KeyValues.
+///
+/// This is the no-guess instrument for establishing an encoding: it reports byte positions, a type
+/// byte, and protobuf tag pairs - never a name, a string, or any value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProductInfoFingerprint {
+    /// The buffer's first byte, or zero when it was empty.
+    pub first_byte: u8,
+    /// Offset at which the KeyValues walk stopped.
+    pub bkv_failed_at: u32,
+    /// The type byte at that offset, when the buffer still had one.
+    pub bkv_type_at_failure: Option<u8>,
+    /// Nodes read before the walk stopped.
+    pub bkv_nodes_before_failure: u32,
+    /// Top-level protobuf `(field_number, wire_type)` pairs, when the buffer scans as one.
+    pub proto_tags: Vec<(u32, u8)>,
+}
+
+/// Reads a bounded varint at `cursor`, returning the value and the next offset.
+fn read_varint(bytes: &[u8], cursor: usize) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    let mut at = cursor;
+    loop {
+        let byte = *bytes.get(at)?;
+        at = at.checked_add(1)?;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, at));
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// Skips one protobuf field value of the given wire type, returning the next offset.
+fn skip_field(bytes: &[u8], cursor: usize, wire_type: u8) -> Option<usize> {
+    match wire_type {
+        0 => read_varint(bytes, cursor).map(|(_, next)| next),
+        1 => cursor.checked_add(8).filter(|end| *end <= bytes.len()),
+        2 => {
+            let (length, next) = read_varint(bytes, cursor)?;
+            let length = usize::try_from(length).ok()?;
+            next.checked_add(length).filter(|end| *end <= bytes.len())
+        }
+        5 => cursor.checked_add(4).filter(|end| *end <= bytes.len()),
+        _ => None,
+    }
+}
+
+/// Fingerprints a buffer without interpreting any of its values.
+pub fn fingerprint(buffer: &[u8], max_tags: usize) -> ProductInfoFingerprint {
+    let mut out = ProductInfoFingerprint {
+        first_byte: buffer.first().copied().unwrap_or(0),
+        ..ProductInfoFingerprint::default()
+    };
+    let mut walker = KeyValuesWalker::new(buffer);
+    if let Err(_error) = walker.walk(|_, _| true) {
+        out.bkv_failed_at = u32::try_from(walker.cursor).unwrap_or(u32::MAX);
+        out.bkv_type_at_failure = buffer.get(walker.cursor).copied();
+    }
+    out.bkv_nodes_before_failure = u32::try_from(walker.nodes()).unwrap_or(u32::MAX);
+
+    let mut cursor = 0_usize;
+    let mut tags: Vec<(u32, u8)> = Vec::new();
+    let mut plausible = true;
+    while cursor < buffer.len() {
+        let Some((tag, next)) = read_varint(buffer, cursor) else {
+            plausible = false;
+            break;
+        };
+        let field = u32::try_from(tag >> 3).unwrap_or(0);
+        let wire_type = (tag & 7) as u8;
+        if field == 0 || tags.len() >= max_tags {
+            plausible = field != 0;
+            break;
+        }
+        tags.push((field, wire_type));
+        let Some(after) = skip_field(buffer, next, wire_type) else {
+            plausible = false;
+            break;
+        };
+        cursor = after;
+    }
+    if plausible && cursor == buffer.len() {
+        out.proto_tags = tags;
+    }
+    out
 }
 
 /// What one document yielded, without retaining any of its string values.
@@ -474,6 +576,23 @@ mod tests {
         assert!(rendered.contains(&"depots"));
         assert!(rendered.contains(&"depotid"));
         assert!(!rendered.contains(&"480"));
+    }
+
+    #[test]
+    fn a_fingerprint_reports_structure_without_values() {
+        // A buffer that is not this encoding: the walk stops and the fingerprint names the position
+        // and the type byte there, never the bytes themselves.
+        let mut document = vec![type_byte::STRING];
+        document.extend(std::iter::repeat_n(b'x', 300));
+        let print = fingerprint(&document, 8);
+        assert_eq!(print.first_byte, type_byte::STRING);
+        assert!(print.bkv_failed_at >= 1);
+        assert!(print.proto_tags.is_empty());
+
+        // A protobuf-shaped buffer reports its top-level tag pairs instead.
+        let proto = vec![0x08, 0x2a, 0x12, 0x03, b'a', b'b', b'c'];
+        let print = fingerprint(&proto, 8);
+        assert_eq!(print.proto_tags, vec![(1, 0), (2, 2)]);
     }
 
     #[test]

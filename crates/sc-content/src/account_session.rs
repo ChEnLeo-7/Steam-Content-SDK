@@ -655,6 +655,8 @@ pub struct ProductInfoDiagnosisStep {
     pub app_product_names: Vec<String>,
     /// Typed rejection code when the buffer could not be read, as a short stable word.
     pub app_product_error: Option<&'static str>,
+    /// Structural fingerprint of a buffer that did not parse, with no names or values.
+    pub app_product_fingerprint: Option<crate::ProductInfoFingerprint>,
     pub counters: CmClientCounters,
     /// ProductInfo responses the connection delivered during this step. A value above zero while
     /// `pages_received` is zero means Steam answered and this client did not accept the answer.
@@ -1084,6 +1086,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_depots: 0,
                 app_product_names: Vec::new(),
                 app_product_error: None,
+                app_product_fingerprint: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1112,6 +1115,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_depots: 0,
                 app_product_names: Vec::new(),
                 app_product_error: None,
+                app_product_fingerprint: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1177,6 +1181,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 .unwrap_or_default();
             let mut app_names = Vec::new();
             let mut app_error = None;
+            let mut app_fingerprint = None;
             let app_structure = if app_buffer.is_empty() {
                 None
             } else {
@@ -1192,6 +1197,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                     }
                     Err(error) => {
                         app_error = Some(product_info_error_word(error));
+                        app_fingerprint = Some(crate::product_info::fingerprint(&app_buffer, 12));
                         None
                     }
                 }
@@ -1214,6 +1220,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                     .map_or(0, |value| value.depot_ids.len() as u32),
                 app_product_names: app_names,
                 app_product_error: app_error,
+                app_product_fingerprint: app_fingerprint,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1242,6 +1249,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_depots: 0,
                 app_product_names: Vec::new(),
                 app_product_error: None,
+                app_product_fingerprint: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -2071,6 +2079,7 @@ mod tests {
             app_product_depots: 2,
             app_product_names: vec!["appinfo".to_owned(), "depots".to_owned()],
             app_product_error: None,
+            app_product_fingerprint: None,
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
                 received_bytes: 7,

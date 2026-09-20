@@ -852,7 +852,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} buffer_bytes={} product_nodes={} product_depth={} product_depots={} product_names=[{}] product_error={:?} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} buffer_bytes={} product_nodes={} product_depth={} product_depots={} product_names=[{}] product_error={:?} format={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -868,6 +868,14 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.app_product_depots,
                 step.app_product_names.join(","),
                 step.app_product_error,
+                match step.app_product_fingerprint.as_ref() {
+                    Some(value) => format!(
+                        "first_byte={} failed_at={} type_at_failure={:?} proto_tags={:?}",
+                        value.first_byte, value.bkv_failed_at, value.bkv_type_at_failure,
+                        value.proto_tags
+                    ),
+                    None => "none".to_owned(),
+                },
                 step.counters.received_bytes,
                 step.counters.completed_envelopes,
                 step.counters.decoded_emsgs,
