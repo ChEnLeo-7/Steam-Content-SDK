@@ -487,6 +487,16 @@ loopback test reproduces both signatures offline (a delivered ProductInfo answer
 accepted; a logged-off answer is observed while the waiter reports zero pages), so the next live run
 will distinguish "Steam refused" from "this client did not accept the answer".
 
+A characterization test then narrowed the live ProductInfo evidence further: a `CMsgMulti` carrying a
+`response_pending` ProductInfo page plus unrelated traffic, followed by a close with no terminal page,
+is counted correctly (`pages_received >= 1` with `response_pending == Some(true)`). Because the live
+run reported `pages=0`, those 41 decoded EMsgs cannot have contained a ProductInfo page this client
+would accept, which strengthens the session-level explanation over a local page-routing defect. The
+same investigation exposed a real gap that is now fixed: Steam can end a session with
+`ClientLoggedOff` while the provider kept reporting `Authenticated`. The client records the logoff's
+EResult, and `maintain` now reports `SessionMaintenance::SessionEnded { result }` and moves the session
+to `Disconnected` instead of pretending the session is alive.
+
 A session-liveness probe was added because the first live run cannot separate two explanations:
 Steam answering the ProductInfo request and then closing, or the connection dying on its own shortly
 after logon (the 41 decoded EMsgs during the ProductInfo step are consistent with ordinary post-logon
@@ -502,7 +512,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 386 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 388 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

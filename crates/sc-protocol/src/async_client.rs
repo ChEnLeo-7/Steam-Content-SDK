@@ -474,6 +474,8 @@ pub struct CmResponseObservations {
     pub product_info_responses_seen: u64,
     /// `ClientLoggedOff` messages decoded in this connection's lifetime.
     pub logged_off_seen: u64,
+    /// The EResult of the last `ClientLoggedOff`, when Steam ended the session.
+    pub logged_off_result: Option<i32>,
     /// Up to eight most frequent decoded EMsg values with their counts, highest first.
     pub top_emsgs: [(u32, u32); 8],
     /// How many entries of [`CmResponseObservations::top_emsgs`] are populated.
@@ -606,6 +608,7 @@ pub struct AsyncCmClient<C = AsyncTcpChannel> {
 struct DeliveryObservations {
     product_info_responses_seen: u64,
     logged_off_seen: u64,
+    logged_off_result: Option<i32>,
     emsg_histogram: BTreeMap<u32, u32>,
     other_emsgs: u64,
 }
@@ -617,8 +620,11 @@ impl DeliveryObservations {
         if matches!(&message.body, TypedMessage::PicsProductInfoResponse(_)) {
             self.product_info_responses_seen = self.product_info_responses_seen.saturating_add(1);
         }
-        if matches!(&message.body, TypedMessage::ClientLoggedOff(_)) {
+        if let TypedMessage::ClientLoggedOff(logged_off) = &message.body {
             self.logged_off_seen = self.logged_off_seen.saturating_add(1);
+            if self.logged_off_result.is_none() {
+                self.logged_off_result = logged_off.eresult;
+            }
         }
         let emsg = message.emsg.value();
         if let Some(count) = self.emsg_histogram.get_mut(&emsg) {
@@ -646,6 +652,7 @@ impl DeliveryObservations {
         CmResponseObservations {
             product_info_responses_seen: self.product_info_responses_seen,
             logged_off_seen: self.logged_off_seen,
+            logged_off_result: self.logged_off_result,
             top_emsgs,
             top_emsg_count,
             other_emsgs: self.other_emsgs,
@@ -3112,6 +3119,128 @@ mod tests {
         assert_eq!(diagnostics.pages_received, 0);
         assert_eq!(diagnostics.logged_off_seen, 1);
         assert_eq!(diagnostics.product_info_responses_seen, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_product_info_page_inside_a_multi_is_counted_before_the_link_closes() {
+        // This characterizes the live signature: a Multi carrying a pending ProductInfo page plus
+        // unrelated traffic, followed by a close with no terminal page. The counters must show that a
+        // pending page WAS accepted, otherwise the diagnosis cannot tell "no page arrived" from
+        // "the page arrived and was not counted".
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+
+            // Child one: a ProductInfo page that says more pages are coming.
+            let page = ProtoPicsProductInfoResponse {
+                apps: vec![super::super::ProtoPicsProductAppInfo {
+                    app_id: Some(480),
+                    buffer: Some(vec![1, 2, 3]),
+                    size: Some(3),
+                    ..super::super::ProtoPicsProductAppInfo::default()
+                }],
+                response_pending: Some(true),
+                ..ProtoPicsProductInfoResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let page_child = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                &ProtoHeaderFields::default(),
+                &page,
+                limits.message_limits,
+            )
+            .unwrap();
+            // Child two: unrelated but decodable session traffic.
+            let unrelated = ProtoPicsAccessTokenResponse::default()
+                .encode(limits.proto_limits)
+                .unwrap();
+            let unrelated_child = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE),
+                &ProtoHeaderFields::default(),
+                &unrelated,
+                limits.message_limits,
+            )
+            .unwrap();
+            let multi = MultiMessage::from_messages(
+                &[page_child.as_slice(), unrelated_child.as_slice()],
+                limits.proto_limits,
+            )
+            .unwrap()
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::MULTI),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: fields.source_job,
+                    ..ProtoHeaderFields::default()
+                },
+                &multi,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+            // Close without a terminal page, exactly as the live run observed.
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let error = match client
+            .request_pics_product_info(&product_info_request())
+            .await
+        {
+            Ok(_) => panic!("an unterminated page stream must not report success"),
+            Err(error) => error,
+        };
+
+        let AsyncCmClientError::PicsProductInfoCollectionFailed { diagnostics, .. } = error else {
+            panic!("expected a typed collection failure")
+        };
+        assert!(
+            diagnostics.pages_received >= 1,
+            "the pending page must be counted: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics.response_pending, Some(true));
+        let observations = client.response_observations();
+        assert!(observations.product_info_responses_seen >= 1);
+        let emsgs: Vec<u32> = observations
+            .top_emsgs
+            .iter()
+            .take(usize::from(observations.top_emsg_count))
+            .map(|(emsg, _)| *emsg)
+            .collect();
+        assert!(
+            emsgs.contains(&message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE)
+                && emsgs.contains(&message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE),
+            "the histogram must name both delivered children: {emsgs:?}"
+        );
         server.await.unwrap();
     }
 

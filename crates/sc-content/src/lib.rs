@@ -1062,6 +1062,10 @@ pub enum SessionMaintenance {
         replayable_requests: usize,
         abandoned_requests: usize,
     },
+    /// Steam ended the session; the provider moved to `Disconnected`.
+    ///
+    /// A session that Steam has already ended must not keep reporting `Authenticated`.
+    SessionEnded { result: Option<i32> },
 }
 
 /// A protocol-neutral summary of what a reconnect abandoned.
@@ -2862,6 +2866,181 @@ mod tests {
             for round in &report.rounds {
                 assert_eq!(round.product_info_responses_seen, 0);
             }
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_server_logoff_is_surfaced_and_moves_the_session_to_disconnected() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader,
+                ProtoClientLoggedOff, ProtoClientLogon, ProtoClientLogonResponse,
+                ProtoHeaderFields, ProtoMessage, ProtoPicsAccessTokenResponse, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // ClientHello, then the token logon.
+                for _ in 0..2 {
+                    let mut prefix = [0_u8; 8];
+                    stream.read_exact(&mut prefix).await.unwrap();
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    if request.emsg.value() == message_ids::CLIENT_HELLO {
+                        continue;
+                    }
+                    assert!(ProtoClientLogon::decode(request.body, config.proto_limits).is_ok());
+                    let MessageHeader::Protobuf { fields, .. } = request.header else {
+                        panic!("expected protobuf logon request")
+                    };
+                    let body = ProtoClientLogonResponse {
+                        eresult: Some(1),
+                        heartbeat_seconds: Some(30),
+                        ..ProtoClientLogonResponse::default()
+                    }
+                    .encode(config.proto_limits)
+                    .unwrap();
+                    let response = encode_protobuf_message_with_header(
+                        EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                        &ProtoHeaderFields {
+                            target_job: fields.source_job,
+                            source_job: WireJobId::new(99),
+                            ..ProtoHeaderFields::default()
+                        },
+                        &body,
+                        config.message_limits,
+                    )
+                    .unwrap();
+                    stream
+                        .write_all(&encode_tcp_envelope(&response, config.envelope_limits).unwrap())
+                        .await
+                        .unwrap();
+                }
+
+                // Answer the next control request and, in the same segment, end the session the way
+                // Steam does when it logs an account off elsewhere.
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf control request")
+                };
+                let control = ProtoPicsAccessTokenResponse::default()
+                    .encode(config.proto_limits)
+                    .unwrap();
+                let control = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        source_job: WireJobId::new(98),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &control,
+                    config.message_limits,
+                )
+                .unwrap();
+                let logged_off_body = ProtoClientLoggedOff { eresult: Some(6) }
+                    .encode(config.proto_limits)
+                    .unwrap();
+                let logged_off = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_LOGGED_OFF),
+                    &ProtoHeaderFields {
+                        source_job: WireJobId::new(97),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &logged_off_body,
+                    config.message_limits,
+                )
+                .unwrap();
+                let mut batch = encode_tcp_envelope(&control, config.envelope_limits).unwrap();
+                batch.extend_from_slice(
+                    &encode_tcp_envelope(&logged_off, config.envelope_limits).unwrap(),
+                );
+                stream.write_all(&batch).await.unwrap();
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                        heartbeat_policy: None,
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::clone(&provider) as Arc<dyn SessionProvider>),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+            session
+                .restore_session("account-name", SecretText::new("refresh-token".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            // A control round decodes the batch, so the logoff is observed.
+            let liveness = provider
+                .probe_session_liveness(431_960, 1, Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(liveness.rounds.len(), 1);
+            assert_eq!(liveness.rounds[0].logged_off_seen, 1);
+            assert_eq!(liveness.rounds[0].logged_off_result, Some(6));
+
+            // The session must stop claiming to be authenticated.
+            let maintenance = session
+                .maintain(AutoReconnectPolicy::Disabled)
+                .await
+                .unwrap();
+            assert_eq!(
+                maintenance,
+                SessionMaintenance::SessionEnded { result: Some(6) }
+            );
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
             server.await.unwrap();
         });
     }

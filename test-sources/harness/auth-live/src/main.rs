@@ -723,7 +723,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_SESSION_LIVENESS elapsed_ms={} connected={} ok={} cause={:?} rx_bytes={} envelopes={} emsgs={} pi_responses={} logged_off={} top_emsgs=[{}]",
+                "SC_SESSION_LIVENESS elapsed_ms={} connected={} ok={} cause={:?} rx_bytes={} envelopes={} emsgs={} pi_responses={} logged_off={} logged_off_result={:?} top_emsgs=[{}]",
                 round.elapsed_ms,
                 round.connected,
                 round.succeeded,
@@ -733,6 +733,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 round.counters.decoded_emsgs,
                 round.product_info_responses_seen,
                 round.logged_off_seen,
+                round.logged_off_result,
                 top,
             );
         }

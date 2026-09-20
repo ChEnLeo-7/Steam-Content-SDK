@@ -66,6 +66,8 @@ pub struct SessionLivenessRound {
     pub product_info_responses_seen: u64,
     /// `ClientLoggedOff` messages delivered so far.
     pub logged_off_seen: u64,
+    /// The EResult of the first `ClientLoggedOff`, when Steam ended the session.
+    pub logged_off_result: Option<i32>,
     pub top_emsgs: [(u32, u32); 8],
     pub top_emsg_count: u8,
 }
@@ -673,6 +675,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
+                logged_off_result: observations.logged_off_result,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
             });
@@ -994,6 +997,25 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &self,
         policy: AutoReconnectPolicy,
     ) -> Result<SessionMaintenance, SessionError> {
+        // A server-side logoff outranks the heartbeat decision: Steam already ended this session, and
+        // reporting `Authenticated` afterwards would be wrong.
+        {
+            let client = self.client.lock().await;
+            if let Some(result) = client.response_observations().logged_off_result {
+                drop(client);
+                if policy == AutoReconnectPolicy::Enabled {
+                    let outcome = self.reconnect().await?;
+                    return Ok(SessionMaintenance::Reconnected {
+                        replayable_requests: outcome.replayable_requests,
+                        abandoned_requests: outcome.abandoned_requests,
+                    });
+                }
+                self.transition(ConnectionState::Disconnected);
+                return Ok(SessionMaintenance::SessionEnded {
+                    result: Some(result),
+                });
+            }
+        }
         let decision = self.client.lock().await.heartbeat_decision();
         match decision {
             AsyncHeartbeatDecision::Idle => Ok(SessionMaintenance::Idle),
