@@ -599,6 +599,31 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
 /// Packages the license probe reads in one run, so the request stays bounded.
 const MAX_PROBE_PACKAGES: usize = 8;
 
+/// Redacted result of the authorization chain a real Manifest fetch needs.
+///
+/// It reports only whether each step was granted and how many candidates were seen. The request code,
+/// the CDN token, and the resulting URL are secret material and never leave the client.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ManifestAccessProbe {
+    pub app_id: u32,
+    pub depot_id: u32,
+    /// The manifest identity resolved from the App's own product-info document.
+    pub manifest_id: u64,
+    /// Content servers Steam offered for the pipe.
+    pub servers_seen: u32,
+    /// True when at least one server named a host to authorize against.
+    pub host_available: bool,
+    /// True when Steam returned a non-zero manifest request code.
+    pub request_code_granted: bool,
+    /// True when Steam returned a CDN token for that host.
+    pub cdn_token_granted: bool,
+    /// The token's expiry, when Steam set one.
+    pub cdn_token_expiry: u32,
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    pub counters: CmClientCounters,
+}
+
 /// Redacted result of one Depot decryption key request.
 ///
 /// The key itself never leaves this struct: only whether Steam granted one, its byte length, and the
@@ -1060,6 +1085,139 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_buffer_bytes,
             app_size: app.and_then(|value| value.size),
         })
+    }
+
+    /// Runs the authorization chain for one Depot's real Manifest and reports only its outcome.
+    ///
+    /// The manifest identity is resolved from the App's own product-info document rather than being
+    /// supplied, so a stale identifier cannot be used, and every secret in the chain - the request code,
+    /// the CDN token, and the URL built from them - stays inside this call.
+    pub async fn probe_manifest_access(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+    ) -> Result<ManifestAccessProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::Licenses,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let mut probe = ManifestAccessProbe {
+            app_id,
+            depot_id,
+            ..ManifestAccessProbe::default()
+        };
+        let fail = |probe: &mut ManifestAccessProbe,
+                    stage: AccountContentProbeStage,
+                    error: AsyncCmClientError| {
+            let mapped = map_content_probe_error(stage, error);
+            probe.cause = Some(mapped.cause);
+            probe.result = mapped.result;
+        };
+
+        // Resolve the manifest identity from the App document.
+        let manifest_id = match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                probe.cause = Some(AccountContentProbeCause::Protocol);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+            Err(error) => {
+                fail(&mut probe, AccountContentProbeStage::PicsProductInfo, error);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+        };
+        probe.manifest_id = manifest_id;
+
+        match client
+            .get_manifest_request_code(app_id, depot_id, manifest_id)
+            .await
+        {
+            Ok(code) => probe.request_code_granted = code != 0,
+            Err(error) => {
+                fail(&mut probe, AccountContentProbeStage::PicsProductInfo, error);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+        }
+
+        let servers = match client.get_content_servers(0, 8).await {
+            Ok(servers) => servers,
+            Err(error) => {
+                fail(&mut probe, AccountContentProbeStage::PicsAccessToken, error);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+        };
+        probe.servers_seen = u32::try_from(servers.len()).unwrap_or(u32::MAX);
+        let host = servers
+            .iter()
+            .find_map(|server| server.host.clone().filter(|host| !host.is_empty()));
+        let Some(host) = host else {
+            probe.counters = client.counters();
+            return Ok(probe);
+        };
+        probe.host_available = true;
+
+        match client.get_cdn_auth_token(app_id, depot_id, &host).await {
+            Ok((_token, expiry)) => {
+                probe.cdn_token_granted = true;
+                probe.cdn_token_expiry = expiry;
+            }
+            Err(error) => fail(&mut probe, AccountContentProbeStage::PicsAccessToken, error),
+        }
+        probe.counters = client.counters();
+        Ok(probe)
+    }
+
+    /// Reads one Depot's default-branch manifest identity from the App's product-info document.
+    async fn resolve_depot_manifest(
+        client: &mut AsyncCmClient<C>,
+        app_id: u32,
+        depot_id: u32,
+    ) -> Result<Option<u64>, AsyncCmClientError> {
+        let tokens = client
+            .get_pics_access_tokens_unvalidated(&[], &[app_id])
+            .await?;
+        let app_token = tokens
+            .app_access_tokens
+            .iter()
+            .find(|token| token.app_id == app_id)
+            .map(|token| token.access_token.expose_secret())
+            .filter(|value| *value != 0);
+        let product = match app_token {
+            Some(token) => {
+                client
+                    .get_pics_product_info(&[app_id], &[], &[token], &[])
+                    .await?
+            }
+            None => client.get_pics_public_product_info(app_id).await?,
+        };
+        let buffer = product
+            .apps
+            .iter()
+            .find(|entry| entry.app_id == Some(app_id))
+            .and_then(|entry| entry.buffer.as_deref())
+            .unwrap_or_default();
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        let (structure, _names) =
+            read_product_info(buffer, 8).map_err(|_| AsyncCmClientError::InvalidPicsRequest)?;
+        Ok(structure
+            .depot_manifests
+            .iter()
+            .find(|entry| entry.depot_id == depot_id)
+            .map(|entry| entry.manifest_id))
     }
 
     /// Requests one Depot decryption key and reports whether it was granted.

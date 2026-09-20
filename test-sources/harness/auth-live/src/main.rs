@@ -827,6 +827,29 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     );
                     "depot key probe failed"
                 })?;
+            let access = provider
+                .probe_manifest_access(report.app_id, depot_id)
+                .await
+                .map_err(|error| {
+                    println!(
+                        "SC_MANIFEST_ACCESS_FAILED stage={:?} cause={:?} result={:?}",
+                        error.stage, error.cause, error.result
+                    );
+                    "manifest access probe failed"
+                })?;
+            println!(
+                "SC_MANIFEST_ACCESS app_id={} depot_id={} manifest_id={} request_code_granted={} servers={} host_available={} cdn_token_granted={} token_expiry={} cause={:?} result={:?}",
+                access.app_id,
+                access.depot_id,
+                access.manifest_id,
+                access.request_code_granted,
+                access.servers_seen,
+                access.host_available,
+                access.cdn_token_granted,
+                access.cdn_token_expiry,
+                access.cause,
+                access.result,
+            );
             println!(
                 "SC_DEPOT_KEY app_id={} depot_id={} granted={} key_bytes={} cause={:?} result={:?} emsgs={} envelopes={}",
                 report.app_id,

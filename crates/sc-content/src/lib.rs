@@ -46,7 +46,7 @@ pub use account_session::{
     AccountAppContentProbe, AccountContentProbeCause, AccountContentProbeError,
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
     AccountSessionProvider, AccountSessionProviderError, DepotKeyProbe,
-    InMemoryAccountPasswordProvider, PackageDepotProbe, PicsEmptyRequestProbe,
+    InMemoryAccountPasswordProvider, ManifestAccessProbe, PackageDepotProbe, PicsEmptyRequestProbe,
     ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
     SessionLivenessReport, SessionLivenessRound,
 };
