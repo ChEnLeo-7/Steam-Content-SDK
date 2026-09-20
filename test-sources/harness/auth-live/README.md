@@ -104,6 +104,20 @@ should not be used to conclude anything about ProductInfo. The corrected path is
 per-step line now reports `app_entry_carried_access` so a run states which request variant it sent, and `content`,
 which sends the token whenever Steam grants a non-zero one.
 
+License-package-depot mode resolves the Package half of the content chain: it reads the account's
+license list, then asks PICS ProductInfo for a bounded slice of those packages and reads each package
+entry's text KeyValues buffer for its `depotids`:
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  packages --account account-name
+```
+
+`SC_PACKAGES_LIVE` reports the license count, the distinct package count, how many packages were
+requested and returned, how many carried a readable buffer and its total bytes, how many exposed a
+`depotids` section, how many Steam flagged as missing an access value, and the `package:depot` pairs
+resolved. Only identities and counts are printed; buffer content never is.
+
 Public Workshop metadata mode is credential-free and deliberately separate from account/content mode:
 
 ```sh

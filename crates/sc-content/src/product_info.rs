@@ -579,6 +579,9 @@ fn read_text_block<'a>(
                 if key.eq_ignore_ascii_case(b"depots") {
                     structure.has_depots = true;
                 }
+                if key.eq_ignore_ascii_case(b"depotids") {
+                    structure.has_depotids = true;
+                }
                 // Observed shape: `depots` maps the depot identity to its own block, so the key itself
                 // is the identity and no `depotid` child is present. The numeric test keeps this from
                 // matching a descriptive key inside the same block.
@@ -707,6 +710,8 @@ pub struct ProductInfoStructure {
     pub depth: usize,
     /// True when a `depots` key appeared, whether or not it yielded depot identities.
     pub has_depots: bool,
+    /// True when a `depotids` key appeared, the shape a package document uses.
+    pub has_depotids: bool,
     /// Direct child keys seen inside a `depots` block.
     pub depot_section_keys: u32,
     /// How many of those child keys were numeric, which is the shape that carries the identity itself.

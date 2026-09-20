@@ -56,6 +56,7 @@ enum Mode {
 enum AccountProbe {
     None,
     Content,
+    Packages,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -66,6 +67,7 @@ impl AccountProbe {
         match self {
             Self::None => "none",
             Self::Content => "content",
+            Self::Packages => "packages",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -177,6 +179,22 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 account,
                 transport,
                 probe: AccountProbe::Content,
+            }
+        }
+        Some("packages") => {
+            let flag = arguments.next().ok_or("packages mode requires --account")?;
+            if flag != "--account" {
+                return Err("packages mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::Packages,
             }
         }
         Some("session-liveness") => {
@@ -776,6 +794,40 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             "SC_PICS_EMESG step=control_after ok={} cause={:?}",
             after.rounds.first().map(|round| round.succeeded).unwrap_or(false),
             after.rounds.first().and_then(|round| round.cause),
+        );
+    }
+    if probe == AccountProbe::Packages {
+        let report = provider
+            .probe_license_package_depots()
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_PACKAGES_LIVE_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                );
+                "license package probe failed"
+            })?;
+        let pairs = report
+            .depot_package_ids
+            .iter()
+            .zip(report.depot_ids.iter())
+            .map(|(package, depot)| format!("{package}:{depot}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "SC_PACKAGES_LIVE licenses={} packages={} requested={} returned={} buffers={} buffer_bytes={} depotids_sections={} missing_access={} depot_count={} package_depot=[{}] emsgs={} envelopes={}",
+            report.license_count,
+            report.package_count,
+            report.requested_packages,
+            report.returned_packages,
+            report.buffers_read,
+            report.buffer_bytes,
+            report.depotids_sections,
+            report.missing_access_packages,
+            report.depot_ids.len(),
+            pairs,
+            report.counters.decoded_emsgs,
+            report.counters.completed_envelopes,
         );
     }
     if probe == AccountProbe::SessionLiveness {

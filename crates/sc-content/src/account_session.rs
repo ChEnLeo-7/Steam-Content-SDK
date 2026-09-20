@@ -594,6 +594,35 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     }
 }
 
+/// Packages the license probe reads in one run, so the request stays bounded.
+const MAX_PROBE_PACKAGES: usize = 8;
+
+/// Redacted result of resolving the account's license packages to depot identities.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PackageDepotProbe {
+    /// License records the account returned.
+    pub license_count: u32,
+    /// Distinct non-zero package identities those licenses named.
+    pub package_count: u32,
+    /// Packages actually requested in this bounded run.
+    pub requested_packages: u32,
+    /// Packages Steam answered with.
+    pub returned_packages: u32,
+    /// Packages whose entry carried a non-empty product-info buffer.
+    pub buffers_read: u32,
+    /// Total buffer bytes read.
+    pub buffer_bytes: u64,
+    /// How many of those buffers exposed a `depotids` section.
+    pub depotids_sections: u32,
+    /// Packages Steam flagged as missing an access value.
+    pub missing_access_packages: u32,
+    /// The package each depot identity came from, in the same order as `depot_ids`.
+    pub depot_package_ids: Vec<u32>,
+    /// Distinct depot identities those packages declared.
+    pub depot_ids: Vec<u32>,
+    pub counters: CmClientCounters,
+}
+
 /// One step of a bounded, redacted PICS interoperability diagnosis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProductInfoDiagnosisKind {
@@ -999,6 +1028,104 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_buffer_bytes,
             app_size: app.and_then(|value| value.size),
         })
+    }
+
+    /// Resolves the account's license packages to the depot identities those packages declare.
+    ///
+    /// This is the Package half of the App-to-Package-to-Depot chain: the license list names packages,
+    /// each package's product-info buffer names its depots. The run is bounded to a fixed slice of
+    /// packages, uses the reference's per-entry access-value shape, and reports identities and counts
+    /// only.
+    pub async fn probe_license_package_depots(
+        &self,
+    ) -> Result<PackageDepotProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let licenses = client.get_licenses().await.map_err(|error| {
+            map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error)
+        })?;
+        let mut packages: Vec<u32> = licenses
+            .iter()
+            .filter_map(|license| license.package_id)
+            .filter(|id| *id != 0)
+            .collect();
+        packages.sort_unstable();
+        packages.dedup();
+        let package_count = u32::try_from(packages.len()).unwrap_or(u32::MAX);
+        packages.truncate(MAX_PROBE_PACKAGES);
+        let requested_packages = u32::try_from(packages.len()).unwrap_or(u32::MAX);
+        let tokens = client
+            .get_pics_access_tokens_unvalidated(&packages, &[])
+            .await
+            .map_err(|error| {
+                map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error)
+            })?;
+        let package_tokens: Vec<u64> = packages
+            .iter()
+            .map(|id| {
+                tokens
+                    .package_access_tokens
+                    .iter()
+                    .find(|token| token.package_id == *id)
+                    .map(|token| token.access_token.expose_secret())
+                    .filter(|value| *value != 0)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let product = client
+            .get_pics_product_info(&[], &packages, &[], &package_tokens)
+            .await
+            .map_err(|error| {
+                map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error)
+            })?;
+        let mut probe = PackageDepotProbe {
+            license_count: u32::try_from(licenses.len()).unwrap_or(u32::MAX),
+            package_count,
+            requested_packages,
+            returned_packages: u32::try_from(product.packages.len()).unwrap_or(u32::MAX),
+            ..PackageDepotProbe::default()
+        };
+        for entry in &product.packages {
+            if entry.missing_token == Some(true) {
+                probe.missing_access_packages = probe.missing_access_packages.saturating_add(1);
+            }
+            let Some(buffer) = entry.buffer.as_deref() else {
+                continue;
+            };
+            if buffer.is_empty() {
+                continue;
+            }
+            probe.buffers_read = probe.buffers_read.saturating_add(1);
+            probe.buffer_bytes = probe
+                .buffer_bytes
+                .saturating_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX));
+            let Ok((structure, _names)) = read_product_info(buffer, 8) else {
+                continue;
+            };
+            if structure.has_depotids {
+                probe.depotids_sections = probe.depotids_sections.saturating_add(1);
+            }
+            for id in structure.depot_ids {
+                if !probe.depot_ids.contains(&id) {
+                    probe.depot_ids.push(id);
+                    probe
+                        .depot_package_ids
+                        .push(entry.package_id.unwrap_or_default());
+                }
+            }
+        }
+        probe.counters = client.counters();
+        Ok(probe)
     }
 
     /// Runs one bounded, redacted PICS interoperability diagnosis on the current authenticated
