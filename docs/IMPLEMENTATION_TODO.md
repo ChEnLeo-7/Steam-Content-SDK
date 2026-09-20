@@ -99,7 +99,7 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `CdnClient::new`, call `fetch_manifest`, then `parse_downloaded_manifest`. It must stay inside the
   SDK so the token and request code never reach the harness, and print only the received byte count,
   the SHA-256 of those bytes, section/file/chunk counts, CRC coverage and the preflight result. Note
-  that adding the SHA-256 needs a hashing dependency the crate does not yet have.
+  helper is implemented with ring, which the lock already carried through rustls, so no package was added, and it is checked against the published SHA-256 vectors; what remains is the sc-cdn wiring itself.
 
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
