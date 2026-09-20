@@ -120,7 +120,8 @@ gates are documented; the live composition root and product migrations are not y
   bounded and decoded through the same seam. CDN ZIP extraction, signature verification algorithm/
   key policy, filename decryption, portable Unicode filename handling, compression mapping, CRC
   interpretation, and conversion into the synthetic-download `DepotManifest` remain open.
-- The first real-content target is AppID `431960` / Workshop item `3757825891`; PackageID and DepotID
+- The first real-content target is AppID `431960` / Workshop item `3757825891` (re-verified public
+  classification: Scene, about 13.837 MB, not removed, not incompatible); PackageID and DepotID
   discovery is an SDK responsibility. The live-test envelope is one process/session, 30 minutes,
   2 GiB, four concurrent transfers, and two retries, with automatic pause before any expansion.
  - The opt-in `test-sources/harness/auth-live` now provides credential-free anonymous CM probing with
@@ -544,7 +545,28 @@ Latest local evidence:
 | Diff hygiene | `git diff --check` passed |
 | Secret scan | `./scripts/check-secrets.sh` is part of `./scripts/check.sh` and passed |
 
-### Verification Snapshot
+### Live Evidence: Target Item Public Classification (re-verified)
+
+The credential-free `workshop` mode was run again in this environment for the ADR 0020 target,
+AppID `431960` / Workshop item `3757825891`, and reported:
+
+```text
+SC_WORKSHOP_PUBLIC_METADATA app_id=431960 item_id=3757825891 title_present=true type=Some("Scene") \
+  file_size_bytes=Some(13837000) removed=false incompatible=false depot_backed=None
+```
+
+This does **not** reproduce the earlier record that the item reports removed and incompatible status.
+The item is publicly classified as a Scene of about 13.837 MB and is neither removed nor incompatible
+today; whether the earlier record was a stale observation or a parser artefact cannot be settled from
+the repository alone. `depot_backed=None` remains correct: public HTML never proves Depot backing or
+download authorization, and this run grants none.
+
+The harness was also exercised for argument handling and secret input: it lists every mode in its usage
+line, rejects `session-liveness` without `--account`, and refuses a password when stdin is not a
+terminal (`secret input requires an interactive terminal`), which confirms that credential entry must
+happen at a local terminal as ADR 0020 requires.
+
+## Verification Snapshot
 
 Run in this environment against commit `c220522` plus the documentation changes that follow it.
 
