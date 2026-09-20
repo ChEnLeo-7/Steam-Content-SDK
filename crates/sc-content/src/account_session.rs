@@ -1298,17 +1298,28 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
 
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
+        let mut plain_http = 0_u32;
         for (index, server) in servers.iter().enumerate() {
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
             };
             let id = format!("cdn-{index}");
+            // The server record is the authority on the scheme: a node that only advertises plain HTTP
+            // cannot be reached over TLS, and every other case stays on HTTPS.
+            let scheme = match server.https_support.as_deref() {
+                Some(value) if value.eq_ignore_ascii_case("unsupported") => {
+                    plain_http = plain_http.saturating_add(1);
+                    sc_cdn::CandidateScheme::Http
+                }
+                _ => sc_cdn::CandidateScheme::Https,
+            };
             let Ok(candidate) = sc_cdn::CdnCandidate::new(
                 id.clone(),
                 host.clone(),
                 "",
                 u32::try_from(index).unwrap_or(u32::MAX),
-            ) else {
+            )
+            .map(|candidate| candidate.with_scheme(scheme)) else {
                 continue;
             };
             let (token, expiry) = stop_on!(
@@ -1336,6 +1347,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             candidates.push(candidate);
             authorizations.push(authorization);
         }
+        receipt.plain_http_candidates = plain_http;
         if candidates.is_empty() {
             receipt.cause = Some(AccountContentProbeCause::Protocol);
             receipt.counters = client.counters();
@@ -2703,6 +2715,8 @@ pub struct ManifestReceipt {
     pub chunks_without_crc: u32,
     /// Length of the signature section. Recorded, never verified.
     pub signature_bytes: u64,
+    /// Candidates whose server record only advertises plain HTTP, so the request had to use it.
+    pub plain_http_candidates: u32,
     /// Whether the validated model still holds encrypted names.
     pub filenames_encrypted: bool,
     /// Short stable word for the CDN failure, so a live line separates auth from TLS from network.

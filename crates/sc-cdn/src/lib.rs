@@ -63,6 +63,7 @@ impl fmt::Display for Secret {
 /// A validated HTTPS CDN endpoint supplied by an external discovery provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CdnCandidate {
+    scheme: CandidateScheme,
     id: String,
     host: String,
     path_prefix: String,
@@ -90,6 +91,7 @@ impl CdnCandidate {
             return Err(CdnError::InvalidCandidate("invalid CDN path prefix"));
         }
         Ok(Self {
+            scheme: CandidateScheme::Https,
             id,
             host: host.to_ascii_lowercase(),
             path_prefix: path_prefix.trim_matches('/').to_owned(),
@@ -98,6 +100,12 @@ impl CdnCandidate {
     }
 
     /// Returns the sanitized identifier used in telemetry and errors.
+    /// Sets the scheme the candidate is reached over, as reported by its server record.
+    pub fn with_scheme(mut self, scheme: CandidateScheme) -> Self {
+        self.scheme = scheme;
+        self
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -430,6 +438,16 @@ fn encode_query_value(value: &str) -> String {
         }
     }
     out
+}
+
+/// The transport a CDN candidate must be reached over, as its server record reports it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CandidateScheme {
+    /// Plain HTTP, which is the only scheme some nodes advertise.
+    Http,
+    /// HTTPS, the default and the preferred scheme.
+    #[default]
+    Https,
 }
 
 /// Where a CDN authorization token is carried.
@@ -964,7 +982,11 @@ fn build_url(
             "constructed CDN path is invalid",
         ));
     }
-    Ok(format!("https://{}/{path}", candidate.host))
+    let scheme = match candidate.scheme {
+        CandidateScheme::Http => "http",
+        CandidateScheme::Https => "https",
+    };
+    Ok(format!("{scheme}://{}/{path}", candidate.host))
 }
 
 fn collect_response<B: ByteSource>(
@@ -1148,8 +1170,8 @@ impl CdnError {
                 Some(failure.class())
             }
             Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
-            Self::Unauthorized { .. } => Some(RetryClass::RequiresCallerAction),
-            Self::InvalidResponse { .. } => Some(RetryClass::Permanent),
+            Self::Unauthorized { .. } => Some(RetryClass::FailoverCandidate),
+            Self::InvalidResponse { .. } => Some(RetryClass::FailoverCandidate),
             Self::InvalidRangeResponse { .. } => Some(RetryClass::Permanent),
             Self::InvalidAccessMaterial(_)
             | Self::InvalidCandidate(_)
