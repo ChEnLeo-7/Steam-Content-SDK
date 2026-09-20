@@ -59,7 +59,6 @@ pub mod message_ids {
     pub const CLIENT_PICS_ACCESS_TOKEN_RESPONSE: u32 = 8_906;
     pub const CLIENT_PICS_PRODUCT_INFO_REQUEST: u32 = 8_903;
     pub const CLIENT_PICS_PRODUCT_INFO_RESPONSE: u32 = 8_904;
-    pub const CLIENT_GET_LICENSES: u32 = 728;
     pub const CLIENT_LICENSE_LIST: u32 = 780;
     /// `CMsgClientServiceMethodLegacy`; the generic `ServiceMethod` EMsg is a different family.
     pub const CLIENT_SERVICE_METHOD_LEGACY: u32 = 5_594;
