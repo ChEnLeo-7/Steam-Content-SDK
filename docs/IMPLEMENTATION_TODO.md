@@ -106,9 +106,13 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `RootCertStore` and this SDK never selects system roots implicitly, so the operator must name a CA
   bundle. `rustls-pemfile` is neither locked nor cached and `webpki-roots` is only a stale cache entry,
   so the plan is a small local PEM reader built on the workspace `base64` crate plus an operator-supplied
-  bundle path defaulting to the platform path. A first draft of that reader was written and reverted: two
-  of its three tests failed with `UnterminatedBlock` where a valid bundle and a key-only bundle were
-  expected, so the end-marker search needs debugging before it is reintroduced.
+  so the plan is a small local PEM reader built on the workspace `base64` crate plus an operator-supplied
+  bundle path defaulting to the platform path. That reader is implemented as `sc_cdn::pem_certificates`
+  (commit `3d0cd4d`): bounded size and count, label-aware block matching with the header dashes stripped,
+  whitespace and CRLF tolerant bodies, and typed rejections. Three tests cover mixed blocks, CRLF with a
+  bad body and an unterminated block, a certificate-free bundle and an oversized bundle. Two defects are
+  pinned: the header label keeping its trailing dashes made every end marker unmatchable, and a fixture
+  label the repository secret scan correctly rejects.
 
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
