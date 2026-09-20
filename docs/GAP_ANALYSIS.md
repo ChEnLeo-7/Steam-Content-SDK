@@ -77,7 +77,7 @@ This wave is the critical path: content resolution cannot advance until it close
 
 | ID | Gap | Current evidence | Exit condition | Class | Inputs |
 |---|---|---|---|---|---|
-| W1-1 | **Live negative recorded in ADR 0021; path frozen pending schema-closure review.** `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. The session is stable (four control rounds over 7.6 s, and the `8905`/`8906` access-token control is answered every run), a body-carrying `8903` is never answered with `8904`, and the corrected empty-request probe waited through twelve unrelated messages over five rounds until the link actually went silent with no answer, no ProductInfo page, and no logoff. Body semantics, session health, entitlement refusal, and logoff are therefore all excluded as sole causes; the open question is the EMsg/service routing of PICS product info. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). Request shape and Job plumbing verified against the pinned SteamKit2 reference (`9c7f3c3`); `pics-diagnose`, the corrected `pics-emesg-probe`, and `CmClientCounters` remain available. | A reviewed PICS definition (or an owner decision to keep the legacy pair) plus a controlled live run that returns a terminal ProductInfo page; the harness records page counts and metadata sizes only. | `live` + `review` | owner decision on the legacy PICS route and the optional `steam/enums_clientserver.proto` provenance addition (ADR 0021), authorized account (local prompt), permitted App |
+| W1-1 | **Corrected model: the live silence was at least partly self-inflicted.** Six bounded runs never produced an `8904`, and the session is stable (four control rounds over 7.6 s, and the `8905`/`8906` access-token control is answered every run). A reference behavior audit at pinned commit `9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4` then established the contract: `PICSGetProductInfo` writes a caller-supplied per-entry access token, sends `only_public_obsolete=false`/`meta_data_only`, needs no `8901` changes-since prerequisite, and never sends an entry-less request. This client's diagnostic steps instead sent `access_token = 0`, and the empty-request probe sent no entries at all, so the variant the reference sends had never been tried. The earlier "EMsg not served" reading is withdrawn and the empty-request instrument is retired as ambiguous. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics, and `CmClientCounters`. `diagnose_product_info_step` now fetches the App token first, passes it into the entry, falls back to a token-free request only when no non-zero token is granted, and reports `app_entry_carried_access` per step. | A controlled live run of the corrected `pics-diagnose` (or `content`) returns a terminal ProductInfo page; the harness records page counts and metadata sizes only. | `live` | authorized account (local prompt), permitted App |
 | W1-2 | WSS path has never passed live: `PasswordRsaPublicKey` read timeout. | Direct bounded WSS adapter, loopback upgrade/masking/control-frame tests. | A controlled live WSS session authenticates and completes one bounded request. | `live` | authorized account |
 | W1-3 | Only explicit-root trust is usable; system trust store, proxy, and DNS/network-change ports are absent. | Loopback TLS with explicit roots; `TrustProvider` seam; `PlatformPort` vocabulary now carries validated `HostTrustRoots` material and refuses a declared-but-unbacked trust port or an unhonorable `ProxyRequired` policy. | Host ports exist, are validated, and one live run uses the system trust path. | `synthetic` + `live` | host platform |
 | W1-4 | No CM protocol probing; physical connect success does not imply protocol validity. | Candidate failover and cooldown. | Probe result feeds candidate health; a rejected candidate is quarantined. | `synthetic` | none |
@@ -142,18 +142,11 @@ No item in this wave may start before its Wave 1-4 prerequisites pass.
 
 ## Resume Here
 
-Everything reachable without external input is done, and the live PICS question below has been
-answered as far as probing can answer it. The next action is an **owner review decision**, not another
-live run: nothing below requires guessing protocol behaviour.
+Everything reachable without external input is done. The next action is a live re-run of the corrected
+PICS diagnosis, now that the request matches the pinned reference's contract; nothing below requires
+guessing protocol behaviour.
 
-Status: Step 1 has been run (every round `ok=true`), Step 2 has been run (`ReadTimeout`, `pages=0`,
-`pi_responses=0`, no logoff, control steps after it on a closed link), and Step 3 has been run to a
-definitive negative with its third and final instrument. The observation is recorded in
-[`ADR 0021`](adr/0021-pics-product-info-live-interoperability-gate.md), the PICS product-info path is
-frozen, and a fetched-snapshot audit corrected the available options: the pinned commit (and upstream)
-has **no** PICS service schema, so the only narrow addition left is `steam/enums_clientserver.proto`
-for EMsg provenance. The outstanding owner decision is therefore whether to add that path and how to
-treat the legacy pair's live silence.
+Status: Steps 1 and 2 have been run. Step 3's empty-request probe produced a negative that was then **withdrawn**: the pinned reference sends a per-entry PICS access token and never sends an entry-less request, while this client's diagnostic path sent `access_token = 0`. The finding and the corrected model are in [`ADR 0021`](adr/0021-pics-product-info-live-interoperability-gate.md). The live action now outstanding is a re-run of the corrected `pics-diagnose`, which states per step whether it carried the token (`app_entry_carried_access`).
 
 **Step 1 - establish whether the session itself is stable** (this probe never sends a ProductInfo
 request, so it separates a session failure from a ProductInfo failure):
@@ -187,39 +180,32 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
 Running either command with `--transport wss` is the corresponding evidence for the WSS path (W1-2);
 it is currently expected to stop at `PasswordRsaPublicKey`, and a pass there would close that row.
 
-**Step 3 - separate "EMsg not served" from "our body is wrong"** - **run, answered, frozen** (the live
-ProductInfo request is never answered with `8904`, so the body cannot be read as the only suspect):
+**Step 3 - the empty-request probe** - **run, negative withdrawn, instrument retired**: the probe asked
+whether EMsg `8903` is served at all, on the theory that an empty request has no body to be wrong:
 
 ```sh
 cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
   pics-emesg-probe --account <account-name>
 ```
 
-The first version of this probe stopped at the first receive and reported `messages=2` with no typed
-cause. That is not evidence either way: the session pushes unrelated traffic on its own, so a single
-receive cannot tell "answered" from "a push arrived first". The second version waited for a
-completion of its own Job or for a ProductInfo response, but capped the wait at three rounds: that run
-reported `messages=11 other=11 correlated=0 response_emsg=None pi_responses=0 cause=None` with both
-controls `ok=true` and `link_alive_after=true`, which is again not a complete negative, because
-`cause=None` means the round cap stopped the probe before Steam went silent.
+The probe went through three instruments before its result could be trusted at all: a single receive cannot
+tell "answered" from "unrelated push arrived first", a three-round cap cannot tell "Steam went silent" from
+"traffic kept arriving", and the final version waits for its own Job, the read timeout, or an explicit round cap.
+Its definitive run reported `cause=Some(ReadTimeout) rounds=5 round_cap=false messages=12 other=12 correlated=0
+pi_responses=0 response_emsg=None logged_off=0` - and that result is now read differently, not as proof.
 
-The third and final version keeps waiting past unrelated traffic and stops only on its own answer, on
-the channel read timeout, or - if unrelated traffic never stops arriving - on a 16-round cap reported
-as `round_cap=true`. It also reports `rounds`, `logged_off`, and `unknown` (bounded shape fingerprints
-of unmodelled messages, so an answer under an unexpected EMsg is visible instead of merely counted).
-Its run reported `cause=Some(ReadTimeout) rounds=5 round_cap=false messages=12 other=12 correlated=0
-pi_responses=0 response_emsg=None logged_off=0`, with no unmodelled shape matching the locked PICS
-response field set: a definitive negative, recorded in ADR 0021.
+Reading it against the pinned reference contract (ADR 0021, Decision 3) shows the instrument was asking the
+wrong question: the reference always sends a per-entry access token and always sends at least one entry, and our
+diagnostic steps sent `access_token = 0` with the entry present only in the `pics-diagnose` steps and absent
+entirely in the probe. An entry-less request cannot separate "not served" from "nothing to answer", so the
+negative is withdrawn and the probe is retired for this question.
 
-| Observed on the empty-request line | Reading | Next engineering step |
-|---|---|---|
-| `correlated>=1`, `response_emsg=8904` | the EMsg is served and an empty body is answered | the defect is in the request body or its field semantics: compare the sent fields against the pinned reference again and record the live evidence |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | **the observed case**: the EMsg is not answered for this session; the counted messages were unrelated push traffic and Steam then went silent | frozen in ADR 0021: resolve the EMsg/service-routing question through the reviewed schema-closure decision, not by further probing or by changing fields on a hunch |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other=0` | Steam stayed silent for the whole bounded wait | same as above, with no distracting traffic |
-| `correlated=0`, `round_cap=true` | unrelated traffic was still arriving at the cap: a weaker negative, **not** proof of silence | re-run rather than concluding |
-| `unknown=[...]` naming a new EMsg with response-shaped fields | Steam may have answered under an unmodelled EMsg | compare the field numbers against the locked `CMsgClientPICSProductInfoResponse` metadata before changing anything |
-| `logged_off>0` | Steam ended the session during the probe, which explains the silence by itself | read the EResult before changing the request |
-| `control_before` or `control_after` not `ok` | the session was already unhealthy | the empty-request line carries no independent information; re-run Step 1 |
+| Observation from the retired probe | Reading in hindsight |
+|---|---|
+| `cause=ReadTimeout`, `round_cap=false`, no answer, no logoff | consistent with an entry-less request being ignored; it does **not** show the EMsg is unserved |
+| `unknown=[...]` with ordinary push shapes | no unmodelled answer arrived during the window |
+| `logged_off=0` | the session was not ended by the request |
+| `link_alive_after=false` and a later transport failure | the read timeout closed the link, as documented; not a second finding |
 
 The single owner decision this leaves open is the schema closure described above. Two housekeeping
 decisions are also outstanding and do not need live access: the supply-chain

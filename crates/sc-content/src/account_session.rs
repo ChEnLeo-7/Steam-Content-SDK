@@ -637,6 +637,11 @@ pub struct ProductInfoDiagnosisStep {
     pub pages_received: Option<u32>,
     pub response_pending: Option<bool>,
     pub app_entries: u32,
+    /// True when the request's App entry carried the non-zero PICS access value obtained from the
+    /// access-token step. The pinned reference always passes that value, so a step with `false` sent a
+    /// request variant the reference never sends and its silence proves nothing about the EMsg. The flag
+    /// is a boolean only; no access value is ever rendered.
+    pub app_entry_carried_access: bool,
     pub counters: CmClientCounters,
     /// ProductInfo responses the connection delivered during this step. A value above zero while
     /// `pages_received` is zero means Steam answered and this client did not accept the answer.
@@ -1059,6 +1064,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 pages_received: None,
                 response_pending: None,
                 app_entries: u32::try_from(tokens.app_access_tokens.len()).unwrap_or(u32::MAX),
+                app_entry_carried_access: false,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1080,6 +1086,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 pages_received: mapped.product_info_pages_received,
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
+                app_entry_carried_access: false,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1097,7 +1104,30 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
     kind: ProductInfoDiagnosisKind,
     app_id: u32,
 ) -> ProductInfoDiagnosisStep {
-    match client.get_pics_public_product_info(app_id).await {
+    // The pinned reference passes the App's PICS access token into every product-info entry, so this
+    // step does the same and only falls back to a token-free request when no non-zero token is granted.
+    let app_token = client
+        .get_pics_access_tokens_unvalidated(&[], &[app_id])
+        .await
+        .ok()
+        .and_then(|tokens| {
+            tokens
+                .app_access_tokens
+                .iter()
+                .find(|token| token.app_id == app_id)
+                .map(|token| token.access_token.expose_secret())
+                .filter(|token| *token != 0)
+        });
+    let app_entry_carried_access = app_token.is_some();
+    let outcome = match app_token {
+        Some(token) => {
+            client
+                .get_pics_product_info(&[app_id], &[], &[token], &[])
+                .await
+        }
+        None => client.get_pics_public_product_info(app_id).await,
+    };
+    match outcome {
         Ok(product) => {
             let observations = client.response_observations();
             ProductInfoDiagnosisStep {
@@ -1109,6 +1139,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 pages_received: None,
                 response_pending: product.response_pending,
                 app_entries: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
+                app_entry_carried_access,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1130,6 +1161,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 pages_received: mapped.product_info_pages_received,
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
+                app_entry_carried_access,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1952,6 +1984,7 @@ mod tests {
             pages_received: Some(0),
             response_pending: None,
             app_entries: 0,
+            app_entry_carried_access: true,
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
                 received_bytes: 7,

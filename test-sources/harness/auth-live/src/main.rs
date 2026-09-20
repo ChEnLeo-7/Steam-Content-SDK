@@ -852,7 +852,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -861,6 +861,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.pages_received,
                 step.response_pending,
                 step.app_entries,
+                step.app_entry_carried_access,
                 step.counters.received_bytes,
                 step.counters.completed_envelopes,
                 step.counters.decoded_emsgs,

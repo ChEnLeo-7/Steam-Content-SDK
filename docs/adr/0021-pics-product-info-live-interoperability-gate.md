@@ -1,6 +1,6 @@
 # ADR 0021: PICS ProductInfo Live Interoperability Gate
 
-Status: accepted (live finding and frozen path)
+Status: accepted (live finding, corrected model, reopened with the reference request contract)
 
 ## Context
 
@@ -36,22 +36,37 @@ read timeout, or an explicitly reported round cap produced usable evidence.
 
 ## Decision
 
-1. The PICS ProductInfo path stays frozen. No further live ProductInfo probing happens until the
-   review below concludes.
-2. "Our request body is wrong" is no longer the leading hypothesis and must not justify further edits
-   to the request. An empty body and a populated body both draw silence, so body semantics cannot be
-   the sole cause.
-3. The remaining open question is why a modern client connection is not answered on the only PICS
-   route this snapshot defines. It must be resolved from reviewed facts or reference behaviour, not by
-   probing or field experiments.
-4. One narrow provenance addition is justified and available: `steam/enums_clientserver.proto`
-   (57429 bytes, SHA-256 `adb589372df0119fe5abf1c36e674840a584206d6e4ba0e6df598c182e1f3d0c`) carries
-   the authoritative `k_EMsgPICSBase = 8900` through `k_EMsgClientPICSPrivateBetaResponse = 8908`
-   numbering, so the PICS EMsg values can come from reviewed provenance instead of hardcoded
-   constants. Adding it is an owner review decision under the ADR 0014 route; this ADR does not add
-   it and does not widen the closure.
-5. W1-5 (App-to-Package mapping), W1-7, and everything downstream of a live PICS round trip remain
-   blocked. W1-2 (WSS) is unaffected and keeps its own gate.
+1. The live ProductInfo runs are re-read under the reference request contract below. "The EMsg is
+   not served" is **withdrawn** as a conclusion: the one request variant the reference actually sends
+   had never been sent by this client.
+2. The leading explanation is now a defect in this client's diagnostic path, not remote silence: the
+   diagnostic product-info steps sent `access_token = 0`.
+3. A reference behavior audit, permitted by ADR 0002 and the engineering rules, established the
+   contract. It read only source, at pinned commit
+   `9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4`, and copied nothing into this repository:
+   - `SteamApps.PICSGetProductInfo` takes `PICSRequest` values whose `AccessToken` it writes into
+     `appinfo.access_token` / `packageinfo.access_token`. The token is an input the caller must have
+     obtained first; `PICSGetAccessTokens` is a separate call (EMsg `8905`/`8906`).
+   - It sets `only_public_obsolete = false` and `meta_data_only = metaDataOnly`, matching this client.
+   - It is a standalone call: `PICSGetChangesSince` (`8901`/`8902`) is **not** a prerequisite.
+   - It never sends an entry-less request: there is always at least one App or Package.
+4. Local defect: `diagnose_product_info_step` called `get_pics_public_product_info(app_id)`, which
+   sends a request with no token, so every live `8903` sent by `pics-diagnose` and every future run of
+   the empty-request probe carried `access_token = 0`. The `content` mode does fetch the token and
+   pass it when non-zero, but no live `content` run was ever recorded.
+5. `pics-emesg-probe` is retired for this question. An entry-less request cannot separate "not served"
+   from "nothing to answer", which is exactly the ambiguity its negative was read as resolving.
+6. Fix applied: `diagnose_product_info_step` now obtains the App's PICS access token first and passes
+   it into the entry, falling back to a token-free request only when Steam grants no non-zero token.
+   Each diagnosis step reports `app_entry_carried_access`, so a live line states which variant it sent.
+7. The remaining action is a live run of the corrected `pics-diagnose` (and `content`) to see whether a
+   token-carrying `8903` is answered with `8904`. W1-5, W1-7, and downstream rows stay blocked until
+   that evidence exists; W1-2 (WSS) is unaffected.
+8. One narrow provenance addition stays available and approved:
+   `steam/enums_clientserver.proto` (57429 bytes, SHA-256
+   `adb589372df0119fe5abf1c36e674840a584206d6e4ba0e6df598c182e1f3d0c`) carries the authoritative
+   `k_EMsgPICSBase = 8900` through `k_EMsgClientPICSPrivateBetaResponse = 8908` numbering, so PICS EMsg
+   values can come from reviewed provenance instead of hardcoded constants.
 
 ### Correction: the proposed PICS service schema does not exist
 
@@ -72,9 +87,11 @@ it is wrong. Verification against the pinned commit
   remaining matches are partner, builder, or store methods.
 
 So "the EMsg is wrong and a modern service route exists" is **not supported by the pinned schema**,
-and the specific closure extension this ADR originally requested is impossible. The corrected
-decision is item 3 above: the open question is why the legacy pair is silent, and the only available
-narrow schema addition is `steam/enums_clientserver.proto` for EMsg provenance. The hash above was
+and the specific closure extension this ADR originally requested is impossible. A later step in the
+same session then read the pinned reference's request contract (Decision 3) and found the real
+explanation: this client's diagnostic steps sent no access token, so the live silence was at least
+partly self-inflicted and the conclusion drawn from it has been withdrawn. The only available narrow
+schema addition remains `steam/enums_clientserver.proto` for EMsg provenance. The hash above was
 obtained by the same fetch route as the locked files, and it cross-checks: the same extraction
 reproduced the already-locked `steam/steammessages_clientserver_appinfo.proto` as
 `493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121`, matching the lock exactly.
@@ -83,20 +100,22 @@ Nothing was written to `tools/schema/schema-lock.json`, and no fetched byte was 
 ## Consequences
 
 - The client keeps its diagnostic value: the access-token control path, the bounded counters, the
-  shape fingerprints, and the empty-request probe all remain available and are covered offline.
-- The convergence board records a redacted live negative for W1-1 rather than a fabricated success, so
-  later work cannot mistake an unserved path for an unimplemented one.
-- The next live action on PICS is a re-run of the corrected probe only if the review changes the
-  request, not a sequence of speculative EMsg or field experiments.
-- The schema-closure decision is now on the critical path for two separate rows, which raises its
-  priority relative to the other outstanding owner decisions.
+  shape fingerprints, and the corrected token-carrying diagnosis step all remain available and are
+  covered offline.
+- The convergence board records the redacted live negative together with the corrected reading, so
+  later work cannot mistake a self-inflicted request defect for an unserved remote path.
+- The lesson is recorded rather than merely fixed: an instrument that does not reproduce the
+  reference's request contract cannot produce evidence about that contract, and an ADR conclusion
+  drawn from such an instrument must be withdrawn when the contract is read.
+- The next live action is a re-run of the corrected diagnosis, not a sequence of speculative EMsg or
+  field experiments.
 
 ## Non-goals
 
 - No EMsg number, service name, or field is changed by trial and error.
 - No wildcard or directory-level schema approval is requested or implied.
 - No TLS verification, limit, entitlement gate, or retry bound is relaxed.
-- No raw capture, credential, token, or signed URL is retained.
+- No raw capture, credential, token, or signed URL is retained; the reference audit read source only.
 - No claim is made that this account or App lacks entitlement: the observations show silence, not
   refusal.
 - No additional SteamTracking commit is pinned: the closure keeps the single commit it already

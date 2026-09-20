@@ -15,9 +15,10 @@ The end-state architecture and the separate Android/Webview migration boundaries
 [`UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](UNIFIED_WALLHUB_BACKEND_ROADMAP.md). Completion means one Rust
 Steam backend plus thin platform adapters, not two long-lived WallHub backend implementations.
 ADR 0016 is the authoritative topology decision.
-[`ADR 0021`](adr/0021-pics-product-info-live-interoperability-gate.md) freezes the PICS product-info
-path on a recorded live negative and makes the reviewed schema-closure decision the gate for W1-1,
-W1-5, and W1-7.
+[`ADR 0021`](adr/0021-pics-product-info-live-interoperability-gate.md) records the PICS product-info
+live negative, corrects it against the pinned reference's request contract (a per-entry access token
+this client's diagnostic path was not sending), and makes a token-carrying live run the gate for
+W1-1, W1-5, and W1-7.
 
 [`GAP_ANALYSIS.md`](GAP_ANALYSIS.md) is the convergence view: it maps every remaining difference to a
 verifiable exit condition and an evidence class. This queue defines the next executable item; that file
@@ -248,11 +249,13 @@ Status: `[~]`
   `response_pending` pages, aggregates results under page/byte/item bounds, and has loopback coverage
   for a pending page inside `CMsgMulti` followed by a terminal page. Children without a target Job
   inherit the outer Multi Job for routing. Product-specific buffer interpretation remains, and the
-  live round trip is now a recorded negative: six bounded runs never produced an `8904`, and the
-  corrected empty-request probe waited through unrelated traffic until the link went silent with no
-  answer, no ProductInfo page, and no logoff. Per ADR 0021 this path is frozen until the reviewed
-  schema closure gains `steam/steammessages_pics.steamclient.proto` or the owner declares the legacy
-  pair the intended route; W1-5 and W1-7 stay blocked behind that decision.
+  live round trip is now a corrected finding: six bounded runs never produced an `8904`, and the
+  pinned reference contract shows why the reading changed - `PICSGetProductInfo` writes a
+  caller-supplied per-entry access token and never sends an entry-less request, while this client's
+  diagnostic steps sent `access_token = 0`. `diagnose_product_info_step` now fetches the App token
+  first and reports `app_entry_carried_access` per step; the empty-request probe is retired as ambiguous. Per
+  ADR 0021 the next step is a live re-run of the corrected diagnosis; W1-5 and W1-7 stay blocked
+  until a token-carrying `8903` is seen to be answered.
 - [~] Implement package/license authorization resolution. Content access now requires an explicit
   package identity and verifies it against the authenticated license list; App-to-package mapping,
   complete PICS entitlement interpretation, and live evidence remain.

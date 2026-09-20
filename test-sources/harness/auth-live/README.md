@@ -94,38 +94,15 @@ from "Steam answered and this client did not accept the answer":
 The sequence never retries a failed step beyond its own single attempt, never broadens limits, and
 never reports a ProductInfo failure as proof of missing entitlement.
 
-Empty-request EMsg probe mode answers whether EMsg `8903` is served to this session at all, which the
-body-carrying steps above cannot separate from a wrong request body. It sends a control request, then
-one PICS ProductInfo request with an empty body, then the control request again:
-
-```sh
-cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
-  pics-emesg-probe --account account-name
-```
-
-The session pushes unrelated traffic on its own, so the probe does not stop at the first message: it
-waits for a completion of its own Job or for a ProductInfo response, and counts every other message.
-It keeps waiting past unrelated traffic and stops only on that answer, on the channel read timeout, or
-- if unrelated traffic never stops arriving - on a 16-round cap, which is reported as a weaker
-negative through `round_cap=true`. `SC_PICS_EMESG` reports `messages` (total), `other` (unrelated),
-`correlated` (this request's own completions), `response_emsg` (the answering EMsg), `rounds`,
-`round_cap`, `logged_off`, `request_completed`, `pi_responses`, `link_alive_after`, and `unknown`
-(the bounded shape fingerprints of unmodelled messages, so an answer under an unexpected EMsg is
-visible rather than merely counted as `other`):
-
-| Observed pattern | Reading |
-|---|---|
-| `correlated>=1` with `response_emsg=8904` | The EMsg is served and an empty body is answered: a body-carrying failure is a request-body or field-semantics defect |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | The EMsg is not answered for this session; the `other` messages were unrelated push traffic and Steam then went silent. This is the observed case recorded in ADR 0021, so the path is frozen pending a schema-closure decision rather than further probing |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other=0` | Steam stayed silent for the whole bounded wait |
-| `correlated=0`, `round_cap=true` | Unrelated traffic was still arriving when the round cap was reached: a weaker negative, not proof of silence; re-run rather than concluding |
-| `unknown=[...]` naming a new EMsg with response-shaped fields | Steam may have answered under an unmodelled EMsg: compare the field numbers against the locked `CMsgClientPICSProductInfoResponse` metadata before concluding anything |
-| `logged_off>0` | Steam ended the session during the probe, which itself explains the silence; read the EResult before changing the request |
-| `cause` is a transport or `Disconnected` cause | The link failed during the probe; the `control_after` line states whether it survived |
-| `control_before` or `control_after` not `ok` | The session was already unhealthy, so the empty-request line carries no independent information |
-
-The probe sends exactly one request per run, never retries, and never treats a timeout as proof that
-the account lacks entitlement.
+The empty-request EMsg probe (`pics-emesg-probe`) is **retired for the ProductInfo question** and kept
+only as a bounded instrument: it asked whether EMsg `8903` is served at all, on the theory that an
+entry-less request has no body to be wrong. Reading the pinned reference showed the theory is unsound.
+`PICSGetProductInfo` always sends at least one App or Package entry and writes a caller-supplied per-entry
+access token into it, while this client's diagnostic steps sent `access_token = 0`. An entry-less request
+cannot separate "not served" from "nothing to answer", so the probe's negative is withdrawn and the mode
+should not be used to conclude anything about ProductInfo. The corrected path is `pics-diagnose`, whose
+per-step line now reports `app_entry_carried_access` so a run states which request variant it sent, and `content`,
+which sends the token whenever Steam grants a non-zero one.
 
 Public Workshop metadata mode is credential-free and deliberately separate from account/content mode:
 
