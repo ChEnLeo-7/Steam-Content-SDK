@@ -77,7 +77,7 @@ This wave is the critical path: content resolution cannot advance until it close
 
 | ID | Gap | Current evidence | Exit condition | Class | Inputs |
 |---|---|---|---|---|---|
-| W1-1 | `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. Path is frozen by the stop rule. Live diagnosis now shows the session is stable under four control rounds over 7.6 seconds (so the connection does not die on its own), and that the first ProductInfo request ends in `ReadTimeout` after the connection delivered eleven further EMsgs, six of them EMsg `766` - which is absent everywhere else and not in the locked schema - with no `8904` decoded. The client fingerprints unmodelled messages by field number so the next run can compare `766`'s shape against the locked response metadata. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). Request shape and Job plumbing verified against the pinned SteamKit2 reference (`9c7f3c3`); `pics-diagnose` four-step in-session control sequence plus `CmClientCounters` are ready for the next live run. | A controlled live run returns a terminal ProductInfo page and the harness records page counts and metadata sizes only. | `live` | authorized account (local prompt), permitted App |
+| W1-1 | `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. Path is frozen by the stop rule. Live diagnosis shows the session is stable under four control rounds over 7.6 seconds (the connection does not die on its own), and that a body-carrying ProductInfo request always ends in `ReadTimeout` with no `8904` decoded. EMsg `766` appeared in one run only and is not a deterministic answer, so no conclusion is drawn from it. The empty-request probe's first instrument reported `messages=2` with no typed cause, which cannot distinguish "answered" from "a push arrived first"; it now waits for its own Job or a typed ProductInfo response and reports `correlated`/`other`/`response_emsg`. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). Request shape and Job plumbing verified against the pinned SteamKit2 reference (`9c7f3c3`); `pics-diagnose` four-step in-session control sequence, `pics-emesg-probe`, and `CmClientCounters` are ready for the next live run. | A controlled live run returns a terminal ProductInfo page and the harness records page counts and metadata sizes only. | `live` | authorized account (local prompt), permitted App |
 | W1-2 | WSS path has never passed live: `PasswordRsaPublicKey` read timeout. | Direct bounded WSS adapter, loopback upgrade/masking/control-frame tests. | A controlled live WSS session authenticates and completes one bounded request. | `live` | authorized account |
 | W1-3 | Only explicit-root trust is usable; system trust store, proxy, and DNS/network-change ports are absent. | Loopback TLS with explicit roots; `TrustProvider` seam; `PlatformPort` vocabulary now carries validated `HostTrustRoots` material and refuses a declared-but-unbacked trust port or an unhonorable `ProxyRequired` policy. | Host ports exist, are validated, and one live run uses the system trust path. | `synthetic` + `live` | host platform |
 | W1-4 | No CM protocol probing; physical connect success does not imply protocol validity. | Candidate failover and cooldown. | Probe result feeds candidate health; a rejected candidate is quarantined. | `synthetic` | none |
@@ -145,6 +145,10 @@ No item in this wave may start before its Wave 1-4 prerequisites pass.
 Everything reachable without external input is done; the next action is a live run by the operator and
 a branch decision that follows from it. Nothing below requires guessing protocol behaviour.
 
+Status: Step 1 has been run (every round `ok=true`), Step 2 has been run (`ReadTimeout`, `pages=0`,
+`pi_responses=0`, no logoff, control steps after it on a closed link), and Step 3's first instrument
+was inconclusive by construction and has been replaced. Step 3 is the live action now outstanding.
+
 **Step 1 - establish whether the session itself is stable** (this probe never sends a ProductInfo
 request, so it separates a session failure from a ProductInfo failure):
 
@@ -176,6 +180,27 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
 
 Running either command with `--transport wss` is the corresponding evidence for the WSS path (W1-2);
 it is currently expected to stop at `PasswordRsaPublicKey`, and a pass there would close that row.
+
+**Step 3 - separate "EMsg not served" from "our body is wrong"** (the live ProductInfo request is
+never answered with `8904`, so the body cannot be read as the only suspect):
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  pics-emesg-probe --account <account-name>
+```
+
+The first version of this probe stopped at the first receive and reported `messages=2` with no typed
+cause. That is not evidence either way: the session pushes unrelated traffic on its own, so a single
+receive cannot tell "answered" from "a push arrived first". The probe now waits for a completion of
+its own Job or for a ProductInfo response and counts everything else, reporting `messages`, `other`,
+`correlated`, `response_emsg`, `request_completed`, and `pi_responses`.
+
+| Observed on the empty-request line | Reading | Next engineering step |
+|---|---|---|
+| `correlated>=1`, `response_emsg=8904` | the EMsg is served and an empty body is answered | the defect is in the request body or its field semantics: compare the sent fields against the pinned reference again and record the live evidence |
+| `correlated=0`, `cause=ReadTimeout`, `other>0` | the EMsg is not served to this session; the counted messages were unrelated push traffic | reopen the EMsg/service-routing question without guessing: confirm the request is addressed to a service this session may call, and record it as an open protocol question |
+| `correlated=0`, `cause=ReadTimeout`, `other=0` | Steam stayed silent for the whole bounded wait | same as above, with no distracting traffic |
+| `control_before` or `control_after` not `ok` | the session was already unhealthy | the empty-request line carries no independent information; re-run Step 1 |
 
 Two housekeeping decisions are also outstanding and do not need live access: the supply-chain
 duplicate-version allowlist (W0-7) and an installed Gradle 8.12.1 if the Java/AAR evidence is wanted.

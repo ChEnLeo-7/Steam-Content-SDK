@@ -569,19 +569,30 @@ after the ProductInfo attempt (only one further `Multi` arrived, two further EMs
 `8904` and the same read timeout on the same healthy session. So `766` is not a deterministic answer
 to `8903`; the earlier burst was most likely unrelated session traffic that coincided with the window.
 
-Across all three runs the invariant is: the session is healthy, the access-token control is answered
-every time, and a ProductInfo request is **never** answered with `8904` - with either a silent read
-timeout or a close. The empty-request probe below exists to separate "the EMsg is not served to this
-session" from "our request body is wrong", because an empty request has no body to be wrong.
+Across all runs the invariant is: the session is healthy, the access-token control is answered
+every time, and a body-carrying ProductInfo request is **never** answered with `8904` - with either a
+silent read timeout or a close. The empty-request probe exists to separate "the EMsg is not served to
+this session" from "our request body is wrong", because an empty request has no body to be wrong.
 
-Reading: sending EMsg `8903` makes Steam deliver six `766` messages and no ProductInfo response. EMsg
-`766` is unmodelled here, so the client now records a bounded **shape fingerprint** of every unmodelled
-message instead of guessing a name: EMsg, count, body length, and the distinct protobuf field numbers
-present (never field values). Comparing those numbers against the locked
+**Empty-request probe, first instrument (not evidence either way).** A fourth run sent
+`ProtoPicsProductInfoRequest::default()` and reported `sent=true`, `cause=None`, `messages=2`,
+`request_completed=false`, `pi_responses=0`, `link_alive_after=true`, with the control before and
+after both `ok=true`. A typed cause of `None` with two messages means the probe returned as soon as
+*any* message arrived - and the session pushes unrelated traffic on its own (the third run's
+ProductInfo step also gained exactly one `Multi` plus one child). So that line **cannot** distinguish
+"Steam answered the empty request" from "a push arrived first", and it is not treated as evidence.
+The probe now waits for a completion of its own Job or for a typed ProductInfo response, counts
+everything else as `other_messages`, and reports `correlated_completions` plus the answering
+`response_emsg`. The single-receive version is retained only as the reason for that change.
+
+Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
+any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
+of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
+protobuf field numbers present (never field values). Comparing those numbers against the locked
 `CMsgClientPICSProductInfoResponse` metadata - `1` apps, `2` unknown_appids, `3` packages,
 `4` unknown_packageids, `5` meta_data_only, `6` response_pending, `7` http_min_size, `8` http_host -
-will show whether `766` is the ProductInfo response under a different EMsg or a rejection notice. The
-harness prints the fingerprints as `unknown=[emsg:count/len/{fields}]` on every step.
+remains available if an unmodelled answer ever recurs. The harness prints the fingerprints as
+`unknown=[emsg:count/len/{fields}]` on every step.
 
 ## Live Evidence: Target Item Public Classification (re-verified)
 

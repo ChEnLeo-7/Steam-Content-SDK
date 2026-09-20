@@ -94,6 +94,32 @@ from "Steam answered and this client did not accept the answer":
 The sequence never retries a failed step beyond its own single attempt, never broadens limits, and
 never reports a ProductInfo failure as proof of missing entitlement.
 
+Empty-request EMsg probe mode answers whether EMsg `8903` is served to this session at all, which the
+body-carrying steps above cannot separate from a wrong request body. It sends a control request, then
+one PICS ProductInfo request with an empty body, then the control request again:
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  pics-emesg-probe --account account-name
+```
+
+The session pushes unrelated traffic on its own, so the probe does not stop at the first message:
+it waits for a completion of its own Job or for a ProductInfo response, and counts every other
+message. `SC_PICS_EMESG` reports `messages` (total), `other` (unrelated), `correlated` (this
+request's own completions), `response_emsg` (the answering EMsg), `request_completed`,
+`pi_responses`, and `link_alive_after`:
+
+| Observed pattern | Reading |
+|---|---|
+| `correlated>=1` with `response_emsg=8904` | The EMsg is served and an empty body is answered: a body-carrying failure is a request-body or field-semantics defect |
+| `correlated=0`, `cause=ReadTimeout`, `other>0` | The EMsg is not served to this session; the `other` messages were unrelated push traffic |
+| `correlated=0`, `cause=ReadTimeout`, `other=0` | Steam stayed silent for the whole bounded wait |
+| `cause` is a transport or `Disconnected` cause | The link failed during the probe; the `control_after` line states whether it survived |
+| `control_before` or `control_after` not `ok` | The session was already unhealthy, so the empty-request line carries no independent information |
+
+The probe sends exactly one request per run, never retries, and never treats a timeout as proof that
+the account lacks entitlement.
+
 Public Workshop metadata mode is credential-free and deliberately separate from account/content mode:
 
 ```sh

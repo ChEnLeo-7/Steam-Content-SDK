@@ -744,11 +744,14 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             "empty ProductInfo request probe failed"
         })?;
         println!(
-            "SC_PICS_EMESG step=empty_product_info sent={} cause={:?} result={:?} messages={} request_completed={} pi_responses={} link_alive_after={} emsgs={} envelopes={}",
+            "SC_PICS_EMESG step=empty_product_info sent={} cause={:?} result={:?} messages={} other={} correlated={} response_emsg={:?} request_completed={} pi_responses={} link_alive_after={} emsgs={} envelopes={}",
             empty.send_completed,
             empty.cause,
             empty.result,
             empty.messages,
+            empty.other_messages,
+            empty.correlated_completions,
+            empty.response_emsg,
             empty.request_completed,
             empty.product_info_responses_seen,
             empty.link_alive_after,

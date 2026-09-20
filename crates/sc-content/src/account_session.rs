@@ -60,8 +60,14 @@ pub struct PicsEmptyRequestProbe {
     /// Typed cause when the single bounded receive failed.
     pub cause: Option<AccountContentProbeCause>,
     pub result: Option<i32>,
-    /// Messages returned by the single bounded receive.
+    /// Messages returned by the bounded receives.
     pub messages: u32,
+    /// Messages that neither completed this request nor carried a ProductInfo response.
+    pub other_messages: u32,
+    /// How many messages completed this request's own Job.
+    pub correlated_completions: u32,
+    /// The response EMsg when this request's Job was answered.
+    pub response_emsg: Option<u32>,
     /// Whether this client's own request completed with any typed body.
     pub request_completed: bool,
     /// ProductInfo responses delivered during the probe.
@@ -642,12 +648,15 @@ pub struct ProductInfoDiagnosis {
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     AccountSessionProvider<C, P>
 {
-    /// Sends one empty PICS ProductInfo request and performs a single bounded receive.
+    /// Sends one empty PICS ProductInfo request and waits for that request's own answer.
     ///
     /// The live runs never saw a ProductInfo response to a body-carrying request, so this probe
     /// separates "the EMsg is not served to this session" from "our request body is wrong": an empty
-    /// request has no body to be wrong. One receive is used, so a silent Steam shows up as the
-    /// channel's read timeout rather than an unbounded wait.
+    /// request has no body to be wrong. The session also pushes unrelated traffic on its own, so a
+    /// single receive cannot tell "answered" from "a push arrived first": the probe instead waits for
+    /// a completion of this request's own Job or for a ProductInfo response, counting everything else
+    /// as `other_messages`. Each receive is bounded by the channel's read timeout, so a silent Steam
+    /// still shows up as that timeout rather than an unbounded wait.
     pub async fn probe_pics_empty_request(
         &self,
     ) -> Result<PicsEmptyRequestProbe, AccountContentProbeError> {
@@ -676,6 +685,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     cause: Some(mapped.cause),
                     result: mapped.result,
                     messages: 0,
+                    other_messages: 0,
+                    correlated_completions: 0,
+                    response_emsg: None,
                     request_completed: false,
                     product_info_responses_seen: 0,
                     counters: client.counters(),
@@ -689,29 +701,66 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             cause: None,
             result: None,
             messages: 0,
+            other_messages: 0,
+            correlated_completions: 0,
+            response_emsg: None,
             request_completed: false,
             product_info_responses_seen: 0,
             counters: client.counters(),
             link_alive_after: client.is_connected(),
         };
-        match client.receive_typed().await {
-            Ok(messages) => {
-                probe.messages = u32::try_from(messages.len()).unwrap_or(u32::MAX);
-                probe.request_completed = messages.iter().any(|received| {
-                    matches!(
-                        received.routed,
-                        sc_protocol::RouteOutcome::Completed { request_id: completed, .. }
-                            if completed == request_id
-                    )
-                });
+        // The session pushes unrelated traffic on its own, so a single receive cannot tell "answered"
+        // from "a push arrived first". Wait for this request's own Job, or for a ProductInfo response,
+        // and count everything else. Each round is bounded by the channel's read timeout, and the
+        // loop stops at the first terminal outcome or after a bounded number of rounds.
+        for _ in 0..3 {
+            match client.receive_typed().await {
+                Ok(batch) => {
+                    for received in batch {
+                        probe.messages = probe.messages.saturating_add(1);
+                        let mut terminal = false;
+                        match received.routed {
+                            sc_protocol::RouteOutcome::Completed {
+                                request_id: completed,
+                                response_emsg,
+                                ..
+                            } if completed == request_id => {
+                                probe.correlated_completions =
+                                    probe.correlated_completions.saturating_add(1);
+                                probe.response_emsg = Some(response_emsg.value());
+                                terminal = true;
+                            }
+                            _ => {}
+                        }
+                        if matches!(
+                            received.typed.body,
+                            sc_protocol::TypedMessage::PicsProductInfoResponse(_)
+                        ) {
+                            probe.correlated_completions =
+                                probe.correlated_completions.saturating_add(1);
+                            terminal = true;
+                        }
+                        if !terminal {
+                            probe.other_messages = probe.other_messages.saturating_add(1);
+                        }
+                        if terminal {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    let mapped =
+                        map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+                    probe.cause = Some(mapped.cause);
+                    probe.result = mapped.result;
+                    break;
+                }
             }
-            Err(error) => {
-                let mapped =
-                    map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
-                probe.cause = Some(mapped.cause);
-                probe.result = mapped.result;
+            if probe.correlated_completions != 0 {
+                break;
             }
         }
+        probe.request_completed = probe.correlated_completions != 0;
         let after = client.response_observations();
         probe.product_info_responses_seen =
             after.product_info_responses_seen.saturating_sub(before);
