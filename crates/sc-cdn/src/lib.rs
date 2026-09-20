@@ -443,6 +443,10 @@ pub enum AuthPlacement {
     Header,
     /// Append the token to the URL as its query string, as the reference does.
     Query,
+    /// Append `t=` and the token, the query form some CDN endpoints require.
+    QueryToken,
+    /// Send the token both as a header and as the `t=` query parameter.
+    HeaderAndQueryToken,
 }
 
 /// Trust configuration supplied to every injected request.
@@ -801,9 +805,20 @@ impl<H, T, A> CdnClient<H, T, A> {
             },
         };
         let mut request = request;
-        if matches!(self.config.auth_placement, AuthPlacement::Query) {
-            if let Some(token) = request.authorization.take() {
-                request.url = format!("{}?{}", request.url, encode_query_value(token.expose()));
+        match self.config.auth_placement {
+            AuthPlacement::Header => {}
+            AuthPlacement::Query => {
+                if let Some(token) = request.authorization.take() {
+                    request.url = format!("{}?{}", request.url, encode_query_value(token.expose()));
+                }
+            }
+            AuthPlacement::QueryToken | AuthPlacement::HeaderAndQueryToken => {
+                if let Some(token) = request.authorization.as_ref().map(|secret| secret.expose()) {
+                    request.url = format!("{}?t={}", request.url, encode_query_value(token));
+                }
+                if matches!(self.config.auth_placement, AuthPlacement::QueryToken) {
+                    request.authorization = None;
+                }
             }
         }
         self.begin_request(index)?;
