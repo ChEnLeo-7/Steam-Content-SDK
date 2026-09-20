@@ -103,17 +103,24 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
   pics-emesg-probe --account account-name
 ```
 
-The session pushes unrelated traffic on its own, so the probe does not stop at the first message:
-it waits for a completion of its own Job or for a ProductInfo response, and counts every other
-message. `SC_PICS_EMESG` reports `messages` (total), `other` (unrelated), `correlated` (this
-request's own completions), `response_emsg` (the answering EMsg), `request_completed`,
-`pi_responses`, and `link_alive_after`:
+The session pushes unrelated traffic on its own, so the probe does not stop at the first message: it
+waits for a completion of its own Job or for a ProductInfo response, and counts every other message.
+It keeps waiting past unrelated traffic and stops only on that answer, on the channel read timeout, or
+- if unrelated traffic never stops arriving - on a 16-round cap, which is reported as a weaker
+negative through `round_cap=true`. `SC_PICS_EMESG` reports `messages` (total), `other` (unrelated),
+`correlated` (this request's own completions), `response_emsg` (the answering EMsg), `rounds`,
+`round_cap`, `logged_off`, `request_completed`, `pi_responses`, `link_alive_after`, and `unknown`
+(the bounded shape fingerprints of unmodelled messages, so an answer under an unexpected EMsg is
+visible rather than merely counted as `other`):
 
 | Observed pattern | Reading |
 |---|---|
 | `correlated>=1` with `response_emsg=8904` | The EMsg is served and an empty body is answered: a body-carrying failure is a request-body or field-semantics defect |
-| `correlated=0`, `cause=ReadTimeout`, `other>0` | The EMsg is not served to this session; the `other` messages were unrelated push traffic |
-| `correlated=0`, `cause=ReadTimeout`, `other=0` | Steam stayed silent for the whole bounded wait |
+| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | The EMsg is not served to this session; the `other` messages were unrelated push traffic and Steam then went silent |
+| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other=0` | Steam stayed silent for the whole bounded wait |
+| `correlated=0`, `round_cap=true` | Unrelated traffic was still arriving when the round cap was reached: a weaker negative, not proof of silence; re-run rather than concluding |
+| `unknown=[...]` naming a new EMsg with response-shaped fields | Steam may have answered under an unmodelled EMsg: compare the field numbers against the locked `CMsgClientPICSProductInfoResponse` metadata before concluding anything |
+| `logged_off>0` | Steam ended the session during the probe, which itself explains the silence; read the EResult before changing the request |
 | `cause` is a transport or `Disconnected` cause | The link failed during the probe; the `control_after` line states whether it survived |
 | `control_before` or `control_after` not `ok` | The session was already unhealthy, so the empty-request line carries no independent information |
 

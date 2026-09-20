@@ -49,6 +49,9 @@ pub struct AccountSessionConfig {
     pub heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
 }
 
+/// Receive rounds the empty-request probe may consume before reporting a capped, weaker negative.
+const PICS_EMPTY_REQUEST_MAX_ROUNDS: u32 = 16;
+
 /// The result of sending a PICS ProductInfo request with an empty body.
 ///
 /// This is a diagnostics-only probe. An empty request carries no app or package identity, so a reply
@@ -68,6 +71,17 @@ pub struct PicsEmptyRequestProbe {
     pub correlated_completions: u32,
     /// The response EMsg when this request's Job was answered.
     pub response_emsg: Option<u32>,
+    /// Receive rounds consumed before the probe reached a terminal outcome.
+    pub rounds: u32,
+    /// True when the probe stopped because the round cap was reached instead of a timeout or an
+    /// answer. A capped run is a weaker negative than a timed-out one, and must be read as such.
+    pub round_cap_reached: bool,
+    /// `ClientLoggedOff` messages the connection delivered during the probe.
+    pub logged_off_seen: u64,
+    /// Shape fingerprints of unmodelled messages delivered during the probe, so an answer under an
+    /// unexpected EMsg is visible rather than counted only as "other". Cumulative for the connection.
+    pub unknown_shapes: [sc_protocol::UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
     /// Whether this client's own request completed with any typed body.
     pub request_completed: bool,
     /// ProductInfo responses delivered during the probe.
@@ -688,6 +702,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     other_messages: 0,
                     correlated_completions: 0,
                     response_emsg: None,
+                    rounds: 0,
+                    round_cap_reached: false,
+                    logged_off_seen: 0,
+                    unknown_shapes: [sc_protocol::UnknownMessageShape::default(); 4],
+                    unknown_shape_count: 0,
                     request_completed: false,
                     product_info_responses_seen: 0,
                     counters: client.counters(),
@@ -695,7 +714,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 });
             }
         };
-        let before = client.response_observations().product_info_responses_seen;
+        let before = client.response_observations();
         let mut probe = PicsEmptyRequestProbe {
             send_completed: true,
             cause: None,
@@ -704,6 +723,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             other_messages: 0,
             correlated_completions: 0,
             response_emsg: None,
+            rounds: 0,
+            round_cap_reached: false,
+            logged_off_seen: 0,
+            unknown_shapes: [sc_protocol::UnknownMessageShape::default(); 4],
+            unknown_shape_count: 0,
             request_completed: false,
             product_info_responses_seen: 0,
             counters: client.counters(),
@@ -711,9 +735,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         };
         // The session pushes unrelated traffic on its own, so a single receive cannot tell "answered"
         // from "a push arrived first". Wait for this request's own Job, or for a ProductInfo response,
-        // and count everything else. Each round is bounded by the channel's read timeout, and the
-        // loop stops at the first terminal outcome or after a bounded number of rounds.
-        for _ in 0..3 {
+        // and count everything else. Each round is bounded by the channel's read timeout, so the probe
+        // ends either on this request's own answer, on that timeout (a Steam that went silent), or -
+        // only while unrelated traffic keeps arriving - on the round cap, which is reported as a
+        // weaker negative through `round_cap_reached`.
+        for _ in 0..PICS_EMPTY_REQUEST_MAX_ROUNDS {
+            probe.rounds = probe.rounds.saturating_add(1);
             match client.receive_typed().await {
                 Ok(batch) => {
                     for received in batch {
@@ -761,9 +788,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
         probe.request_completed = probe.correlated_completions != 0;
+        // A run that stops at the round cap never reached silence, so it is a weaker negative than one
+        // that stopped on the read timeout; the caller has to be able to tell the two apart.
+        probe.round_cap_reached = probe.correlated_completions == 0 && probe.cause.is_none();
         let after = client.response_observations();
-        probe.product_info_responses_seen =
-            after.product_info_responses_seen.saturating_sub(before);
+        probe.product_info_responses_seen = after
+            .product_info_responses_seen
+            .saturating_sub(before.product_info_responses_seen);
+        probe.logged_off_seen = after.logged_off_seen.saturating_sub(before.logged_off_seen);
+        probe.unknown_shapes = after.unknown_shapes;
+        probe.unknown_shape_count = after.unknown_shape_count;
         probe.counters = client.counters();
         probe.link_alive_after = client.is_connected();
         Ok(probe)
@@ -1835,8 +1869,10 @@ mod tests {
 
     #[test]
     fn an_empty_product_info_request_reports_a_silent_server() {
-        // Mirrors the live observation: the EMsg is sent, Steam stays silent, and the single bounded
-        // receive reports a read timeout with no ProductInfo response.
+        // The probe is a diagnostics-only path; this test covers its guard. The live run it mirrors
+        // sends the EMsg and then waits for that request's own Job while counting unrelated session
+        // push traffic, so a silent Steam surfaces as the channel read timeout rather than an
+        // unbounded wait.
         let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
             .expect("loopback endpoint");
         let discovery =

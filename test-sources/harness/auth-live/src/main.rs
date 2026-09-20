@@ -744,7 +744,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             "empty ProductInfo request probe failed"
         })?;
         println!(
-            "SC_PICS_EMESG step=empty_product_info sent={} cause={:?} result={:?} messages={} other={} correlated={} response_emsg={:?} request_completed={} pi_responses={} link_alive_after={} emsgs={} envelopes={}",
+            "SC_PICS_EMESG step=empty_product_info sent={} cause={:?} result={:?} messages={} other={} correlated={} response_emsg={:?} rounds={} round_cap={} logged_off={} request_completed={} pi_responses={} link_alive_after={} emsgs={} envelopes={} unknown=[{}]",
             empty.send_completed,
             empty.cause,
             empty.result,
@@ -752,11 +752,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             empty.other_messages,
             empty.correlated_completions,
             empty.response_emsg,
+            empty.rounds,
+            empty.round_cap_reached,
+            empty.logged_off_seen,
             empty.request_completed,
             empty.product_info_responses_seen,
             empty.link_alive_after,
             empty.counters.decoded_emsgs,
             empty.counters.completed_envelopes,
+            format_unknown_shapes(&empty.unknown_shapes, empty.unknown_shape_count),
         );
         let after = provider
             .probe_session_liveness(DIAGNOSIS_TARGET_APP_ID, 1, Duration::ZERO)

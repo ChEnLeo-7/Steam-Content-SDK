@@ -581,9 +581,31 @@ after both `ok=true`. A typed cause of `None` with two messages means the probe 
 *any* message arrived - and the session pushes unrelated traffic on its own (the third run's
 ProductInfo step also gained exactly one `Multi` plus one child). So that line **cannot** distinguish
 "Steam answered the empty request" from "a push arrived first", and it is not treated as evidence.
-The probe now waits for a completion of its own Job or for a typed ProductInfo response, counts
-everything else as `other_messages`, and reports `correlated_completions` plus the answering
-`response_emsg`. The single-receive version is retained only as the reason for that change.
+
+**Empty-request probe, second instrument (still not a complete negative).** The probe was then made to
+wait for a completion of its own Job or a typed ProductInfo response, but capped at three rounds. A
+fifth run reported `sent=true cause=None messages=11 other=11 correlated=0 response_emsg=None
+request_completed=false pi_responses=0 link_alive_after=true`, control before and after `ok=true`,
+and a clean `logged_out=true` at the end. Eleven unrelated messages and no answer is a stronger
+observation than the first run, but `cause=None` shows the round cap ended the probe before Steam went
+silent, so it still does not establish that the EMsg is unserved.
+
+The probe now keeps waiting past unrelated traffic and stops only on its own Job's answer, on the
+channel read timeout, or - if unrelated traffic never stops arriving - on a 16-round cap reported as
+`round_cap=true`. It additionally reports `rounds`, `logged_off`, and the bounded shape fingerprints
+of unmodelled messages during the window, so an answer arriving under an unexpected EMsg is visible
+rather than merely counted as `other`. Both earlier instrument versions are retained here only as the
+reason for that shape: the single receive could not tell "answered" from "a push arrived first", and
+the three-round cap could not tell "silent" from "still chatty".
+
+Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
+any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
+of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
+protobuf field numbers present (never field values). Comparing those numbers against the locked
+`CMsgClientPICSProductInfoResponse` metadata - `1` apps, `2` unknown_appids, `3` packages,
+`4` unknown_packageids, `5` meta_data_only, `6` response_pending, `7` http_min_size, `8` http_host -
+remains available if an unmodelled answer ever recurs. The harness prints the fingerprints as
+`unknown=[emsg:count/len/{fields}]` on every step.
 
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
