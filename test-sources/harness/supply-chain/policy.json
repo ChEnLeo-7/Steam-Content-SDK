@@ -9,10 +9,42 @@
     "registry+https://index.crates.io/"
   ],
   "allowedDuplicateVersions": {
-    "cpufeatures": ["0.2.17", "0.3.1"],
-    "crypto-common": ["0.1.7", "0.2.2"],
-    "digest": ["0.10.7", "0.11.3"]
+    "cpufeatures": [
+      "0.2.17",
+      "0.3.1"
+    ],
+    "crypto-common": [
+      "0.1.7",
+      "0.2.2"
+    ],
+    "digest": [
+      "0.10.7",
+      "0.11.3"
+    ],
+    "getrandom": [
+      "0.2.17",
+      "0.4.3"
+    ],
+    "windows-sys": [
+      "0.52.0",
+      "0.61.2"
+    ]
   },
   "workspaceLicenseIntent": "Apache-2.0",
-  "workspaceLicenseIntentReference": "docs/adr/0002-license-and-reference-policy.md"
+  "workspaceLicenseIntentReference": "docs/adr/0002-license-and-reference-policy.md",
+  "duplicateVersionReview": {
+    "reviewedAt": "owner-approved",
+    "getrandom": [
+      "0.2.17 arrives through ring 0.17.14 -> rustls 0.23.45 / rustls-webpki, the TLS stack behind sc-cdn HTTPS.",
+      "0.4.3 arrives through crypto-bigint 0.7.5 -> crypto-primes -> rsa, the password-encryption path in sc-proto.",
+      "The two majors are pinned by different upstream stacks, so unifying them would mean replacing either the TLS stack or the RSA stack; that is an ADR-level change with more risk than the duplication carries."
+    ],
+    "windows-sys": [
+      "0.52.0 arrives through ring (via rustls); 0.61.2 arrives through mio 1.2.3 -> tokio 1.53.1.",
+      "Both are Windows-target-only dependencies: no Linux build compiles either version, so the duplication is a lock-graph artifact."
+    ],
+    "prerelease": [
+      "rsa 0.10.0-rc.18 is a pre-release used on the account password encryption path. The owner approved continuing with it and tracking an upgrade to its stable release; this policy does not yet check pre-release status."
+    ]
+  }
 }
