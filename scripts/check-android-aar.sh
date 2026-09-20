@@ -17,6 +17,14 @@ classes="${PWD}/target/build/android-aar/verify/classes"
 local_maven="${PWD}/target/build/android-aar/local-maven/org/jetbrains/kotlin"
 project_cache="${PWD}/target/build/android-aar/project-cache"
 
+if [ ! -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" ]; then
+  printf '%s\n' "SC_ANDROID_TOOLCHAIN_MISSING: no NDK linker at ${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}; install the Android NDK or set ANDROID_NDK_HOME" >&2
+  exit 1
+fi
+if [ ! -x "${gradle}" ]; then
+  printf '%s\n' "SC_ANDROID_GRADLE_MISSING: no Gradle executable at ${gradle}; set GRADLE to an installed Gradle 8.x" >&2
+  exit 1
+fi
 test -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
 test -x "${gradle}"
 case "$(javac -version 2>&1)" in

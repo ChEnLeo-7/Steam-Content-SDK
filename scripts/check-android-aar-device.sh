@@ -19,9 +19,14 @@ runner="${package}/io.steamcontent.sdk.conformance.device.ConformanceInstrumenta
 entries="${output}/verify/apk-entries.txt"
 build_tools="${ANDROID_SDK_ROOT}/build-tools/35.0.0"
 
-test -x "${gradle}"
-test -x "${build_tools}/aapt"
-test -x "${build_tools}/apksigner"
+if [ ! -x "${gradle}" ]; then
+  printf '%s\n' "SC_ANDROID_GRADLE_MISSING: no Gradle executable at ${gradle}; set GRADLE to an installed Gradle 8.x" >&2
+  exit 1
+fi
+if [ ! -x "${build_tools}/aapt" ] || [ ! -x "${build_tools}/apksigner" ]; then
+  printf '%s\n' "SC_ANDROID_BUILD_TOOLS_MISSING: no aapt/apksigner under ${build_tools}; install the Android SDK build tools" >&2
+  exit 1
+fi
 mkdir -p "${output}/verify"
 
 aar_output="$("${root}/scripts/check-android-aar.sh")"

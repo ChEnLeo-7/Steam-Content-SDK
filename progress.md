@@ -521,11 +521,12 @@ Latest local evidence:
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
 | Rust tests | `./scripts/check.sh` passed 389 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
-| Android build | `./scripts/check-android.sh` **cannot run in this environment**: the Android NDK toolchain (`aarch64-linux-android-clang`) is absent, so the recorded claim that it passed is not reproducible here |
+| Android build | `./scripts/check-android.sh` passes after pointing `CC_/CXX_/AR_<target>` at the NDK's API-suffixed tools; NDK r27 ships only `aarch64-linux-android31-clang`, while cc-rs looks for the bare name, so the earlier recorded pass was not reproducible until this was fixed |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
 | C ABI | `./scripts/check-c.sh` builds and links `test-sources/native/c/c_smoke.c` against `sc-content-ffi` |
 | Java/Kotlin | Java consumer compilation and offline ARM64 AAR/Kotlin unit build passed |
 | C# | clean offline restore, Release build and native runtime conformance passed |
+| Bindings (clean consumers) | `./scripts/check-bindings.sh` passes for the clean C, C++, .NET, and Node consumers; the Java consumer is skipped with `SC_BINDINGS_JAVA_SKIPPED` because the ARM64 AAR cannot be built without Gradle |
 | Node | N-API addon, Promise/iterator/AbortSignal/Buffer runtime and HTTP Range tests passed |
 | Android AAR | ARM64 AAR/APK build, JNI linkage, ELF and package inspection passed; device runtime was not run because no Android device was connected |
 | HTTP fault | `./scripts/check-http-fault.sh` passes after regenerating an incomplete standalone lock file (see the full-suite note below); this check could not run at the baseline commit |
@@ -551,9 +552,16 @@ after the fix below. Four findings:
   was a pre-existing defect rather than a regression. Regenerating both lock files offline made both
   harnesses pass.
 - `check-supply-chain` fails on the two duplicate-version findings above, at the baseline too.
-- `check-android` cannot run because the NDK is absent; `check-c`, `check-cpp`, `check-node`,
-  `check-node-range`, `check-dotnet`, `check-abi`, `check-protocol`, `check-services`, and
-  `check-schema` all pass, so the local C/C++/managed/Node surfaces are unaffected.
+- `check-android` failed for a different reason than the record claimed: the NDK is present, but NDK
+  r27 ships only API-suffixed tool wrappers while cc-rs searches for `aarch64-linux-android-clang`.
+  Exporting `CC_/CXX_/AR_<target>` at the real tools makes the ARM64 and ARMv7 cross-build pass.
+- `check-bindings` could not reach its clean-consumer phase at all: it runs `check-android-aar.sh`
+  first, and that script exited silently when Gradle was absent, so `set -e` stopped the run. The
+  Java step is now reported as skipped with a distinct `SC_BINDINGS_JAVA_SKIPPED` line and the rest
+  proceeds. With that change the clean C, C++, .NET, and Node consumers all pass; the Java consumer
+  cannot be verified here because the AAR needs Gradle 8.12.1, which is not installed.
+- The three Android harness scripts now fail with an explicit reason (missing NDK linker, Gradle, or
+  build tools) instead of exiting 1 with no output, so a blocked check is never mistaken for a pass.
 
 This means several verification rows recorded earlier in this table were **overstated**, and they are
 corrected above. Nothing in the repository may be reported as verified here unless the listed command

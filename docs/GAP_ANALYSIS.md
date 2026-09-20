@@ -174,7 +174,7 @@ fixtures, logs, or generated reports:
 | Windows x86_64 host | Reachable build/runtime host | W4-2, W4-3 |
 | Reviewed schema/fixture material | Exact locked path plus review decision | W1-5, W2-1, W2-2 |
 | Supply-chain duplicate-version decision | Owner review of `getrandom` 0.2.17/0.4.3 and `windows-sys` 0.52.0/0.61.2, either as a narrow allowlist entry or by removing the duplication | W0-7 |
-| Android NDK toolchain | An installed NDK providing `aarch64-linux-android-clang` on the build host | W0-6, Android build evidence |
+| Android Gradle 8.12.1 | An installed Gradle at `/root/.gradle/wrapper/dists/gradle-8.12.1-bin/...` or a `GRADLE` override, required for the ARM64 AAR and therefore the Java consumer | W0-6, Java consumer evidence |
 | Exact Rust toolchain channel | Networked `rustup toolchain install <version>` or a vendored toolchain archive; only `stable` (1.98.0) is installed and no archive is cached locally | W0-4 |
 | Legal/provenance/supply-chain review | Recorded decisions | W6-* |
 
