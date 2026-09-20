@@ -38,7 +38,12 @@
 //! included in this repository.
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+
+mod filename;
 use aes::Aes256;
+pub use filename::{
+    decrypt_manifest_filename, encrypt_manifest_filename_for_fixture, FilenameDecryptError,
+};
 use sc_proto::{
     ContentManifestMetadata as WireContentManifestMetadata,
     ContentManifestPayload as WireContentManifestPayload,
