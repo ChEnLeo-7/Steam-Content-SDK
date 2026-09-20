@@ -68,12 +68,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   calls in the test module, and inserting by paren counting also matched a position that is not a call,
   which produced a syntax error. The reliable route is to add the parameter and then fix each call the
   compiler names, one `cargo check --all-targets` at a time, rather than computing insertion points.
-- [ ] Add the four decode-path cases the model change needs: a plaintext manifest still validates, an
+- [x] Add the four decode-path cases the model change needs: a plaintext manifest still validates, an
   encrypted manifest validates with the right key, an encrypted manifest without a key still reports
   `FilenamesEncrypted`, and a wrong key reports `FilenameDecryption`. Build the sections directly with the
   wire types (metadata with `filenames_encrypted`, a payload whose mapping filename is Base64 ciphertext
   from `encrypt_manifest_filename_for_fixture`, a bounded signature) and call `decode_content_manifest_parts`,
   copying the fixture shape of the existing synthetic-section test.
+
+  Implemented as `decode_path_handles_encrypted_filenames_with_and_without_a_key`: the plaintext
+  manifest validates with no key, the encrypted one validates with the right key and reports plaintext
+  names, the same manifest without a key still reports `FilenamesEncrypted`, and a wrong key reports
+  `FilenameDecryption`. The fixture reuses `real_manifest_fixture()` and rewrites the wire mapping's
+  filename with ciphertext from `encrypt_manifest_filename_for_fixture`, so no live buffer is involved.
 
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record

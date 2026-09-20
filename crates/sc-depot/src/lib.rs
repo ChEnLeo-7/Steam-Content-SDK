@@ -3602,6 +3602,108 @@ mod tests {
     }
 
     #[test]
+    fn decode_path_handles_encrypted_filenames_with_and_without_a_key() {
+        use base64::Engine;
+
+        const KEY: [u8; 32] = [0x33; 32];
+        const WRONG_KEY: [u8; 32] = [0x44; 32];
+        const IV: [u8; 16] = [0x22; 16];
+        let plaintext = "media/demo.bin";
+        let identity = ContentManifestIdentity {
+            app_id: AppId::new(7),
+            depot_id: DepotId::new(8),
+            manifest_id: ManifestId::new(9),
+        };
+        let (metadata, payload) = real_manifest_fixture();
+        let signature = real_manifest_signature();
+
+        // The plaintext case still validates, with no key involved at all.
+        let plain = decode_content_manifest_parts(
+            identity,
+            &metadata
+                .clone()
+                .into_wire()
+                .encode(ProtoLimits::default())
+                .unwrap(),
+            &payload
+                .clone()
+                .into_wire()
+                .encode(ProtoLimits::default())
+                .unwrap(),
+            &signature
+                .clone()
+                .into_wire()
+                .encode(ProtoLimits::default())
+                .unwrap(),
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plain.files()[0].filename().as_str(), plaintext);
+        assert!(!plain.filenames_encrypted());
+
+        // The encrypted case: the wire name is Base64 ciphertext and the metadata declares it.
+        let ciphertext =
+            encrypt_manifest_filename_for_fixture(plaintext.as_bytes(), &KEY, &IV).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+        let mut wire_metadata = metadata.clone().into_wire();
+        wire_metadata.filenames_encrypted = Some(true);
+        let mut wire_payload = payload.clone().into_wire();
+        wire_payload.mappings[0].filename = Some(encoded);
+        let metadata_bytes = wire_metadata.encode(ProtoLimits::default()).unwrap();
+        let payload_bytes = wire_payload.encode(ProtoLimits::default()).unwrap();
+        let signature_bytes = signature
+            .clone()
+            .into_wire()
+            .encode(ProtoLimits::default())
+            .unwrap();
+
+        // With the right key the names are decrypted before the path constructor sees them.
+        let decrypted = decode_content_manifest_parts(
+            identity,
+            &metadata_bytes,
+            &payload_bytes,
+            &signature_bytes,
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+            Some(&KEY),
+        )
+        .unwrap();
+        assert_eq!(decrypted.files()[0].filename().as_str(), plaintext);
+        assert!(!decrypted.filenames_encrypted());
+
+        // Without a key the previous rejection stands.
+        assert_eq!(
+            decode_content_manifest_parts(
+                identity,
+                &metadata_bytes,
+                &payload_bytes,
+                &signature_bytes,
+                ContentManifestDecodeLimits::default(),
+                ContentManifestLimits::default(),
+                None,
+            )
+            .err(),
+            Some(ContentManifestError::FilenamesEncrypted)
+        );
+
+        // A wrong key is a typed decryption failure, not a generic decode failure.
+        assert!(matches!(
+            decode_content_manifest_parts(
+                identity,
+                &metadata_bytes,
+                &payload_bytes,
+                &signature_bytes,
+                ContentManifestDecodeLimits::default(),
+                ContentManifestLimits::default(),
+                Some(&WRONG_KEY),
+            )
+            .err(),
+            Some(ContentManifestError::FilenameDecryption(_))
+        ));
+    }
+    #[test]
     fn rejects_real_manifest_identity_encryption_and_layout_errors() {
         let (mut metadata, mut payload) = real_manifest_fixture();
         let signature = real_manifest_signature();
