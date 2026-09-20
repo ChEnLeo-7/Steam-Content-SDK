@@ -140,6 +140,46 @@ No item in this wave may start before its Wave 1-4 prerequisites pass.
 | W6-4 | No published packaging, docs, or capability matrix. | Release artifacts, API reference, examples, migration guide, changelog, capability matrix. | `review` + `build` |
 | W6-5 | v1.0 publication. | Every claim backed by runtime evidence; publication gates closed. | `review` |
 
+## Resume Here
+
+Everything reachable without external input is done; the next action is a live run by the operator and
+a branch decision that follows from it. Nothing below requires guessing protocol behaviour.
+
+**Step 1 - establish whether the session itself is stable** (this probe never sends a ProductInfo
+request, so it separates a session failure from a ProductInfo failure):
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  session-liveness --account <account-name>
+```
+
+| Observed | Reading | Next engineering step |
+|---|---|---|
+| Every round `ok=true` | the session is stable under control traffic | go to Step 2; the failure is ProductInfo-specific |
+| A round fails with `cause=RemoteResult result=Some(n)` and `logged_off=1` | Steam ended the session deliberately (W1-6 handling already reports this and moves the state to `Disconnected`) | classify `n`, decide whether a replacement session should be reported or reclaimed, and record the live evidence |
+| A round fails with no logoff and `top_emsgs` naming unrelated traffic | the connection died with no ProductInfo involved | move to the transport layer: candidate selection, keepalive, and heartbeat policy |
+| `pi_responses>0` | would be a finding in itself, because this probe never requests ProductInfo | re-check the observation plumbing before anything else |
+
+**Step 2 - localize a ProductInfo failure** (only meaningful while Step 1 reports a stable session):
+
+```sh
+cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  pics-diagnose --account <account-name>
+```
+
+| Observed on a product-info step | Reading | Next engineering step |
+|---|---|---|
+| `pages=0` with `pi_responses>0` | Steam answered and this client did not accept the answer | fix the local routing or page-aggregation path the diagnostics point at |
+| `pages=0`, `pi_responses=0`, `logged_off>0` | Steam kicked the session instead of answering | handled as in Step 1 and recorded as a session-level limitation of that request |
+| `pi_responses=0`, `logged_off=0`, `top_emsgs` naming unrelated messages | Steam answered with something else | read `top_emsgs` before changing any request |
+| every step succeeds | the earlier failure was transient | re-run `content` once before changing anything |
+
+Running either command with `--transport wss` is the corresponding evidence for the WSS path (W1-2);
+it is currently expected to stop at `PasswordRsaPublicKey`, and a pass there would close that row.
+
+Two housekeeping decisions are also outstanding and do not need live access: the supply-chain
+duplicate-version allowlist (W0-7) and an installed Gradle 8.12.1 if the Java/AAR evidence is wanted.
+
 ## Critical Path
 
 ```text

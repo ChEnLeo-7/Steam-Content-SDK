@@ -63,6 +63,9 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
 | `logged_off>0` before the failure | Steam ended the session deliberately; read the associated EResult before changing anything |
 | `pi_responses>0` | Unexpected here: the probe never requests ProductInfo, so a delivery would itself be a finding |
 
+Both diagnosis modes accept `--transport wss` as well. That is the WSS evidence path: it is currently
+expected to stop at `PasswordRsaPublicKey`, and a pass there would close the WSS row.
+
 PICS interoperability diagnosis mode runs four bounded steps on the same authenticated session to
 localize a ProductInfo failure without changing any wire semantics: an access-token control request,
 PICS product info for the public test App `480`, PICS product info for the target App `431960`, and
