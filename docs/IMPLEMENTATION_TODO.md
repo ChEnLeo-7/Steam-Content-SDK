@@ -202,6 +202,17 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   therefore skipped without writing; read it first (`let (token, expiry) = stop_on!` and the
   `CandidateAuthorization::new` call that follows) and build one authorization per built candidate id.
 
+
+  **Scheme is excluded too.** With both HTTPS and plain HTTP offered per node and failover enabled, the
+  live run still ends in `unauthorized` on 431961 and `transport`/`InvalidResponse` on 431966 while reporting
+  `plain_http_candidates=3`, so the transport choice is not the difference: the same nodes served the
+  reference. What is left is the HTTP exchange itself. The next observational step, not another parameter
+  attempt, is to record the shape of our own exchange inside the SDK: the request method, whether the query
+  and the header were present, the response status line, the response header names (never values) and the
+  body length, so a refusal can be read instead of inferred. That belongs next to the existing failure
+  mapping in `sc-cdn`, reported through the receipt as short words, and it is the same instrument-first
+  pattern that resolved the session identity, the manifest encoding and the head parser.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
