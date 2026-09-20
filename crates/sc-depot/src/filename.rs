@@ -67,6 +67,8 @@ pub enum FilenameDecryptError {
     InvalidUtf8,
     /// The decoded name exceeded [`MAX_DECRYPTED_NAME_BYTES`].
     DecodedTooLong,
+    /// The stored name was not valid Base64.
+    InvalidBase64,
 }
 
 impl fmt::Display for FilenameDecryptError {
@@ -81,6 +83,7 @@ impl fmt::Display for FilenameDecryptError {
             Self::InvalidPadding => "manifest filename padding is invalid",
             Self::InvalidUtf8 => "decrypted manifest filename is not valid UTF-8",
             Self::DecodedTooLong => "decrypted manifest filename exceeds the accepted length",
+            Self::InvalidBase64 => "stored manifest filename is not valid Base64",
         };
         formatter.write_str(text)
     }
@@ -140,6 +143,38 @@ pub fn decrypt_manifest_filename(
     Ok(text.replace('\\', "/"))
 }
 
+/// Decrypts the names a decoded Manifest payload still holds encrypted.
+///
+/// The decode layer refuses a manifest whose metadata declares encrypted names, because every name must
+/// pass the validated path constructor. Decrypting here - on the decoded wire payload, before that
+/// constructor runs - keeps exactly one validated constructor in the model and matches the reference
+/// order of operations (parse the manifest, then decrypt its names). It returns how many names it
+/// decrypted.
+pub fn decrypt_payload_filenames(
+    payload: &mut crate::WireContentManifestPayload,
+    key: &[u8],
+) -> Result<u32, FilenameDecryptError> {
+    use base64::Engine;
+
+    let mut decrypted = 0_u32;
+    for mapping in &mut payload.mappings {
+        if let Some(name) = mapping.filename.as_deref() {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(name)
+                .map_err(|_| FilenameDecryptError::InvalidBase64)?;
+            mapping.filename = Some(decrypt_manifest_filename(&raw, key)?);
+            decrypted = decrypted.saturating_add(1);
+        }
+        if let Some(link) = mapping.linktarget.as_deref() {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(link)
+                .map_err(|_| FilenameDecryptError::InvalidBase64)?;
+            mapping.linktarget = Some(decrypt_manifest_filename(&raw, key)?);
+        }
+    }
+    Ok(decrypted)
+}
+
 /// Builds the ciphertext this module decrypts, for tests and for synthetic fixtures.
 ///
 /// Encrypting is the exact inverse: the first block is ECB of the IV, and the remainder is CBC of the
@@ -180,6 +215,40 @@ mod tests {
 
     const KEY: [u8; 32] = [0x5a; 32];
     const IV: [u8; BLOCK] = [0x11; BLOCK];
+
+    #[test]
+    fn decrypts_the_names_a_payload_still_holds_encrypted() {
+        use base64::Engine;
+
+        let name = b"materials/models/props_c17/oildrum001.mdl";
+        let ciphertext = encrypt_manifest_filename_for_fixture(name, &KEY, &IV).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+        let mut payload = sc_proto::ContentManifestPayload {
+            mappings: vec![sc_proto::ManifestFile {
+                filename: Some(encoded),
+                ..sc_proto::ManifestFile::default()
+            }],
+        };
+        assert_eq!(decrypt_payload_filenames(&mut payload, &KEY).unwrap(), 1);
+        assert_eq!(
+            payload.mappings[0].filename.as_deref(),
+            Some("materials/models/props_c17/oildrum001.mdl")
+        );
+    }
+
+    #[test]
+    fn rejects_a_payload_name_that_is_not_base64() {
+        let mut payload = sc_proto::ContentManifestPayload {
+            mappings: vec![sc_proto::ManifestFile {
+                filename: Some("not base64 ***".to_owned()),
+                ..sc_proto::ManifestFile::default()
+            }],
+        };
+        assert_eq!(
+            decrypt_payload_filenames(&mut payload, &KEY),
+            Err(FilenameDecryptError::InvalidBase64)
+        );
+    }
 
     #[test]
     fn decrypts_a_name_the_reference_scheme_encrypts() {

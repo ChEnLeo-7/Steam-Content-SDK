@@ -42,7 +42,8 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 mod filename;
 use aes::Aes256;
 pub use filename::{
-    decrypt_manifest_filename, encrypt_manifest_filename_for_fixture, FilenameDecryptError,
+    decrypt_manifest_filename, decrypt_payload_filenames, encrypt_manifest_filename_for_fixture,
+    FilenameDecryptError,
 };
 use sc_proto::{
     ContentManifestMetadata as WireContentManifestMetadata,

@@ -49,7 +49,11 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   wire layer**: the envelope decode accepts an optional Depot key, and when the manifest declares
   encrypted names it Base64-decodes and decrypts each name before `RelativePath::new` sees it. Without a
   key the current rejection stays. This keeps one validated path constructor, needs no policy flag in the
-  model, and matches the reference order of operations (parse, then decrypt the names).
+  model, and matches the reference order of operations (parse, then decrypt the names). The payload-level
+  primitive is done: `decrypt_payload_filenames` decrypts the names (and link targets) a decoded payload
+  still holds, with tests for a scheme-produced name and for invalid Base64; `base64` was already a
+  workspace dependency, so the edge added no package. What remains is threading the optional key through
+  `decode_content_manifest_envelope` so the rejection only fires when no key was supplied.
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).
