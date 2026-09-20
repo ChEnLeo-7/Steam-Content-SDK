@@ -46,6 +46,7 @@ pub use account_session::{
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
     AccountSessionProvider, AccountSessionProviderError, InMemoryAccountPasswordProvider,
     ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
+    SessionLivenessReport, SessionLivenessRound,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
@@ -2682,6 +2683,185 @@ mod tests {
             assert_eq!(provider.metrics().unwrap().state, SessionState::Authenticated);
 
             session.logout().await.unwrap();
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn session_liveness_probe_reports_the_round_a_connection_dies_on() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader, ProtoClientLogon,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage,
+                ProtoPicsAccessTokenResponse, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let config = CmClientConfig::default();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // ClientHello
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                assert_eq!(
+                    decode_message(
+                        decode_tcp_envelope(
+                            &[prefix.as_slice(), payload.as_slice()].concat(),
+                            config.envelope_limits
+                        )
+                        .unwrap(),
+                        LegacyHeaderKind::Basic,
+                        config.message_limits
+                    )
+                    .unwrap()
+                    .emsg
+                    .value(),
+                    message_ids::CLIENT_HELLO
+                );
+                // ClientLogon (token restore)
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf logon request")
+                };
+                assert!(ProtoClientLogon::decode(request.body, config.proto_limits).is_ok());
+                let body = ProtoClientLogonResponse {
+                    eresult: Some(1),
+                    heartbeat_seconds: Some(30),
+                    ..ProtoClientLogonResponse::default()
+                }
+                .encode(config.proto_limits)
+                .unwrap();
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        source_job: WireJobId::new(99),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    config.message_limits,
+                )
+                .unwrap();
+                stream
+                    .write_all(&encode_tcp_envelope(&response, config.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+
+                // Answer exactly one access-token control round, then drop the connection.
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                        .unwrap();
+                assert_eq!(
+                    request.emsg.value(),
+                    message_ids::CLIENT_PICS_ACCESS_TOKEN_REQUEST
+                );
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected protobuf token request")
+                };
+                let body = ProtoPicsAccessTokenResponse::default()
+                    .encode(config.proto_limits)
+                    .unwrap();
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::CLIENT_PICS_ACCESS_TOKEN_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        source_job: WireJobId::new(98),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    config.message_limits,
+                )
+                .unwrap();
+                stream
+                    .write_all(&encode_tcp_envelope(&response, config.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+                // The server closes here, with no ProductInfo request ever sent.
+            });
+
+            let endpoint =
+                CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp)
+                    .unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                        heartbeat_policy: None,
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::clone(&provider) as Arc<dyn SessionProvider>),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+            session
+                .restore_session("account-name", SecretText::new("refresh-token".to_owned()))
+                .await
+                .unwrap();
+
+            let report = provider
+                .probe_session_liveness(431_960, 4, Duration::from_millis(40))
+                .await
+                .unwrap();
+            assert_eq!(report.app_id, 431_960);
+            assert!(report.stopped_early, "the dead link must stop the probe");
+            assert_eq!(report.rounds.len(), 2);
+            assert!(report.rounds[0].succeeded);
+            assert!(report.rounds[0].connected);
+            assert!(!report.rounds[1].succeeded);
+            assert!(
+                report.rounds[1].cause.is_some(),
+                "a failed round must report a typed cause"
+            );
+            // The probe never sent ProductInfo, so no ProductInfo response can be observed.
+            for round in &report.rounds {
+                assert_eq!(round.product_info_responses_seen, 0);
+            }
             server.await.unwrap();
         });
     }

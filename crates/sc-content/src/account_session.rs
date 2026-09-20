@@ -49,6 +49,38 @@ pub struct AccountSessionConfig {
     pub heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
 }
 
+/// One round of a session-liveness probe: a control request on an established session.
+///
+/// The probe deliberately never sends a ProductInfo request, so it can tell whether a connection
+/// dies on its own after logon instead of being killed by the request under investigation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionLivenessRound {
+    /// Milliseconds since the probe started.
+    pub elapsed_ms: u64,
+    /// Whether the link still reported itself connected before the round.
+    pub connected: bool,
+    pub succeeded: bool,
+    pub cause: Option<AccountContentProbeCause>,
+    pub counters: CmClientCounters,
+    /// ProductInfo responses delivered so far, which must stay zero for this probe.
+    pub product_info_responses_seen: u64,
+    /// `ClientLoggedOff` messages delivered so far.
+    pub logged_off_seen: u64,
+    pub top_emsgs: [(u32, u32); 8],
+    pub top_emsg_count: u8,
+}
+
+/// The result of a bounded session-liveness probe.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionLivenessReport {
+    pub app_id: u32,
+    pub rounds: Vec<SessionLivenessRound>,
+    /// Session state after the probe.
+    pub final_state: ConnectionState,
+    /// Whether the probe stopped early because a round failed.
+    pub stopped_early: bool,
+}
+
 /// Redacted PICS metadata returned by one authenticated App probe.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountAppContentProbe {
@@ -578,6 +610,85 @@ pub struct ProductInfoDiagnosis {
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     AccountSessionProvider<C, P>
 {
+    /// Runs a bounded liveness probe on an established session without sending any ProductInfo
+    /// request.
+    ///
+    /// Each round issues one PICS access-token control request and reports whether it succeeded, what
+    /// the connection had delivered by then, and whether the link still reported itself connected. A
+    /// connection that dies here, with no ProductInfo request in flight, is failing for a reason that
+    /// has nothing to do with the ProductInfo path.
+    pub async fn probe_session_liveness(
+        &self,
+        app_id: u32,
+        rounds: u32,
+        interval: Duration,
+    ) -> Result<SessionLivenessReport, AccountContentProbeError> {
+        if app_id == 0 || rounds == 0 {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::InvalidInput,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let started = Instant::now();
+        let mut reported = Vec::new();
+        let mut stopped_early = false;
+        for round in 0..rounds {
+            if round != 0 && !interval.is_zero() {
+                tokio::time::sleep(interval).await;
+            }
+            let connected = client.is_connected();
+            let outcome = client
+                .get_pics_access_tokens_unvalidated(&[], &[app_id])
+                .await;
+            let observations = client.response_observations();
+            let (succeeded, cause) = match outcome {
+                Ok(_) => (true, None),
+                Err(error) => {
+                    let mapped =
+                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                    (false, Some(mapped.cause))
+                }
+            };
+            reported.push(SessionLivenessRound {
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                connected,
+                succeeded,
+                cause,
+                counters: client.counters(),
+                product_info_responses_seen: observations.product_info_responses_seen,
+                logged_off_seen: observations.logged_off_seen,
+                top_emsgs: observations.top_emsgs,
+                top_emsg_count: observations.top_emsg_count,
+            });
+            if !succeeded {
+                stopped_early = true;
+                break;
+            }
+        }
+        Ok(SessionLivenessReport {
+            app_id,
+            rounds: reported,
+            final_state: self.state(),
+            stopped_early,
+        })
+    }
+
     /// Performs one bounded authenticated PICS App probe without exposing token or buffer bytes.
     pub async fn probe_app_content(
         &self,

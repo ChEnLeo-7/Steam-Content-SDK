@@ -487,6 +487,14 @@ loopback test reproduces both signatures offline (a delivered ProductInfo answer
 accepted; a logged-off answer is observed while the waiter reports zero pages), so the next live run
 will distinguish "Steam refused" from "this client did not accept the answer".
 
+A session-liveness probe was added because the first live run cannot separate two explanations:
+Steam answering the ProductInfo request and then closing, or the connection dying on its own shortly
+after logon (the 41 decoded EMsgs during the ProductInfo step are consistent with ordinary post-logon
+session traffic). `probe_session_liveness` issues only PICS access-token control rounds - never a
+ProductInfo request - and reports per round whether the link was still connected, what it had
+delivered, and the typed cause of a failure, so the next live run can attribute the failure to the
+session or to the ProductInfo path.
+
 ## Verification Evidence
 
 Latest local evidence:
@@ -494,7 +502,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 385 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 386 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |

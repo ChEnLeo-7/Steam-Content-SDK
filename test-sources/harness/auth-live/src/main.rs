@@ -32,6 +32,8 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 // Bounded PICS interoperability diagnosis targets. App 480 is the long-standing public test app;
 // App 431960 is the approved Wallpaper Engine target.
+const SESSION_LIVENESS_ROUNDS: u32 = 4;
+const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
 const DIAGNOSIS_TARGET_APP_ID: u32 = 431_960;
 const DIAGNOSIS_PUBLIC_APP_ID: u32 = 480;
 
@@ -55,6 +57,7 @@ enum AccountProbe {
     None,
     Content,
     PicsDiagnosis,
+    SessionLiveness,
 }
 
 impl AccountProbe {
@@ -63,6 +66,7 @@ impl AccountProbe {
             Self::None => "none",
             Self::Content => "content",
             Self::PicsDiagnosis => "pics_diagnosis",
+            Self::SessionLiveness => "session_liveness",
         }
     }
 }
@@ -173,6 +177,24 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::Content,
             }
         }
+        Some("session-liveness") => {
+            let flag = arguments
+                .next()
+                .ok_or("session-liveness mode requires --account")?;
+            if flag != "--account" {
+                return Err("session-liveness mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::SessionLiveness,
+            }
+        }
         Some("pics-diagnose") => {
             let flag = arguments.next().ok_or("pics-diagnose mode requires --account")?;
             if flag != "--account" {
@@ -217,7 +239,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 )?,
             }
         }
-        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
+        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | session-liveness --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
     };
     Ok(mode)
 }
@@ -674,6 +696,51 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             probe.app_missing_token,
             probe.app_buffer_bytes,
             probe.app_size,
+        );
+    }
+    if probe == AccountProbe::SessionLiveness {
+        // Deliberately sends no ProductInfo request: it answers whether the connection dies on its own.
+        let report = provider
+            .probe_session_liveness(
+                DIAGNOSIS_TARGET_APP_ID,
+                SESSION_LIVENESS_ROUNDS,
+                SESSION_LIVENESS_INTERVAL,
+            )
+            .await
+            .map_err(|error| {
+                println!(
+                    "SC_SESSION_LIVENESS_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                );
+                "session liveness probe failed"
+            })?;
+        for round in &report.rounds {
+            let top = round
+                .top_emsgs
+                .iter()
+                .take(usize::from(round.top_emsg_count))
+                .map(|(emsg, count)| format!("{emsg}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "SC_SESSION_LIVENESS elapsed_ms={} connected={} ok={} cause={:?} rx_bytes={} envelopes={} emsgs={} pi_responses={} logged_off={} top_emsgs=[{}]",
+                round.elapsed_ms,
+                round.connected,
+                round.succeeded,
+                round.cause,
+                round.counters.received_bytes,
+                round.counters.completed_envelopes,
+                round.counters.decoded_emsgs,
+                round.product_info_responses_seen,
+                round.logged_off_seen,
+                top,
+            );
+        }
+        println!(
+            "SC_SESSION_LIVENESS_SUMMARY rounds={} stopped_early={} final_state={:?}",
+            report.rounds.len(),
+            report.stopped_early,
+            report.final_state
         );
     }
     if probe == AccountProbe::PicsDiagnosis {
