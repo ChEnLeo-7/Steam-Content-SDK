@@ -416,6 +416,19 @@ pub enum ProxyPolicy {
     Profile(String),
 }
 
+/// Where a CDN authorization token is carried.
+///
+/// The pinned reference puts the token in the request's query string rather than an `Authorization`
+/// header, which is why a live fetch answered `Unauthorized` while the header form was used.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AuthPlacement {
+    /// Send the token as an `Authorization` header.
+    #[default]
+    Header,
+    /// Append the token to the URL as its query string, as the reference does.
+    Query,
+}
+
 /// Trust configuration supplied to every injected request.
 pub trait TrustProvider {
     /// Returns a sanitized stable profile identifier understood by the injected client.
@@ -558,6 +571,8 @@ pub struct CdnConfig {
     pub observed_throughput_bytes_per_second: u64,
     /// Requests chunks with `Range: bytes=0-(length-1)` and requires a matching `206` response.
     pub use_chunk_ranges: bool,
+    /// Where the authorization token is carried.
+    pub auth_placement: AuthPlacement,
 }
 
 impl Default for CdnConfig {
@@ -568,6 +583,7 @@ impl Default for CdnConfig {
             proxy: ProxyPolicy::System,
             observed_throughput_bytes_per_second: 0,
             use_chunk_ranges: true,
+            auth_placement: AuthPlacement::Header,
         }
     }
 }
@@ -768,6 +784,12 @@ impl<H, T, A> CdnClient<H, T, A> {
                 _ => None,
             },
         };
+        let mut request = request;
+        if matches!(self.config.auth_placement, AuthPlacement::Query) {
+            if let Some(token) = request.authorization.take() {
+                request.url = format!("{}?{}", request.url, token.expose());
+            }
+        }
         self.begin_request(index)?;
         let result = self.attempt_active(index, &request, expected);
         let end_result = self.end_request(index);
@@ -1318,6 +1340,7 @@ mod tests {
             proxy: ProxyPolicy::Profile("corp-proxy".to_owned()),
             observed_throughput_bytes_per_second: 2,
             use_chunk_ranges: false,
+            auth_placement: AuthPlacement::Header,
         }
     }
 
