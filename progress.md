@@ -609,6 +609,23 @@ resulting gate are recorded in
 [`ADR 0021`](docs/adr/0021-pics-product-info-live-interoperability-gate.md); the PICS product-info
 path is frozen pending the schema-closure decision described there.
 
+**Snapshot audit that corrected the ADR (fetched, verified, not committed).** The owner approved
+adding `steam/steammessages_pics.steamclient.proto` from the pinned commit. A direct fetch of the
+corresponding raw URL returned HTTP `404`, so that assumption was wrong and was not written into any
+lock. The pinned commit tree (526 blobs, `truncated=false`) contains 114 files under `steam/` and none
+matching `pics` as a file name; the upstream default branch
+`d35adb23d7d48ad9673261f9572b60d1bfe06c12` also has none. Extracting the whole pinned snapshot
+(tarball 871430 bytes, written only under the ignored `target/schema-inputs/`) showed that every PICS
+definition in it is the legacy client set: EMsg `k_EMsgPICSBase = 8900` through
+`k_EMsgClientPICSPrivateBetaResponse = 8908` in `steam/enums_clientserver.proto`, with the message
+bodies in the already-locked `steam/steammessages_clientserver_appinfo.proto`, and no client-facing
+service returning App, Package, or Depot metadata. The extraction cross-checked the lock exactly: it
+reproduced the locked `steam/steammessages_clientserver_appinfo.proto` as
+`493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121`, so the same route yielded the
+candidate `steam/enums_clientserver.proto` (57429 bytes) as
+`adb589372df0119fe5abf1c36e674840a584206d6e4ba0e6df598c182e1f3d0c`.
+`tools/schema/schema-lock.json` was not modified (`git status` was clean after the fetch).
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
