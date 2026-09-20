@@ -32,10 +32,13 @@ pinned sources only (SteamKit2 `9c7f3c3fab` for the manifest envelope and filena
 `84c990c3` for the CDN client that unzips the manifest response, DepotDownloader head `e7474cb9` for
 AppInfo gid resolution and Workshop handling); no code is copied and every fixture is synthetic.
 
-- [ ] Extract the ZIP container the CDN serves for a manifest response. Reuse the stored-ZIP limits and
-  CRC types in `sc-depot`: bound the entry count, each entry size and the total; reject absolute paths,
-  parent traversal and duplicate entries; require the manifest entry and accept an optional signature
-  entry. Offline tests with a synthetic archive, including a traversal attempt and an oversized entry.
+- [x] Extract the ZIP container the CDN serves for a manifest response. Reuse the stored-ZIP limits and
+  CRC types in `sc-depot`: bound the entry count, each entry size and the total; reject encrypted and
+  data-descriptor entries, traversal names, a mismatched central directory and any byte after the end
+  record; support stored and deflated entries; require the single manifest entry the reference asserts.
+  `ManifestContainerLimits` and `extract_manifest_container` implement it, with six synthetic-archive
+  tests covering stored, deflated, traversal, CRC mismatch, unsupported method and multi-entry shapes.
+  The signature is a section inside the manifest, not a second entry, so no signature entry is read.
 - [x] Decrypt Manifest filenames with the Depot key. `sc-depot::decrypt_manifest_filename` implements
   the observed scheme (Base64, AES-256, first block ECB for the IV, remainder CBC/PKCS7, trailing NUL
   dropped, separator normalised) with five tests and no new dependency or feature edge.

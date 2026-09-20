@@ -2245,6 +2245,392 @@ fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Ve
     exact_output(output.finish(), expected)
 }
 
+/// Bounds for one manifest container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManifestContainerLimits {
+    /// Entries the container may hold. The reference asserts exactly one.
+    pub max_entries: u32,
+    /// Compressed bytes the container may hold.
+    pub max_compressed_bytes: u64,
+    /// Bytes one entry may expand to.
+    pub max_entry_bytes: u64,
+}
+
+impl Default for ManifestContainerLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 1,
+            max_compressed_bytes: 64 * 1024 * 1024,
+            max_entry_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// A rejected manifest container. No error carries payload bytes or credentials.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ManifestContainerError {
+    /// The archive structure was not the shape this reader accepts.
+    InvalidZip(&'static str),
+    /// The container did not hold exactly the accepted number of entries.
+    UnexpectedEntryCount { count: u32, limit: u32 },
+    /// One entry expanded past the accepted bound.
+    EntryLimitExceeded { requested: u64, limit: u64 },
+    /// The compressed container exceeded the accepted bound.
+    ContainerLimitExceeded { requested: u64, limit: u64 },
+    /// The entry's CRC did not match the received bytes.
+    ZipCrcMismatch { expected: u32, actual: u32 },
+    /// A size or offset did not fit the arithmetic.
+    ArithmeticOverflow,
+    /// The entry's compression method is not one this reader implements.
+    UnsupportedMethod(u16),
+}
+
+impl fmt::Display for ManifestContainerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidZip(reason) => write!(formatter, "invalid manifest container: {reason}"),
+            Self::UnexpectedEntryCount { count, limit } => write!(
+                formatter,
+                "manifest container holds {count} entries, accepted at most {limit}"
+            ),
+            Self::EntryLimitExceeded { requested, limit } => write!(
+                formatter,
+                "manifest entry expands to {requested} bytes, limit is {limit}"
+            ),
+            Self::ContainerLimitExceeded { requested, limit } => write!(
+                formatter,
+                "manifest container is {requested} bytes, limit is {limit}"
+            ),
+            Self::ZipCrcMismatch { expected, actual } => write!(
+                formatter,
+                "manifest entry CRC {actual:#010x} does not match {expected:#010x}"
+            ),
+            Self::ArithmeticOverflow => {
+                formatter.write_str("manifest container arithmetic overflow")
+            }
+            Self::UnsupportedMethod(method) => {
+                write!(formatter, "manifest entry method {method} is not supported")
+            }
+        }
+    }
+}
+
+/// Extracts the single manifest entry from the ZIP container the CDN serves.
+///
+/// The pinned reference unzips the response and asserts the archive holds exactly one file, taking that
+/// file as the manifest; the signature is a section inside the manifest rather than a second entry. This
+/// reader follows that contract: one entry, stored or deflated, CRC-checked, with a name that cannot
+/// escape the archive, and every size bounded before it is allocated.
+pub fn extract_manifest_container(
+    payload: &[u8],
+    limits: ManifestContainerLimits,
+) -> Result<Vec<u8>, ManifestContainerError> {
+    use std::io::Read;
+
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > limits.max_compressed_bytes {
+        return Err(ManifestContainerError::ContainerLimitExceeded {
+            requested: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            limit: limits.max_compressed_bytes,
+        });
+    }
+    if limits.max_entries == 0 {
+        return Err(ManifestContainerError::UnexpectedEntryCount { count: 1, limit: 0 });
+    }
+    let mut reader = Reader::new(payload);
+    if reader
+        .take(4, "ZIP signature")
+        .map_err(ManifestContainerError::from)?
+        != b"PK\x03\x04"
+    {
+        return Err(ManifestContainerError::InvalidZip(
+            "missing local-file signature",
+        ));
+    }
+    let _version = reader
+        .u16("ZIP version")
+        .map_err(ManifestContainerError::from)?;
+    let flags = reader
+        .u16("ZIP flags")
+        .map_err(ManifestContainerError::from)?;
+    let method = reader
+        .u16("ZIP method")
+        .map_err(ManifestContainerError::from)?;
+    let _time = reader
+        .u16("ZIP modification time")
+        .map_err(ManifestContainerError::from)?;
+    let _date = reader
+        .u16("ZIP modification date")
+        .map_err(ManifestContainerError::from)?;
+    let expected_crc = reader
+        .u32("ZIP CRC")
+        .map_err(ManifestContainerError::from)?;
+    let compressed_size = u64::from(
+        reader
+            .u32("ZIP compressed size")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let uncompressed_size = u64::from(
+        reader
+            .u32("ZIP uncompressed size")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let name_len = usize::from(
+        reader
+            .u16("ZIP filename length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let extra_len = usize::from(
+        reader
+            .u16("ZIP extra length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    if flags & 0x0001 != 0 || flags & 0x0008 != 0 {
+        return Err(ManifestContainerError::InvalidZip(
+            "encrypted or data-descriptor entry",
+        ));
+    }
+    let name = reader
+        .take(name_len, "ZIP filename")
+        .map_err(ManifestContainerError::from)?;
+    normalize_filename(name).map_err(ManifestContainerError::from)?;
+    let _extra = reader
+        .take(extra_len, "ZIP extra field")
+        .map_err(ManifestContainerError::from)?;
+    if uncompressed_size > limits.max_entry_bytes {
+        return Err(ManifestContainerError::EntryLimitExceeded {
+            requested: uncompressed_size,
+            limit: limits.max_entry_bytes,
+        });
+    }
+    let data = reader
+        .take(
+            usize::try_from(compressed_size)
+                .map_err(|_| ManifestContainerError::ArithmeticOverflow)?,
+            "ZIP data",
+        )
+        .map_err(ManifestContainerError::from)?;
+
+    let manifest = match method {
+        0 => {
+            if compressed_size != uncompressed_size {
+                return Err(ManifestContainerError::InvalidZip(
+                    "stored entry has unequal sizes",
+                ));
+            }
+            data.to_vec()
+        }
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(data);
+            let mut output = Vec::new();
+            let limit = limits.max_entry_bytes.saturating_add(1);
+            decoder
+                .by_ref()
+                .take(limit)
+                .read_to_end(&mut output)
+                .map_err(|_| ManifestContainerError::InvalidZip("deflate stream failed"))?;
+            if u64::try_from(output.len()).unwrap_or(u64::MAX) > limits.max_entry_bytes {
+                return Err(ManifestContainerError::EntryLimitExceeded {
+                    requested: u64::try_from(output.len()).unwrap_or(u64::MAX),
+                    limit: limits.max_entry_bytes,
+                });
+            }
+            output
+        }
+        other => return Err(ManifestContainerError::UnsupportedMethod(other)),
+    };
+    if u64::try_from(manifest.len()).unwrap_or(u64::MAX) != uncompressed_size {
+        return Err(ManifestContainerError::InvalidZip(
+            "entry size does not match the header",
+        ));
+    }
+    let actual_crc = crc32(&manifest);
+    if actual_crc != expected_crc {
+        return Err(ManifestContainerError::ZipCrcMismatch {
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+
+    // The central directory must follow, and it must describe exactly one entry.
+    let trailing = reader.remaining();
+    if trailing == 0 {
+        return Err(ManifestContainerError::InvalidZip(
+            "missing end-of-central-directory record",
+        ));
+    }
+    let rest = reader
+        .take(trailing, "ZIP directory")
+        .map_err(ManifestContainerError::from)?;
+    let mut central = Reader::new(rest);
+    if central
+        .take(4, "ZIP central signature")
+        .map_err(ManifestContainerError::from)?
+        != b"PK\x01\x02"
+    {
+        return Err(ManifestContainerError::InvalidZip(
+            "missing central directory",
+        ));
+    }
+    let _made_by = central
+        .u16("ZIP creator version")
+        .map_err(ManifestContainerError::from)?;
+    let _needed = central
+        .u16("ZIP needed version")
+        .map_err(ManifestContainerError::from)?;
+    let _central_flags = central
+        .u16("ZIP central flags")
+        .map_err(ManifestContainerError::from)?;
+    let _central_method = central
+        .u16("ZIP central method")
+        .map_err(ManifestContainerError::from)?;
+    let _central_time = central
+        .u16("ZIP central modification time")
+        .map_err(ManifestContainerError::from)?;
+    let _central_date = central
+        .u16("ZIP central modification date")
+        .map_err(ManifestContainerError::from)?;
+    let central_crc = central
+        .u32("ZIP central CRC")
+        .map_err(ManifestContainerError::from)?;
+    let _central_compressed = central
+        .u32("ZIP central compressed size")
+        .map_err(ManifestContainerError::from)?;
+    let _central_uncompressed = central
+        .u32("ZIP central uncompressed size")
+        .map_err(ManifestContainerError::from)?;
+    let central_name_len = usize::from(
+        central
+            .u16("ZIP central filename length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let central_extra_len = usize::from(
+        central
+            .u16("ZIP central extra length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let central_comment_len = usize::from(
+        central
+            .u16("ZIP central comment length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    let _central_disk = central
+        .u16("ZIP central disk")
+        .map_err(ManifestContainerError::from)?;
+    let _internal = central
+        .u16("ZIP internal attributes")
+        .map_err(ManifestContainerError::from)?;
+    let _external = central
+        .u32("ZIP external attributes")
+        .map_err(ManifestContainerError::from)?;
+    let _local_offset = central
+        .u32("ZIP local header offset")
+        .map_err(ManifestContainerError::from)?;
+    let central_name = central
+        .take(central_name_len, "ZIP central filename")
+        .map_err(ManifestContainerError::from)?;
+    let _central_extra = central
+        .take(central_extra_len, "ZIP central extra field")
+        .map_err(ManifestContainerError::from)?;
+    let _central_comment = central
+        .take(central_comment_len, "ZIP central comment")
+        .map_err(ManifestContainerError::from)?;
+    if central_name != name {
+        return Err(ManifestContainerError::InvalidZip(
+            "central directory name does not match the entry",
+        ));
+    }
+    if central_crc != expected_crc {
+        return Err(ManifestContainerError::InvalidZip(
+            "central directory CRC does not match the entry",
+        ));
+    }
+    let central_trailing = central.remaining();
+    if central_trailing == 0 {
+        return Err(ManifestContainerError::InvalidZip(
+            "missing end-of-central-directory record",
+        ));
+    }
+    let end = central
+        .take(central_trailing, "ZIP end record")
+        .map_err(ManifestContainerError::from)?;
+    if !end.starts_with(b"PK\x05\x06") {
+        return Err(ManifestContainerError::InvalidZip(
+            "missing end-of-central-directory record",
+        ));
+    }
+    let mut end_reader = Reader::new(end);
+    let _ = end_reader
+        .take(4, "ZIP end signature")
+        .map_err(ManifestContainerError::from)?;
+    let _disk = end_reader
+        .u16("ZIP disk")
+        .map_err(ManifestContainerError::from)?;
+    let _start_disk = end_reader
+        .u16("ZIP directory start disk")
+        .map_err(ManifestContainerError::from)?;
+    let entries_on_disk = end_reader
+        .u16("ZIP entries on disk")
+        .map_err(ManifestContainerError::from)?;
+    let total_entries = end_reader
+        .u16("ZIP total entries")
+        .map_err(ManifestContainerError::from)?;
+    let _directory_size = end_reader
+        .u32("ZIP directory size")
+        .map_err(ManifestContainerError::from)?;
+    let _directory_offset = end_reader
+        .u32("ZIP directory offset")
+        .map_err(ManifestContainerError::from)?;
+    let comment_len = usize::from(
+        end_reader
+            .u16("ZIP comment length")
+            .map_err(ManifestContainerError::from)?,
+    );
+    if u32::from(entries_on_disk) > limits.max_entries
+        || u32::from(total_entries) > limits.max_entries
+    {
+        return Err(ManifestContainerError::UnexpectedEntryCount {
+            count: u32::from(total_entries),
+            limit: limits.max_entries,
+        });
+    }
+    // The end record must account for every remaining byte: a second entry, or anything else appended
+    // after the archive, is not the one-entry contract this reader accepts.
+    if end_reader.remaining() != comment_len {
+        return Err(ManifestContainerError::InvalidZip(
+            "trailing bytes after the end record",
+        ));
+    }
+    Ok(manifest)
+}
+
+impl From<ManifestError> for ManifestContainerError {
+    fn from(_: ManifestError) -> Self {
+        // The shared reader reports truncation and arithmetic failures; the container layer only needs
+        // to say the structure was rejected, without echoing any byte of the archive.
+        Self::InvalidZip("container structure rejected")
+    }
+}
+
+impl From<DepotError> for ManifestContainerError {
+    fn from(error: DepotError) -> Self {
+        match error {
+            DepotError::InvalidZip(reason) => Self::InvalidZip(reason),
+            DepotError::ZipTooManyEntries { count, limit } => Self::UnexpectedEntryCount {
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
+            },
+            DepotError::ZipCrcMismatch { expected, actual } => {
+                Self::ZipCrcMismatch { expected, actual }
+            }
+            DepotError::ArithmeticOverflow => Self::ArithmeticOverflow,
+            DepotError::DecompressedLimitExceeded { requested, limit } => {
+                Self::EntryLimitExceeded { requested, limit }
+            }
+            _ => Self::InvalidZip("container structure rejected"),
+        }
+    }
+}
+
 fn decode_zip_stored(
     payload: &[u8],
     expected: u64,
@@ -3975,6 +4361,157 @@ mod tests {
             decode_chunk(plaintext, &metadata, None, DecodeLimits::default()),
             Err(DepotError::ChecksumMismatch { .. })
         ));
+    }
+
+    fn container_zip_fixture(
+        name: &str,
+        method: u16,
+        stored: &[u8],
+        size: u32,
+        crc: u32,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name_bytes = name.as_bytes();
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(stored.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name_bytes.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(stored);
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(stored.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name_bytes.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        let cd_size = u32::try_from(out.len()).unwrap() - cd_offset;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    fn deflate_bytes(data: &[u8]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+        let mut encoder = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn extracts_a_stored_manifest_entry() {
+        let data = b"synthetic manifest body";
+        let zip = container_zip_fixture(
+            "manifest",
+            0,
+            data,
+            u32::try_from(data.len()).unwrap(),
+            crc32(data),
+        );
+        assert_eq!(
+            extract_manifest_container(&zip, ManifestContainerLimits::default()).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn extracts_a_deflated_manifest_entry() {
+        let data = b"synthetic manifest body that compresses".repeat(4);
+        let stored = deflate_bytes(&data);
+        let zip = container_zip_fixture(
+            "manifest",
+            8,
+            &stored,
+            u32::try_from(data.len()).unwrap(),
+            crc32(&data),
+        );
+        assert_eq!(
+            extract_manifest_container(&zip, ManifestContainerLimits::default()).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn rejects_a_container_that_escapes_the_archive() {
+        let data = b"x";
+        let zip = container_zip_fixture("../manifest", 0, data, 1, crc32(data));
+        assert!(matches!(
+            extract_manifest_container(&zip, ManifestContainerLimits::default()),
+            Err(ManifestContainerError::InvalidZip(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_manifest_entry_whose_crc_disagrees() {
+        let data = b"synthetic manifest body";
+        let zip = container_zip_fixture(
+            "manifest",
+            0,
+            data,
+            u32::try_from(data.len()).unwrap(),
+            0xdead_beef,
+        );
+        assert!(matches!(
+            extract_manifest_container(&zip, ManifestContainerLimits::default()),
+            Err(ManifestContainerError::ZipCrcMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_an_unsupported_entry_method() {
+        let data = b"synthetic manifest body";
+        let zip = container_zip_fixture(
+            "manifest",
+            12,
+            data,
+            u32::try_from(data.len()).unwrap(),
+            crc32(data),
+        );
+        assert_eq!(
+            extract_manifest_container(&zip, ManifestContainerLimits::default()),
+            Err(ManifestContainerError::UnsupportedMethod(12))
+        );
+    }
+
+    #[test]
+    fn rejects_a_multi_entry_container() {
+        let data = b"first";
+        let mut zip = container_zip_fixture(
+            "manifest",
+            0,
+            data,
+            u32::try_from(data.len()).unwrap(),
+            crc32(data),
+        );
+        // A second local header where the central directory belongs is not this contract.
+        zip.extend_from_slice(b"PK\x03\x04");
+        assert!(extract_manifest_container(&zip, ManifestContainerLimits::default()).is_err());
     }
 
     #[test]

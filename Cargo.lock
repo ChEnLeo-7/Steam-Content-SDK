@@ -554,6 +554,7 @@ name = "sc-depot"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "flate2",
  "lzma-rs",
  "ruzstd",
  "sc-proto",
