@@ -720,6 +720,26 @@ depot identities were already available from the App-side document, and the Depo
 entitlement directly, so the Package link is recorded as an open route question rather than silently
 redefined: reaching it would need a reviewed route that is not in the current schema closure.
 
+**W2 inputs are complete and live.** With entitlement already proven by the Depot key, the last input
+the manifest fetch needs is which manifest to ask for, and the AppInfo document supplied it:
+
+```text
+app_id=480    manifests=[481:3183503801510301321]
+app_id=431960 manifests=[431961:3687007859740550172,431966:5369633619945201395]
+```
+
+So the WallHub target resolves to `431960 -> depot 431961 (manifest 3687007859740550172)` and
+`431960 -> depot 431966 (manifest 5369633619945201395)`, both with granted 32-byte Depot keys, and the
+public test App resolves to `480 -> depot 481 (manifest 3183503801510301321)`. Everything the real
+Manifest request needs - App, Depot, Manifest identity, Depot key, and entitlement - is now obtained
+from live Steam rather than from fixtures. `app_entry_carried_access=false` on both steps is expected:
+the reference sends the entry's access value, and Steam granted a zero value here while reporting
+`missing_access=false`, so the entry form is the reference's and nothing was withheld.
+
+What remains for W2 is the data plane itself: the request code, CDN authorization, the HTTPS fetch,
+Depot-key decryption, and the real envelope, ZIP and CRC verification. None of that exists yet beyond
+the synthetic intermediate model of ADR 0019, and it is the largest remaining block in the project.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
