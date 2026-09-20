@@ -2,7 +2,13 @@
 
 The complete dependency-ordered unattended queue is
 [`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md). This file records current evidence and
-the next executable slice; the TODO document records every remaining phase and exit gate.
+the next executable slice; the TODO document records every remaining phase and exit gate, and
+[`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md) is the convergence board with the critical path and the
+register of external inputs the remaining work depends on.
+
+Every row in the verification section below names a command that was actually run in this environment.
+Rows that could not be run say so with the reason, and no check is reported as passing unless it was
+observed to pass here.
 
 Last updated: 2026-09-19
 
@@ -537,6 +543,25 @@ Latest local evidence:
 | Content control-plane seam | `./scripts/check-services.sh` passed with 17 tests, doc-tests, and Clippy; the async grant seam now requires an explicit package entitlement and produces per-host CDN authorization records, while live Steam/PICS/license resolution remains open. `sc-content` additionally passes 25 tests including Rust-owned anonymous-session composition, platform-port validation, credential-safe account-auth failure classification, refresh-token CM-logon selection, Steam3 cause mapping, CM typed-message classification, bounded authenticated PICS probing, and content-probe error taxonomy |
 | Diff hygiene | `git diff --check` passed |
 | Secret scan | `./scripts/check-secrets.sh` is part of `./scripts/check.sh` and passed |
+
+### Verification Snapshot
+
+Run in this environment against commit `c220522` plus the documentation changes that follow it.
+
+| Command | Result |
+|---|---|
+| `./scripts/check.sh` | pass (format, 389 offline tests, Clippy with warnings denied, secret scan) |
+| `check-secrets`, `check-abi`, `check-protocol`, `check-services` | pass |
+| `check-c`, `check-cpp`, `check-dotnet`, `check-node`, `check-node-range` | pass |
+| `check-schema`, `check-android` | pass |
+| `check-http-fault`, `check-process-resume`, `check-bindings` | pass (see the note below) |
+| `check-supply-chain` | fail: two duplicate-version policy findings need an owner-reviewed allowlist (W0-7) |
+| `check-android-aar`, `check-android-aar-device` | cannot run: `SC_ANDROID_GRADLE_MISSING` (Gradle 8.12.1 is not installed) |
+| `check-android-device` | cannot run: `expected exactly one connected Android device, found 0`; `adb devices -l` lists none |
+
+Fourteen of the nineteen checks pass; the other four are blocked by an owner decision or by a missing
+local toolchain, never by an unknown failure. No check is recorded as passing without having been
+observed to pass here.
 
 ### Full Suite Re-Verification (round 26)
 
