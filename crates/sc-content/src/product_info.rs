@@ -630,6 +630,30 @@ fn read_text_block<'a>(
                 let under_depotids = path
                     .last()
                     .is_some_and(|name| name.eq_ignore_ascii_case(b"depotids"));
+                // The default-branch manifest identity sits at
+                // depots/<depot>/manifests/public/gid, so the container chain names the depot.
+                if key.eq_ignore_ascii_case(b"gid")
+                    && path.len() >= 5
+                    && path[1].eq_ignore_ascii_case(b"depots")
+                    && path[3].eq_ignore_ascii_case(b"manifests")
+                    && path[4].eq_ignore_ascii_case(b"public")
+                {
+                    if let (Some(depot_id), Some(manifest_id)) =
+                        (parse_identity(path[2]), parse_identity_u64(value))
+                    {
+                        if structure.depot_manifests.len() < MAX_DEPOT_IDS
+                            && !structure
+                                .depot_manifests
+                                .iter()
+                                .any(|entry| entry.depot_id == depot_id)
+                        {
+                            structure.depot_manifests.push(DepotManifestRef {
+                                depot_id,
+                                manifest_id,
+                            });
+                        }
+                    }
+                }
                 if is_depotid || under_depotids {
                     if let Some(id) = parse_identity(value) {
                         if !structure.depot_ids.contains(&id) {
@@ -643,6 +667,15 @@ fn read_text_block<'a>(
             }
         }
     }
+}
+
+/// Parses a decimal 64-bit identity from a text value, rejecting anything else.
+fn parse_identity_u64(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok().filter(|value| *value != 0)
 }
 
 /// Parses a decimal identity from a text value, rejecting anything else.
@@ -699,6 +732,15 @@ pub fn read_product_info(
     }
 }
 
+/// One depot's default-branch manifest identity, as the AppInfo document declares it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DepotManifestRef {
+    /// The depot the manifest belongs to.
+    pub depot_id: u32,
+    /// The manifest identity itself.
+    pub manifest_id: u64,
+}
+
 /// What one document yielded, without retaining any of its string values.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProductInfoStructure {
@@ -718,6 +760,8 @@ pub struct ProductInfoStructure {
     pub depot_section_numeric_keys: u32,
     /// A bounded sample of those child keys, all of them schema-level numeric identities.
     pub sample_depot_keys: Vec<Vec<u8>>,
+    /// The default-branch manifest each depot declared, in document order.
+    pub depot_manifests: Vec<DepotManifestRef>,
 }
 
 /// Collects the depot identities a product-info document defines.
@@ -971,6 +1015,38 @@ mod tests {
         assert_eq!(structure.depot_ids, vec![1, 228_990]);
     }
 
+    #[test]
+    fn reads_the_default_branch_manifest_identity() {
+        let mut document = br#"
+"appinfo"
+{
+	"depots"
+	{
+		"431961"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"1234567890123456789"
+					"size"		"42"
+				}
+			}
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        let (structure, _names) = read_product_info(&document, 64).expect("valid text document");
+        assert_eq!(
+            structure.depot_manifests,
+            vec![DepotManifestRef {
+                depot_id: 431_961,
+                manifest_id: 1_234_567_890_123_456_789
+            }]
+        );
+    }
     #[test]
     fn reads_text_depots_whose_key_is_the_identity() {
         // The live shape: `depots` maps the identity to its own block with no `depotid` child.

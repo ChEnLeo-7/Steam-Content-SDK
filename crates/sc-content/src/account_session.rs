@@ -724,6 +724,8 @@ pub struct ProductInfoDiagnosisStep {
     pub app_product_depot_section_numeric_keys: u32,
     /// A bounded sample of those keys.
     pub app_product_sample_depot_keys: Vec<String>,
+    /// The default-branch manifest identity each depot declared, as `depot:manifest` text.
+    pub app_product_manifests: Vec<String>,
     /// The App entry's `missing_token` flag, when Steam set one. The flag is a boolean only; the field
     /// is named for what it reports rather than for the wire name, and no access value is rendered.
     pub app_missing_access: Option<bool>,
@@ -1321,6 +1323,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_depot_section_keys: 0,
                 app_product_depot_section_numeric_keys: 0,
                 app_product_sample_depot_keys: Vec::new(),
+                app_product_manifests: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1355,6 +1358,7 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_depot_section_keys: 0,
                 app_product_depot_section_numeric_keys: 0,
                 app_product_sample_depot_keys: Vec::new(),
+                app_product_manifests: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1485,6 +1489,16 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                             .collect()
                     })
                     .unwrap_or_default(),
+                app_product_manifests: app_structure
+                    .as_ref()
+                    .map(|value| {
+                        value
+                            .depot_manifests
+                            .iter()
+                            .map(|entry| format!("{}:{}", entry.depot_id, entry.manifest_id))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 app_missing_access,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1519,6 +1533,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_depot_section_keys: 0,
                 app_product_depot_section_numeric_keys: 0,
                 app_product_sample_depot_keys: Vec::new(),
+                app_product_manifests: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -2354,6 +2369,7 @@ mod tests {
             app_product_depot_section_keys: 0,
             app_product_depot_section_numeric_keys: 0,
             app_product_sample_depot_keys: Vec::new(),
+            app_product_manifests: Vec::new(),
             app_missing_access: Some(false),
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
