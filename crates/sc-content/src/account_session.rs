@@ -1220,6 +1220,212 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .map(|entry| entry.manifest_id))
     }
 
+    /// Fetches one Depot's real Manifest over the CDN and reads it, reporting only redacted facts.
+    ///
+    /// The whole exchange happens inside this call: the request code, the CDN token and the URL built from
+    /// them are used here and never returned. The trust roots come from the operator-supplied bundle at
+    /// `ca_bundle_path`, because this SDK never selects system roots implicitly.
+    pub async fn probe_manifest(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        ca_bundle_path: &str,
+    ) -> Result<ManifestReceipt, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsProductInfo,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let mut receipt = ManifestReceipt {
+            app_id,
+            depot_id,
+            ..ManifestReceipt::default()
+        };
+        macro_rules! stop_on {
+            ($result:expr, $stage:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let mapped = map_content_probe_error($stage, error);
+                        receipt.cause = Some(mapped.cause);
+                        receipt.result = mapped.result;
+                        receipt.counters = client.counters();
+                        return Ok(receipt);
+                    }
+                }
+            };
+        }
+
+        let manifest_id = match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                receipt.cause = Some(AccountContentProbeCause::Protocol);
+                receipt.counters = client.counters();
+                return Ok(receipt);
+            }
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+                receipt.cause = Some(mapped.cause);
+                receipt.result = mapped.result;
+                receipt.counters = client.counters();
+                return Ok(receipt);
+            }
+        };
+        receipt.manifest_id = manifest_id;
+
+        let request_code = stop_on!(
+            client
+                .get_manifest_request_code(app_id, depot_id, manifest_id)
+                .await,
+            AccountContentProbeStage::PicsProductInfo
+        );
+        let servers = stop_on!(
+            client.get_content_servers(0, 8).await,
+            AccountContentProbeStage::PicsAccessToken
+        );
+        let depot_key = stop_on!(
+            client.get_depot_decryption_key(app_id, depot_id).await,
+            AccountContentProbeStage::PicsAccessToken
+        );
+
+        let mut candidates = Vec::new();
+        let mut authorizations = Vec::new();
+        for (index, server) in servers.iter().enumerate() {
+            let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            let id = format!("cdn-{index}");
+            let Ok(candidate) = sc_cdn::CdnCandidate::new(
+                id.clone(),
+                host.clone(),
+                "",
+                u32::try_from(index).unwrap_or(u32::MAX),
+            ) else {
+                continue;
+            };
+            let (token, expiry) = stop_on!(
+                client.get_cdn_auth_token(app_id, depot_id, &host).await,
+                AccountContentProbeStage::PicsAccessToken
+            );
+            let Ok(authorization) = sc_cdn::CandidateAuthorization::new(
+                id,
+                Some(
+                    sc_cdn::Secret::new(token.expose_secret().to_owned()).map_err(|_| {
+                        AccountContentProbeError {
+                            stage: AccountContentProbeStage::PicsAccessToken,
+                            cause: AccountContentProbeCause::Protocol,
+                            result: None,
+                            product_info_pages_received: None,
+                            product_info_response_pending: None,
+                            product_info_diagnostics: None,
+                        }
+                    })?,
+                ),
+                Some(expiry),
+            ) else {
+                continue;
+            };
+            candidates.push(candidate);
+            authorizations.push(authorization);
+        }
+        if candidates.is_empty() {
+            receipt.cause = Some(AccountContentProbeCause::Protocol);
+            receipt.counters = client.counters();
+            return Ok(receipt);
+        }
+
+        let Ok(bundle) = std::fs::read(ca_bundle_path) else {
+            receipt.cause = Some(AccountContentProbeCause::Protocol);
+            receipt.counters = client.counters();
+            return Ok(receipt);
+        };
+        let Ok(http) =
+            sc_cdn::TlsHttpClient::from_pem_bundle(&bundle, sc_cdn::TlsHttpClientConfig::default())
+        else {
+            receipt.cause = Some(AccountContentProbeCause::Protocol);
+            receipt.counters = client.counters();
+            return Ok(receipt);
+        };
+        let access = sc_cdn::DepotAccess {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+            depot_key,
+            manifest_request_code: request_code,
+            candidates,
+            candidate_authorizations: authorizations,
+        };
+        let config = sc_cdn::CdnConfig {
+            proxy: sc_cdn::ProxyPolicy::Direct,
+            ..sc_cdn::CdnConfig::default()
+        };
+        let mut cdn = match sc_cdn::CdnClient::new(
+            http,
+            OperatorTrustProfile,
+            sc_cdn::NoAuthorizationRefresh,
+            access,
+            config,
+        ) {
+            Ok(client) => client,
+            Err(_) => {
+                receipt.cause = Some(AccountContentProbeCause::Protocol);
+                receipt.counters = client.counters();
+                return Ok(receipt);
+            }
+        };
+        receipt.counters = client.counters();
+
+        // The CDN client's fetch is synchronous, so it runs on a blocking thread rather than stalling the
+        // async session that owns the connection to Steam.
+        let fetched = tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await;
+        let bytes = match fetched {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) | Err(_) => {
+                receipt.cause = Some(AccountContentProbeCause::TransportIo);
+                receipt.counters = client.counters();
+                return Ok(receipt);
+            }
+        };
+        receipt.received_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        receipt.sha256_hex = sc_depot::hex_lower(&sc_depot::received_bytes_sha256(&bytes));
+
+        let identity = sc_depot::ContentManifestIdentity {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+        };
+        match sc_depot::parse_downloaded_manifest(
+            identity,
+            &bytes,
+            sc_depot::ManifestContainerLimits::default(),
+            sc_depot::ContentManifestDecodeLimits::default(),
+            sc_depot::ContentManifestLimits::default(),
+            Some(&depot_key),
+        ) {
+            Ok(summary) => {
+                receipt.files = summary.files;
+                receipt.chunks = summary.chunks;
+                receipt.chunks_with_crc = summary.chunks_with_crc;
+                receipt.chunks_without_crc = summary.chunks_without_crc;
+                receipt.signature_bytes = summary.signature_bytes;
+                receipt.filenames_encrypted = summary.filenames_encrypted;
+            }
+            Err(_) => {
+                receipt.cause = Some(AccountContentProbeCause::Protocol);
+            }
+        }
+        receipt.counters = client.counters();
+        Ok(receipt)
+    }
+
     /// Requests one Depot decryption key and reports whether it was granted.
     ///
     /// This is the entitlement test the data plane needs: a granted key proves the account may read
@@ -1527,6 +1733,16 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 unknown_shape_count: observations.unknown_shape_count,
             }
         }
+    }
+}
+
+/// Names the operator-supplied trust bundle as the profile the CDN client reports.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct OperatorTrustProfile;
+
+impl sc_cdn::TrustProvider for OperatorTrustProfile {
+    fn profile_id(&self) -> &str {
+        "operator-bundle"
     }
 }
 
@@ -2424,6 +2640,33 @@ impl From<EventBusError> for AccountSessionProviderError {
     fn from(_value: EventBusError) -> Self {
         Self::EventBus
     }
+}
+
+/// Redacted receipt of one real Manifest fetch and read.
+///
+/// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
+/// manifest request code never leave this call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ManifestReceipt {
+    pub app_id: u32,
+    pub depot_id: u32,
+    pub manifest_id: u64,
+    /// Bytes the container held.
+    pub received_bytes: u64,
+    /// SHA-256 of exactly those bytes, lowercase hexadecimal.
+    pub sha256_hex: String,
+    pub files: u32,
+    pub chunks: u32,
+    pub chunks_with_crc: u32,
+    pub chunks_without_crc: u32,
+    /// Length of the signature section. Recorded, never verified.
+    pub signature_bytes: u64,
+    /// Whether the validated model still holds encrypted names.
+    pub filenames_encrypted: bool,
+    /// Typed cause when the fetch or the read stopped early.
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    pub counters: CmClientCounters,
 }
 
 #[cfg(test)]
