@@ -579,6 +579,33 @@ fn read_text_block<'a>(
                 if key.eq_ignore_ascii_case(b"depots") {
                     structure.has_depots = true;
                 }
+                // Observed shape: `depots` maps the depot identity to its own block, so the key itself
+                // is the identity and no `depotid` child is present. The numeric test keeps this from
+                // matching a descriptive key inside the same block.
+                if path
+                    .last()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"depots"))
+                {
+                    structure.depot_section_keys = structure.depot_section_keys.saturating_add(1);
+                    if structure.sample_depot_keys.len() < 6
+                        && !structure
+                            .sample_depot_keys
+                            .iter()
+                            .any(|seen| seen.as_slice() == key)
+                    {
+                        structure.sample_depot_keys.push(key.to_vec());
+                    }
+                    if let Some(id) = parse_identity(key) {
+                        structure.depot_section_numeric_keys =
+                            structure.depot_section_numeric_keys.saturating_add(1);
+                        if !structure.depot_ids.contains(&id) {
+                            if structure.depot_ids.len() >= MAX_DEPOT_IDS {
+                                return Err(ProductInfoError::TooManyDepots);
+                            }
+                            structure.depot_ids.push(id);
+                        }
+                    }
+                }
                 let value = match reader.next_token()? {
                     Some(TextToken::Key(value)) => value,
                     Some(TextToken::Open) => {
@@ -680,6 +707,12 @@ pub struct ProductInfoStructure {
     pub depth: usize,
     /// True when a `depots` key appeared, whether or not it yielded depot identities.
     pub has_depots: bool,
+    /// Direct child keys seen inside a `depots` block.
+    pub depot_section_keys: u32,
+    /// How many of those child keys were numeric, which is the shape that carries the identity itself.
+    pub depot_section_numeric_keys: u32,
+    /// A bounded sample of those child keys, all of them schema-level numeric identities.
+    pub sample_depot_keys: Vec<Vec<u8>>,
 }
 
 /// Collects the depot identities a product-info document defines.
@@ -933,6 +966,40 @@ mod tests {
         assert_eq!(structure.depot_ids, vec![1, 228_990]);
     }
 
+    #[test]
+    fn reads_text_depots_whose_key_is_the_identity() {
+        // The live shape: `depots` maps the identity to its own block with no `depotid` child.
+        let mut document = br#"
+"appinfo"
+{
+	"depots"
+	{
+		"1"
+		{
+			"config"
+			{
+				"installdir"		"x"
+			}
+		}
+		"228990"
+		{
+			"config"
+			{
+				"installdir"		"y"
+			}
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        let (structure, _names) = read_product_info(&document, 64).expect("valid text document");
+        assert!(structure.has_depots);
+        assert_eq!(structure.depot_ids, vec![1, 228_990]);
+        assert_eq!(structure.depot_section_numeric_keys, 2);
+        assert_eq!(structure.depot_section_keys, 2);
+        assert!(!structure.sample_depot_keys.is_empty());
+    }
     #[test]
     fn accepts_a_nul_terminated_text_document() {
         // Every live buffer ended this way: complete text, then one NUL byte.

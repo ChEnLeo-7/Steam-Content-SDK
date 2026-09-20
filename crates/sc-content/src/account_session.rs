@@ -659,6 +659,12 @@ pub struct ProductInfoDiagnosisStep {
     pub app_product_fingerprint: Option<crate::ProductInfoFingerprint>,
     /// True when the buffer exposed a `depots` section, whether or not it yielded depot identities.
     pub app_product_has_depots: bool,
+    /// Direct child keys the `depots` section held.
+    pub app_product_depot_section_keys: u32,
+    /// How many of those keys were numeric identities.
+    pub app_product_depot_section_numeric_keys: u32,
+    /// A bounded sample of those keys.
+    pub app_product_sample_depot_keys: Vec<String>,
     /// The App entry's `missing_token` flag, when Steam set one. The flag is a boolean only; the field
     /// is named for what it reports rather than for the wire name, and no access value is rendered.
     pub app_missing_access: Option<bool>,
@@ -1093,6 +1099,9 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_error: None,
                 app_product_fingerprint: None,
                 app_product_has_depots: false,
+                app_product_depot_section_keys: 0,
+                app_product_depot_section_numeric_keys: 0,
+                app_product_sample_depot_keys: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1124,6 +1133,9 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_error: None,
                 app_product_fingerprint: None,
                 app_product_has_depots: false,
+                app_product_depot_section_keys: 0,
+                app_product_depot_section_numeric_keys: 0,
+                app_product_sample_depot_keys: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1238,6 +1250,22 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_has_depots: app_structure
                     .as_ref()
                     .is_some_and(|value| value.has_depots),
+                app_product_depot_section_keys: app_structure
+                    .as_ref()
+                    .map_or(0, |value| value.depot_section_keys),
+                app_product_depot_section_numeric_keys: app_structure
+                    .as_ref()
+                    .map_or(0, |value| value.depot_section_numeric_keys),
+                app_product_sample_depot_keys: app_structure
+                    .as_ref()
+                    .map(|value| {
+                        value
+                            .sample_depot_keys
+                            .iter()
+                            .map(|key| String::from_utf8_lossy(key.as_slice()).into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 app_missing_access,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -1269,6 +1297,9 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_error: None,
                 app_product_fingerprint: None,
                 app_product_has_depots: false,
+                app_product_depot_section_keys: 0,
+                app_product_depot_section_numeric_keys: 0,
+                app_product_sample_depot_keys: Vec::new(),
                 app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
@@ -2101,6 +2132,9 @@ mod tests {
             app_product_error: None,
             app_product_fingerprint: None,
             app_product_has_depots: false,
+            app_product_depot_section_keys: 0,
+            app_product_depot_section_numeric_keys: 0,
+            app_product_sample_depot_keys: Vec::new(),
             app_missing_access: Some(false),
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
