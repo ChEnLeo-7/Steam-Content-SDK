@@ -740,6 +740,30 @@ What remains for W2 is the data plane itself: the request code, CDN authorizatio
 Depot-key decryption, and the real envelope, ZIP and CRC verification. None of that exists yet beyond
 the synthetic intermediate model of ADR 0019, and it is the largest remaining block in the project.
 
+**The Manifest authorization chain is live end to end.** Every step a real fetch needs before the
+bytes move is now verified against Steam:
+
+```text
+SC_MANIFEST_ACCESS app_id=431960 depot_id=431961 manifest_id=3687007859740550172 \
+  request_code_granted=true servers=3 host_available=true cdn_token_granted=true token_expiry=1789925564
+SC_DEPOT_KEY       app_id=431960 depot_id=431961 granted=true key_bytes=32
+SC_MANIFEST_ACCESS app_id=431960 depot_id=431966 manifest_id=5369633619945201395 \
+  request_code_granted=true servers=3 host_available=true cdn_token_granted=true token_expiry=1789932766
+SC_DEPOT_KEY       app_id=431960 depot_id=431966 granted=true key_bytes=32
+```
+
+So one call now resolves the manifest identity from the App's own document, obtains a manifest request
+code, lists content servers, authorizes a CDN token for a named host, and fetches the Depot key - and
+the probe reports only whether each step was granted plus a server count and token expiry, so the
+request code, the token, and any URL built from them never leave the client. A zero cell id was
+sufficient for `GetServersForSteamPipe` here, which is worth knowing before the fetch path relies on a
+cell.
+
+What is left in W2 is the data plane alone: the HTTPS fetch, Depot-key decryption, the real envelope
+and its signature section, ZIP and CRC validation, then download, resume and Range. None of that exists
+beyond the synthetic intermediate model, and two of its policy questions - the signature algorithm and
+key policy, and filename decryption - are still open in ADR 0019.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
