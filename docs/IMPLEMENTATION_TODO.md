@@ -114,6 +114,20 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   pinned: the header label keeping its trailing dashes made every end marker unmatchable, and a fixture
   label the repository secret scan correctly rejects.
 
+
+  **Wiring recipe (all types confirmed).** In `AccountSessionProvider`: resolve the manifest id, request code,
+  one CDN token and the Depot key with the calls already present. Load the operator CA bundle with
+  `sc_cdn::pem_certificates`, add each DER to a `rustls::RootCertStore`, build
+  `TlsHttpClient::from_root_certificates(roots, TlsHttpClientConfig::default())`, and implement the two-line
+  `TrustProvider` (only `profile_id` is required). Build one `CdnCandidate::new("cdn-{index}", host, "", index as u32)`
+  per server (an empty path prefix is accepted and means no prefix) and one matching
+  `CandidateAuthorization::new(id, Some(Secret::new(token)), Some(expiry))`. Assemble
+  `DepotAccess { app_id, depot_id, manifest_id, depot_key, manifest_request_code, candidates, candidate_authorizations }`,
+  then `CdnClient::new(http, trust, NoAuthorizationRefresh, access, CdnConfig { proxy: ProxyPolicy::Direct, ..default })`.
+  `fetch_manifest()` is synchronous, so run it through `tokio::task::spawn_blocking` and turn the bytes into a
+  receipt with `parse_downloaded_manifest`, `received_bytes_sha256` and `hex_lower`. Secrets stay inside this call;
+  the receipt carries no URL, token or request code.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
