@@ -16,7 +16,7 @@ use super::{
     UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
@@ -401,6 +401,7 @@ struct ClientOperationGuard<'a, C: AsyncCmChannel> {
     link: &'a mut AsyncTcpLink<C>,
     router: &'a mut MessageRouter,
     replayable_ids: &'a mut BTreeSet<RequestId>,
+    observations: &'a mut DeliveryObservations,
     armed: bool,
 }
 
@@ -409,13 +410,20 @@ impl<'a, C: AsyncCmChannel> ClientOperationGuard<'a, C> {
         link: &'a mut AsyncTcpLink<C>,
         router: &'a mut MessageRouter,
         replayable_ids: &'a mut BTreeSet<RequestId>,
+        observations: &'a mut DeliveryObservations,
     ) -> Self {
         Self {
             link,
             router,
             replayable_ids,
+            observations,
             armed: true,
         }
+    }
+
+    /// Records what one decoded message contributed.
+    fn observe(&mut self, message: &super::TypedCmMessage) {
+        self.observations.note(message);
     }
 
     fn link(&mut self) -> &mut AsyncTcpLink<C> {
@@ -456,6 +464,24 @@ pub struct AsyncReceivedCmMessage {
     pub routed: RouteOutcome,
 }
 
+/// Sanitized observations of what one connection actually delivered.
+///
+/// These exist to tell "Steam refused the request" apart from "Steam answered and this client did
+/// not accept the answer", which a timeout alone cannot distinguish.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CmResponseObservations {
+    /// ProductInfo responses decoded anywhere in this connection's lifetime.
+    pub product_info_responses_seen: u64,
+    /// `ClientLoggedOff` messages decoded in this connection's lifetime.
+    pub logged_off_seen: u64,
+    /// Up to eight most frequent decoded EMsg values with their counts, highest first.
+    pub top_emsgs: [(u32, u32); 8],
+    /// How many entries of [`CmResponseObservations::top_emsgs`] are populated.
+    pub top_emsg_count: u8,
+    /// Decoded messages whose EMsg did not fit the bounded histogram.
+    pub other_emsgs: u64,
+}
+
 /// Sanitized operation-level counters for one ProductInfo request attempt.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PicsProductInfoDiagnostics {
@@ -479,6 +505,14 @@ pub struct PicsProductInfoDiagnostics {
     pub failure_stage: Option<&'static str>,
     pub pages_received: u32,
     pub response_pending: Option<bool>,
+    /// ProductInfo responses decoded while this attempt was pending.
+    pub product_info_responses_seen: u64,
+    /// `ClientLoggedOff` messages decoded while this attempt was pending.
+    pub logged_off_seen: u64,
+    /// Most frequent EMsg values decoded while this attempt was pending.
+    pub top_emsgs: [(u32, u32); 8],
+    pub top_emsg_count: u8,
+    pub other_emsgs: u64,
 }
 
 /// A bounded response from a legacy unified service method.
@@ -563,6 +597,60 @@ pub struct AsyncCmClient<C = AsyncTcpChannel> {
     last_failure_stage: Option<&'static str>,
     /// Pending requests the caller explicitly marked as safe to re-issue after a connection loss.
     replayable_ids: BTreeSet<RequestId>,
+    /// Bounded, secret-free observations of what this connection delivered.
+    observations: DeliveryObservations,
+}
+
+/// Bounded, secret-free counters describing what one connection delivered.
+#[derive(Debug, Default)]
+struct DeliveryObservations {
+    product_info_responses_seen: u64,
+    logged_off_seen: u64,
+    emsg_histogram: BTreeMap<u32, u32>,
+    other_emsgs: u64,
+}
+
+impl DeliveryObservations {
+    /// Records what one decoded message contributed, including its bounded multi children.
+    fn note(&mut self, message: &super::TypedCmMessage) {
+        const MAX_DISTINCT_EMSGS: usize = 24;
+        if matches!(&message.body, TypedMessage::PicsProductInfoResponse(_)) {
+            self.product_info_responses_seen = self.product_info_responses_seen.saturating_add(1);
+        }
+        if matches!(&message.body, TypedMessage::ClientLoggedOff(_)) {
+            self.logged_off_seen = self.logged_off_seen.saturating_add(1);
+        }
+        let emsg = message.emsg.value();
+        if let Some(count) = self.emsg_histogram.get_mut(&emsg) {
+            *count = count.saturating_add(1);
+        } else if self.emsg_histogram.len() < MAX_DISTINCT_EMSGS {
+            self.emsg_histogram.insert(emsg, 1);
+        } else {
+            self.other_emsgs = self.other_emsgs.saturating_add(1);
+        }
+        for child in &message.multi_children {
+            self.note(child);
+        }
+    }
+
+    fn snapshot(&self) -> CmResponseObservations {
+        let mut entries: Vec<(u32, u32)> =
+            self.emsg_histogram.iter().map(|(k, v)| (*k, *v)).collect();
+        entries.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let mut top_emsgs = [(0_u32, 0_u32); 8];
+        let mut top_emsg_count = 0_u8;
+        for (index, entry) in entries.into_iter().take(8).enumerate() {
+            top_emsgs[index] = entry;
+            top_emsg_count = top_emsg_count.saturating_add(1);
+        }
+        CmResponseObservations {
+            product_info_responses_seen: self.product_info_responses_seen,
+            logged_off_seen: self.logged_off_seen,
+            top_emsgs,
+            top_emsg_count,
+            other_emsgs: self.other_emsgs,
+        }
+    }
 }
 
 const MAX_PICS_PRODUCT_INFO_PAGES: u32 = 256;
@@ -641,7 +729,13 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             last_decoded_emsg: None,
             last_failure_stage: None,
             replayable_ids: BTreeSet::new(),
+            observations: DeliveryObservations::default(),
         })
+    }
+
+    /// Returns what this connection has delivered, for live interoperability diagnosis.
+    pub fn response_observations(&self) -> CmResponseObservations {
+        self.observations.snapshot()
     }
 
     pub fn config(&self) -> CmClientConfig {
@@ -996,8 +1090,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             ClientHeartbeat { send_reply },
             self.config.message_limits,
         )?;
-        let mut operation =
-            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
+        let mut operation = ClientOperationGuard::new(
+            &mut self.link,
+            &mut self.router,
+            &mut self.replayable_ids,
+            &mut self.observations,
+        );
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -1039,8 +1137,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &body,
             self.config.message_limits,
         )?;
-        let mut operation =
-            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
+        let mut operation = ClientOperationGuard::new(
+            &mut self.link,
+            &mut self.router,
+            &mut self.replayable_ids,
+            &mut self.observations,
+        );
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -1061,8 +1163,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &body,
             self.config.message_limits,
         )?;
-        let mut operation =
-            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
+        let mut operation = ClientOperationGuard::new(
+            &mut self.link,
+            &mut self.router,
+            &mut self.replayable_ids,
+            &mut self.observations,
+        );
         operation.link().send_payload(&payload).await?;
         operation.disarm();
         self.last_sent = Instant::now();
@@ -1702,6 +1808,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         let receive_before = self.link.received_bytes();
         let envelopes_before = self.link.completed_envelopes();
         let decoded_before = self.decoded_emsgs;
+        let observed_before = self.response_observations();
         let (request_id, _) = match self.send_typed_request(request).await {
             Ok(value) => value,
             Err(source) => {
@@ -1754,6 +1861,16 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             diagnostics.elapsed_ms =
                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             diagnostics.failure_stage = self.last_failure_stage;
+            let observed_after = self.response_observations();
+            diagnostics.product_info_responses_seen = observed_after
+                .product_info_responses_seen
+                .saturating_sub(observed_before.product_info_responses_seen);
+            diagnostics.logged_off_seen = observed_after
+                .logged_off_seen
+                .saturating_sub(observed_before.logged_off_seen);
+            diagnostics.top_emsgs = observed_after.top_emsgs;
+            diagnostics.top_emsg_count = observed_after.top_emsg_count;
+            diagnostics.other_emsgs = observed_after.other_emsgs;
             let (diagnostic_read_stage, diagnostic_partial_bytes) = transport_read_timeout(&source);
             diagnostics.transport_read_stage = diagnostic_read_stage;
             diagnostics.transport_read_partial_bytes = diagnostic_partial_bytes;
@@ -1919,8 +2036,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn receive_typed(
         &mut self,
     ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
-        let mut operation =
-            ClientOperationGuard::new(&mut self.link, &mut self.router, &mut self.replayable_ids);
+        let mut operation = ClientOperationGuard::new(
+            &mut self.link,
+            &mut self.router,
+            &mut self.replayable_ids,
+            &mut self.observations,
+        );
         let payloads = match operation.link().receive_payloads().await {
             Ok(payloads) => payloads,
             Err(error) => {
@@ -1966,6 +2087,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             if let Some(emsg) = note_nested_emsgs(&typed, &mut self.decoded_emsgs)? {
                 self.last_decoded_emsg = Some(emsg);
             }
+            operation.observe(&typed);
             let response_pending = if contains_pics_product_info_response(&typed) {
                 // Route ProductInfo children individually so a terminal child completes the Job.
                 true
@@ -2867,6 +2989,129 @@ mod tests {
         assert_eq!(result.heartbeat_seconds, Some(30));
         assert_eq!(result.legacy_out_of_game_heartbeat_seconds, Some(60));
         assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    fn product_info_request() -> TypedMessage {
+        TypedMessage::PicsProductInfoRequest(ProtoPicsProductInfoRequest {
+            apps: vec![ProtoPicsProductAppInfoRequest {
+                app_id: 480,
+                access_token: ProtoSecretU64::new(0),
+                only_public_obsolete: Some(false),
+            }],
+            ..ProtoPicsProductInfoRequest::default()
+        })
+    }
+
+    /// Reads one request envelope from `stream`, so a test server can answer it.
+    async fn read_request_envelope(stream: &mut tokio::net::TcpStream) {
+        let mut prefix = [0_u8; 8];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let payload_len =
+            usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+        let mut payload = vec![0_u8; payload_len];
+        stream.read_exact(&mut payload).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delivered_product_info_answer_is_observable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_envelope(&mut stream).await;
+            let body = ProtoPicsProductInfoResponse::default()
+                .encode(limits.proto_limits)
+                .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_PICS_PRODUCT_INFO_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(4_242),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        // The waiter accepts a bounded unsolicited ProductInfo answer; the observation records it.
+        client
+            .request_pics_product_info(&product_info_request())
+            .await
+            .unwrap();
+        let observations = client.response_observations();
+        assert_eq!(observations.product_info_responses_seen, 1);
+        assert_eq!(observations.logged_off_seen, 0);
+        assert!(observations.top_emsg_count >= 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_logged_off_answer_is_observable_when_the_request_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_envelope(&mut stream).await;
+            // A kick that arrives while the request is pending, then the link closes: the waiter
+            // reports no pages, and only the observation can say Steam answered at all.
+            let body = super::super::ProtoClientLoggedOff { eresult: Some(6) }
+                .encode(limits.proto_limits)
+                .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LOGGED_OFF),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(4_243),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let error = match client
+            .request_pics_product_info(&product_info_request())
+            .await
+        {
+            Ok(_) => panic!("a logged-off answer must not complete a ProductInfo request"),
+            Err(error) => error,
+        };
+
+        let observations = client.response_observations();
+        assert_eq!(observations.product_info_responses_seen, 0);
+        assert_eq!(observations.logged_off_seen, 1);
+        let AsyncCmClientError::PicsProductInfoCollectionFailed { diagnostics, .. } = error else {
+            panic!("expected a typed collection failure")
+        };
+        assert_eq!(diagnostics.pages_received, 0);
+        assert_eq!(diagnostics.logged_off_seen, 1);
+        assert_eq!(diagnostics.product_info_responses_seen, 0);
         server.await.unwrap();
     }
 

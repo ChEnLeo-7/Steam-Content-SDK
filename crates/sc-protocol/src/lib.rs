@@ -25,8 +25,8 @@ pub use sc_proto::{
     ClientGetDepotDecryptionKey as ProtoClientGetDepotDecryptionKey,
     ClientGetDepotDecryptionKeyResponse as ProtoClientGetDepotDecryptionKeyResponse,
     ClientHello as ProtoClientHello, ClientLicense as ProtoClientLicense,
-    ClientLicenseList as ProtoClientLicenseList, ClientLogon as ProtoClientLogon,
-    ClientLogonResponse as ProtoClientLogonResponse,
+    ClientLicenseList as ProtoClientLicenseList, ClientLoggedOff as ProtoClientLoggedOff,
+    ClientLogon as ProtoClientLogon, ClientLogonResponse as ProtoClientLogonResponse,
     ClientServiceMethodLegacy as ProtoClientServiceMethodLegacy,
     ClientServiceMethodLegacyResponse as ProtoClientServiceMethodLegacyResponse,
     ContentManifestMetadata, ContentManifestPayload, ContentManifestSignature,
@@ -265,8 +265,8 @@ mod wslink;
 pub use async_client::{
     AnonymousLogonResult, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
     AsyncHeartbeatDecision, AsyncHeartbeatPolicy, AsyncReceivedCmMessage, CmClientCounters,
-    DiscoveryConnectPolicy, PendingDisposition, PicsProductInfoDiagnostics, ReplaySafety,
-    ServiceMethodResponse,
+    CmResponseObservations, DiscoveryConnectPolicy, PendingDisposition, PicsProductInfoDiagnostics,
+    ReplaySafety, ServiceMethodResponse,
 };
 #[cfg(feature = "tls")]
 pub use async_cm_directory::{fetch_cm_directory, AsyncCmDirectoryConfig, AsyncCmDirectoryError};

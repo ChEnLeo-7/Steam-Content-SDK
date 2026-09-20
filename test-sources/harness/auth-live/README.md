@@ -57,13 +57,18 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
   pics-diagnose --account account-name
 ```
 
-Interpretation, in the order the steps appear:
+Interpretation, in the order the steps appear. Each step also reports `pi_responses` (ProductInfo
+responses the connection delivered), `logged_off` (`ClientLoggedOff` messages delivered), and
+`top_emsgs` (the most frequent decoded EMsg values during that step), which separate "Steam refused"
+from "Steam answered and this client did not accept the answer":
 
 | Observed pattern | Reading |
 |---|---|
 | Control before and after both succeed, public App succeeds, target App fails | App-specific visibility or entitlement, not a framing defect |
-| Controls succeed but both product-info steps fail | ProductInfo is not served to this session; keep the path stopped and record the observation |
-| Control before succeeds, everything after fails, control after fails too | The failed request is killing the physical connection; treat as a transport/session-level result |
+| A product-info step fails with `pages=0` but `pi_responses>0` | Steam delivered ProductInfo responses that the waiter did not accept: a local routing or page-aggregation defect |
+| A product-info step fails with `pages=0`, `pi_responses=0`, `logged_off>0` | Steam kicked the session instead of answering; the request or its account context is refused |
+| A product-info step fails with `pi_responses=0`, `logged_off=0`, and `top_emsgs` naming unrelated messages | Steam answered with something else entirely; read `top_emsgs` before changing the request |
+| Control before succeeds, everything after fails, control after fails too, later steps showing unchanged counters | The failed request killed the physical connection and the later steps ran on a dead link, so they carry no independent information |
 | Every step succeeds | The earlier failure was transient; re-run `content` mode once before changing anything |
 
 The sequence never retries a failed step beyond its own single attempt, never broadens limits, and

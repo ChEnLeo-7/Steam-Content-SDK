@@ -694,8 +694,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             diagnosis.steps.len(),
         );
         for step in &diagnosis.steps {
+            let top = step
+                .top_emsgs
+                .iter()
+                .take(usize::from(step.top_emsg_count))
+                .map(|(emsg, count)| format!("{emsg}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?}",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -709,6 +716,9 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.counters.decoded_emsgs,
                 step.counters.channel_bytes_received,
                 step.counters.last_failure_stage,
+                step.product_info_responses_seen,
+                step.logged_off_seen,
+                top,
             );
         }
     }

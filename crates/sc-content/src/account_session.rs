@@ -557,6 +557,14 @@ pub struct ProductInfoDiagnosisStep {
     pub response_pending: Option<bool>,
     pub app_entries: u32,
     pub counters: CmClientCounters,
+    /// ProductInfo responses the connection delivered during this step. A value above zero while
+    /// `pages_received` is zero means Steam answered and this client did not accept the answer.
+    pub product_info_responses_seen: u64,
+    /// `ClientLoggedOff` messages the connection delivered during this step.
+    pub logged_off_seen: u64,
+    /// Most frequent decoded EMsg values during this step, highest first.
+    pub top_emsgs: [(u32, u32); 8],
+    pub top_emsg_count: u8,
 }
 
 /// Redacted result of one bounded PICS diagnosis run.
@@ -732,19 +740,27 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
         .get_pics_access_tokens_unvalidated(&[], &[app_id])
         .await
     {
-        Ok(tokens) => ProductInfoDiagnosisStep {
-            kind,
-            app_id,
-            succeeded: true,
-            cause: None,
-            result: None,
-            pages_received: None,
-            response_pending: None,
-            app_entries: u32::try_from(tokens.app_access_tokens.len()).unwrap_or(u32::MAX),
-            counters: client.counters(),
-        },
+        Ok(tokens) => {
+            let observations = client.response_observations();
+            ProductInfoDiagnosisStep {
+                kind,
+                app_id,
+                succeeded: true,
+                cause: None,
+                result: None,
+                pages_received: None,
+                response_pending: None,
+                app_entries: u32::try_from(tokens.app_access_tokens.len()).unwrap_or(u32::MAX),
+                counters: client.counters(),
+                product_info_responses_seen: observations.product_info_responses_seen,
+                logged_off_seen: observations.logged_off_seen,
+                top_emsgs: observations.top_emsgs,
+                top_emsg_count: observations.top_emsg_count,
+            }
+        }
         Err(error) => {
             let mapped = map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+            let observations = client.response_observations();
             ProductInfoDiagnosisStep {
                 kind,
                 app_id,
@@ -755,6 +771,10 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
                 counters: client.counters(),
+                product_info_responses_seen: observations.product_info_responses_seen,
+                logged_off_seen: observations.logged_off_seen,
+                top_emsgs: observations.top_emsgs,
+                top_emsg_count: observations.top_emsg_count,
             }
         }
     }
@@ -766,19 +786,27 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
     app_id: u32,
 ) -> ProductInfoDiagnosisStep {
     match client.get_pics_public_product_info(app_id).await {
-        Ok(product) => ProductInfoDiagnosisStep {
-            kind,
-            app_id,
-            succeeded: true,
-            cause: None,
-            result: None,
-            pages_received: None,
-            response_pending: product.response_pending,
-            app_entries: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
-            counters: client.counters(),
-        },
+        Ok(product) => {
+            let observations = client.response_observations();
+            ProductInfoDiagnosisStep {
+                kind,
+                app_id,
+                succeeded: true,
+                cause: None,
+                result: None,
+                pages_received: None,
+                response_pending: product.response_pending,
+                app_entries: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
+                counters: client.counters(),
+                product_info_responses_seen: observations.product_info_responses_seen,
+                logged_off_seen: observations.logged_off_seen,
+                top_emsgs: observations.top_emsgs,
+                top_emsg_count: observations.top_emsg_count,
+            }
+        }
         Err(error) => {
             let mapped = map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+            let observations = client.response_observations();
             ProductInfoDiagnosisStep {
                 kind,
                 app_id,
@@ -789,6 +817,10 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
                 counters: client.counters(),
+                product_info_responses_seen: observations.product_info_responses_seen,
+                logged_off_seen: observations.logged_off_seen,
+                top_emsgs: observations.top_emsgs,
+                top_emsg_count: observations.top_emsg_count,
             }
         }
     }
@@ -1543,6 +1575,19 @@ mod tests {
                 channel_bytes_received: Some(7),
                 last_failure_stage: Some("pics_product_info"),
             },
+            product_info_responses_seen: 1,
+            logged_off_seen: 0,
+            top_emsgs: [
+                (8904, 1),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            top_emsg_count: 1,
         };
         let rendered = format!("{step:?}");
         for forbidden in ["password", "token", "secret", "refresh"] {

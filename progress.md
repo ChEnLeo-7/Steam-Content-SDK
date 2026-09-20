@@ -459,6 +459,34 @@ gates are documented; the live composition root and product migrations are not y
   `CONTRIBUTING.md`, `SECURITY.md`, CI for Linux/Windows/Android build stages, fixture provenance,
   and reproducible local scripts.
 
+## Live Evidence: PICS ProductInfo Diagnosis (first successful run)
+
+The operator ran `pics-diagnose --account <name>` and reported (redacted): directory discovery
+returned 83 TCP and 38 WSS candidates; account authentication reached `Authenticated`; then:
+
+| Step | Outcome | Transport counters |
+|---|---|---|
+| `access_token_control_before` (App 431960) | ok, 1 matching entry | 6506 bytes, 8 envelopes, 35 EMsgs |
+| `product_info_known_public_app` (App 480) | **RemoteClosed**, pages 0, `transport_receive` | 8774 bytes, 21 envelopes, 76 EMsgs |
+| `product_info_target_app` (App 431960) | TransportOther | unchanged (8774 / 21 / 76) |
+| `access_token_control_after` | TransportOther | unchanged (8774 / 21 / 76) |
+
+Reading: the access-token control (EMsg 8905) succeeded on a healthy authenticated session, so the
+session and that request path are fine. The first ProductInfo request (EMsg 8903) ended in a remote
+close, and the connection delivered 2268 more bytes, 13 more envelopes, and 41 more decoded EMsgs
+before it closed - so Steam answered with messages and then closed rather than silently ignoring the
+request. Steps three and four saw no new bytes at all, which means they ran on an already-dead link
+and therefore carry no independent information about ProductInfo itself.
+
+This localizes the defect to the ProductInfo request (not entitlement, not rate limiting, not the
+session) and shows the earlier "no inbound bytes" reading was incomplete. Whether the delivered
+messages contained a ProductInfo response is now directly observable: the client records
+`product_info_responses_seen`, `logged_off_seen`, and a bounded top-EMsg histogram per attempt, and
+the harness prints `pi_responses=`, `logged_off=`, and `top_emsgs=` on every diagnosis step. A new
+loopback test reproduces both signatures offline (a delivered ProductInfo answer is observed and
+accepted; a logged-off answer is observed while the waiter reports zero pages), so the next live run
+will distinguish "Steam refused" from "this client did not accept the answer".
+
 ## Verification Evidence
 
 Latest local evidence:
@@ -466,7 +494,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 383 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 385 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android build | `./scripts/check-android.sh` passed for `aarch64-linux-android` using the installed NDK linker |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
