@@ -870,9 +870,10 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.app_product_error,
                 match step.app_product_fingerprint.as_ref() {
                     Some(value) => format!(
-                        "first_byte={} failed_at={} type_at_failure={:?} proto_tags={:?}",
+                        "first_byte={} failed_at={} type_at_failure={:?} proto_tags={:?} text_failed_at={} text_byte={:?} text_tokens={}",
                         value.first_byte, value.bkv_failed_at, value.bkv_type_at_failure,
-                        value.proto_tags
+                        value.proto_tags, value.text_failed_at, value.text_byte_at_failure,
+                        value.text_tokens_read
                     ),
                     None => "none".to_owned(),
                 },

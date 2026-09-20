@@ -300,6 +300,12 @@ pub struct ProductInfoFingerprint {
     pub bkv_nodes_before_failure: u32,
     /// Top-level protobuf `(field_number, wire_type)` pairs, when the buffer scans as one.
     pub proto_tags: Vec<(u32, u8)>,
+    /// Offset at which a text walk stopped, when the text path was taken.
+    pub text_failed_at: u32,
+    /// The byte at that offset, when the buffer still had one.
+    pub text_byte_at_failure: Option<u8>,
+    /// Text tokens read successfully before the walk stopped.
+    pub text_tokens_read: u32,
 }
 
 /// Reads a bounded varint at `cursor`, returning the value and the next offset.
@@ -349,6 +355,15 @@ pub fn fingerprint(buffer: &[u8], max_tags: usize) -> ProductInfoFingerprint {
     }
     out.bkv_nodes_before_failure = u32::try_from(walker.nodes()).unwrap_or(u32::MAX);
 
+    if matches!(out.first_byte, b'"' | b'{') {
+        let mut reader = TextKeyValues::new(buffer);
+        if read_text_with(&mut reader, 8).is_err() {
+            out.text_failed_at = u32::try_from(reader.cursor()).unwrap_or(u32::MAX);
+            out.text_byte_at_failure = buffer.get(reader.cursor()).copied();
+            out.text_tokens_read = u32::try_from(reader.tokens()).unwrap_or(u32::MAX);
+        }
+    }
+
     let mut cursor = 0_usize;
     let mut tags: Vec<(u32, u8)> = Vec::new();
     let mut plausible = true;
@@ -386,6 +401,7 @@ struct TextKeyValues<'a> {
     bytes: &'a [u8],
     cursor: usize,
     nodes: usize,
+    tokens: usize,
 }
 
 enum TextToken<'a> {
@@ -400,7 +416,18 @@ impl<'a> TextKeyValues<'a> {
             bytes,
             cursor: 0,
             nodes: 0,
+            tokens: 0,
         }
+    }
+
+    /// Byte offset the tokenizer has reached.
+    fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Tokens returned so far.
+    fn tokens(&self) -> usize {
+        self.tokens
     }
 
     fn next_token(&mut self) -> Result<Option<TextToken<'a>>, ProductInfoError> {
@@ -423,13 +450,19 @@ impl<'a> TextKeyValues<'a> {
                 }
                 b'{' => {
                     self.cursor = self.cursor.saturating_add(1);
+                    self.tokens = self.tokens.saturating_add(1);
                     return Ok(Some(TextToken::Open));
                 }
                 b'}' => {
                     self.cursor = self.cursor.saturating_add(1);
+                    self.tokens = self.tokens.saturating_add(1);
                     return Ok(Some(TextToken::Close));
                 }
-                b'"' => return Ok(Some(TextToken::Key(self.read_quoted()?))),
+                b'"' => {
+                    let key = self.read_quoted()?;
+                    self.tokens = self.tokens.saturating_add(1);
+                    return Ok(Some(TextToken::Key(key)));
+                }
                 _ => return Err(ProductInfoError::UnexpectedToken),
             }
         }
@@ -481,11 +514,18 @@ fn read_text(
     name_limit: usize,
 ) -> Result<(ProductInfoStructure, Vec<Vec<u8>>), ProductInfoError> {
     let mut reader = TextKeyValues::new(bytes);
+    read_text_with(&mut reader, name_limit)
+}
+
+fn read_text_with(
+    reader: &mut TextKeyValues<'_>,
+    name_limit: usize,
+) -> Result<(ProductInfoStructure, Vec<Vec<u8>>), ProductInfoError> {
     let mut structure = ProductInfoStructure::default();
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut path: Vec<&[u8]> = Vec::new();
     read_text_block(
-        &mut reader,
+        reader,
         &mut path,
         &mut structure,
         &mut names,
@@ -899,6 +939,13 @@ mod tests {
         let proto = vec![0x08, 0x2a, 0x12, 0x03, b'a', b'b', b'c'];
         let print = fingerprint(&proto, 8);
         assert_eq!(print.proto_tags, vec![(1, 0), (2, 2)]);
+
+        // A text document that stops early reports where and on which byte, and how far it got.
+        let broken = br#""appinfo" { "appid" 480 }"#;
+        let print = fingerprint(broken, 8);
+        assert_eq!(print.first_byte, b'"');
+        assert!(print.text_tokens_read >= 3);
+        assert!(print.text_byte_at_failure.is_some());
     }
 
     #[test]
