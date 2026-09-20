@@ -1,12 +1,12 @@
 use super::{
     decode_message, decode_typed_message, encode_basic_message, encode_client_heartbeat,
-    encode_protobuf_message_with_header, AsyncCmChannel, AsyncTcpChannel, AsyncTcpLink,
-    AsyncTcpLinkConfig, AsyncTcpLinkError, BasicHeader, BeginAuthSessionViaCredentialsRequest,
-    BeginAuthSessionViaCredentialsResponse, ClientHeartbeat, CmClientConfig, CmDiscovery,
-    CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg,
-    GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse, LegacyHeaderKind,
-    MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoClientHello,
-    ProtoError, ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse,
+    encode_extended_message, encode_protobuf_message_with_header, AsyncCmChannel, AsyncTcpChannel,
+    AsyncTcpLink, AsyncTcpLinkConfig, AsyncTcpLinkError, BasicHeader,
+    BeginAuthSessionViaCredentialsRequest, BeginAuthSessionViaCredentialsResponse, ClientHeartbeat,
+    CmClientConfig, CmDiscovery, CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure,
+    EMsg, ExtendedHeader, GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse,
+    LegacyHeaderKind, MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse,
+    ProtoClientHello, ProtoError, ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse,
     ProtoGetManifestRequestCodeRequest, ProtoGetManifestRequestCodeResponse,
     ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
     ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
@@ -1055,11 +1055,17 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         let job = self.allocate_wire_job()?;
         let request_id = self.router.register(emsg)?;
         let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
-        let payload = encode_basic_message(
+        // The legacy client messages travel under the extended header, which is the only one that can
+        // carry the session identity the pinned reference stamps on every outgoing message. A basic
+        // header has room for the two job identities alone, and a request without identity is a request
+        // the reference never makes - the same defect class that kept PICS ProductInfo unanswered.
+        let payload = encode_extended_message(
             emsg,
-            BasicHeader {
+            ExtendedHeader {
                 source_job: job,
-                ..BasicHeader::default()
+                steam_id: self.session_steam_id.unwrap_or_default(),
+                session_id: self.session_client_id.unwrap_or_default(),
+                ..ExtendedHeader::default()
             },
             body,
             self.config.message_limits,
@@ -3768,13 +3774,17 @@ mod tests {
             stream.read_exact(&mut payload).await.unwrap();
             let envelope = [prefix.as_slice(), payload.as_slice()].concat();
             let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            // The license request travels under the extended header, which is what can carry the
+            // session identity the pinned reference stamps on every outgoing message.
             let request =
-                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
-            let MessageHeader::Basic(fields) = request.header else {
-                panic!("expected basic legacy request")
+                decode_message(payload, LegacyHeaderKind::Extended, limits.message_limits).unwrap();
+            let MessageHeader::Extended(fields) = request.header else {
+                panic!("expected an extended legacy request")
             };
             assert_eq!(request.emsg.value(), message_ids::CLIENT_GET_LICENSES);
             assert!(request.body.is_empty());
+            assert_eq!(fields.steam_id, 0);
+            assert_eq!(fields.session_id, 0);
 
             let body = ProtoClientLicenseList {
                 eresult: Some(1),
