@@ -1304,48 +1304,57 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 continue;
             };
             let id = format!("cdn-{index}");
-            // The server record is the authority on the scheme: a node that only advertises plain HTTP
-            // cannot be reached over TLS, and every other case stays on HTTPS.
-            let scheme = match server.https_support.as_deref() {
-                Some(value) if value.eq_ignore_ascii_case("unsupported") => {
-                    plain_http = plain_http.saturating_add(1);
-                    sc_cdn::CandidateScheme::Http
-                }
-                _ => sc_cdn::CandidateScheme::Https,
-            };
-            let Ok(candidate) = sc_cdn::CdnCandidate::new(
-                id.clone(),
-                host.clone(),
-                "",
-                u32::try_from(index).unwrap_or(u32::MAX),
-            )
-            .map(|candidate| candidate.with_scheme(scheme)) else {
-                continue;
-            };
+            // A record that mandates HTTPS, or that says nothing, is tried over HTTPS first; the plain HTTP
+            // form is added as a second candidate unless the record forbids it, because the pinned reference
+            // reaches these nodes over HTTP and an https-only attempt was refused. Failover then decides which
+            // form the node actually answers.
+            let mandates_https = server
+                .https_support
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"));
+            let mut schemes = vec![sc_cdn::CandidateScheme::Https];
+            if !mandates_https {
+                schemes.push(sc_cdn::CandidateScheme::Http);
+            }
             let (token, expiry) = stop_on!(
                 client.get_cdn_auth_token(app_id, depot_id, &host).await,
                 AccountContentProbeStage::PicsAccessToken
             );
-            let Ok(authorization) = sc_cdn::CandidateAuthorization::new(
-                id,
-                Some(
-                    sc_cdn::Secret::new(token.expose_secret().to_owned()).map_err(|_| {
-                        AccountContentProbeError {
-                            stage: AccountContentProbeStage::PicsAccessToken,
-                            cause: AccountContentProbeCause::Protocol,
-                            result: None,
-                            product_info_pages_received: None,
-                            product_info_response_pending: None,
-                            product_info_diagnostics: None,
-                        }
-                    })?,
-                ),
-                Some(expiry),
-            ) else {
-                continue;
-            };
-            candidates.push(candidate);
-            authorizations.push(authorization);
+            let secret = sc_cdn::Secret::new(token.expose_secret().to_owned()).map_err(|_| {
+                AccountContentProbeError {
+                    stage: AccountContentProbeStage::PicsAccessToken,
+                    cause: AccountContentProbeCause::Protocol,
+                    result: None,
+                    product_info_pages_received: None,
+                    product_info_response_pending: None,
+                    product_info_diagnostics: None,
+                }
+            })?;
+            for scheme in schemes {
+                let label = match scheme {
+                    sc_cdn::CandidateScheme::Https => format!("{id}-https"),
+                    sc_cdn::CandidateScheme::Http => {
+                        plain_http = plain_http.saturating_add(1);
+                        format!("{id}-http")
+                    }
+                };
+                let Ok(candidate) = sc_cdn::CdnCandidate::new(
+                    label.clone(),
+                    host.clone(),
+                    "",
+                    u32::try_from(index).unwrap_or(u32::MAX),
+                )
+                .map(|candidate| candidate.with_scheme(scheme)) else {
+                    continue;
+                };
+                let Ok(authorization) =
+                    sc_cdn::CandidateAuthorization::new(label, Some(secret.clone()), Some(expiry))
+                else {
+                    continue;
+                };
+                candidates.push(candidate);
+                authorizations.push(authorization);
+            }
         }
         receipt.plain_http_candidates = plain_http;
         if candidates.is_empty() {
