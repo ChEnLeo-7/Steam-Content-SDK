@@ -150,6 +150,20 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   on one line); a multi-line anchor fails to match after formatting and the write is skipped, which is how
   the last attempt left the enum unpatched while the probe referenced it.
 
+
+  **Stop rule applied to the CDN authorization question.** Four placements were tried against the real
+  CDN - `Authorization` header, raw query, `?t=` query, and header plus `?t=` query - and each ended in
+  HTTP 401 (`cdn_error=unauthorized`) or an unparseable response on one depot while another host in the
+  same run behaved differently. Excluded so far: the manifest identity and request code resolve, the Depot
+  key is granted, the token is requested per host and for that same host, `manifest_request_code` passes the
+  client's non-zero validation, and the transport now parses a real head (a genuine bug that was fixed and
+  covered). Not yet explained: why this session's CDN token is refused for these manifests.
+  **Next evidence step, not another attempt: black-box the reference.** Run the pinned reference
+  (DepotDownloader with the SteamKit2 assemblies already present in the sibling environment) against this
+  same account and manifest. If it succeeds, the difference is in our request construction and can be
+  diffed; if it fails too, the refusal is account or environment level rather than ours. This is the same
+  technique that located the session-identity defect, and it costs one operator run instead of N guesses.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
