@@ -45,9 +45,10 @@ use tokio::task::JoinHandle;
 pub use account_session::{
     AccountAppContentProbe, AccountContentProbeCause, AccountContentProbeError,
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
-    AccountSessionProvider, AccountSessionProviderError, InMemoryAccountPasswordProvider,
-    PackageDepotProbe, PicsEmptyRequestProbe, ProductInfoDiagnosis, ProductInfoDiagnosisKind,
-    ProductInfoDiagnosisStep, SessionLivenessReport, SessionLivenessRound,
+    AccountSessionProvider, AccountSessionProviderError, DepotKeyProbe,
+    InMemoryAccountPasswordProvider, PackageDepotProbe, PicsEmptyRequestProbe,
+    ProductInfoDiagnosis, ProductInfoDiagnosisKind, ProductInfoDiagnosisStep,
+    SessionLivenessReport, SessionLivenessRound,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};

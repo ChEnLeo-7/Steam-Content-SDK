@@ -57,6 +57,7 @@ enum AccountProbe {
     None,
     Content,
     Packages,
+    DepotKey,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -68,6 +69,7 @@ impl AccountProbe {
             Self::None => "none",
             Self::Content => "content",
             Self::Packages => "packages",
+            Self::DepotKey => "depot_key",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -179,6 +181,22 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 account,
                 transport,
                 probe: AccountProbe::Content,
+            }
+        }
+        Some("depot-key") => {
+            let flag = arguments.next().ok_or("depot-key mode requires --account")?;
+            if flag != "--account" {
+                return Err("depot-key mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::DepotKey,
             }
         }
         Some("packages") => {
@@ -795,6 +813,32 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             after.rounds.first().map(|round| round.succeeded).unwrap_or(false),
             after.rounds.first().and_then(|round| round.cause),
         );
+    }
+    if probe == AccountProbe::DepotKey {
+        // The WallHub target App and the two depots its product-info document declared.
+        for depot_id in [431_961_u32, 431_966_u32] {
+            let report = provider
+                .probe_depot_key(431_960, depot_id)
+                .await
+                .map_err(|error| {
+                    println!(
+                        "SC_DEPOT_KEY_FAILED stage={:?} cause={:?} result={:?}",
+                        error.stage, error.cause, error.result
+                    );
+                    "depot key probe failed"
+                })?;
+            println!(
+                "SC_DEPOT_KEY app_id={} depot_id={} granted={} key_bytes={} cause={:?} result={:?} emsgs={} envelopes={}",
+                report.app_id,
+                report.depot_id,
+                report.granted,
+                report.key_bytes,
+                report.cause,
+                report.result,
+                report.counters.decoded_emsgs,
+                report.counters.completed_envelopes,
+            );
+        }
     }
     if probe == AccountProbe::Packages {
         let report = provider

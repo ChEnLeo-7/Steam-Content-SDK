@@ -599,6 +599,23 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
 /// Packages the license probe reads in one run, so the request stays bounded.
 const MAX_PROBE_PACKAGES: usize = 8;
 
+/// Redacted result of one Depot decryption key request.
+///
+/// The key itself never leaves this struct: only whether Steam granted one, its byte length, and the
+/// typed outcome are reported.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DepotKeyProbe {
+    pub app_id: u32,
+    pub depot_id: u32,
+    /// True when Steam returned a key of the expected length.
+    pub granted: bool,
+    /// Bytes in the returned key, or zero when none was returned.
+    pub key_bytes: u32,
+    pub cause: Option<AccountContentProbeCause>,
+    pub result: Option<i32>,
+    pub counters: CmClientCounters,
+}
+
 /// Redacted result of resolving the account's license packages to depot identities.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PackageDepotProbe {
@@ -1041,6 +1058,50 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_buffer_bytes,
             app_size: app.and_then(|value| value.size),
         })
+    }
+
+    /// Requests one Depot decryption key and reports whether it was granted.
+    ///
+    /// This is the entitlement test the data plane needs: a granted key proves the account may read
+    /// that Depot, and the key is the input the real Manifest and download paths require. The request
+    /// is the same typed call a working client makes, so a refusal here is an entitlement answer rather
+    /// than a framing question.
+    pub async fn probe_depot_key(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+    ) -> Result<DepotKeyProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::Licenses,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let mut probe = DepotKeyProbe {
+            app_id,
+            depot_id,
+            ..DepotKeyProbe::default()
+        };
+        match client.get_depot_decryption_key(app_id, depot_id).await {
+            Ok(key) => {
+                probe.granted = key.iter().any(|byte| *byte != 0);
+                probe.key_bytes = u32::try_from(key.len()).unwrap_or(u32::MAX);
+            }
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                probe.cause = Some(mapped.cause);
+                probe.result = mapped.result;
+            }
+        }
+        probe.counters = client.counters();
+        Ok(probe)
     }
 
     /// Resolves the account's license packages to the depot identities those packages declare.
