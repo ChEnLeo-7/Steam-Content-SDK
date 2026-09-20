@@ -1,6 +1,6 @@
 # ADR 0021: PICS ProductInfo Live Interoperability Gate
 
-Status: accepted (live finding, corrected model, reopened with the reference request contract)
+Status: accepted (live finding; local defect identified by black-box comparison and fixed)
 
 ## Context
 
@@ -96,6 +96,36 @@ obtained by the same fetch route as the locked files, and it cross-checks: the s
 reproduced the already-locked `steam/steammessages_clientserver_appinfo.proto` as
 `493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121`, matching the lock exactly.
 Nothing was written to `tools/schema/schema-lock.json`, and no fetched byte was committed.
+
+### Resolved: the defect was local, and it is fixed
+
+The black-box comparison settled the open question. A throwaway probe (outside both repositories, using
+the reference only through its public API, printing counts and EResult values only) authenticated the
+same account the same way this client does - the modern unified-auth flow - and asked the same question
+for the public App `480`:
+
+```text
+REF_AUTH ok=True account_matches=True steamid_present=True token_present=True
+REF_LOGON result=OK steamid_present=True
+REF_PICS app_id=480 job_complete=True timed_out=False
+REF_PICS_CALLBACK apps=1 packages=0 unknown_apps=0 unknown_packages=0 pending=False meta_only=False \
+  first_change_number=38135326 first_missing_token=False
+```
+
+The reference receives a complete ProductInfo answer on this host, for this account, for this App,
+while this client timed out. Environment and account are therefore excluded, and the defect is local.
+Two probe corrections were needed before that result meant anything, and both are worth keeping in the
+record: the first version treated "not connected yet" as terminal, and the second used the legacy CM
+password logon, which a modern account rejects - the flow this client already uses is the modern one.
+
+The fix applies the difference that was already visible in the reference source: `CMClient.Send`
+assigns the session SteamID and session id to every outgoing message, and `SteamClient` exposes
+`SessionID`/`SessionToken`, while this client left both unset. `AsyncCmClient` now remembers the
+identity a logon response delivers and stamps it into the protobuf header of every typed request,
+unless the caller set the field explicitly. A regression test drives a real logon response carrying
+`steam_id` and `client_session_id = 42` and asserts that the next request carries both on the wire.
+
+Status: closed for the W1-1 question; the live confirmation run is the remaining step.
 
 ## Consequences
 

@@ -626,6 +626,35 @@ candidate `steam/enums_clientserver.proto` (57429 bytes) as
 `adb589372df0119fe5abf1c36e674840a584206d6e4ba0e6df598c182e1f3d0c`.
 `tools/schema/schema-lock.json` was not modified (`git status` was clean after the fetch).
 
+**Black-box comparison resolved W1-1: the defect was local.** A throwaway .NET probe outside both
+repositories used the reference implementation only through its public API (SteamKit2 3.4.0 from the
+sibling environment), authenticated the same account through the same modern unified-auth flow this
+client uses, and asked the same question for the public App `480`:
+
+```text
+REF_AUTH ok=True account_matches=True steamid_present=True token_present=True
+REF_LOGON result=OK steamid_present=True
+REF_PICS app_id=480 job_complete=True timed_out=False
+REF_PICS_CALLBACK apps=1 packages=0 unknown_apps=0 unknown_packages=0 pending=False meta_only=False \
+  first_change_number=38135326 first_missing_token=False
+```
+
+The reference gets a complete ProductInfo answer on this host, for this account, for this App, while
+this client timed out on every attempt. Environment and account are therefore excluded. Two probe
+corrections were needed first, and both are part of the record: the first version treated "not
+connected yet" as terminal, and the second used the legacy CM password logon, which a modern account
+rejects with `InvalidPassword` - the modern unified-auth flow is what this client already used. The
+probe was verified credential-free (`REF_CONNECT_ONLY ok=True`) before the real run.
+
+The fix applies the difference already visible in the reference source: `CMClient.Send` assigns the
+session SteamID and session id to every outgoing message and `SteamClient` exposes
+`SessionID`/`SessionToken`, while this client sent `ProtoHeaderFields::default()` and stored no
+identity. `AsyncCmClient` now remembers the identity a logon response delivers and stamps it into
+every typed request header unless the caller set the field explicitly, and
+`async_client_stamps_the_logon_session_identity_on_later_requests` asserts that both values reach the
+wire after a logon response carrying `steam_id` and `client_session_id = 42`. The canonical gate
+passes; the live confirmation run is the remaining step.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct

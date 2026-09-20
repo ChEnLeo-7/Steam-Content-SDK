@@ -623,6 +623,14 @@ pub struct AsyncCmClient<C = AsyncTcpChannel> {
     replayable_ids: BTreeSet<RequestId>,
     /// Bounded, secret-free observations of what this connection delivered.
     observations: DeliveryObservations,
+    /// SteamID stamped on outgoing messages, learned from the logon response header.
+    ///
+    /// The pinned reference assigns the session's SteamID and session id to every outgoing message
+    /// (`CMClient.Send`). Requests such as PICS ProductInfo are entitlement-scoped, so a request
+    /// without them is a request the reference never makes.
+    session_steam_id: Option<u64>,
+    /// Client session id stamped on outgoing messages, learned from the logon response header.
+    session_client_id: Option<i32>,
 }
 
 /// Bounded, secret-free counters describing what one connection delivered.
@@ -791,6 +799,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             last_failure_stage: None,
             replayable_ids: BTreeSet::new(),
             observations: DeliveryObservations::default(),
+            session_steam_id: None,
+            session_client_id: None,
         })
     }
 
@@ -1072,6 +1082,25 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     }
 
     /// Sends a typed request with caller-selected header fields and an explicit replay decision.
+    /// Fills in the session identity the pinned reference stamps on every outgoing message.
+    ///
+    /// A caller that set a field explicitly keeps it; the stored logon identity only fills gaps. Until
+    /// a logon response has been seen there is nothing to stamp, so pre-logon traffic is unchanged.
+    fn stamp_session_identity(&self, fields: &mut ProtoHeaderFields) {
+        if fields.steam_id.is_none() {
+            fields.steam_id = self.session_steam_id;
+        }
+        if fields.client_session_id.is_none() {
+            fields.client_session_id = self.session_client_id;
+        }
+    }
+
+    /// Remembers the session identity a logon response delivered.
+    fn remember_session_identity(&mut self, steam_id: Option<u64>, client_session_id: Option<i32>) {
+        self.session_steam_id = steam_id.filter(|value| *value != 0);
+        self.session_client_id = client_session_id;
+    }
+
     pub async fn send_typed_request_with_header_and_replay(
         &mut self,
         message: &TypedMessage,
@@ -1083,8 +1112,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         let emsg = EMsg::new(emsg_value);
         let job = self.allocate_wire_job()?;
         let request_id = self.router.register(emsg)?;
-        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
         fields.source_job = job;
+        self.stamp_session_identity(&mut fields);
+        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
         let payload =
             encode_protobuf_message_with_header(emsg, &fields, &body, self.config.message_limits)?;
         pending.bind_job(job)?;
@@ -1136,8 +1166,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let job = self.allocate_wire_job()?;
         let request_id = self.router.register(emsg)?;
-        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
         fields.source_job = job;
+        self.stamp_session_identity(&mut fields);
+        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
         let payload =
             encode_protobuf_message_with_header(emsg, &fields, body, self.config.message_limits)?;
         pending.bind_job(job)?;
@@ -1263,7 +1294,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                         actual: response_message.emsg,
                     });
                 };
-                return Ok(AnonymousLogonResult {
+                let result = AnonymousLogonResult {
                     eresult: response
                         .eresult
                         .unwrap_or(AnonymousLogonResult::DEFAULT_ERESULT),
@@ -1276,7 +1307,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     heartbeat_seconds: response.heartbeat_seconds,
                     legacy_out_of_game_heartbeat_seconds: response
                         .legacy_out_of_game_heartbeat_seconds,
-                });
+                };
+                self.remember_session_identity(result.steam_id, result.client_session_id);
+                return Ok(result);
             }
         }
     }
@@ -2081,7 +2114,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     // matching the locally registered request. The typed response is sufficient
                     // for session bootstrap; discard the stale local correlation entry.
                     let _ = self.router.cancel(request_id);
-                    return logon_result_from_message(logon_message);
+                    let result = logon_result_from_message(logon_message)?;
+                    self.remember_session_identity(result.steam_id, result.client_session_id);
+                    return Ok(result);
                 }
                 let RouteOutcome::Completed {
                     request_id: completed,
@@ -4593,6 +4628,114 @@ mod tests {
         assert_eq!(result.eresult, 1);
         assert_eq!(result.heartbeat_seconds, Some(30));
         assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_stamps_the_logon_session_identity_on_later_requests() {
+        // The pinned reference assigns the session SteamID and session id to every outgoing message.
+        // An entitlement-scoped request such as PICS ProductInfo sent without them is a request the
+        // reference never makes, so after logon both values must be on the wire.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf {
+                fields: logon_fields,
+                ..
+            } = request.header
+            else {
+                panic!("expected protobuf logon request")
+            };
+
+            let body = ProtoClientLogonResponse {
+                eresult: Some(1),
+                heartbeat_seconds: Some(30),
+                ..ProtoClientLogonResponse::default()
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(99),
+                    target_job: logon_fields.source_job,
+                    steam_id: Some(76561198000000001),
+                    client_session_id: Some(42),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf PICS request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::CLIENT_PICS_ACCESS_TOKEN_REQUEST
+            );
+            assert_eq!(fields.steam_id, Some(76561198000000001));
+            assert_eq!(fields.client_session_id, Some(42));
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let result = client
+            .access_token_logon(
+                "account",
+                super::super::ProtoSecretString::new("access-token"),
+                Some(76561198000000001),
+                Some(7),
+                Some(super::super::synthetic_machine_id(b"test-machine")),
+                65_581,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.eresult, 1);
+        assert_eq!(result.client_session_id, Some(42));
+        client
+            .send_typed_request(&TypedMessage::PicsAccessTokenRequest(
+                ProtoPicsAccessTokenRequest {
+                    package_ids: Vec::new(),
+                    app_ids: vec![480],
+                },
+            ))
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 
