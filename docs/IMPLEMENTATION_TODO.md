@@ -56,9 +56,15 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `decode_content_manifest_envelope` so the rejection only fires when no key was supplied. Landing that
   needs care: the file contains more than one call shaped like the payload decode
   (`WireContentManifestPayload::decode_with_manifest_limits_and_memory_strict`), so an anchor that matches
-  the first occurrence edits the wrong decode path and leaves `depot_key` out of scope. Identify the exact
-  function by line before editing, and prefer a local block around the wire decode over restructuring the
-  conversion call.
+  the first occurrence edits the wrong decode path and leaves `depot_key` out of scope. The shape is now
+  known exactly: `decode_content_manifest_envelope` only frames the sections and calls
+  `decode_content_manifest_parts`, which is the function holding the wire decode and the final
+  `validate_content_manifest`. The recipe that compiles: add `depot_key: Option<&[u8]>` as the last
+  parameter of `parts`, wrap the wire decode in a block that calls `decrypt_manifest_payload_names`
+  before `try_content_manifest_payload_from_wire`, pass the key through from a new public
+  `decode_content_manifest_envelope_with_key` (the old name delegates with `None`), add the
+  `FilenameDecryption` error variant and display arm, and append `None` to **both** `parts` call sites in
+  the test module (the earlier attempt missed the second one and the gate reverted the change).
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).
