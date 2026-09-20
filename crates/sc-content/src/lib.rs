@@ -56,8 +56,8 @@ pub use host_ports::{
     HostPortError, HostProxyPolicy, HostTrustRoots, MAX_TRUST_ROOTS, MAX_TRUST_ROOT_BYTES,
 };
 pub use product_info::{
-    collect_depot_ids, distinct_names, fingerprint, KeyValuesWalker, NodeValue, ProductInfoError,
-    ProductInfoFingerprint, ProductInfoStructure,
+    collect_depot_ids, distinct_names, fingerprint, partial_text_names, KeyValuesWalker, NodeValue,
+    ProductInfoError, ProductInfoFingerprint, ProductInfoStructure,
 };
 pub use sc_protocol::CmClientCounters;
 

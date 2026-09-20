@@ -1197,6 +1197,10 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                     Err(error) => {
                         app_error = Some(product_info_error_word(error));
                         app_fingerprint = Some(crate::product_info::fingerprint(&app_buffer, 12));
+                        app_names = crate::product_info::partial_text_names(&app_buffer, 12)
+                            .into_iter()
+                            .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
+                            .collect();
                         None
                     }
                 }

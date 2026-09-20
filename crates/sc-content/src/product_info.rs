@@ -612,6 +612,26 @@ fn parse_identity(bytes: &[u8]) -> Option<u32> {
     text.parse::<u32>().ok().filter(|value| *value != 0)
 }
 
+/// Reports the field names a text document exposed before it stopped making sense.
+///
+/// A rejected document is still informative: the keys read before the failure state where the layout
+/// diverged. Names are schema-level facts, so reporting them keeps the values out of the picture.
+pub fn partial_text_names(bytes: &[u8], limit: usize) -> Vec<Vec<u8>> {
+    let mut reader = TextKeyValues::new(bytes);
+    let mut structure = ProductInfoStructure::default();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<&[u8]> = Vec::new();
+    let _ = read_text_block(
+        &mut reader,
+        &mut path,
+        &mut structure,
+        &mut names,
+        limit,
+        false,
+    );
+    names
+}
+
 /// Reads a product-info buffer under either encoding and reports its structure.
 ///
 /// The encoding is chosen from the first non-whitespace byte: `"` or `{` is the text encoding, and
