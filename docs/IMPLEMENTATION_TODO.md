@@ -164,6 +164,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   diffed; if it fails too, the refusal is account or environment level rather than ours. This is the same
   technique that located the session-identity defect, and it costs one operator run instead of N guesses.
 
+  **The black-box is ready to write.** SteamKit2 3.4.0 in the sibling environment carries the whole
+  reference path, so no network fetch or new package is needed: `new SteamKit2.CDN.Client(steamClient)` with
+  `DownloadManifestAsync(depotId, manifestId, manifestRequestCode, server, depotKey, proxyServer, cdnAuthToken)`,
+  plus `SteamContent.GetServersForSteamPipe(cellId, maxNumServers)`,
+  `GetManifestRequestCode(depotId, appId, manifestId, branch, branchPasswordHash)` and
+  `GetCDNAuthToken(app, depot, host_name)`. The probe goes in `/tmp` (outside both repositories), uses the
+  modern credentials flow already proven for the PICS comparison, fetches only the manifest, and prints just
+  whether it succeeded and the file/chunk counts, so no URL or token is exposed. A sibling DepotDownloader
+  build exists but is WallHub-modified and its help refuses to run without `-app`, so it can start downloading
+  content and is not suitable for a bounded metadata comparison.
+
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
