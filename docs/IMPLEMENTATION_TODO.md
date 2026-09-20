@@ -24,6 +24,49 @@ W1-1, W1-5, and W1-7.
 verifiable exit condition and an evidence class. This queue defines the next executable item; that file
 defines what remains. When the two disagree, follow this queue and correct the other file.
 
+## W2 Data Plane: Manifest And Content (ordered, current focus)
+
+The authorization and identity half is live-verified (App -> Depot -> manifest identity -> request code
+-> CDN host/token -> Depot key). These items cover the bytes. Reference behaviour was read from the
+pinned sources only (SteamKit2 `9c7f3c3fab` for the manifest envelope and filenames, SteamKit2 head
+`84c990c3` for the CDN client that unzips the manifest response, DepotDownloader head `e7474cb9` for
+AppInfo gid resolution and Workshop handling); no code is copied and every fixture is synthetic.
+
+- [ ] Extract the ZIP container the CDN serves for a manifest response. Reuse the stored-ZIP limits and
+  CRC types in `sc-depot`: bound the entry count, each entry size and the total; reject absolute paths,
+  parent traversal and duplicate entries; require the manifest entry and accept an optional signature
+  entry. Offline tests with a synthetic archive, including a traversal attempt and an oversized entry.
+- [x] Decrypt Manifest filenames with the Depot key. `sc-depot::decrypt_manifest_filename` implements
+  the observed scheme (Base64, AES-256, first block ECB for the IV, remainder CBC/PKCS7, trailing NUL
+  dropped, separator normalised) with five tests and no new dependency or feature edge.
+- [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
+  `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
+  the signature section's presence and length only; do not verify it (owner decision).
+- [ ] Verify each chunk CRC from the manifest against the bytes actually received, and report counts of
+  matches and mismatches only.
+- [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
+  file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
+  content, a CDN URL, a token or a request code.
+- [ ] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
+  redacted lines in `progress.md`.
+- [ ] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
+  `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots.
+- [ ] Download content chunks over the CDN using the granted key and token, with the existing
+  `sc-download` scheduler/registry and `sc-stream` Range and cache paths, bounding concurrency and
+  retries exactly as ADR 0020 requires.
+- [ ] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
+  from committed state rather than from zero.
+- [ ] Write the owner-approved signature policy (record, do not verify) into ADR 0019 and the release
+  gate list, so the choice is explicit rather than implied by its absence.
+
+## Cleanups And Open Decisions
+
+- [ ] Remove or justify the now-unused `send_legacy_request` path and the matching legacy branch whose
+  only caller was the fabricated `ClientGetLicenses` request.
+- [ ] Decide the `App -> PackageId` route. The license list is never pushed to this session, so the
+  Package link needs a reviewed route outside the current schema closure, or an explicit decision that
+  the Depot key is the operative authorization evidence.
+
 ## Product Goal Gates
 
 - [x] Record the authoritative topology: two graphical frontends, one Rust application service, one
