@@ -53,7 +53,12 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   primitive is done: `decrypt_payload_filenames` decrypts the names (and link targets) a decoded payload
   still holds, with tests for a scheme-produced name and for invalid Base64; `base64` was already a
   workspace dependency, so the edge added no package. What remains is threading the optional key through
-  `decode_content_manifest_envelope` so the rejection only fires when no key was supplied.
+  `decode_content_manifest_envelope` so the rejection only fires when no key was supplied. Landing that
+  needs care: the file contains more than one call shaped like the payload decode
+  (`WireContentManifestPayload::decode_with_manifest_limits_and_memory_strict`), so an anchor that matches
+  the first occurrence edits the wrong decode path and leaves `depot_key` out of scope. Identify the exact
+  function by line before editing, and prefer a local block around the wire decode over restructuring the
+  conversion call.
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).
