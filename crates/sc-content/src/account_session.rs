@@ -1,4 +1,4 @@
-use crate::product_info::{collect_depot_ids, distinct_names};
+use crate::product_info::read_product_info;
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
     SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
@@ -1139,6 +1139,7 @@ fn product_info_error_word(error: crate::ProductInfoError) -> &'static str {
         crate::ProductInfoError::StringTooLong => "string_too_long",
         crate::ProductInfoError::UnknownType(_) => "unknown_type",
         crate::ProductInfoError::TooManyDepots => "too_many_depots",
+        crate::ProductInfoError::UnexpectedToken => "unexpected_token",
     }
 }
 
@@ -1185,14 +1186,12 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
             let app_structure = if app_buffer.is_empty() {
                 None
             } else {
-                match collect_depot_ids(&app_buffer) {
-                    Ok(structure) => {
-                        if let Ok(names) = distinct_names(&app_buffer, 12) {
-                            app_names = names
-                                .into_iter()
-                                .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
-                                .collect();
-                        }
+                match read_product_info(&app_buffer, 12) {
+                    Ok((structure, names)) => {
+                        app_names = names
+                            .into_iter()
+                            .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
+                            .collect();
                         Some(structure)
                     }
                     Err(error) => {

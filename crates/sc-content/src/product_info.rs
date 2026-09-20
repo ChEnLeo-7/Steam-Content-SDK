@@ -51,6 +51,8 @@ pub enum ProductInfoError {
     UnknownType(u8),
     /// More than [`MAX_DEPOT_IDS`] depot identities were found.
     TooManyDepots,
+    /// The text encoding held a stray brace, an unquoted token, or a key without a value or block.
+    UnexpectedToken,
 }
 
 /// A node value under the encoding, borrowed from the document.
@@ -374,6 +376,227 @@ pub fn fingerprint(buffer: &[u8], max_tags: usize) -> ProductInfoFingerprint {
     out
 }
 
+/// A bounded tokenizer and walker for the text KeyValues encoding.
+///
+/// The live ProductInfo buffers observed here begin with `"`, hold no NUL bytes, and stop a binary
+/// walk at the first 256-byte name scan - the shape of the text encoding rather than the binary one.
+/// This reader accepts that encoding under the same limits as the binary reader and reports the same
+/// structure, so both can be offered from one entry point.
+struct TextKeyValues<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    nodes: usize,
+}
+
+enum TextToken<'a> {
+    Key(&'a [u8]),
+    Open,
+    Close,
+}
+
+impl<'a> TextKeyValues<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            cursor: 0,
+            nodes: 0,
+        }
+    }
+
+    fn next_token(&mut self) -> Result<Option<TextToken<'a>>, ProductInfoError> {
+        loop {
+            let byte = match self.bytes.get(self.cursor) {
+                Some(byte) => *byte,
+                None => return Ok(None),
+            };
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
+                    self.cursor = self.cursor.saturating_add(1);
+                }
+                b'/' if self.bytes.get(self.cursor + 1) == Some(&b'/') => {
+                    while let Some(byte) = self.bytes.get(self.cursor) {
+                        if *byte == b'\n' {
+                            break;
+                        }
+                        self.cursor = self.cursor.saturating_add(1);
+                    }
+                }
+                b'{' => {
+                    self.cursor = self.cursor.saturating_add(1);
+                    return Ok(Some(TextToken::Open));
+                }
+                b'}' => {
+                    self.cursor = self.cursor.saturating_add(1);
+                    return Ok(Some(TextToken::Close));
+                }
+                b'"' => return Ok(Some(TextToken::Key(self.read_quoted()?))),
+                _ => return Err(ProductInfoError::UnexpectedToken),
+            }
+        }
+    }
+
+    /// Reads one quoted token, returning the bytes between the quotes with escapes left as written.
+    fn read_quoted(&mut self) -> Result<&'a [u8], ProductInfoError> {
+        self.cursor = self.cursor.saturating_add(1);
+        let start = self.cursor;
+        let mut length = 0_usize;
+        loop {
+            let byte = *self
+                .bytes
+                .get(self.cursor)
+                .ok_or(ProductInfoError::Truncated)?;
+            if byte == b'\\' {
+                // An escape keeps both bytes inside the token and never terminates it.
+                self.cursor = self.cursor.saturating_add(2);
+                length = length.saturating_add(2);
+            } else if byte == b'"' {
+                let end = self.cursor;
+                self.cursor = self.cursor.saturating_add(1);
+                return self
+                    .bytes
+                    .get(start..end)
+                    .ok_or(ProductInfoError::Truncated);
+            } else {
+                self.cursor = self.cursor.saturating_add(1);
+                length = length.saturating_add(1);
+            }
+            if length > MAX_STRING_BYTES {
+                return Err(ProductInfoError::StringTooLong);
+            }
+        }
+    }
+
+    fn record(&mut self) -> Result<(), ProductInfoError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_NODES {
+            return Err(ProductInfoError::TooManyNodes);
+        }
+        Ok(())
+    }
+}
+
+/// Reads a text KeyValues document into the same structure the binary reader reports.
+fn read_text(
+    bytes: &[u8],
+    name_limit: usize,
+) -> Result<(ProductInfoStructure, Vec<Vec<u8>>), ProductInfoError> {
+    let mut reader = TextKeyValues::new(bytes);
+    let mut structure = ProductInfoStructure::default();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<&[u8]> = Vec::new();
+    read_text_block(
+        &mut reader,
+        &mut path,
+        &mut structure,
+        &mut names,
+        name_limit,
+        false,
+    )?;
+    Ok((structure, names))
+}
+
+fn read_text_block<'a>(
+    reader: &mut TextKeyValues<'a>,
+    path: &mut Vec<&'a [u8]>,
+    structure: &mut ProductInfoStructure,
+    names: &mut Vec<Vec<u8>>,
+    name_limit: usize,
+    inside_block: bool,
+) -> Result<(), ProductInfoError> {
+    loop {
+        let token = match reader.next_token()? {
+            Some(token) => token,
+            None => {
+                return if inside_block {
+                    Err(ProductInfoError::Truncated)
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        match token {
+            TextToken::Close => {
+                return if inside_block {
+                    Ok(())
+                } else {
+                    Err(ProductInfoError::UnexpectedToken)
+                };
+            }
+            TextToken::Open => return Err(ProductInfoError::UnexpectedToken),
+            TextToken::Key(key) => {
+                if names.len() < name_limit && !names.iter().any(|seen| seen.as_slice() == key) {
+                    names.push(key.to_vec());
+                }
+                let value = match reader.next_token()? {
+                    Some(TextToken::Key(value)) => value,
+                    Some(TextToken::Open) => {
+                        if path.len() >= MAX_DEPTH {
+                            return Err(ProductInfoError::TooDeep);
+                        }
+                        reader.record()?;
+                        path.push(key);
+                        read_text_block(reader, path, structure, names, name_limit, true)?;
+                        path.pop();
+                        continue;
+                    }
+                    Some(TextToken::Close) | None => return Err(ProductInfoError::UnexpectedToken),
+                };
+                reader.record()?;
+                structure.nodes = structure.nodes.saturating_add(1);
+                structure.depth = structure.depth.max(path.len().saturating_add(1));
+                let is_depotid = key.eq_ignore_ascii_case(b"depotid");
+                let under_depotids = path
+                    .last()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"depotids"));
+                if is_depotid || under_depotids {
+                    if let Some(id) = parse_identity(value) {
+                        if !structure.depot_ids.contains(&id) {
+                            if structure.depot_ids.len() >= MAX_DEPOT_IDS {
+                                return Err(ProductInfoError::TooManyDepots);
+                            }
+                            structure.depot_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a decimal identity from a text value, rejecting anything else.
+fn parse_identity(bytes: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|value| *value != 0)
+}
+
+/// Reads a product-info buffer under either encoding and reports its structure.
+///
+/// The encoding is chosen from the first non-whitespace byte: `"` or `{` is the text encoding, and
+/// anything else is the binary one. The returned name list is bounded by `name_limit`.
+pub fn read_product_info(
+    bytes: &[u8],
+    name_limit: usize,
+) -> Result<(ProductInfoStructure, Vec<Vec<u8>>), ProductInfoError> {
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c));
+    match first {
+        Some(b'"') | Some(b'{') => read_text(bytes, name_limit),
+        Some(byte) if byte <= type_byte::END => {
+            let structure = collect_depot_ids(bytes)?;
+            let names = distinct_names(bytes, name_limit)?;
+            Ok((structure, names))
+        }
+        // Neither encoding starts with this byte, and guessing one would be worse than reporting it.
+        Some(_) => Err(ProductInfoError::UnexpectedToken),
+        None => Ok((ProductInfoStructure::default(), Vec::new())),
+    }
+}
+
 /// What one document yielded, without retaining any of its string values.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProductInfoStructure {
@@ -576,6 +799,89 @@ mod tests {
         assert!(rendered.contains(&"depots"));
         assert!(rendered.contains(&"depotid"));
         assert!(!rendered.contains(&"480"));
+    }
+
+    #[test]
+    fn reads_text_app_info_depots() {
+        // The shape the live buffers actually use: text KeyValues, no NUL bytes.
+        let document = br#"
+"appinfo"
+{
+	"appid"		"480"
+	"common"
+	{
+		"name"		"Spacewar"
+	}
+	"depots"
+	{
+		"1"
+		{
+			"depotid"		"1"
+		}
+		"228990"
+		{
+			"depotid"		"228990"
+		}
+	}
+}
+"#;
+        let (structure, names) = read_product_info(document, 12).expect("valid text document");
+        assert_eq!(structure.depot_ids, vec![1, 228_990]);
+        let rendered: Vec<&str> = names
+            .iter()
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .collect();
+        assert!(rendered.contains(&"appinfo"));
+        assert!(rendered.contains(&"depots"));
+        assert!(rendered.contains(&"depotid"));
+    }
+
+    #[test]
+    fn reads_text_package_depotids_and_tolerates_comments() {
+        let document = br#"
+"packageid"	"123"
+// a comment line
+"depotids"
+{
+	"0"	"1"
+	"1"	"228990"
+	"2"	"0"
+	"3"	"not-a-number"
+}
+"#;
+        let (structure, _names) = read_product_info(document, 8).expect("valid text document");
+        assert_eq!(structure.depot_ids, vec![1, 228_990]);
+    }
+
+    #[test]
+    fn rejects_unbalanced_text_documents() {
+        let missing_close = br#""appinfo" { "appid" "480""#;
+        assert_eq!(
+            read_product_info(missing_close, 8),
+            Err(ProductInfoError::Truncated)
+        );
+        let stray_close = br#""appid" "480" }"#;
+        assert_eq!(
+            read_product_info(stray_close, 8),
+            Err(ProductInfoError::UnexpectedToken)
+        );
+        let unquoted = b"appid 480";
+        assert_eq!(
+            read_product_info(unquoted, 8),
+            Err(ProductInfoError::UnexpectedToken)
+        );
+    }
+
+    #[test]
+    fn dispatches_on_the_first_non_whitespace_byte() {
+        // Text starts with a quote, binary starts with a type byte; both reach the depot rules.
+        let text = br#""depotids" { "0" "7" }"#;
+        let (structure, _names) = read_product_info(text, 4).expect("text document");
+        assert_eq!(structure.depot_ids, vec![7]);
+
+        let binary = concat(&[object("depotids", &string_node("0", "9"))]);
+        let (structure, _names) = read_product_info(&binary, 4).expect("binary document");
+        assert_eq!(structure.depot_ids, vec![9]);
     }
 
     #[test]
