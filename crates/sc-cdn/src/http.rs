@@ -86,6 +86,29 @@ impl fmt::Debug for TlsHttpClient {
 }
 
 impl TlsHttpClient {
+    /// Builds a client from an operator-supplied PEM bundle of trust roots.
+    ///
+    /// The bundle is parsed locally and added to an explicit root store, so no system store is consulted
+    /// implicitly and a caller never needs to depend on the TLS crate itself. A bundle that yields no
+    /// usable certificate is refused rather than silently producing a client that trusts nothing.
+    pub fn from_pem_bundle(
+        bundle: &[u8],
+        config: TlsHttpClientConfig,
+    ) -> Result<Self, HttpClientConfigError> {
+        let certificates = super::pem::pem_certificates(bundle)
+            .map_err(|_| HttpClientConfigError::EmptyRootStore)?;
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(certificate))
+                .map_err(|_| HttpClientConfigError::InvalidTlsConfiguration)?;
+        }
+        if roots.is_empty() {
+            return Err(HttpClientConfigError::EmptyRootStore);
+        }
+        Self::from_root_certificates(roots, config)
+    }
+
     /// Builds a client from an explicit root store. System roots are never selected implicitly.
     pub fn from_root_certificates(
         roots: RootCertStore,
