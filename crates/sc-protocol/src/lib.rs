@@ -266,7 +266,7 @@ pub use async_client::{
     AnonymousLogonResult, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
     AsyncHeartbeatDecision, AsyncHeartbeatPolicy, AsyncReceivedCmMessage, CmClientCounters,
     CmResponseObservations, DiscoveryConnectPolicy, PendingDisposition, PicsProductInfoDiagnostics,
-    ReplaySafety, ServiceMethodResponse,
+    ReplaySafety, ServiceMethodResponse, UnknownMessageShape,
 };
 #[cfg(feature = "tls")]
 pub use async_cm_directory::{fetch_cm_directory, AsyncCmDirectoryConfig, AsyncCmDirectoryError};

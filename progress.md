@@ -526,7 +526,7 @@ Latest local evidence:
 | Area | Evidence |
 |---|---|
 | Format | `./scripts/check.sh` passed `cargo fmt --all -- --check` |
-| Rust tests | `./scripts/check.sh` passed 389 unit tests across the 15 root workspace crates; all root doc-tests passed |
+| Rust tests | `./scripts/check.sh` passed 390 unit tests across the 15 root workspace crates; all root doc-tests passed |
 | Clippy | `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` passed |
 | Android cross-build | `./scripts/check-android.sh` passes after pointing `CC_/CXX_/AR_<target>` at the NDK's API-suffixed tools; NDK r27 ships only `aarch64-linux-android31-clang`, while cc-rs looks for the bare name, so the earlier recorded pass was not reproducible until this was fixed |
 | C/C++ | C/C++ syntax, RAII runtime, static/shared linkage and symbol checks passed |
@@ -545,7 +545,35 @@ Latest local evidence:
 | Diff hygiene | `git diff --check` passed |
 | Secret scan | `./scripts/check-secrets.sh` is part of `./scripts/check.sh` and passed |
 
-### Live Evidence: Target Item Public Classification (re-verified)
+### Live Evidence: Session Liveness And ProductInfo Interoperability
+
+Two operator runs against AppID `431960` produced the decisive data for W1-1.
+
+**Session liveness (four control rounds, two seconds apart).** Every round reported `ok=true`,
+`connected=true`, no logoff, and no ProductInfo response; EMsg `8906` (the access-token control
+response) accumulated once per round, and the only other traffic was ordinary post-logon push material
+(EMsg `1` Multi, `147`, `5501`, `146`, `726`, `751`, `767`, `768`). The session was stable for roughly
+7.6 seconds. This **refutes the earlier hypothesis that the connection dies on its own after logon**:
+the connection is healthy and the access-token control path works repeatedly.
+
+**ProductInfo diagnosis.** The access-token control succeeded on the same session (one matching entry),
+then the request for the public App `480` ended in `ReadTimeout` with `last_stage=transport_receive`,
+`pages=0`, and `pi_responses=0`. During that attempt the connection delivered 603 more bytes, three
+more envelopes, and **eleven more decoded EMsgs, six of which were EMsg `766`** - an EMsg that appears
+nowhere else in either run and is not in the locked schema. No `8904` was decoded at all. The two
+steps after it reported byte-identical counters, so they ran on a link the client had already closed
+after the read timeout and carry no independent information about ProductInfo.
+
+Reading: sending EMsg `8903` makes Steam deliver six `766` messages and no ProductInfo response. EMsg
+`766` is unmodelled here, so the client now records a bounded **shape fingerprint** of every unmodelled
+message instead of guessing a name: EMsg, count, body length, and the distinct protobuf field numbers
+present (never field values). Comparing those numbers against the locked
+`CMsgClientPICSProductInfoResponse` metadata - `1` apps, `2` unknown_appids, `3` packages,
+`4` unknown_packageids, `5` meta_data_only, `6` response_pending, `7` http_min_size, `8` http_host -
+will show whether `766` is the ProductInfo response under a different EMsg or a rejection notice. The
+harness prints the fingerprints as `unknown=[emsg:count/len/{fields}]` on every step.
+
+## Live Evidence: Target Item Public Classification (re-verified)
 
 The credential-free `workshop` mode was run again in this environment for the ADR 0020 target,
 AppID `431960` / Workshop item `3757825891`, and reported:

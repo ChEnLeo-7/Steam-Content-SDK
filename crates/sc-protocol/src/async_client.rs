@@ -464,6 +464,22 @@ pub struct AsyncReceivedCmMessage {
     pub routed: RouteOutcome,
 }
 
+/// A bounded shape fingerprint of a decoded message whose EMsg this client does not model.
+///
+/// Only field numbers and wire-level sizes are recorded, never field values, so an unmodelled
+/// response can be compared against a locked schema without guessing a message name.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnknownMessageShape {
+    pub emsg: u32,
+    /// How many messages with this EMsg were decoded.
+    pub count: u32,
+    /// Body length of the last one seen.
+    pub body_len: u32,
+    /// Distinct protobuf field numbers present, in the order encountered.
+    pub field_numbers: [u32; 8],
+    pub field_count: u8,
+}
+
 /// Sanitized observations of what one connection actually delivered.
 ///
 /// These exist to tell "Steam refused the request" apart from "Steam answered and this client did
@@ -482,6 +498,9 @@ pub struct CmResponseObservations {
     pub top_emsg_count: u8,
     /// Decoded messages whose EMsg did not fit the bounded histogram.
     pub other_emsgs: u64,
+    /// Shape fingerprints of unmodelled messages, one entry per distinct EMsg.
+    pub unknown_shapes: [UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
 }
 
 /// Sanitized operation-level counters for one ProductInfo request attempt.
@@ -515,6 +534,9 @@ pub struct PicsProductInfoDiagnostics {
     pub top_emsgs: [(u32, u32); 8],
     pub top_emsg_count: u8,
     pub other_emsgs: u64,
+    /// Shape fingerprints of unmodelled messages decoded while this attempt was pending.
+    pub unknown_shapes: [UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
 }
 
 /// A bounded response from a legacy unified service method.
@@ -611,6 +633,8 @@ struct DeliveryObservations {
     logged_off_result: Option<i32>,
     emsg_histogram: BTreeMap<u32, u32>,
     other_emsgs: u64,
+    unknown_shapes: [UnknownMessageShape; 4],
+    unknown_shape_count: u8,
 }
 
 impl DeliveryObservations {
@@ -634,9 +658,37 @@ impl DeliveryObservations {
         } else {
             self.other_emsgs = self.other_emsgs.saturating_add(1);
         }
+        if let TypedMessage::Unknown { emsg, body } = &message.body {
+            self.note_unknown(*emsg, body);
+        }
         for child in &message.multi_children {
             self.note(child);
         }
+    }
+
+    /// Records the bounded shape of an unmodelled message, keeping one entry per EMsg.
+    fn note_unknown(&mut self, emsg: u32, body: &[u8]) {
+        let room = usize::from(self.unknown_shape_count);
+        for index in 0..room.min(self.unknown_shapes.len()) {
+            if self.unknown_shapes[index].emsg == emsg {
+                let shape = &mut self.unknown_shapes[index];
+                shape.count = shape.count.saturating_add(1);
+                shape.body_len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                return;
+            }
+        }
+        if room >= self.unknown_shapes.len() {
+            return;
+        }
+        let (field_numbers, field_count) = scan_field_numbers(body);
+        self.unknown_shapes[room] = UnknownMessageShape {
+            emsg,
+            count: 1,
+            body_len: u32::try_from(body.len()).unwrap_or(u32::MAX),
+            field_numbers,
+            field_count,
+        };
+        self.unknown_shape_count = self.unknown_shape_count.saturating_add(1);
     }
 
     fn snapshot(&self) -> CmResponseObservations {
@@ -656,6 +708,8 @@ impl DeliveryObservations {
             top_emsgs,
             top_emsg_count,
             other_emsgs: self.other_emsgs,
+            unknown_shapes: self.unknown_shapes,
+            unknown_shape_count: self.unknown_shape_count,
         }
     }
 }
@@ -1881,6 +1935,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             diagnostics.top_emsgs = observed_after.top_emsgs;
             diagnostics.top_emsg_count = observed_after.top_emsg_count;
             diagnostics.other_emsgs = observed_after.other_emsgs;
+            diagnostics.unknown_shapes = observed_after.unknown_shapes;
+            diagnostics.unknown_shape_count = observed_after.unknown_shape_count;
             let (diagnostic_read_stage, diagnostic_partial_bytes) = transport_read_timeout(&source);
             diagnostics.transport_read_stage = diagnostic_read_stage;
             diagnostics.transport_read_partial_bytes = diagnostic_partial_bytes;
@@ -2462,6 +2518,69 @@ fn pics_response_pending_state(message: &super::TypedCmMessage) -> Option<bool> 
         TypedMessage::PicsProductInfoResponse(response) => response.response_pending,
         _ => None,
     }
+}
+
+/// Scans at most the first 256 bytes and returns up to eight distinct protobuf field numbers.
+///
+/// Deliberately structural: wire types are used only to skip values, no value is retained, and the
+/// scan stops at the first malformed byte instead of guessing.
+fn scan_field_numbers(body: &[u8]) -> ([u32; 8], u8) {
+    let mut numbers = [0_u32; 8];
+    let mut count = 0_u8;
+    let mut cursor = 0_usize;
+    let scan_end = body.len().min(256);
+    while cursor < scan_end && usize::from(count) < numbers.len() {
+        let Some((key, next)) = read_varint_bounded(body, cursor, scan_end) else {
+            break;
+        };
+        cursor = next;
+        let number = u32::try_from(key >> 3).unwrap_or(0);
+        let wire_type = (key & 0x07) as u8;
+        if number == 0 {
+            break;
+        }
+        if !numbers[..usize::from(count)].contains(&number) {
+            numbers[usize::from(count)] = number;
+            count = count.saturating_add(1);
+        }
+        let skip = match wire_type {
+            0 => match read_varint_bounded(body, cursor, scan_end) {
+                Some((_, next)) => next,
+                None => break,
+            },
+            1 => cursor.saturating_add(8),
+            2 => match read_varint_bounded(body, cursor, scan_end) {
+                Some((length, next)) => {
+                    next.saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+                }
+                None => break,
+            },
+            5 => cursor.saturating_add(4),
+            _ => break,
+        };
+        if skip > body.len() {
+            break;
+        }
+        cursor = skip;
+    }
+    (numbers, count)
+}
+
+/// Reads one varint inside `[cursor, end)`, returning the value and the next cursor.
+fn read_varint_bounded(body: &[u8], mut cursor: usize, end: usize) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for index in 0..10_u32 {
+        if cursor >= end {
+            return None;
+        }
+        let byte = *body.get(cursor)?;
+        cursor += 1;
+        value |= u64::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            return Some((value, cursor));
+        }
+    }
+    None
 }
 
 fn contains_pics_product_info_response(message: &super::TypedCmMessage) -> bool {
@@ -3361,6 +3480,69 @@ mod tests {
 
         server.await.unwrap();
         second_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unmodelled_response_is_fingerprinted_by_field_number() {
+        // Steam answered the live ProductInfo request with six EMsg 766 messages and no 8904. EMsg
+        // 766 is not in the locked schema, so the client must expose its shape instead of guessing a
+        // name: here the body is fields 1 (bytes), 2 (varint), and 5 (varint), which is the shape a
+        // PICS ProductInfo response would have if its EMsg were different.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_envelope(&mut stream).await;
+            let body = vec![0x0A, 0x02, 0xAA, 0xBB, 0x10, 0x01, 0x28, 0x01];
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(766),
+                &ProtoHeaderFields {
+                    source_job: WireJobId::new(4_245),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            let envelope = encode_tcp_envelope(&response, limits.envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let error = match client
+            .request_pics_product_info(&product_info_request())
+            .await
+        {
+            Ok(_) => panic!("an unmodelled answer must not complete the request"),
+            Err(error) => error,
+        };
+
+        let AsyncCmClientError::PicsProductInfoCollectionFailed { diagnostics, .. } = error else {
+            panic!("expected a typed collection failure")
+        };
+        assert_eq!(diagnostics.product_info_responses_seen, 0);
+        assert_eq!(diagnostics.unknown_shape_count, 1);
+        let shape = diagnostics.unknown_shapes[0];
+        assert_eq!(shape.emsg, 766);
+        assert_eq!(shape.count, 1);
+        assert_eq!(shape.body_len, 8);
+        assert_eq!(shape.field_count, 3);
+        assert_eq!(&shape.field_numbers[..3], &[1, 2, 5]);
+
+        // The full observations expose the same shape for callers outside a ProductInfo wait.
+        let observations = client.response_observations();
+        assert_eq!(observations.unknown_shape_count, 1);
+        assert_eq!(observations.unknown_shapes[0].emsg, 766);
+        server.await.unwrap();
     }
 
     #[tokio::test]

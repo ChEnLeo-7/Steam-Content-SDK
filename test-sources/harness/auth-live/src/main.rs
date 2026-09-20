@@ -723,7 +723,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_SESSION_LIVENESS elapsed_ms={} connected={} ok={} cause={:?} result={:?} rx_bytes={} envelopes={} emsgs={} pi_responses={} logged_off={} logged_off_result={:?} top_emsgs=[{}]",
+                "SC_SESSION_LIVENESS elapsed_ms={} connected={} ok={} cause={:?} result={:?} rx_bytes={} envelopes={} emsgs={} pi_responses={} logged_off={} logged_off_result={:?} top_emsgs=[{}] unknown=[{}]",
                 round.elapsed_ms,
                 round.connected,
                 round.succeeded,
@@ -736,6 +736,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 round.logged_off_seen,
                 round.logged_off_result,
                 top,
+                format_unknown_shapes(&round.unknown_shapes, round.unknown_shape_count),
             );
         }
         println!(
@@ -771,7 +772,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}]",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -788,6 +789,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.product_info_responses_seen,
                 step.logged_off_seen,
                 top,
+                format_unknown_shapes(&step.unknown_shapes, step.unknown_shape_count),
             );
         }
     }
@@ -804,6 +806,31 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         probe.as_str()
     );
     Ok(())
+}
+
+/// Formats the bounded unmodelled-message shapes as `emsg:count/len/{fields}`.
+fn format_unknown_shapes(
+    shapes: &[sc_protocol::UnknownMessageShape],
+    count: u8,
+) -> String {
+    shapes
+        .iter()
+        .take(usize::from(count))
+        .map(|shape| {
+            let fields = shape
+                .field_numbers
+                .iter()
+                .take(usize::from(shape.field_count))
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            format!(
+                "{}:{}/{}B/{{{}}}",
+                shape.emsg, shape.count, shape.body_len, fields
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn drain_account_events(events: &mut sc_runtime::EventReceiver<SessionEvent>) -> Option<String> {

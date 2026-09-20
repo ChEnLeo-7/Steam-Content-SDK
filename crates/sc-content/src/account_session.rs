@@ -72,6 +72,9 @@ pub struct SessionLivenessRound {
     pub logged_off_result: Option<i32>,
     pub top_emsgs: [(u32, u32); 8],
     pub top_emsg_count: u8,
+    /// Shape fingerprints of unmodelled messages delivered so far.
+    pub unknown_shapes: [sc_protocol::UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
 }
 
 /// The result of a bounded session-liveness probe.
@@ -601,6 +604,9 @@ pub struct ProductInfoDiagnosisStep {
     /// Most frequent decoded EMsg values during this step, highest first.
     pub top_emsgs: [(u32, u32); 8],
     pub top_emsg_count: u8,
+    /// Shape fingerprints of unmodelled messages seen during this step.
+    pub unknown_shapes: [sc_protocol::UnknownMessageShape; 4],
+    pub unknown_shape_count: u8,
 }
 
 /// Redacted result of one bounded PICS diagnosis run.
@@ -681,6 +687,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 logged_off_result: observations.logged_off_result,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
+                unknown_shapes: observations.unknown_shapes,
+                unknown_shape_count: observations.unknown_shape_count,
             });
             if !succeeded {
                 stopped_early = true;
@@ -873,6 +881,8 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 logged_off_seen: observations.logged_off_seen,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
+                unknown_shapes: observations.unknown_shapes,
+                unknown_shape_count: observations.unknown_shape_count,
             }
         }
         Err(error) => {
@@ -892,6 +902,8 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 logged_off_seen: observations.logged_off_seen,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
+                unknown_shapes: observations.unknown_shapes,
+                unknown_shape_count: observations.unknown_shape_count,
             }
         }
     }
@@ -919,6 +931,8 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 logged_off_seen: observations.logged_off_seen,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
+                unknown_shapes: observations.unknown_shapes,
+                unknown_shape_count: observations.unknown_shape_count,
             }
         }
         Err(error) => {
@@ -938,6 +952,8 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 logged_off_seen: observations.logged_off_seen,
                 top_emsgs: observations.top_emsgs,
                 top_emsg_count: observations.top_emsg_count,
+                unknown_shapes: observations.unknown_shapes,
+                unknown_shape_count: observations.unknown_shape_count,
             }
         }
     }
@@ -1724,6 +1740,8 @@ mod tests {
                 (0, 0),
             ],
             top_emsg_count: 1,
+            unknown_shapes: [sc_protocol::UnknownMessageShape::default(); 4],
+            unknown_shape_count: 0,
         };
         let rendered = format!("{step:?}");
         for forbidden in ["password", "token", "secret", "refresh"] {
