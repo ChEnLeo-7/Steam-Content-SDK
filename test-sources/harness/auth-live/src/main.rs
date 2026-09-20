@@ -852,7 +852,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} buffer_bytes={} product_nodes={} product_depth={} product_depots={} product_names=[{}] product_error={:?} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -862,6 +862,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.response_pending,
                 step.app_entries,
                 step.app_entry_carried_access,
+                step.app_buffer_bytes,
+                step.app_product_nodes,
+                step.app_product_depth,
+                step.app_product_depots,
+                step.app_product_names.join(","),
+                step.app_product_error,
                 step.counters.received_bytes,
                 step.counters.completed_envelopes,
                 step.counters.decoded_emsgs,

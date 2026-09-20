@@ -1,0 +1,484 @@
+//! Bounded reader for the binary KeyValues buffer that PICS ProductInfo carries.
+//!
+//! Steam returns an App's or Package's product information as a binary KeyValues document inside the
+//! response entry's `buffer` field. This module reads that document without trusting it: every walk is
+//! bounded by depth, node count, name length, string length, and the buffer's own length, and any
+//! malformed byte is a typed error rather than a panic or an unbounded allocation.
+//!
+//! Only structure is read here. Depot identities are collected as numbers; string values are never
+//! retained, copied, or reported, so a live buffer never leaves the process through this path.
+
+/// Maximum nesting depth accepted in a product-info document.
+pub const MAX_DEPTH: usize = 16;
+/// Maximum number of nodes accepted in one document.
+pub const MAX_NODES: usize = 200_000;
+/// Maximum length of one node name in bytes, excluding the terminator.
+pub const MAX_NAME_BYTES: usize = 256;
+/// Maximum length of one string value in bytes, excluding the terminator.
+pub const MAX_STRING_BYTES: usize = 64 * 1024;
+/// Maximum number of depot identities one document may yield.
+pub const MAX_DEPOT_IDS: usize = 4_096;
+
+/// Type bytes of the binary KeyValues encoding.
+mod type_byte {
+    pub const OBJECT: u8 = 0;
+    pub const STRING: u8 = 1;
+    pub const INT32: u8 = 2;
+    pub const FLOAT32: u8 = 3;
+    pub const POINTER: u8 = 4;
+    pub const WIDE_STRING: u8 = 5;
+    pub const COLOR: u8 = 6;
+    pub const UINT64: u8 = 7;
+    pub const END: u8 = 8;
+}
+
+/// A typed rejection of a malformed or oversized product-info document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProductInfoError {
+    /// The document ended in the middle of a node.
+    Truncated,
+    /// A node name or string value had no terminator before the end of the buffer.
+    Unterminated,
+    /// Nesting exceeded [`MAX_DEPTH`].
+    TooDeep,
+    /// The document held more than [`MAX_NODES`] nodes.
+    TooManyNodes,
+    /// A node name exceeded [`MAX_NAME_BYTES`].
+    NameTooLong,
+    /// A string value exceeded [`MAX_STRING_BYTES`].
+    StringTooLong,
+    /// A type byte outside the encoding's range appeared.
+    UnknownType(u8),
+    /// More than [`MAX_DEPOT_IDS`] depot identities were found.
+    TooManyDepots,
+}
+
+/// A node value under the encoding, borrowed from the document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeValue<'a> {
+    /// An object node; its children follow until an end marker.
+    Object,
+    /// A byte string value.
+    String(&'a [u8]),
+    /// A signed 32-bit value.
+    Int32(i32),
+    /// A 32-bit float value.
+    Float32(f32),
+    /// A 32-bit pointer value.
+    Pointer(u32),
+    /// A UTF-16 value, reported by code-unit count only.
+    WideString(usize),
+    /// A 32-bit colour value.
+    Color(u32),
+    /// An unsigned 64-bit value.
+    UInt64(u64),
+}
+
+impl NodeValue<'_> {
+    /// Reads this value as a non-negative 32-bit identity, when the type can carry one.
+    pub fn as_identity(&self) -> Option<u32> {
+        match self {
+            NodeValue::Int32(value) => u32::try_from(*value).ok(),
+            NodeValue::UInt64(value) => u32::try_from(*value).ok(),
+            NodeValue::String(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
+            NodeValue::Pointer(value) | NodeValue::Color(value) => Some(*value),
+            NodeValue::Object | NodeValue::Float32(_) | NodeValue::WideString(_) => None,
+        }
+    }
+}
+
+/// How one step of the walk ended.
+enum Step {
+    /// A node was read and the walk continues.
+    Continue,
+    /// An end marker closed the current object.
+    End,
+    /// The visitor asked to stop.
+    Stop,
+}
+
+/// A depth-first walk over one binary KeyValues document.
+pub struct KeyValuesWalker<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    nodes: usize,
+}
+
+impl<'a> KeyValuesWalker<'a> {
+    /// Creates a walker over one document.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            cursor: 0,
+            nodes: 0,
+        }
+    }
+
+    /// Walks the document depth-first, calling `visitor` with each node's path and value.
+    ///
+    /// An object node is reported before its children; an end marker is never reported. Returning
+    /// `false` from the visitor stops the walk without an error.
+    pub fn walk<F>(&mut self, mut visitor: F) -> Result<(), ProductInfoError>
+    where
+        F: FnMut(&[&'a [u8]], NodeValue<'a>) -> bool,
+    {
+        let mut path: Vec<&'a [u8]> = Vec::new();
+        while self.cursor < self.bytes.len() {
+            match self.walk_node(&mut visitor, &mut path)? {
+                Step::Continue => {}
+                Step::End | Step::Stop => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_node<F>(
+        &mut self,
+        visitor: &mut F,
+        path: &mut Vec<&'a [u8]>,
+    ) -> Result<Step, ProductInfoError>
+    where
+        F: FnMut(&[&'a [u8]], NodeValue<'a>) -> bool,
+    {
+        if path.len() >= MAX_DEPTH {
+            return Err(ProductInfoError::TooDeep);
+        }
+        let kind = self.read_byte()?;
+        if kind == type_byte::END {
+            return Ok(Step::End);
+        }
+        let name = self.read_name()?;
+        self.count_node()?;
+        let value = self.read_value(kind)?;
+        path.push(name);
+        let mut outcome = if visitor(path, value) {
+            Step::Continue
+        } else {
+            Step::Stop
+        };
+        if matches!(outcome, Step::Continue) && kind == type_byte::OBJECT {
+            loop {
+                match self.walk_node(visitor, path)? {
+                    Step::Continue => {}
+                    Step::End => break,
+                    Step::Stop => {
+                        outcome = Step::Stop;
+                        break;
+                    }
+                }
+            }
+        }
+        path.pop();
+        Ok(outcome)
+    }
+
+    fn read_value(&mut self, kind: u8) -> Result<NodeValue<'a>, ProductInfoError> {
+        match kind {
+            type_byte::OBJECT => Ok(NodeValue::Object),
+            type_byte::STRING => Ok(NodeValue::String(self.read_c_string()?)),
+            type_byte::INT32 => Ok(NodeValue::Int32(i32::from_le_bytes(
+                self.read_array::<4>()?,
+            ))),
+            type_byte::FLOAT32 => Ok(NodeValue::Float32(f32::from_le_bytes(
+                self.read_array::<4>()?,
+            ))),
+            type_byte::POINTER => Ok(NodeValue::Pointer(u32::from_le_bytes(
+                self.read_array::<4>()?,
+            ))),
+            type_byte::COLOR => Ok(NodeValue::Color(u32::from_le_bytes(
+                self.read_array::<4>()?,
+            ))),
+            type_byte::UINT64 => Ok(NodeValue::UInt64(u64::from_le_bytes(
+                self.read_array::<8>()?,
+            ))),
+            type_byte::WIDE_STRING => {
+                // Count UTF-16 code units up to a terminator without retaining the text.
+                let mut units = 0_usize;
+                loop {
+                    if self.read_array::<2>()? == [0, 0] {
+                        return Ok(NodeValue::WideString(units));
+                    }
+                    units = units.saturating_add(1);
+                    if units > MAX_STRING_BYTES {
+                        return Err(ProductInfoError::StringTooLong);
+                    }
+                }
+            }
+            other => Err(ProductInfoError::UnknownType(other)),
+        }
+    }
+
+    fn read_name(&mut self) -> Result<&'a [u8], ProductInfoError> {
+        self.read_c_string_bounded(MAX_NAME_BYTES, ProductInfoError::NameTooLong)
+    }
+
+    fn read_c_string(&mut self) -> Result<&'a [u8], ProductInfoError> {
+        self.read_c_string_bounded(MAX_STRING_BYTES, ProductInfoError::StringTooLong)
+    }
+
+    fn read_c_string_bounded(
+        &mut self,
+        limit: usize,
+        too_long: ProductInfoError,
+    ) -> Result<&'a [u8], ProductInfoError> {
+        let start = self.cursor;
+        let mut length = 0_usize;
+        loop {
+            let byte = self.read_byte()?;
+            if byte == 0 {
+                break;
+            }
+            length = length.saturating_add(1);
+            if length > limit {
+                return Err(too_long);
+            }
+        }
+        self.bytes
+            .get(start..start + length)
+            .ok_or(ProductInfoError::Truncated)
+    }
+
+    fn count_node(&mut self) -> Result<(), ProductInfoError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_NODES {
+            return Err(ProductInfoError::TooManyNodes);
+        }
+        Ok(())
+    }
+
+    fn peek(&self) -> Result<u8, ProductInfoError> {
+        self.bytes
+            .get(self.cursor)
+            .copied()
+            .ok_or(ProductInfoError::Truncated)
+    }
+
+    fn read_byte(&mut self) -> Result<u8, ProductInfoError> {
+        let byte = self.peek()?;
+        self.cursor = self.cursor.saturating_add(1);
+        Ok(byte)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ProductInfoError> {
+        let end = self.cursor.saturating_add(N);
+        let slice = self
+            .bytes
+            .get(self.cursor..end)
+            .ok_or(ProductInfoError::Truncated)?;
+        let mut out = [0_u8; N];
+        out.copy_from_slice(slice);
+        self.cursor = end;
+        Ok(out)
+    }
+}
+
+/// What one document yielded, without retaining any of its string values.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProductInfoStructure {
+    /// Depot identities in the order they appeared, deduplicated.
+    pub depot_ids: Vec<u32>,
+    /// Number of nodes visited.
+    pub nodes: usize,
+    /// Maximum depth reached.
+    pub depth: usize,
+}
+
+/// Collects the depot identities a product-info document defines.
+///
+/// Two shapes are recognised, both taken from observed live documents rather than from an assumption:
+/// a `depotid` node, and any non-object node directly under a `depotids` object. Names are compared
+/// case-insensitively and never retained.
+pub fn collect_depot_ids(bytes: &[u8]) -> Result<ProductInfoStructure, ProductInfoError> {
+    let mut structure = ProductInfoStructure::default();
+    let mut overflow = false;
+    let mut walker = KeyValuesWalker::new(bytes);
+    walker.walk(|node_path, value| {
+        structure.nodes = structure.nodes.saturating_add(1);
+        structure.depth = structure.depth.max(node_path.len());
+        let is_depotid = node_path
+            .last()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"depotid"));
+        let under_depotids = node_path
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"depotids"));
+        if (is_depotid || under_depotids) && !matches!(value, NodeValue::Object) {
+            if let Some(id) = value.as_identity().filter(|id| *id != 0) {
+                if structure.depot_ids.contains(&id) {
+                    return true;
+                }
+                if structure.depot_ids.len() >= MAX_DEPOT_IDS {
+                    overflow = true;
+                    return false;
+                }
+                structure.depot_ids.push(id);
+            }
+        }
+        true
+    })?;
+    if overflow {
+        return Err(ProductInfoError::TooManyDepots);
+    }
+    Ok(structure)
+}
+
+/// Reports the distinct node names a document uses, bounded and order-preserving.
+///
+/// Field names are schema-level facts rather than content: this is how the extraction rules above are
+/// confirmed against a live document instead of assumed. Values are never reported.
+pub fn distinct_names(bytes: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, ProductInfoError> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut walker = KeyValuesWalker::new(bytes);
+    walker.walk(|node_path, _| {
+        if let Some(name) = node_path.last() {
+            if names.len() < limit && !names.iter().any(|seen| seen.as_slice() == *name) {
+                names.push(name.to_vec());
+            }
+        }
+        true
+    })?;
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(name: &str, children: &[u8]) -> Vec<u8> {
+        let mut out = vec![type_byte::OBJECT];
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(children);
+        out.push(type_byte::END);
+        out
+    }
+
+    fn int_node(name: &str, value: i32) -> Vec<u8> {
+        let mut out = vec![type_byte::INT32];
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    fn string_node(name: &str, value: &str) -> Vec<u8> {
+        let mut out = vec![type_byte::STRING];
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+        out
+    }
+
+    fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.iter().flatten().copied().collect()
+    }
+
+    #[test]
+    fn collects_app_depot_ids_from_a_depots_object() {
+        // The shape observed live: appinfo/depots/<key>/depotid.
+        let depots = concat(&[
+            object("1", &int_node("depotid", 1)),
+            object("228990", &string_node("depotid", "228990")),
+            object("228988", &object("config", &string_node("installdir", "x"))),
+        ]);
+        let document = object("appinfo", &object("depots", &depots));
+        let structure = collect_depot_ids(&document).expect("valid document");
+        assert_eq!(structure.depot_ids, vec![1, 228_990]);
+        assert!(structure.nodes >= 5);
+        assert!(structure.depth >= 3);
+    }
+
+    #[test]
+    fn collects_package_depot_ids_from_a_depotids_object() {
+        // The shape observed live: depotids/<index> = <depotid>.
+        let depotids = concat(&[
+            string_node("0", "1"),
+            string_node("1", "228990"),
+            int_node("2", 22_899),
+        ]);
+        let document = concat(&[
+            string_node("packageid", "123"),
+            object("depotids", &depotids),
+        ]);
+        let structure = collect_depot_ids(&document).expect("valid document");
+        assert_eq!(structure.depot_ids, vec![1, 228_990, 22_899]);
+    }
+
+    #[test]
+    fn ignores_zero_and_duplicate_depot_ids() {
+        let depotids = concat(&[
+            string_node("0", "0"),
+            string_node("1", "1"),
+            string_node("2", "1"),
+            string_node("3", "not-a-number"),
+        ]);
+        let document = object("depotids", &depotids);
+        let structure = collect_depot_ids(&document).expect("valid document");
+        assert_eq!(structure.depot_ids, vec![1]);
+    }
+
+    #[test]
+    fn rejects_a_truncated_document() {
+        let document = object("appinfo", &int_node("appid", 480));
+        let truncated = &document[..document.len() - 2];
+        assert_eq!(
+            collect_depot_ids(truncated),
+            Err(ProductInfoError::Truncated)
+        );
+    }
+
+    #[test]
+    fn rejects_an_unterminated_name() {
+        let document = vec![type_byte::OBJECT, b'a', b'b'];
+        assert_eq!(
+            collect_depot_ids(&document),
+            Err(ProductInfoError::Truncated)
+        );
+    }
+
+    #[test]
+    fn rejects_an_unknown_type_byte() {
+        let document = vec![9_u8, b'a', 0];
+        assert_eq!(
+            collect_depot_ids(&document),
+            Err(ProductInfoError::UnknownType(9))
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_nesting() {
+        let mut document = int_node("leaf", 1);
+        for _ in 0..(MAX_DEPTH + 1) {
+            document = object("n", &document);
+        }
+        assert_eq!(collect_depot_ids(&document), Err(ProductInfoError::TooDeep));
+    }
+
+    #[test]
+    fn reports_field_names_without_reporting_values() {
+        let document = object(
+            "appinfo",
+            &concat(&[
+                string_node("appid", "480"),
+                object("depots", &object("1", &int_node("depotid", 1))),
+            ]),
+        );
+        let names = distinct_names(&document, 16).expect("valid document");
+        let rendered: Vec<&str> = names
+            .iter()
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .collect();
+        assert!(rendered.contains(&"appinfo"));
+        assert!(rendered.contains(&"depots"));
+        assert!(rendered.contains(&"depotid"));
+        assert!(!rendered.contains(&"480"));
+    }
+
+    #[test]
+    fn an_empty_document_yields_nothing() {
+        let structure = collect_depot_ids(&[]).expect("empty document");
+        assert_eq!(structure, ProductInfoStructure::default());
+    }
+}

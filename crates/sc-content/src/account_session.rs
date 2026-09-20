@@ -1,3 +1,4 @@
+use crate::product_info::{collect_depot_ids, distinct_names};
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
     SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
@@ -627,7 +628,7 @@ impl ProductInfoDiagnosisKind {
 }
 
 /// Redacted outcome of one diagnosis step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProductInfoDiagnosisStep {
     pub kind: ProductInfoDiagnosisKind,
     pub app_id: u32,
@@ -642,6 +643,18 @@ pub struct ProductInfoDiagnosisStep {
     /// request variant the reference never sends and its silence proves nothing about the EMsg. The flag
     /// is a boolean only; no access value is ever rendered.
     pub app_entry_carried_access: bool,
+    /// Bytes of the App entry's product-info buffer, whether or not it parsed.
+    pub app_buffer_bytes: u64,
+    /// Nodes visited while reading that buffer, or zero when it was absent or rejected.
+    pub app_product_nodes: u32,
+    /// Maximum depth reached while reading that buffer.
+    pub app_product_depth: u32,
+    /// Depot identities the buffer defined.
+    pub app_product_depots: u32,
+    /// Distinct field names the buffer used, bounded. Field names are schema-level facts, not content.
+    pub app_product_names: Vec<String>,
+    /// Typed rejection code when the buffer could not be read, as a short stable word.
+    pub app_product_error: Option<&'static str>,
     pub counters: CmClientCounters,
     /// ProductInfo responses the connection delivered during this step. A value above zero while
     /// `pages_received` is zero means Steam answered and this client did not accept the answer.
@@ -1065,6 +1078,12 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 response_pending: None,
                 app_entries: u32::try_from(tokens.app_access_tokens.len()).unwrap_or(u32::MAX),
                 app_entry_carried_access: false,
+                app_buffer_bytes: 0,
+                app_product_nodes: 0,
+                app_product_depth: 0,
+                app_product_depots: 0,
+                app_product_names: Vec::new(),
+                app_product_error: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1087,6 +1106,12 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
                 app_entry_carried_access: false,
+                app_buffer_bytes: 0,
+                app_product_nodes: 0,
+                app_product_depth: 0,
+                app_product_depots: 0,
+                app_product_names: Vec::new(),
+                app_product_error: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1096,6 +1121,20 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 unknown_shape_count: observations.unknown_shape_count,
             }
         }
+    }
+}
+
+/// A short stable word for a product-info rejection, safe to report.
+fn product_info_error_word(error: crate::ProductInfoError) -> &'static str {
+    match error {
+        crate::ProductInfoError::Truncated => "truncated",
+        crate::ProductInfoError::Unterminated => "unterminated",
+        crate::ProductInfoError::TooDeep => "too_deep",
+        crate::ProductInfoError::TooManyNodes => "too_many_nodes",
+        crate::ProductInfoError::NameTooLong => "name_too_long",
+        crate::ProductInfoError::StringTooLong => "string_too_long",
+        crate::ProductInfoError::UnknownType(_) => "unknown_type",
+        crate::ProductInfoError::TooManyDepots => "too_many_depots",
     }
 }
 
@@ -1130,6 +1169,33 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
     match outcome {
         Ok(product) => {
             let observations = client.response_observations();
+            let app_buffer = product
+                .apps
+                .iter()
+                .find(|entry| entry.app_id == Some(app_id))
+                .and_then(|entry| entry.buffer.as_deref().map(<[u8]>::to_vec))
+                .unwrap_or_default();
+            let mut app_names = Vec::new();
+            let mut app_error = None;
+            let app_structure = if app_buffer.is_empty() {
+                None
+            } else {
+                match collect_depot_ids(&app_buffer) {
+                    Ok(structure) => {
+                        if let Ok(names) = distinct_names(&app_buffer, 12) {
+                            app_names = names
+                                .into_iter()
+                                .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
+                                .collect();
+                        }
+                        Some(structure)
+                    }
+                    Err(error) => {
+                        app_error = Some(product_info_error_word(error));
+                        None
+                    }
+                }
+            };
             ProductInfoDiagnosisStep {
                 kind,
                 app_id,
@@ -1140,6 +1206,14 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 response_pending: product.response_pending,
                 app_entries: u32::try_from(product.apps.len()).unwrap_or(u32::MAX),
                 app_entry_carried_access,
+                app_buffer_bytes: app_buffer.len() as u64,
+                app_product_nodes: app_structure.as_ref().map_or(0, |value| value.nodes as u32),
+                app_product_depth: app_structure.as_ref().map_or(0, |value| value.depth as u32),
+                app_product_depots: app_structure
+                    .as_ref()
+                    .map_or(0, |value| value.depot_ids.len() as u32),
+                app_product_names: app_names,
+                app_product_error: app_error,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1162,6 +1236,12 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 response_pending: mapped.product_info_response_pending,
                 app_entries: 0,
                 app_entry_carried_access,
+                app_buffer_bytes: 0,
+                app_product_nodes: 0,
+                app_product_depth: 0,
+                app_product_depots: 0,
+                app_product_names: Vec::new(),
+                app_product_error: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1985,6 +2065,12 @@ mod tests {
             response_pending: None,
             app_entries: 0,
             app_entry_carried_access: true,
+            app_buffer_bytes: 4096,
+            app_product_nodes: 12,
+            app_product_depth: 3,
+            app_product_depots: 2,
+            app_product_names: vec!["appinfo".to_owned(), "depots".to_owned()],
+            app_product_error: None,
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
                 received_bytes: 7,

@@ -257,8 +257,13 @@ Status: `[~]`
   ADR 0021 the next step is a live re-run of the corrected diagnosis; W1-5 and W1-7 stay blocked
   until a token-carrying `8903` is seen to be answered.
 - [~] Implement package/license authorization resolution. Content access now requires an explicit
-  package identity and verifies it against the authenticated license list; App-to-package mapping,
-  complete PICS entitlement interpretation, and live evidence remain.
+  package identity and verifies it against the authenticated license list. A bounded binary-KeyValues
+  reader for the PICS ProductInfo buffer now exists (`sc_content::product_info`): it walks an App or
+  Package document under depth/node/name/string limits, collects depot identities from an observed
+  `depotid` node or from a `depotids` object, reports the distinct field names a document used, and
+  rejects malformed input with typed errors. Live ProductInfo responses now arrive (W1-1 closed), so
+  the next step is the live ProductInfo buffer reading plus App-to-package resolution; complete PICS
+  entitlement interpretation remains.
 - [~] Implement Depot Key requests and response validation. The authenticated correlated CM request,
   exact Depot identity check, success `EResult` check, 32-byte key check, and secret-safe formatting
   are implemented; composition behind `ContentAccessProvider` and permitted live evidence remain.

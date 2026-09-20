@@ -9,6 +9,7 @@ mod anonymous_session;
 mod api_version;
 mod device_identity;
 mod host_ports;
+mod product_info;
 
 pub use sc_runtime::{
     CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
@@ -53,6 +54,10 @@ pub use api_version::{ApplicationApiVersion, ApplicationContract};
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use host_ports::{
     HostPortError, HostProxyPolicy, HostTrustRoots, MAX_TRUST_ROOTS, MAX_TRUST_ROOT_BYTES,
+};
+pub use product_info::{
+    collect_depot_ids, distinct_names, KeyValuesWalker, NodeValue, ProductInfoError,
+    ProductInfoStructure,
 };
 pub use sc_protocol::CmClientCounters;
 
