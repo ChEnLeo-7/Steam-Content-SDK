@@ -145,7 +145,7 @@ pub struct AccountAppContentProbe {
     pub unknown_app_count: u32,
     pub response_pending: bool,
     pub app_change_number: Option<u32>,
-    pub app_missing_token: Option<bool>,
+    pub app_missing_access: Option<bool>,
     pub app_buffer_bytes: u64,
     pub app_size: Option<u32>,
 }
@@ -657,6 +657,11 @@ pub struct ProductInfoDiagnosisStep {
     pub app_product_error: Option<&'static str>,
     /// Structural fingerprint of a buffer that did not parse, with no names or values.
     pub app_product_fingerprint: Option<crate::ProductInfoFingerprint>,
+    /// True when the buffer exposed a `depots` section, whether or not it yielded depot identities.
+    pub app_product_has_depots: bool,
+    /// The App entry's `missing_token` flag, when Steam set one. The flag is a boolean only; the field
+    /// is named for what it reports rather than for the wire name, and no access value is rendered.
+    pub app_missing_access: Option<bool>,
     pub counters: CmClientCounters,
     /// ProductInfo responses the connection delivered during this step. A value above zero while
     /// `pages_received` is zero means Steam answered and this client did not accept the answer.
@@ -984,7 +989,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             unknown_app_count: u32::try_from(product.unknown_app_ids.len()).unwrap_or(u32::MAX),
             response_pending: product.response_pending.unwrap_or(false),
             app_change_number: app.and_then(|value| value.change_number),
-            app_missing_token: app.and_then(|value| value.missing_token),
+            app_missing_access: app.and_then(|value| value.missing_token),
             app_buffer_bytes,
             app_size: app.and_then(|value| value.size),
         })
@@ -1087,6 +1092,8 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_names: Vec::new(),
                 app_product_error: None,
                 app_product_fingerprint: None,
+                app_product_has_depots: false,
+                app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1116,6 +1123,8 @@ async fn diagnose_access_token_step<C: AsyncCmChannel>(
                 app_product_names: Vec::new(),
                 app_product_error: None,
                 app_product_fingerprint: None,
+                app_product_has_depots: false,
+                app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1174,10 +1183,12 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
     match outcome {
         Ok(product) => {
             let observations = client.response_observations();
-            let app_buffer = product
+            let app_entry = product
                 .apps
                 .iter()
-                .find(|entry| entry.app_id == Some(app_id))
+                .find(|entry| entry.app_id == Some(app_id));
+            let app_missing_access = app_entry.and_then(|entry| entry.missing_token);
+            let app_buffer = app_entry
                 .and_then(|entry| entry.buffer.as_deref().map(<[u8]>::to_vec))
                 .unwrap_or_default();
             let mut app_names = Vec::new();
@@ -1186,7 +1197,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
             let app_structure = if app_buffer.is_empty() {
                 None
             } else {
-                match read_product_info(&app_buffer, 12) {
+                match read_product_info(&app_buffer, 64) {
                     Ok((structure, names)) => {
                         app_names = names
                             .into_iter()
@@ -1197,7 +1208,7 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                     Err(error) => {
                         app_error = Some(product_info_error_word(error));
                         app_fingerprint = Some(crate::product_info::fingerprint(&app_buffer, 12));
-                        app_names = crate::product_info::partial_text_names(&app_buffer, 12)
+                        app_names = crate::product_info::partial_text_names(&app_buffer, 64)
                             .into_iter()
                             .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
                             .collect();
@@ -1224,6 +1235,10 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_names: app_names,
                 app_product_error: app_error,
                 app_product_fingerprint: app_fingerprint,
+                app_product_has_depots: app_structure
+                    .as_ref()
+                    .is_some_and(|value| value.has_depots),
+                app_missing_access,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -1253,6 +1268,8 @@ async fn diagnose_product_info_step<C: AsyncCmChannel>(
                 app_product_names: Vec::new(),
                 app_product_error: None,
                 app_product_fingerprint: None,
+                app_product_has_depots: false,
+                app_missing_access: None,
                 counters: client.counters(),
                 product_info_responses_seen: observations.product_info_responses_seen,
                 logged_off_seen: observations.logged_off_seen,
@@ -2083,6 +2100,8 @@ mod tests {
             app_product_names: vec!["appinfo".to_owned(), "depots".to_owned()],
             app_product_error: None,
             app_product_fingerprint: None,
+            app_product_has_depots: false,
+            app_missing_access: Some(false),
             counters: CmClientCounters {
                 sent_payload_bytes: 42,
                 received_bytes: 7,

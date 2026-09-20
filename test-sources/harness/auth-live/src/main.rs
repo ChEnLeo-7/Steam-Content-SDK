@@ -701,7 +701,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 "authenticated content probe failed"
             })?;
         println!(
-            "SC_CONTENT_PICS_APP app_id={} app_token_granted={} app_denied={} app_access_tokens={} app_matching_entries={} app_nonzero_tokens={} app_denied_count={} product_apps={} unknown_apps={} response_pending={} change_number={:?} missing_token={:?} app_buffer_bytes={} app_size={:?}",
+            "SC_CONTENT_PICS_APP app_id={} app_token_granted={} app_denied={} app_access_tokens={} app_matching_entries={} app_nonzero_tokens={} app_denied_count={} product_apps={} unknown_apps={} response_pending={} change_number={:?} missing_access={:?} app_buffer_bytes={} app_size={:?}",
             probe.app_id,
             probe.app_token_granted,
             probe.app_denied,
@@ -713,7 +713,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             probe.unknown_app_count,
             probe.response_pending,
             probe.app_change_number,
-            probe.app_missing_token,
+            probe.app_missing_access,
             probe.app_buffer_bytes,
             probe.app_size,
         );
@@ -852,7 +852,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} buffer_bytes={} product_nodes={} product_depth={} product_depots={} product_names=[{}] product_error={:?} format={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
+                "SC_PICS_DIAG step={} app_id={} ok={} cause={:?} result={:?} pages={:?} pending={:?} app_entries={} app_entry_carried_access={} buffer_bytes={} product_nodes={} product_depth={} product_depots={} product_has_depots={} missing_access={:?} product_names=[{}] product_error={:?} format={} rx_bytes={} envelopes={} emsgs={} channel_rx={:?} last_stage={:?} pi_responses={} logged_off={} top_emsgs=[{}] unknown=[{}]",
                 step.kind.as_str(),
                 step.app_id,
                 step.succeeded,
@@ -866,6 +866,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 step.app_product_nodes,
                 step.app_product_depth,
                 step.app_product_depots,
+                step.app_product_has_depots,
+                step.app_missing_access,
                 step.app_product_names.join(","),
                 step.app_product_error,
                 match step.app_product_fingerprint.as_ref() {

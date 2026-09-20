@@ -576,6 +576,9 @@ fn read_text_block<'a>(
                 if names.len() < name_limit && !names.iter().any(|seen| seen.as_slice() == key) {
                     names.push(key.to_vec());
                 }
+                if key.eq_ignore_ascii_case(b"depots") {
+                    structure.has_depots = true;
+                }
                 let value = match reader.next_token()? {
                     Some(TextToken::Key(value)) => value,
                     Some(TextToken::Open) => {
@@ -675,6 +678,8 @@ pub struct ProductInfoStructure {
     pub nodes: usize,
     /// Maximum depth reached.
     pub depth: usize,
+    /// True when a `depots` key appeared, whether or not it yielded depot identities.
+    pub has_depots: bool,
 }
 
 /// Collects the depot identities a product-info document defines.
@@ -689,6 +694,12 @@ pub fn collect_depot_ids(bytes: &[u8]) -> Result<ProductInfoStructure, ProductIn
     walker.walk(|node_path, value| {
         structure.nodes = structure.nodes.saturating_add(1);
         structure.depth = structure.depth.max(node_path.len());
+        if node_path
+            .last()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"depots"))
+        {
+            structure.has_depots = true;
+        }
         let is_depotid = node_path
             .last()
             .is_some_and(|name| name.eq_ignore_ascii_case(b"depotid"));
