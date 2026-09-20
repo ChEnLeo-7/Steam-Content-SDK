@@ -104,6 +104,22 @@ should not be used to conclude anything about ProductInfo. The corrected path is
 per-step line now reports `app_entry_carried_access` so a run states which request variant it sent, and `content`,
 which sends the token whenever Steam grants a non-zero one.
 
+Manifest mode fetches one Depot's real Manifest over the CDN and reads it end to end: it resolves the
+manifest identity, the request code, a CDN token per server and the Depot key, loads an operator-named
+trust bundle, fetches through the bounded CDN client, and parses the result with the granted key:
+
+```sh
+SC_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+  cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
+  manifest --account account-name
+```
+
+`SC_MANIFEST` reports the manifest identity, the received byte count, the SHA-256 of exactly those bytes,
+file and chunk counts, how many chunks carry a CRC and how many carry none, the signature length, and
+whether the parsed model still holds encrypted names. The CDN URL, the CDN token and the request code are
+used inside the SDK and are never printed. A missing or unusable trust bundle is reported as a typed cause
+rather than a silent trust-nothing client.
+
 License-package-depot mode resolves the Package half of the content chain: it reads the account's
 license list, then asks PICS ProductInfo for a bounded slice of those packages and reads each package
 entry's text KeyValues buffer for its `depotids`:

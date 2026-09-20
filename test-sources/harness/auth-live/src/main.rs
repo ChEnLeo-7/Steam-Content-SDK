@@ -58,6 +58,7 @@ enum AccountProbe {
     Content,
     Packages,
     DepotKey,
+    Manifest,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -70,6 +71,7 @@ impl AccountProbe {
             Self::Content => "content",
             Self::Packages => "packages",
             Self::DepotKey => "depot_key",
+            Self::Manifest => "manifest",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -181,6 +183,22 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 account,
                 transport,
                 probe: AccountProbe::Content,
+            }
+        }
+        Some("manifest") => {
+            let flag = arguments.next().ok_or("manifest mode requires --account")?;
+            if flag != "--account" {
+                return Err("manifest mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::Manifest,
             }
         }
         Some("depot-key") => {
@@ -813,6 +831,42 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             after.rounds.first().map(|round| round.succeeded).unwrap_or(false),
             after.rounds.first().and_then(|round| round.cause),
         );
+    }
+    if probe == AccountProbe::Manifest {
+        // The trust roots come from an operator-named bundle; this SDK never selects system roots
+        // implicitly. Only the receipt is printed: no URL, token or request code.
+        let ca_bundle = std::env::var("SC_CA_BUNDLE")
+            .unwrap_or_else(|_| "/etc/ssl/certs/ca-certificates.crt".to_owned());
+        for depot_id in [431_961_u32, 431_966_u32] {
+            let receipt = provider
+                .probe_manifest(431_960, depot_id, &ca_bundle)
+                .await
+                .map_err(|error| {
+                    println!(
+                        "SC_MANIFEST_FAILED stage={:?} cause={:?} result={:?}",
+                        error.stage, error.cause, error.result
+                    );
+                    "manifest probe failed"
+                })?;
+            println!(
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} filenames_encrypted={} cause={:?} result={:?} emsgs={} envelopes={}",
+                receipt.app_id,
+                receipt.depot_id,
+                receipt.manifest_id,
+                receipt.received_bytes,
+                receipt.sha256_hex,
+                receipt.files,
+                receipt.chunks,
+                receipt.chunks_with_crc,
+                receipt.chunks_without_crc,
+                receipt.signature_bytes,
+                receipt.filenames_encrypted,
+                receipt.cause,
+                receipt.result,
+                receipt.counters.decoded_emsgs,
+                receipt.counters.completed_envelopes,
+            );
+        }
     }
     if probe == AccountProbe::DepotKey {
         // The WallHub target App and the two depots its product-info document declared.

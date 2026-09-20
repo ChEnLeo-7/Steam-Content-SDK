@@ -53,6 +53,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -130,6 +136,21 @@ checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
@@ -298,6 +319,16 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "lzma-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
+dependencies = [
+ "byteorder",
+ "crc",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -479,6 +510,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fad02996bfc73da3e301efe90b1837be9ed8f4a462b6ed410aa35d00381de89f"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "sc-auth-live-smoke"
 version = "0.1.0"
 dependencies = [
@@ -492,15 +532,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "sc-cdn"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "rustls",
+ "sc-download",
+ "sc-transport",
+ "sc-types",
+]
+
+[[package]]
 name = "sc-content"
 version = "0.1.0"
 dependencies = [
+ "sc-cdn",
+ "sc-depot",
  "sc-protocol",
  "sc-runtime",
  "sc-session",
  "sc-types",
  "sc-workshop",
  "tokio",
+]
+
+[[package]]
+name = "sc-depot"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "flate2",
+ "lzma-rs",
+ "ring",
+ "ruzstd",
+ "sc-proto",
+ "sc-types",
+]
+
+[[package]]
+name = "sc-download"
+version = "0.1.0"
+dependencies = [
+ "sc-depot",
+ "sc-storage",
+ "sc-types",
+ "sha1",
 ]
 
 [[package]]
@@ -543,6 +620,14 @@ name = "sc-session"
 version = "0.1.0"
 dependencies = [
  "sc-transport",
+]
+
+[[package]]
+name = "sc-storage"
+version = "0.1.0"
+dependencies = [
+ "sc-types",
+ "sha1",
 ]
 
 [[package]]
@@ -653,6 +738,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -703,6 +794,16 @@ checksum = "b0c85f2c3ef0b1cd58b36682f4b17aaa995f0e5db534d85692b4903abce21f67"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "twox-hash"
+version = "1.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
+dependencies = [
+ "cfg-if",
+ "static_assertions",
 ]
 
 [[package]]
