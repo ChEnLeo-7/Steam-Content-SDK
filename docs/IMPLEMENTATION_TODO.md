@@ -42,7 +42,7 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 - [x] Decrypt Manifest filenames with the Depot key. `sc-depot::decrypt_manifest_filename` implements
   the observed scheme (Base64, AES-256, first block ECB for the IV, remainder CBC/PKCS7, trailing NUL
   dropped, separator normalised) with five tests and no new dependency or feature edge.
-- [ ] **Model change needed for the encrypted-filename case.** The envelope decoder rejects a manifest
+- [x] **Model change for for the encrypted-filename case.** The envelope decoder rejects a manifest
   whose metadata sets `filenames_encrypted` (`ContentManifestError::FilenamesEncrypted`), and every file
   name must pass `RelativePath::new`, which has no unchecked constructor. Decrypting after validation is
   therefore impossible without weakening path validation, so the chosen design is to decrypt **in the
@@ -68,6 +68,13 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   calls in the test module, and inserting by paren counting also matched a position that is not a call,
   which produced a syntax error. The reliable route is to add the parameter and then fix each call the
   compiler names, one `cargo check --all-targets` at a time, rather than computing insertion points.
+- [ ] Add the four decode-path cases the model change needs: a plaintext manifest still validates, an
+  encrypted manifest validates with the right key, an encrypted manifest without a key still reports
+  `FilenamesEncrypted`, and a wrong key reports `FilenameDecryption`. Build the sections directly with the
+  wire types (metadata with `filenames_encrypted`, a payload whose mapping filename is Base64 ciphertext
+  from `encrypt_manifest_filename_for_fixture`, a bounded signature) and call `decode_content_manifest_parts`,
+  copying the fixture shape of the existing synthetic-section test.
+
 - [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
   `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
   the signature section's presence and length only; do not verify it (owner decision).
