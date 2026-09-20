@@ -694,6 +694,32 @@ coordinates (byte offsets, the byte at the stop, token counts, partial field nam
 trying another layout. What remains for W1-5 is the Package half: App-to-Package from the license
 list, then Package-to-Depot from a PackageInfo entry's `depotids`, which the reader already handles.
 
+**Entitlement verified live, and the first real content-plane artifact obtained.** The `depot-key`
+probe asked for the two depots the App-side document declared for the WallHub target and both were
+granted:
+
+```text
+SC_DEPOT_KEY app_id=431960 depot_id=431961 granted=true key_bytes=32 cause=None
+SC_DEPOT_KEY app_id=431960 depot_id=431966 granted=true key_bytes=32 cause=None
+SC_AUTH_LIVE_OK logged_out=true probe=depot_key
+```
+
+That is the first non-synthetic artifact the content path has produced: a real Depot key for a real
+App the account owns, obtained through the typed request a working client makes. It also settles the
+authorization question for W2, because the Depot key is exactly the input the real Manifest and
+download paths require.
+
+**The license-list route is closed by observation, not by assumption.** The `packages` probe first
+sent a request for EMsg `728`, which does not exist: the locked schema enumerates `727` as
+`ClientSystemIMAck` and has no `728`, and the pinned reference has no license request method at all -
+its `LicenseListCallback` only observes a push. After the request was removed and the client instead
+waited for that push, the observation window reported `emsgs=38`, `logged_off=0`, and
+`top_emsgs=[1:10,766:6,147:3,146:2,5501:2,726:1,751:1,767:1]` with no `ClientLicenseList` anywhere.
+So this session is never sent the license list, and `App -> PackageId` cannot be taken from it. The
+depot identities were already available from the App-side document, and the Depot key now verifies
+entitlement directly, so the Package link is recorded as an open route question rather than silently
+redefined: reaching it would need a reviewed route that is not in the current schema closure.
+
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
 of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
