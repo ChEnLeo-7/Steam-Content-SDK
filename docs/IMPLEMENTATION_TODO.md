@@ -88,8 +88,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   Tests cover the happy path from a synthetic envelope wrapped in a synthetic container, plus both
   rejection kinds. Signature verification remains out by decision; the length is recorded.
 
-- [ ] Verify each chunk CRC from the manifest against the bytes actually received, and report counts of
-  matches and mismatches only.
+- [~] Verify each chunk CRC from the manifest against the bytes actually received. The manifest side is
+  ready: `parse_downloaded_manifest` reports how many chunks carry a CRC and how many carry none, so the
+  count can be checked against what the download path later verifies. The byte side waits for the
+  chunk download item below.
+
+- [ ] Add the `manifest` live probe. The wiring is scoped: build `sc_cdn::DepotAccess` from the
+  identities the provider already resolves (App, Depot, manifest, the granted Depot key, the request
+  code) plus `Vec<CdnCandidate>` and one `CandidateAuthorization` per candidate, construct
+  `CdnClient::new`, call `fetch_manifest`, then `parse_downloaded_manifest`. It must stay inside the
+  SDK so the token and request code never reach the harness, and print only the received byte count,
+  the SHA-256 of those bytes, section/file/chunk counts, CRC coverage and the preflight result. Note
+  that adding the SHA-256 needs a hashing dependency the crate does not yet have.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.

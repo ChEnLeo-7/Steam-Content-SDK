@@ -1305,6 +1305,10 @@ pub struct DownloadedManifestSummary {
     pub key_supplied: bool,
     pub files: u32,
     pub chunks: u32,
+    /// Chunks that carry a CRC, so a download can check what it received.
+    pub chunks_with_crc: u32,
+    /// Chunks whose CRC is absent or zero, which cannot be checked at all.
+    pub chunks_without_crc: u32,
 }
 
 /// A downloaded manifest that could not be read.
@@ -1360,9 +1364,16 @@ pub fn parse_downloaded_manifest(
         depot_key,
     )?;
     let mut chunks = 0_u32;
+    let mut chunks_with_crc = 0_u32;
     for file in validated.files() {
         chunks = chunks.saturating_add(u32::try_from(file.chunks().len()).unwrap_or(u32::MAX));
+        for chunk in file.chunks() {
+            if chunk.crc() != 0 {
+                chunks_with_crc = chunks_with_crc.saturating_add(1);
+            }
+        }
     }
+    let chunks_without_crc = chunks.saturating_sub(chunks_with_crc);
     Ok(DownloadedManifestSummary {
         manifest_bytes: u64::try_from(manifest.len()).unwrap_or(u64::MAX),
         app_id: validated.app_id().get(),
@@ -1373,6 +1384,8 @@ pub fn parse_downloaded_manifest(
         key_supplied: depot_key.is_some(),
         files: u32::try_from(validated.files().len()).unwrap_or(u32::MAX),
         chunks,
+        chunks_with_crc,
+        chunks_without_crc,
     })
 }
 
@@ -3717,6 +3730,8 @@ mod tests {
         assert_eq!(summary.manifest_id, 9);
         assert_eq!(summary.files, 1);
         assert_eq!(summary.chunks, 1);
+        assert_eq!(summary.chunks_with_crc, 1);
+        assert_eq!(summary.chunks_without_crc, 0);
         assert_eq!(summary.signature_bytes, 128);
         assert_eq!(
             summary.manifest_bytes,
