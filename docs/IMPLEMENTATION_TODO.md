@@ -81,9 +81,13 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `FilenameDecryption`. The fixture reuses `real_manifest_fixture()` and rewrites the wire mapping's
   filename with ciphertext from `encrypt_manifest_filename_for_fixture`, so no live buffer is involved.
 
-- [ ] Wire the manifest pipeline end to end: `sc-cdn` fetch -> ZIP extraction -> the existing
-  `decode_content_manifest_envelope` -> filename decryption -> the ADR 0019 structural preflight. Record
-  the signature section's presence and length only; do not verify it (owner decision).
+- [x] Wire the manifest pipeline end to end: `parse_downloaded_manifest` performs the whole read path -
+  bounded container extraction, envelope decode with the optional Depot key, filename decryption,
+  the ADR 0019 structural preflight - and returns identities, file/chunk counts and the signature
+  length only. `DownloadedManifestError` separates a container rejection from a manifest rejection.
+  Tests cover the happy path from a synthetic envelope wrapped in a synthetic container, plus both
+  rejection kinds. Signature verification remains out by decision; the length is recorded.
+
 - [ ] Verify each chunk CRC from the manifest against the bytes actually received, and report counts of
   matches and mismatches only.
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and

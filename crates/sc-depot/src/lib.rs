@@ -1289,6 +1289,93 @@ fn decrypt_manifest_payload_names(
     Ok(decrypted)
 }
 
+/// What one downloaded manifest yielded. Counts, identities and lengths only; no content, no secrets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadedManifestSummary {
+    /// Bytes of the manifest entry inside the container.
+    pub manifest_bytes: u64,
+    pub app_id: u64,
+    pub depot_id: u64,
+    pub manifest_id: u64,
+    /// Length of the signature section. It is recorded, never verified.
+    pub signature_bytes: u64,
+    /// Whether the validated model still holds encrypted names. False once a key decrypted them.
+    pub filenames_encrypted: bool,
+    /// Whether a Depot key was supplied for this parse.
+    pub key_supplied: bool,
+    pub files: u32,
+    pub chunks: u32,
+}
+
+/// A downloaded manifest that could not be read.
+#[derive(Debug, Eq, PartialEq)]
+pub enum DownloadedManifestError {
+    /// The container was not the single-entry ZIP the CDN serves.
+    Container(ManifestContainerError),
+    /// The manifest itself was rejected by the envelope decoder or the structural preflight.
+    Manifest(ContentManifestError),
+}
+
+impl fmt::Display for DownloadedManifestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Container(error) => write!(formatter, "manifest container rejected: {error}"),
+            Self::Manifest(error) => write!(formatter, "manifest rejected: {error}"),
+        }
+    }
+}
+
+impl From<ManifestContainerError> for DownloadedManifestError {
+    fn from(error: ManifestContainerError) -> Self {
+        Self::Container(error)
+    }
+}
+
+impl From<ContentManifestError> for DownloadedManifestError {
+    fn from(error: ContentManifestError) -> Self {
+        Self::Manifest(error)
+    }
+}
+
+/// Reads one downloaded manifest: ZIP container, envelope, decryption and the structural preflight.
+///
+/// This is the whole data-plane read path with nothing left to interpret. The Depot key is optional: with
+/// it, a manifest whose metadata declares encrypted filenames has those names decrypted before the
+/// model's path constructor sees them; without it the previous rejection stands. The returned summary
+/// carries identities, counts, and the signature length - the signature is recorded, never verified.
+pub fn parse_downloaded_manifest(
+    identity: ContentManifestIdentity,
+    container: &[u8],
+    container_limits: ManifestContainerLimits,
+    decode_limits: ContentManifestDecodeLimits,
+    limits: ContentManifestLimits,
+    depot_key: Option<&[u8]>,
+) -> Result<DownloadedManifestSummary, DownloadedManifestError> {
+    let manifest = extract_manifest_container(container, container_limits)?;
+    let validated = decode_content_manifest_envelope_with_key(
+        identity,
+        &manifest,
+        decode_limits,
+        limits,
+        depot_key,
+    )?;
+    let mut chunks = 0_u32;
+    for file in validated.files() {
+        chunks = chunks.saturating_add(u32::try_from(file.chunks().len()).unwrap_or(u32::MAX));
+    }
+    Ok(DownloadedManifestSummary {
+        manifest_bytes: u64::try_from(manifest.len()).unwrap_or(u64::MAX),
+        app_id: validated.app_id().get(),
+        depot_id: validated.depot_id().get(),
+        manifest_id: validated.manifest_id().get(),
+        signature_bytes: u64::try_from(validated.signature().len()).unwrap_or(u64::MAX),
+        filenames_encrypted: validated.filenames_encrypted(),
+        key_supplied: depot_key.is_some(),
+        files: u32::try_from(validated.files().len()).unwrap_or(u32::MAX),
+        chunks,
+    })
+}
+
 fn map_content_manifest_decode_error(error: ProtoError) -> ContentManifestError {
     match error {
         ProtoError::DecodedMemoryEstimateExceeded { requested, limit } => {
@@ -3601,6 +3688,84 @@ mod tests {
         assert_eq!(validated.signature().len(), 128);
     }
 
+    #[test]
+    fn parses_a_downloaded_manifest_from_its_container() {
+        let envelope = real_manifest_envelope();
+        let stored = envelope.clone();
+        let container = container_zip_fixture(
+            "manifest",
+            0,
+            &stored,
+            u32::try_from(envelope.len()).unwrap(),
+            crc32(&envelope),
+        );
+        let summary = parse_downloaded_manifest(
+            ContentManifestIdentity {
+                app_id: AppId::new(7),
+                depot_id: DepotId::new(8),
+                manifest_id: ManifestId::new(9),
+            },
+            &container,
+            ManifestContainerLimits::default(),
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.app_id, 7);
+        assert_eq!(summary.depot_id, 8);
+        assert_eq!(summary.manifest_id, 9);
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.chunks, 1);
+        assert_eq!(summary.signature_bytes, 128);
+        assert_eq!(
+            summary.manifest_bytes,
+            u64::try_from(envelope.len()).unwrap()
+        );
+        assert!(!summary.key_supplied);
+    }
+
+    #[test]
+    fn reports_a_container_and_a_manifest_rejection_separately() {
+        let identity = ContentManifestIdentity {
+            app_id: AppId::new(7),
+            depot_id: DepotId::new(8),
+            manifest_id: ManifestId::new(9),
+        };
+        assert!(matches!(
+            parse_downloaded_manifest(
+                identity,
+                b"not a zip",
+                ManifestContainerLimits::default(),
+                ContentManifestDecodeLimits::default(),
+                ContentManifestLimits::default(),
+                None,
+            )
+            .err(),
+            Some(DownloadedManifestError::Container(_))
+        ));
+
+        let junk = b"synthetic junk that is not an envelope";
+        let container = container_zip_fixture(
+            "manifest",
+            0,
+            junk,
+            u32::try_from(junk.len()).unwrap(),
+            crc32(junk),
+        );
+        assert!(matches!(
+            parse_downloaded_manifest(
+                identity,
+                &container,
+                ManifestContainerLimits::default(),
+                ContentManifestDecodeLimits::default(),
+                ContentManifestLimits::default(),
+                None,
+            )
+            .err(),
+            Some(DownloadedManifestError::Manifest(_))
+        ));
+    }
     #[test]
     fn decode_path_handles_encrypted_filenames_with_and_without_a_key() {
         use base64::Engine;
