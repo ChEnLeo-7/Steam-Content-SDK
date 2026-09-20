@@ -101,6 +101,15 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   the SHA-256 of those bytes, section/file/chunk counts, CRC coverage and the preflight result. Note
   helper is implemented with ring, which the lock already carried through rustls, so no package was added, and it is checked against the published SHA-256 vectors; what remains is the sc-cdn wiring itself.
 
+
+  **Trust roots are the next prerequisite.** `TlsHttpClient::from_root_certificates` needs an explicit
+  `RootCertStore` and this SDK never selects system roots implicitly, so the operator must name a CA
+  bundle. `rustls-pemfile` is neither locked nor cached and `webpki-roots` is only a stale cache entry,
+  so the plan is a small local PEM reader built on the workspace `base64` crate plus an operator-supplied
+  bundle path defaulting to the platform path. A first draft of that reader was written and reverted: two
+  of its three tests failed with `UnterminatedBlock` where a valid bundle and a key-only bundle were
+  expected, so the end-marker search needs debugging before it is reintroduced.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
