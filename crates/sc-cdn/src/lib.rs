@@ -746,7 +746,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                         Some(self.candidates[index].candidate.id.clone());
                     return Ok(bytes);
                 }
-                Err(CdnError::Unauthorized { .. }) if !refreshed => {
+                Err(CdnError::Unauthorized { status, .. }) if !refreshed => {
                     refreshed = true;
                     self.telemetry.authorization_refreshes =
                         checked_add(self.telemetry.authorization_refreshes, 1)?;
@@ -755,6 +755,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                         self.refresher.refresh(&self.access, &candidate_id)?
                     else {
                         return Err(CdnError::Unauthorized {
+                            status,
                             candidate: candidate_id,
                         });
                     };
@@ -861,6 +862,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         let status = response.status();
         if status == 401 || status == 403 {
             return Err(CdnError::Unauthorized {
+                status,
                 candidate: self.candidates[index].candidate.id.clone(),
             });
         }
@@ -1134,7 +1136,7 @@ pub enum CdnError {
     /// No candidate remains for the operation.
     NoCandidateAvailable,
     /// Authorization was rejected after at most one refresh.
-    Unauthorized { candidate: String },
+    Unauthorized { candidate: String, status: u16 },
     /// A non-success status was returned.
     HttpStatus {
         candidate: String,
@@ -1195,7 +1197,10 @@ impl fmt::Display for CdnError {
             Self::InvalidPolicy(reason) => write!(formatter, "invalid CDN policy: {reason}"),
             Self::InvalidRange => formatter.write_str("CDN byte range is invalid"),
             Self::NoCandidateAvailable => formatter.write_str("no CDN candidate is available"),
-            Self::Unauthorized { candidate } => {
+            Self::Unauthorized {
+                candidate,
+                status: _,
+            } => {
                 write!(
                     formatter,
                     "CDN candidate {candidate} rejected authorization"

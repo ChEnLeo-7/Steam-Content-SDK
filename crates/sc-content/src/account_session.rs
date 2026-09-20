@@ -1782,7 +1782,7 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
             status, failure, ..
         } => ("http_status", Some(*status), Some(format!("{failure:?}"))),
         CdnError::Transport { failure, .. } => ("transport", None, Some(format!("{failure:?}"))),
-        CdnError::Unauthorized { .. } => ("unauthorized", None, None),
+        CdnError::Unauthorized { status, .. } => ("unauthorized", Some(*status), None),
         CdnError::Proxy { .. } => ("proxy", None, None),
         CdnError::InvalidResponse { error, .. } => {
             ("invalid_response", None, Some(format!("{error:?}")))
