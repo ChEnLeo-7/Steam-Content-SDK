@@ -139,6 +139,10 @@ The first anonymous probe run fetched the public CM directory but all four bound
 rejected the protocol exchange. This is retained as an open live interoperability/environment gate;
 the run did not use account credentials or request content.
 
+Follow-up: the PICS ProductInfo live runs ended in a redacted negative that froze that path pending a
+reviewed schema-closure decision. ADR 0021 records the observation, the hypotheses it excludes, and
+the gate it creates.
+
 ## Consequences
 
 - AppID is sufficient to begin content discovery; PackageID and DepotID remain implementation outputs.

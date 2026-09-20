@@ -116,7 +116,7 @@ visible rather than merely counted as `other`):
 | Observed pattern | Reading |
 |---|---|
 | `correlated>=1` with `response_emsg=8904` | The EMsg is served and an empty body is answered: a body-carrying failure is a request-body or field-semantics defect |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | The EMsg is not served to this session; the `other` messages were unrelated push traffic and Steam then went silent |
+| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | The EMsg is not answered for this session; the `other` messages were unrelated push traffic and Steam then went silent. This is the observed case recorded in ADR 0021, so the path is frozen pending a schema-closure decision rather than further probing |
 | `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other=0` | Steam stayed silent for the whole bounded wait |
 | `correlated=0`, `round_cap=true` | Unrelated traffic was still arriving when the round cap was reached: a weaker negative, not proof of silence; re-run rather than concluding |
 | `unknown=[...]` naming a new EMsg with response-shaped fields | Steam may have answered under an unmodelled EMsg: compare the field numbers against the locked `CMsgClientPICSProductInfoResponse` metadata before concluding anything |

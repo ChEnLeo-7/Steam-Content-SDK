@@ -77,11 +77,11 @@ This wave is the critical path: content resolution cannot advance until it close
 
 | ID | Gap | Current evidence | Exit condition | Class | Inputs |
 |---|---|---|---|---|---|
-| W1-1 | `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. Path is frozen by the stop rule. Live diagnosis shows the session is stable under four control rounds over 7.6 seconds (the connection does not die on its own), and that a body-carrying ProductInfo request always ends in `ReadTimeout` with no `8904` decoded. EMsg `766` appeared in one run only and is not a deterministic answer, so no conclusion is drawn from it. The empty-request probe's first two instruments reported `messages=2` with no typed cause, then `messages=11 other=11 correlated=0 cause=None` - neither can distinguish "answered" from "a push arrived first", nor a capped wait from real silence; it now waits out unrelated traffic until its own Job is answered or the read timeout fires, and reports `rounds`/`round_cap`/`logged_off`/`unknown` shapes. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). Request shape and Job plumbing verified against the pinned SteamKit2 reference (`9c7f3c3`); `pics-diagnose` four-step in-session control sequence, `pics-emesg-probe`, and `CmClientCounters` are ready for the next live run. | A controlled live run returns a terminal ProductInfo page and the harness records page counts and metadata sizes only. | `live` | authorized account (local prompt), permitted App |
+| W1-1 | **Live negative recorded in ADR 0021; path frozen pending schema-closure review.** `PicsProductInfo` never completed live: repeated `ReadTimeout`, then `RemoteClosed`, `pages_received=0`. The session is stable (four control rounds over 7.6 s, and the `8905`/`8906` access-token control is answered every run), a body-carrying `8903` is never answered with `8904`, and the corrected empty-request probe waited through twelve unrelated messages over five rounds until the link actually went silent with no answer, no ProductInfo page, and no logoff. Body semantics, session health, entitlement refusal, and logoff are therefore all excluded as sole causes; the open question is the EMsg/service routing of PICS product info. | Bounded request/response codec, `response_pending` multi-page aggregation, `CMsgMulti` child routing, failure diagnostics (send state, elapsed ms, adapter bytes, decoded EMsgs, last stage). Request shape and Job plumbing verified against the pinned SteamKit2 reference (`9c7f3c3`); `pics-diagnose`, the corrected `pics-emesg-probe`, and `CmClientCounters` remain available. | A reviewed PICS definition (or an owner decision to keep the legacy pair) plus a controlled live run that returns a terminal ProductInfo page; the harness records page counts and metadata sizes only. | `live` + `review` | reviewed schema closure (ADR 0021), authorized account (local prompt), permitted App |
 | W1-2 | WSS path has never passed live: `PasswordRsaPublicKey` read timeout. | Direct bounded WSS adapter, loopback upgrade/masking/control-frame tests. | A controlled live WSS session authenticates and completes one bounded request. | `live` | authorized account |
 | W1-3 | Only explicit-root trust is usable; system trust store, proxy, and DNS/network-change ports are absent. | Loopback TLS with explicit roots; `TrustProvider` seam; `PlatformPort` vocabulary now carries validated `HostTrustRoots` material and refuses a declared-but-unbacked trust port or an unhonorable `ProxyRequired` policy. | Host ports exist, are validated, and one live run uses the system trust path. | `synthetic` + `live` | host platform |
 | W1-4 | No CM protocol probing; physical connect success does not imply protocol validity. | Candidate failover and cooldown. | Probe result feeds candidate health; a rejected candidate is quarantined. | `synthetic` | none |
-| W1-5 | No App-to-Package mapping; ProductInfo buffer semantics are uninterpreted. | PICS access-token slice; license list; package-entitlement gate. | `WorkshopId -> AppId -> PackageId -> DepotId` resolves through reviewed field semantics, covered by fixtures plus one live run. | `synthetic` + `live` | reviewed schema/fixture |
+| W1-5 | No App-to-Package mapping; ProductInfo buffer semantics are uninterpreted. Blocked behind the W1-1 gate: ADR 0021 froze the live PICS path, so no live ProductInfo buffer exists to interpret yet. | PICS access-token slice; license list; package-entitlement gate. | `WorkshopId -> AppId -> PackageId -> DepotId` resolves through reviewed field semantics, covered by fixtures plus one live run. | `synthetic` + `live` | reviewed schema/fixture (ADR 0021 decision), then a live PICS round trip |
 | W1-6 | No protocol metrics, and heartbeat/reconnect idempotent replay policy is partial. | Bounded secret-free metrics exist end to end (`CmClientCounters`, `SessionMetrics`, `SC_SESSION_METRICS`). Replay safety is explicit (`ReplaySafety`, `PendingDisposition`). A server-side `ClientLoggedOff` is now surfaced (EResult included) and moves the session to `Disconnected` instead of leaving it `Authenticated`. Both session providers now reconnect for real: abandon, close, discover, `ClientHello` plus logon (anonymous or, for accounts, the in-memory refresh token), republish state, and report a `ReconnectOutcome` without re-sending anything. A session can also be restored from a host-retained token. Heartbeat maintenance is now a host-scheduled step with an explicit `AutoReconnectPolicy`, so no hidden background task is required; live evidence remains. | Bounded secret-free metrics plus an explicit idempotent replay policy with tests. | `synthetic` | none |
 | W1-7 | Typed authorization errors are missing. | Generic `SessionError`/`ContentError` categories. | Distinct typed errors for missing license, key, request code, depot, and CDN authorization. | `synthetic` | none |
 
@@ -142,13 +142,16 @@ No item in this wave may start before its Wave 1-4 prerequisites pass.
 
 ## Resume Here
 
-Everything reachable without external input is done; the next action is a live run by the operator and
-a branch decision that follows from it. Nothing below requires guessing protocol behaviour.
+Everything reachable without external input is done, and the live PICS question below has been
+answered as far as probing can answer it. The next action is an **owner review decision**, not another
+live run: nothing below requires guessing protocol behaviour.
 
 Status: Step 1 has been run (every round `ok=true`), Step 2 has been run (`ReadTimeout`, `pages=0`,
-`pi_responses=0`, no logoff, control steps after it on a closed link), and Step 3 has had two
-inconclusive instruments (a single receive, then a three-round cap) which have both been replaced.
-Step 3 with the definitive wait is the live action now outstanding.
+`pi_responses=0`, no logoff, control steps after it on a closed link), and Step 3 has been run to a
+definitive negative with its third and final instrument. The observation is recorded in
+[`ADR 0021`](adr/0021-pics-product-info-live-interoperability-gate.md), the PICS product-info path is
+frozen, and the outstanding decision is whether the reviewed schema closure gains the modern PICS
+service definition or whether the legacy pair is declared the intended route.
 
 **Step 1 - establish whether the session itself is stable** (this probe never sends a ProductInfo
 request, so it separates a session failure from a ProductInfo failure):
@@ -182,8 +185,8 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
 Running either command with `--transport wss` is the corresponding evidence for the WSS path (W1-2);
 it is currently expected to stop at `PasswordRsaPublicKey`, and a pass there would close that row.
 
-**Step 3 - separate "EMsg not served" from "our body is wrong"** (the live ProductInfo request is
-never answered with `8904`, so the body cannot be read as the only suspect):
+**Step 3 - separate "EMsg not served" from "our body is wrong"** - **run, answered, frozen** (the live
+ProductInfo request is never answered with `8904`, so the body cannot be read as the only suspect):
 
 ```sh
 cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline -- \
@@ -193,27 +196,31 @@ cargo run --manifest-path test-sources/harness/auth-live/Cargo.toml --offline --
 The first version of this probe stopped at the first receive and reported `messages=2` with no typed
 cause. That is not evidence either way: the session pushes unrelated traffic on its own, so a single
 receive cannot tell "answered" from "a push arrived first". The second version waited for a
-completion of its own Job or for a ProductInfo response, but capped the wait at three rounds: the
-live run reported `messages=11 other=11 correlated=0 response_emsg=None pi_responses=0 cause=None`
-with both controls `ok=true` and `link_alive_after=true`, which is again not a complete negative,
-because `cause=None` means the round cap stopped the probe before Steam went silent.
+completion of its own Job or for a ProductInfo response, but capped the wait at three rounds: that run
+reported `messages=11 other=11 correlated=0 response_emsg=None pi_responses=0 cause=None` with both
+controls `ok=true` and `link_alive_after=true`, which is again not a complete negative, because
+`cause=None` means the round cap stopped the probe before Steam went silent.
 
-The probe now keeps waiting past unrelated traffic and stops only on its own answer, on the channel
-read timeout, or - if unrelated traffic never stops arriving - on a 16-round cap reported as
-`round_cap=true`. It also reports `rounds`, `logged_off`, and `unknown` (bounded shape fingerprints
+The third and final version keeps waiting past unrelated traffic and stops only on its own answer, on
+the channel read timeout, or - if unrelated traffic never stops arriving - on a 16-round cap reported
+as `round_cap=true`. It also reports `rounds`, `logged_off`, and `unknown` (bounded shape fingerprints
 of unmodelled messages, so an answer under an unexpected EMsg is visible instead of merely counted).
+Its run reported `cause=Some(ReadTimeout) rounds=5 round_cap=false messages=12 other=12 correlated=0
+pi_responses=0 response_emsg=None logged_off=0`, with no unmodelled shape matching the locked PICS
+response field set: a definitive negative, recorded in ADR 0021.
 
 | Observed on the empty-request line | Reading | Next engineering step |
 |---|---|---|
 | `correlated>=1`, `response_emsg=8904` | the EMsg is served and an empty body is answered | the defect is in the request body or its field semantics: compare the sent fields against the pinned reference again and record the live evidence |
-| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | the EMsg is not served to this session; the counted messages were unrelated push traffic and Steam then went silent | reopen the EMsg/service-routing question without guessing: confirm the request is addressed to a service this session may call, and record it as an open protocol question |
+| `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other>0` | **the observed case**: the EMsg is not answered for this session; the counted messages were unrelated push traffic and Steam then went silent | frozen in ADR 0021: resolve the EMsg/service-routing question through the reviewed schema-closure decision, not by further probing or by changing fields on a hunch |
 | `correlated=0`, `cause=ReadTimeout`, `round_cap=false`, `other=0` | Steam stayed silent for the whole bounded wait | same as above, with no distracting traffic |
 | `correlated=0`, `round_cap=true` | unrelated traffic was still arriving at the cap: a weaker negative, **not** proof of silence | re-run rather than concluding |
 | `unknown=[...]` naming a new EMsg with response-shaped fields | Steam may have answered under an unmodelled EMsg | compare the field numbers against the locked `CMsgClientPICSProductInfoResponse` metadata before changing anything |
 | `logged_off>0` | Steam ended the session during the probe, which explains the silence by itself | read the EResult before changing the request |
 | `control_before` or `control_after` not `ok` | the session was already unhealthy | the empty-request line carries no independent information; re-run Step 1 |
 
-Two housekeeping decisions are also outstanding and do not need live access: the supply-chain
+The single owner decision this leaves open is the schema closure described above. Two housekeeping
+decisions are also outstanding and do not need live access: the supply-chain
 duplicate-version allowlist (W0-7) and an installed Gradle 8.12.1 if the Java/AAR evidence is wanted.
 
 ## Critical Path
@@ -248,7 +255,7 @@ fixtures, logs, or generated reports:
 | Permitted real content (App/Workshop item the developer is entitled to) | Local temporary working area outside the repository | W2-3..W2-8 |
 | One ARM64 Android device | Reachable `adb devices -l` endpoint, disposable test target | W4-1, W5-1 |
 | Windows x86_64 host | Reachable build/runtime host | W4-2, W4-3 |
-| Reviewed schema/fixture material | Exact locked path plus review decision | W1-5, W2-1, W2-2 |
+| Reviewed schema/fixture material | Exact locked path plus review decision. The PICS live negative in ADR 0021 makes the modern PICS service schema (`steam/steammessages_pics.steamclient.proto`, same pinned commit) the specific unresolved path, or an explicit owner decision that the legacy pair is the intended route | W1-1, W1-5, W2-1, W2-2 |
 | Supply-chain duplicate-version decision | Owner review of `getrandom` 0.2.17/0.4.3 and `windows-sys` 0.52.0/0.61.2, either as a narrow allowlist entry or by removing the duplication | W0-7 |
 | Android Gradle 8.12.1 | An installed Gradle at `/root/.gradle/wrapper/dists/gradle-8.12.1-bin/...` or a `GRADLE` override, required for the ARM64 AAR and therefore the Java consumer | W0-6, Java consumer evidence |
 | Exact Rust toolchain channel | Networked `rustup toolchain install <version>` or a vendored toolchain archive; only `stable` (1.98.0) is installed and no archive is cached locally | W0-4 |

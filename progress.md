@@ -590,22 +590,24 @@ and a clean `logged_out=true` at the end. Eleven unrelated messages and no answe
 observation than the first run, but `cause=None` shows the round cap ended the probe before Steam went
 silent, so it still does not establish that the EMsg is unserved.
 
-The probe now keeps waiting past unrelated traffic and stops only on its own Job's answer, on the
-channel read timeout, or - if unrelated traffic never stops arriving - on a 16-round cap reported as
-`round_cap=true`. It additionally reports `rounds`, `logged_off`, and the bounded shape fingerprints
-of unmodelled messages during the window, so an answer arriving under an unexpected EMsg is visible
-rather than merely counted as `other`. Both earlier instrument versions are retained here only as the
-reason for that shape: the single receive could not tell "answered" from "a push arrived first", and
-the three-round cap could not tell "silent" from "still chatty".
+**Empty-request probe, third instrument (definitive negative).** The probe now stops only on its own
+Job's answer, on the channel read timeout, or on a 16-round cap reported as `round_cap=true`, and
+reports `rounds`, `logged_off`, and the shape fingerprints of unmodelled messages in the window. Its
+run reported `sent=true cause=Some(ReadTimeout) result=None messages=12 other=12 correlated=0
+response_emsg=None rounds=5 round_cap=false logged_off=0 request_completed=false pi_responses=0
+link_alive_after=false`, with `control_before ok=true` and the unmodelled shapes being ordinary
+session push material (`147:3/1035B/{1}`, `5501:3/78B/{1.2}`, `768:1/30B/{1.2.7.17}`,
+`5456:1/30B/{1.2.3.4.5}`), none of them matching the locked ProductInfo response field set. The
+probe waited through twelve unrelated messages across five rounds until the link genuinely went
+silent, with no answer, no ProductInfo page, no logoff, and no error result. `link_alive_after=false`
+and the `TransportOther` control after it are the known consequence of the read timeout closing the
+link, not a second finding.
 
-Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
-any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
-of every unmodelled message instead of guessing a name: EMsg, count, body length, and the distinct
-protobuf field numbers present (never field values). Comparing those numbers against the locked
-`CMsgClientPICSProductInfoResponse` metadata - `1` apps, `2` unknown_appids, `3` packages,
-`4` unknown_packageids, `5` meta_data_only, `6` response_pending, `7` http_min_size, `8` http_host -
-remains available if an unmodelled answer ever recurs. The harness prints the fingerprints as
-`unknown=[emsg:count/len/{fields}]` on every step.
+That is the decisive negative: an empty body and a populated body are both answered with silence, so
+request-body semantics cannot be the sole cause. The finding, the hypotheses it excludes, and the
+resulting gate are recorded in
+[`ADR 0021`](docs/adr/0021-pics-product-info-live-interoperability-gate.md); the PICS product-info
+path is frozen pending the schema-closure decision described there.
 
 Because EMsg `766` turned out not to be a deterministic answer to `8903`, the client no longer draws
 any conclusion from the shape of unmodelled traffic. It still records a bounded **shape fingerprint**
