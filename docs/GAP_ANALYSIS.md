@@ -40,7 +40,7 @@ Percentages are an assessment of implemented scope, not repository-recorded fact
 |---|---|---|---|
 | 1 Protocol bootstrap | 1, 2 | ~90% | W1-2, W1-3, W1-4, W1-7 |
 | 2 Authentication and account | 3, 4 | ~60% | W1-6, W3-3, W4-1 |
-| 3 Workshop and content resolution | 4, 5, 9 | ~25% | W1-1, W1-5, W3-4 |
+| 3 Workshop and content resolution | 4, 5, 9 | ~25% | W1-5, W3-4 (W1-1 closed) |
 | 4 Real Depot data plane | 6 | ~30% | W2-1..W2-7 |
 | 5 Shared Range streaming | 7 | ~50% | W2-8, W2-9 |
 | 6 Rust composition and stable ABI | 8, 10 | ~20% | W3-1, W3-2, W3-5, W3-6, W3-7 |
