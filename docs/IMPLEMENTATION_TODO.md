@@ -189,6 +189,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   token. Sending the CDN token over plain HTTP is a security question for the owner, so prefer HTTPS
   candidates when any exist and record the choice rather than silently downgrading.
 
+
+  **Scheme fix landed, but the reference reaches these nodes over HTTP.** After honouring the server
+  record and enabling failover, the live run still reports `unauthorized` with `plain_http_candidates=0`:
+  none of the three servers this session receives marks `https_support` as unsupported, so every candidate
+  was tried over HTTPS, while the black-box reference succeeded through a server reporting `port=80
+  protocol=HTTP`. The two clients therefore disagree on an absent `https_support`: the reference treats it
+  as plain HTTP, this SDK defaults to HTTPS. The intended fix is to add the plain-HTTP form as a second
+  candidate per server (unless the record mandates HTTPS) and let the newly enabled failover fall through to
+  it, with `plain_http_candidates` already counting and reporting that transport explicitly. Landing that
+  edit needs the exact text of the token/authorization block, which the last attempt anchored wrongly and
+  therefore skipped without writing; read it first (`let (token, expiry) = stop_on!` and the
+  `CandidateAuthorization::new` call that follows) and build one authorization per built candidate id.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
