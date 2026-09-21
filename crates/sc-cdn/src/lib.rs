@@ -446,6 +446,16 @@ fn encode_query_value(value: &str) -> String {
     out
 }
 
+/// Removes one leading `?` from a granted token and leaves the rest untouched.
+///
+/// A granted CDN token arrives as a query fragment such as `?auth_key=...`, `?t=...&k=...` or
+/// `?expiration_time=...&token=...`. The reference hands it to `UriBuilder.Query`, which drops one leading
+/// `?`; this client appends it itself, so it has to drop the same one. Nothing else about the fragment is
+/// rewritten unless it holds a byte a query cannot carry.
+fn query_fragment(token: &str) -> &str {
+    token.strip_prefix('?').unwrap_or(token)
+}
+
 /// Whether a byte may appear unescaped in the query this client builds.
 ///
 /// The reference assigns the granted token to the query verbatim, and a live run showed this client's
@@ -843,11 +853,11 @@ impl<H, T, A> CdnClient<H, T, A> {
                 .authorization_for(&state.candidate.id)
                 .and_then(|authorization| authorization.authorization())
             {
-                let raw = authorization.expose();
-                let value = if raw.bytes().all(is_literal_query_byte) {
-                    raw.to_owned()
+                let value = query_fragment(authorization.expose());
+                let value = if value.bytes().all(is_literal_query_byte) {
+                    value.to_owned()
                 } else {
-                    encode_query_value(raw)
+                    encode_query_value(value)
                 };
                 url = format!("{url}?{value}");
             }
@@ -902,22 +912,21 @@ impl<H, T, A> CdnClient<H, T, A> {
             AuthPlacement::Header => {}
             AuthPlacement::Query => {
                 if let Some(token) = request.authorization.take() {
-                    // The pinned reference assigns the token to the URL's query string verbatim, so the
-                    // bytes the CDN compares are the token's own. Escaping every reserved byte was tried
-                    // first and was refused, so the token is appended as it is when all of its bytes are
-                    // legal in a query string and escaped only when one is not.
-                    let raw = token.expose();
-                    let value = if raw.bytes().all(is_literal_query_byte) {
-                        raw.to_owned()
-                    } else {
-                        encode_query_value(raw)
-                    };
-                    request.url = format!("{}?{}", request.url, value);
+                    // The granted token is a query fragment that already begins with `?`, and the reference
+                    // assigns it through `UriBuilder.Query`, which drops exactly one leading `?`. Appending it
+                    // verbatim produced `??auth_key=...` instead of `?auth_key=...` and every node answered
+                    // 403 - the defect a packet capture of the reference's successful request exposed. The
+                    // bytes after that leading marker are still the token's own.
+                    request.url = format!("{}?{}", request.url, query_fragment(token.expose()));
                 }
             }
             AuthPlacement::QueryToken | AuthPlacement::HeaderAndQueryToken => {
                 if let Some(token) = request.authorization.as_ref().map(|secret| secret.expose()) {
-                    request.url = format!("{}?t={}", request.url, encode_query_value(token));
+                    request.url = format!(
+                        "{}?t={}",
+                        request.url,
+                        encode_query_value(query_fragment(token))
+                    );
                 }
                 if matches!(self.config.auth_placement, AuthPlacement::QueryToken) {
                     request.authorization = None;
@@ -1577,6 +1586,40 @@ mod tests {
         println!("PLACEMENT_URL={url}");
         assert!(url.contains('?'), "the token never reached the url: {url}");
         assert_eq!(url.matches('?').count(), 1);
+    }
+
+    #[test]
+    fn a_token_that_arrives_as_a_query_fragment_is_not_doubled() {
+        // A granted token arrives as a query fragment - `?auth_key=...`, `?t=...&k=...`,
+        // `?expiration_time=...&token=...`. The reference hands it to `UriBuilder.Query`, which drops one
+        // leading `?`; appending it verbatim produced `??auth_key=...` and every node answered 403, which a
+        // packet capture of the reference's successful request exposed.
+        let candidate = candidate("edge", "cdn.example", 0);
+        let material = DepotAccess {
+            candidates: vec![candidate.clone()],
+            candidate_authorizations: vec![CandidateAuthorization::new(
+                candidate.id(),
+                Some(Secret::new("?auth_key=1789996029-6661351062125975434-0-abc123").unwrap()),
+                Some(1_000),
+            )
+            .unwrap()],
+            ..access(Vec::new())
+        };
+        let http = FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+        let mut placement = config(8);
+        placement.auth_placement = AuthPlacement::Query;
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, placement).unwrap();
+        let id = ChunkId::from_bytes([0xAB; 20]);
+        let _ = client.fetch_chunk(id, 2);
+        let url = &client.http.requests[0].url;
+        println!("FRAGMENT_URL={url}");
+        assert_eq!(url.matches('?').count(), 1, "{url}");
+        assert!(!url.contains("??"), "{url}");
+        assert!(
+            url.ends_with("?auth_key=1789996029-6661351062125975434-0-abc123"),
+            "{url}"
+        );
     }
 
     #[test]
