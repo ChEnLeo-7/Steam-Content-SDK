@@ -778,6 +778,13 @@ reaches Steam only through that proxy while the Valve CDN names are routed direc
 Routing those names through the proxy changed the failure mode (`transport/ConnectionClosed`) without
 producing a manifest.
 
+One further axis was tested and excluded last: **how many requests a run makes**. The reference sends one
+CDN request per run while the probe sends twelve to twenty-eight, so a run could have differed by burst
+size rather than by content. In single-request mode (`SC_MANIFEST_SINGLE=1`, which sends one request per
+user-agent profile on the first candidate and skips the address walk and the chunk phase) the two requests
+were still refused - `attempts=[cdn-0-https-ownua:transport | cdn-0-https-refua:transport]` for one depot,
+`unauthorized/403` for the other - so burst size is not the difference either.
+
 So the data-plane code path, its bounds and its counters are in place and tested offline, and the
 missing artifact is an environment that can carry one CDN request to the manifest. That is an
 ADR 0020 evidence-driven stop for this item, not a protocol question, and every reading above is
