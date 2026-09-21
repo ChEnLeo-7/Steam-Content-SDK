@@ -306,6 +306,20 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     session_token: AsyncMutex<Option<RestorableSession>>,
     /// Host-chosen heartbeat policy, applied after every successful logon.
     heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
+    /// What Steam reported about the signed-in account, cleared when the session ends.
+    identity: AsyncMutex<Option<AccountIdentity>>,
+}
+
+/// What Steam reported about the account that is signed in.
+///
+/// Neither value is a credential: a SteamID64 and a profile name are public identities, and both come from the
+/// logon response rather than from anything the host had to supply.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AccountIdentity {
+    /// The account's SteamID64, when Steam reported one.
+    pub steam_id: Option<u64>,
+    /// The account's public profile name, when Steam reported one.
+    pub vanity_url: Option<String>,
 }
 
 /// A refresh token retained in memory so a connection loss or an app restart can re-logon without
@@ -346,6 +360,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             password_provider,
             session_token: AsyncMutex::new(None),
             heartbeat_policy: session_config.heartbeat_policy,
+            identity: AsyncMutex::new(None),
         })
     }
 
@@ -560,7 +575,9 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                         result: Some(result.eresult),
                     });
                 }
+                let identity = identity_from_logon(&result);
                 self.configure_heartbeat(client, result)?;
+                *self.identity.lock().await = Some(identity);
                 *self.session_token.lock().await = Some(RestorableSession {
                     account_name: pending.account_name.clone(),
                     token: retained,
@@ -2930,6 +2947,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let _ = client.abandon_pending();
         client.close();
         *self.session_token.lock().await = None;
+        *self.identity.lock().await = None;
         self.transition(ConnectionState::Disconnected);
         self.transition(ConnectionState::Connecting);
         let mut discovery = self.discovery.lock().await;
@@ -3030,6 +3048,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// What Steam reported about the signed-in account, when a session is established.
+    pub async fn account_identity(&self) -> Option<AccountIdentity> {
+        self.identity.lock().await.clone()
+    }
+
     /// Re-establishes the session after a connection loss using the retained refresh token.
     ///
     /// Pending request correlation is abandoned with a typed disposition and reported to the caller.
@@ -3105,7 +3128,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .await;
         match result {
             Ok(value) if value.is_success() => {
+                let identity = identity_from_logon(&value);
                 self.configure_heartbeat(client, value)?;
+                *self.identity.lock().await = Some(identity);
                 *self.session_token.lock().await = Some(RestorableSession {
                     account_name: account_name.to_owned(),
                     token,
@@ -3824,6 +3849,24 @@ fn published_file_guard_error() -> AccountContentProbeError {
     }
 }
 
+/// What a successful logon response says about the account.
+///
+/// The header's SteamID is preferred: the CM stamps the authenticated account onto the response, while
+/// `client_supplied_steamid` is only what this client sent and is absent in a logon that identified itself by
+/// account name and token.
+fn identity_from_logon(result: &sc_protocol::AnonymousLogonResult) -> AccountIdentity {
+    AccountIdentity {
+        steam_id: result
+            .steam_id
+            .or(result.client_supplied_steam_id)
+            .filter(|steam_id| *steam_id != 0),
+        vanity_url: result
+            .vanity_url
+            .clone()
+            .filter(|vanity| !vanity.is_empty()),
+    }
+}
+
 /// The session-level error that stands for one probe cause.
 ///
 /// A transport cause stays transport-shaped so a Workshop caller still sees a retryable failure; everything
@@ -4264,6 +4307,51 @@ mod tests {
         assert!(refusal(futures_block_on(
             provider.set_published_file_subscribed(0, true)
         )));
+    }
+
+    #[test]
+    fn the_account_identity_prefers_the_header_steam_id_and_keeps_the_profile_name() {
+        fn logon(
+            steam_id: Option<u64>,
+            supplied: Option<u64>,
+            vanity: Option<&str>,
+        ) -> sc_protocol::AnonymousLogonResult {
+            sc_protocol::AnonymousLogonResult {
+                eresult: 1,
+                steam_id,
+                client_session_id: None,
+                routing_app_id: None,
+                cell_id: None,
+                client_supplied_steam_id: supplied,
+                client_instance_id: None,
+                heartbeat_seconds: None,
+                legacy_out_of_game_heartbeat_seconds: None,
+                vanity_url: vanity.map(str::to_owned),
+            }
+        }
+
+        // The header SteamID wins: it is what the CM stamped on the response, while the supplied value is
+        // only what this client sent.
+        assert_eq!(
+            identity_from_logon(&logon(
+                Some(76_561_197_999_999_999),
+                Some(1),
+                Some("synthetic-profile")
+            )),
+            AccountIdentity {
+                steam_id: Some(76_561_197_999_999_999),
+                vanity_url: Some("synthetic-profile".to_owned()),
+            }
+        );
+        // Without a header SteamID the supplied one is used, and a zero is not an identity.
+        assert_eq!(
+            identity_from_logon(&logon(None, Some(76_561_197_999_999_998), None)).steam_id,
+            Some(76_561_197_999_999_998)
+        );
+        assert_eq!(
+            identity_from_logon(&logon(Some(0), Some(0), Some(""))),
+            AccountIdentity::default()
+        );
     }
 
     #[test]

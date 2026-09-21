@@ -63,8 +63,9 @@ enum AccountProbe {
     WorkshopResolution,
     PublishedFileDetails,
     PublishedFileSearch,
-    PublishedFileUserFiles { steam_id: u64 },
-    WorkshopSmoke { steam_id: u64 },
+    PublishedFileUserFiles { steam_id: Option<u64> },
+    WorkshopSmoke { steam_id: Option<u64> },
+    AccountIdentity,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -83,6 +84,7 @@ impl AccountProbe {
             Self::PublishedFileSearch => "published_file_search",
             Self::PublishedFileUserFiles { .. } => "published_file_user_files",
             Self::WorkshopSmoke { .. } => "workshop_smoke",
+            Self::AccountIdentity => "account_identity",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -275,20 +277,9 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             if account.is_empty() || account.chars().any(char::is_control) {
                 return Err("account name is empty or contains control characters".into());
             }
-            let id_flag = arguments
-                .next()
-                .ok_or("workshop-user-files mode requires --steam-id <id>")?;
-            if id_flag != "--steam-id" {
-                return Err("workshop-user-files mode requires --steam-id <id>".into());
-            }
-            let steam_id = arguments
-                .next()
-                .ok_or("steam id is required")?
-                .parse::<u64>()?;
-            if steam_id == 0 {
-                return Err("steam id must be non-zero".into());
-            }
-            let transport = parse_transport(&mut arguments)?;
+            // `--steam-id` is optional: the logon response carries the signed-in account's SteamID, so this
+            // only has to be given to read some other account's files.
+            let (steam_id, transport) = parse_optional_steam_id(&mut arguments)?;
             Mode::Account {
                 account,
                 transport,
@@ -305,24 +296,29 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             if account.is_empty() || account.chars().any(char::is_control) {
                 return Err("account name is empty or contains control characters".into());
             }
-            let id_flag = arguments
-                .next()
-                .ok_or("workshop-smoke mode requires --steam-id <id>")?;
-            if id_flag != "--steam-id" {
-                return Err("workshop-smoke mode requires --steam-id <id>".into());
+            // `--steam-id` is optional here too; the logon response supplies it when it is omitted.
+            let (steam_id, transport) = parse_optional_steam_id(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::WorkshopSmoke { steam_id },
             }
-            let steam_id = arguments
-                .next()
-                .ok_or("steam id is required")?
-                .parse::<u64>()?;
-            if steam_id == 0 {
-                return Err("steam id must be non-zero".into());
+        }
+        Some("account-identity") => {
+            // Reports what Steam said about the account that just signed in: no host input needed.
+            let flag = arguments.next().ok_or("account-identity mode requires --account")?;
+            if flag != "--account" {
+                return Err("account-identity mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
             }
             let transport = parse_transport(&mut arguments)?;
             Mode::Account {
                 account,
                 transport,
-                probe: AccountProbe::WorkshopSmoke { steam_id },
+                probe: AccountProbe::AccountIdentity,
             }
         }
         Some("depot-key") => {
@@ -443,8 +439,9 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
              [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
              workshop-search --account <name> [--transport tcp|wss] | workshop-user-files \
-             --account <name> --steam-id <id> [--transport tcp|wss] | workshop-smoke \
-             --account <name> --steam-id <id> [--transport tcp|wss] | depot-key --account <name> \
+             --account <name> [--steam-id <id>] [--transport tcp|wss] | workshop-smoke \
+             --account <name> [--steam-id <id>] [--transport tcp|wss] | account-identity \
+             --account <name> [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
@@ -453,6 +450,31 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
         ),
     };
     Ok(mode)
+}
+
+/// Parses an optional `--steam-id <id>`, then the transport, leaving the iterator after both.
+fn parse_optional_steam_id(
+    arguments: &mut impl Iterator<Item = String>,
+) -> Result<(Option<u64>, Transport), Box<dyn std::error::Error>> {
+    match arguments.next() {
+        Some(flag) if flag == "--steam-id" => {
+            let steam_id = arguments
+                .next()
+                .ok_or("--steam-id requires an id")?
+                .parse::<u64>()?;
+            if steam_id == 0 {
+                return Err("steam id must be non-zero".into());
+            }
+            Ok((Some(steam_id), parse_transport(arguments)?))
+        }
+        Some(flag) if flag == "--transport" => match arguments.next().as_deref() {
+            Some("tcp") => Ok((None, Transport::Tcp)),
+            Some("wss") => Ok((None, Transport::WebSocket)),
+            _ => Err("--transport requires tcp or wss".into()),
+        },
+        Some(argument) => Err(format!("unexpected argument: {argument}").into()),
+        None => Ok((None, Transport::Tcp)),
+    }
 }
 
 fn parse_transport(
@@ -1391,14 +1413,24 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             ),
         }
 
-        match provider
-            .read_published_file_user_files(steam_id, 431_960, 1, 8)
-            .await
-        {
-            Ok(response) => print_user_files(steam_id, &response),
-            Err(error) => println!(
-                "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
-                error.stage, error.cause, error.result
+        // The account's own files: the SteamID comes from the caller when given, and otherwise from what the
+        // CM said about the account that just signed in.
+        let identity = provider.account_identity().await;
+        let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
+        match resolved_steam_id {
+            Some(resolved) => match provider
+                .read_published_file_user_files(resolved, 431_960, 1, 8)
+                .await
+            {
+                Ok(response) => print_user_files(resolved, &response),
+                Err(error) => println!(
+                    "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                ),
+            },
+            None => println!(
+                "SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown vanity_url={:?}",
+                identity.as_ref().and_then(|id| id.vanity_url.as_deref())
             ),
         }
 
@@ -1444,6 +1476,16 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 }
             }
             Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=construct error={error:?}"),
+        }
+    }
+
+    if probe == AccountProbe::AccountIdentity {
+        match provider.account_identity().await {
+            Some(identity) => println!(
+                "SC_ACCOUNT_IDENTITY steam_id={:?} vanity_url={:?}",
+                identity.steam_id, identity.vanity_url
+            ),
+            None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
         }
     }
 
@@ -1499,14 +1541,22 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     if let AccountProbe::PublishedFileUserFiles { steam_id } = probe {
         // One read on a session that has done nothing else, so a failure reports on this call rather than on a
         // connection that sat idle; the typed read has no receipt to inspect for a transport cause.
-        match provider
-            .read_published_file_user_files(steam_id, 431_960, 1, 8)
-            .await
-        {
-            Ok(response) => print_user_files(steam_id, &response),
-            Err(error) => println!(
-                "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
-                error.stage, error.cause, error.result
+        let identity = provider.account_identity().await;
+        let resolved = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
+        match resolved {
+            Some(resolved) => match provider
+                .read_published_file_user_files(resolved, 431_960, 1, 8)
+                .await
+            {
+                Ok(response) => print_user_files(resolved, &response),
+                Err(error) => println!(
+                    "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                ),
+            },
+            None => println!(
+                "SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown vanity_url={:?}",
+                identity.as_ref().and_then(|id| id.vanity_url.as_deref())
             ),
         }
     }

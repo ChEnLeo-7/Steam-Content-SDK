@@ -1911,6 +1911,8 @@ pub struct ClientLogonResponse {
     pub cell_id: Option<u32>,
     pub client_supplied_steam_id: Option<u64>,
     pub client_instance_id: Option<u64>,
+    /// The account's public profile name, when Steam reports one.
+    pub vanity_url: Option<String>,
 }
 
 impl ProtoMessage for ClientLogonResponse {
@@ -1975,6 +1977,14 @@ impl ProtoMessage for ClientLogonResponse {
                 limits,
             )?;
         }
+        if let Some(value) = &self.vanity_url {
+            push_string(
+                &mut output,
+                generated::authentication::c_msg_client_logon_response::VANITY_URL,
+                value,
+                limits,
+            )?;
+        }
         Ok(output)
     }
 
@@ -1983,6 +1993,7 @@ impl ProtoMessage for ClientLogonResponse {
         let mut output = Self::default();
         while let Some(field) = reader.next()? {
             match field.number {
+                generated::authentication::c_msg_client_logon_response::VANITY_URL => output.vanity_url = Some(read_string(field)?),
                 generated::authentication::c_msg_client_logon_response::ERESULT => output.eresult = Some(read_i32(field)?),
                 generated::authentication::c_msg_client_logon_response::LEGACY_OUT_OF_GAME_HEARTBEAT_SECONDS => output.legacy_out_of_game_heartbeat_seconds = Some(read_i32(field)?),
                 generated::authentication::c_msg_client_logon_response::HEARTBEAT_SECONDS => output.heartbeat_seconds = Some(read_i32(field)?),

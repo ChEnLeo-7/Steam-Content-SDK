@@ -596,6 +596,8 @@ pub struct AnonymousLogonResult {
     pub client_instance_id: Option<u64>,
     pub heartbeat_seconds: Option<i32>,
     pub legacy_out_of_game_heartbeat_seconds: Option<i32>,
+    /// The account's public profile name, when Steam reports one.
+    pub vanity_url: Option<String>,
 }
 
 impl AnonymousLogonResult {
@@ -1274,6 +1276,10 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     heartbeat_seconds: response.heartbeat_seconds,
                     legacy_out_of_game_heartbeat_seconds: response
                         .legacy_out_of_game_heartbeat_seconds,
+                    vanity_url: response
+                        .vanity_url
+                        .clone()
+                        .filter(|vanity| !vanity.is_empty()),
                 };
                 self.remember_session_identity(result.steam_id, result.client_session_id);
                 return Ok(result);
@@ -2829,6 +2835,10 @@ fn logon_result_from_message(
         client_instance_id: response.client_instance_id,
         heartbeat_seconds: response.heartbeat_seconds,
         legacy_out_of_game_heartbeat_seconds: response.legacy_out_of_game_heartbeat_seconds,
+        vanity_url: response
+            .vanity_url
+            .clone()
+            .filter(|vanity| !vanity.is_empty()),
     })
 }
 

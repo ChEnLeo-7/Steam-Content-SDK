@@ -1012,7 +1012,9 @@ Status: `[~]`
   satisfies the seam's field-source, degradation and page-window contracts. Author and personal content now
   has its typed read too (`read_published_file_user_files` over `PublishedFile.GetUserFiles#1`, with the
   unlocked `type`/`sortmethod` strings deliberately omitted so the service's documented defaults apply), and
-  a harness mode `workshop-user-files --account <name> --steam-id <id>` reads one account's own files. The
+  a harness mode `workshop-user-files --account <name> [--steam-id <id>]` reads one account's own files; the
+  identity is optional because the logon response reports the signed-in account's SteamID and profile name
+  (`AccountSessionProvider::account_identity`), so a host never has to look up its own SteamID. The
   search path refuses a window that does not start on a page boundary rather than rounding it, drops entries
   the service answered with a non-success result and reports the page as degraded, and keeps pagination on
   the service's own count so a dropped entry cannot skip an item. The

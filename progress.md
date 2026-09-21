@@ -1987,3 +1987,25 @@ The facade line is the composition proof: it goes through `ContentEngine` +
 would use rather than only the provider probe, and reports per-field presence plus the source and degradation
 count instead of any title or URL text. Each step reuses the recovery helper, so a connection that dies
 between steps is reconnected and the step re-issued once rather than reported as a content failure.
+
+### The account identity comes from Steam, not from the operator
+
+A host should not have to look up its own SteamID64, and it does not have to: the CM stamps the authenticated
+account's identity on the logon response, and the client already carried it (`AnonymousLogonResult.steam_id`,
+the header value) without anything exposing it. The session now reports what Steam said:
+
+```text
+AccountIdentity { steam_id, vanity_url }
+AccountSessionProvider::account_identity() -> Option<AccountIdentity>
+harness: account-identity --account <name>   -> SC_ACCOUNT_IDENTITY steam_id=Some(...) vanity_url=Some(...)
+```
+
+The header SteamID is preferred over `client_supplied_steamid`, because the header is what the CM stamped on
+the response while the other field is only what this client sent; a zero is not an identity, and an empty
+profile name is not one either. The `vanity_url` field (14) is now decoded too, so a host can show or link the
+profile without another lookup, and `AnonymousLogonResult` carries it.
+
+`workshop-smoke` and `workshop-user-files` therefore take `--steam-id` as **optional**: without it they use
+the identity the logon reported, and if Steam reported none they print
+`SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown` rather than asking the operator to guess. `sc-content`
+is at 125 tests; `check.sh` passes.
