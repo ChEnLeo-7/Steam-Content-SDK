@@ -1799,20 +1799,31 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                         )
                                     })
                                     .await;
-                                    if let Ok(Ok(report)) = download {
-                                        // The manifest's chunk checksum is the Adler-32 of the decompressed
-                                        // payload, after decryption, so comparing the bytes as fetched would be
-                                        // the wrong question: until decompression is wired in, every fetched
-                                        // chunk is reported as missing and the flag says why.
-                                        receipt.crc_matched = 0;
-                                        receipt.crc_mismatched = 0;
-                                        receipt.crc_absent = 0;
-                                        receipt.crc_missing =
-                                            report.downloaded.saturating_add(report.not_fetched);
-                                        receipt.chunk_checksum_verified = false;
-                                        receipt.chunks_downloaded = report.downloaded;
-                                        receipt.chunk_bytes = report.bytes;
-                                        receipt.chunks_not_fetched = report.not_fetched;
+                                    match download {
+                                        Ok(Ok(report)) => {
+                                            // The manifest's chunk checksum is the Adler-32 of the decompressed
+                                            // payload, after decryption, so comparing the bytes as fetched would be
+                                            // the wrong question: until decompression is wired in, every fetched
+                                            // chunk is reported as missing and the flag says why.
+                                            receipt.crc_matched = 0;
+                                            receipt.crc_mismatched = 0;
+                                            receipt.crc_absent = 0;
+                                            receipt.crc_missing = report
+                                                .downloaded
+                                                .saturating_add(report.not_fetched);
+                                            receipt.chunk_checksum_verified = false;
+                                            receipt.chunks_downloaded = report.downloaded;
+                                            receipt.chunk_bytes = report.bytes;
+                                            receipt.chunks_not_fetched = report.not_fetched;
+                                        }
+                                        Ok(Err(error)) => {
+                                            receipt.chunk_phase_error =
+                                                Some(describe_download_error(&error));
+                                        }
+                                        Err(_) => {
+                                            receipt.chunk_phase_error =
+                                                Some("blocking_task_failed");
+                                        }
                                     }
                                 }
                             }
@@ -3138,6 +3149,21 @@ pub struct ManifestProbeOverrides<'a> {
     pub single_attempt: bool,
 }
 
+/// A short word for why a chunk fetch failed, with nothing from the transport in it.
+fn describe_download_error(error: &sc_download::DownloadError) -> &'static str {
+    use sc_download::DownloadError;
+    match error {
+        DownloadError::Source(_) => "source",
+        DownloadError::MissingChunk(_) => "missing_chunk",
+        DownloadError::Storage(_) => "storage",
+        DownloadError::Decode(_) => "decode",
+        DownloadError::PlanInvalid(_) => "plan_invalid",
+        DownloadError::ArithmeticOverflow => "overflow",
+        DownloadError::LengthMismatch { .. } => "length_mismatch",
+        _ => "other",
+    }
+}
+
 /// How many chunks one probe run downloads. A bounded sample keeps a diagnostic run short while the
 /// checksum counts still come from real bytes.
 const PROBE_CHUNK_SAMPLE: u32 = 64;
@@ -3222,6 +3248,8 @@ pub struct ManifestReceipt {
     pub parse_error_shape: Option<String>,
     /// Whether the chunk checksums were compared against the payload the manifest hashes.
     pub chunk_checksum_verified: bool,
+    /// Why the chunk phase stopped, when it did, as a short word with no transport detail.
+    pub chunk_phase_error: Option<&'static str>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,

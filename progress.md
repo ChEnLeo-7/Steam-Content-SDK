@@ -810,8 +810,24 @@ token had no leading `?`. With the fix, a live run fetches real manifests:
 `received_bytes=919493 sha256=54c125cf...` for depot 431961 and `received_bytes=9643
 sha256=e1297b2c...` for depot 431966, each through `attempts=[... :ok]`.
 
-**A real manifest now parses end to end.** After the query fix and three corrections the live run
-produced for depot 431966:
+**Both depots now read end to end.** The final live run for the WallHub target reported, for depot
+431961:
+
+```text
+SC_MANIFEST app_id=431960 depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
+  sha256=54c125cf45952613063be84d3c6c552908ea9337b45d5326365003eb2444b0a6 files=6301 chunks=5153
+  chunks_with_crc=5151 chunks_without_crc=2 signature_bytes=128 parse_error=None
+  attempts=[... cdn-1-https-ownua:ok]
+```
+
+`files=6301` is exactly what the pinned reference reports for the same App, Depot and manifest; the
+reference adds `encrypted=True` where this run reports `filenames_encrypted=false`, because this SDK
+decrypted the names with the granted Depot key before validating them - the difference is the work the
+key did. The signature is recorded by presence and length only, as the approved policy requires, and no
+URL, token, request code or manifest content appears in the line. An earlier run reported depot 431966 as
+`files=76 chunks=74 signature_bytes=128 parse_error=None`.
+
+**The same pipeline on depot 431966 in an earlier run:**
 
 ```text
 SC_MANIFEST app_id=431960 depot_id=431966 manifest_id=5369633619945201395 received_bytes=9643
