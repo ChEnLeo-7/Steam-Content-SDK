@@ -2009,3 +2009,25 @@ profile without another lookup, and `AnonymousLogonResult` carries it.
 the identity the logon reported, and if Steam reported none they print
 `SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown` rather than asking the operator to guess. `sc-content`
 is at 125 tests; `check.sh` passes.
+
+### The smoke run is bounded and reports each step
+
+The first live smoke run reported the account identity and the resolution reading, then appeared to stop. It
+was waiting: the details call is the first thing in this project that speaks `PublishedFile.GetDetails#1`, and
+a service call that gets no answer waits for the channel's read deadline before failing. Silence is a bad way
+to report that, so every step of `workshop-smoke` now runs under a deadline and prints its own start:
+
+```text
+SC_WORKSHOP_STEP step=<resolution|details|search|user_files|facade> status=start
+SC_WORKSHOP_STEP step=<name> status=timeout        (when the step exceeded 45 seconds)
+```
+
+The block itself is unchanged otherwise: each step still reconnects once and re-issues on a transport cause,
+and the identity line the run reports first comes from the CM header:
+
+```text
+SC_ACCOUNT_IDENTITY steam_id=Some(76561199190110282) vanity_url=None
+```
+
+So the account's SteamID64 is learned from the logon response rather than from the operator, and a step that
+never answers is now visible in the log instead of looking like a hang.

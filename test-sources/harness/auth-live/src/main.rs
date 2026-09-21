@@ -927,6 +927,21 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
     );
 }
 
+/// Runs one smoke step under a deadline and reports its start and, if it expires, its timeout.
+///
+/// A published-file call that gets no answer must not leave the whole run hanging, and an operator watching a
+/// long-running probe needs to see which step is outstanding.
+async fn bounded_step<T>(name: &str, future: impl std::future::Future<Output = T>) -> Option<T> {
+    println!("SC_WORKSHOP_STEP step={name} status=start");
+    match tokio::time::timeout(Duration::from_secs(45), future).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            println!("SC_WORKSHOP_STEP step={name} status=timeout");
+            None
+        }
+    }
+}
+
 /// Prints one account's own-files page: counts, identities and flags only.
 fn print_user_files(steam_id: u64, response: &sc_protocol::ProtoPublishedFileGetUserFilesResponse) {
     println!(
@@ -1343,7 +1358,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     if let AccountProbe::WorkshopSmoke { steam_id } = probe {
         // Five readings, in the order a caller would meet them: which depot the App names for its UGC, one
         // item's typed details, a typed text search, the account's own files, and the same details read
-        // through the composed engine facade a host actually uses.
+        // through the composed engine facade a host actually uses. Every step is bounded and reports its own
+        // start, so a call that never answers is visible instead of leaving the run silent.
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
         const SYNTHETIC_QUERY: &str = "wallpaper";
 
@@ -1358,145 +1374,170 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
         }
 
-        let mut resolution = provider
-            .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
-            .await;
-        if let Ok(receipt) = &resolution {
-            if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
-                resolution = provider
-                    .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
-                    .await;
-            }
-        }
-        match resolution {
-            Ok(receipt) => print_workshop_resolution(&receipt),
-            Err(error) => println!(
-                "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
-                error.stage, error.cause, error.result
-            ),
-        }
-
-        let mut details = provider
-            .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
-            .await;
-        if let Ok(receipt) = &details {
-            if recover_connection(
-                &provider,
-                "published_file_details",
-                is_transport_cause(receipt.cause),
-            )
-            .await
-            {
-                details = provider
-                    .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
-                    .await;
-            }
-        }
-        match details {
-            Ok(receipt) => print_published_file_details(&receipt),
-            Err(error) => println!(
-                "SC_WORKSHOP_DETAILS_FAILED stage={:?} cause={:?} result={:?}",
-                error.stage, error.cause, error.result
-            ),
-        }
-
-        let mut search = provider
-            .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
-            .await;
-        if let Ok(receipt) = &search {
-            if recover_connection(
-                &provider,
-                "published_file_search",
-                is_transport_cause(receipt.cause),
-            )
-            .await
-            {
-                search = provider
-                    .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
-                    .await;
-            }
-        }
-        match search {
-            Ok(receipt) => print_published_file_search(&receipt),
-            Err(error) => println!(
-                "SC_WORKSHOP_SEARCH_FAILED stage={:?} cause={:?} result={:?}",
-                error.stage, error.cause, error.result
-            ),
-        }
-
-        // The account's own files: the SteamID comes from the caller when given, and otherwise from what the
-        // CM said about the account that just signed in.
-        let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
-        match resolved_steam_id {
-            Some(resolved) => match provider
-                .read_published_file_user_files(resolved, 431_960, 1, 8)
-                .await
-            {
-                Ok(response) => print_user_files(resolved, &response),
-                Err(error) => println!(
-                    "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
-                    error.stage, error.cause, error.result
-                ),
-            },
-            None => println!(
-                "SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown vanity_url={:?}",
-                identity.as_ref().and_then(|id| id.vanity_url.as_deref())
-            ),
-        }
-
-        // The composed path: the engine builds the Workshop facade over this same session, so the reading
-        // covers what a host would actually call rather than only the provider probe.
-        let engine_session: Arc<dyn sc_content::SessionProvider> = provider.clone();
-        match sc_content::ContentEngine::new(
-            sc_content::ContentEngineOptions::default()
-                .with_session_provider(engine_session)
-                .with_session_workshop_provider(),
-        ) {
-            Ok(engine) => {
-                if let Err(error) = engine.start() {
-                    println!("SC_WORKSHOP_FACADE_FAILED stage=start error={error:?}");
-                } else {
-                    let workshop = engine.workshop();
-                    match workshop.details(sc_content::WorkshopId::new(WALLPAPER_ENGINE_ITEM)).await {
-                        Ok(detail) => println!(
-                            "SC_WORKSHOP_FACADE item_id={} title_present={} app_id_present={} content_type_present={} tags_present={} subscriptions_present={} favorites_present={} file_size_present={} visibility_present={} source={:?} degraded={}",
-                            detail.value.summary.id.get(),
-                            !matches!(detail.value.summary.title, sc_content::Field::Unknown { .. }),
-                            !matches!(detail.value.summary.app_id, sc_content::Field::Unknown { .. }),
-                            !matches!(
-                                detail.value.summary.content_type,
-                                sc_content::Field::Unknown { .. }
-                            ),
-                            !matches!(detail.value.summary.tags, sc_content::Field::Unknown { .. }),
-                            !matches!(
-                                detail.value.summary.subscriptions,
-                                sc_content::Field::Unknown { .. }
-                            ),
-                            !matches!(
-                                detail.value.summary.favorites,
-                                sc_content::Field::Unknown { .. }
-                            ),
-                            !matches!(detail.value.file_size, sc_content::Field::Unknown { .. }),
-                            !matches!(detail.value.visibility, sc_content::Field::Unknown { .. }),
-                            detail.report.source,
-                            detail.report.degraded.len(),
-                        ),
-                        Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=details error={error:?}"),
-                    }
+        bounded_step("resolution", async {
+            let mut resolution = provider
+                .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+                .await;
+            if let Ok(receipt) = &resolution {
+                if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
+                    resolution = provider
+                        .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+                        .await;
                 }
             }
-            Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=construct error={error:?}"),
-        }
-    }
+            match resolution {
+                Ok(receipt) => print_workshop_resolution(&receipt),
+                Err(error) => println!(
+                    "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                ),
+            }
+        })
+        .await;
 
-    if probe == AccountProbe::AccountIdentity {
-        match provider.account_identity().await {
-            Some(identity) => println!(
-                "SC_ACCOUNT_IDENTITY steam_id={:?} vanity_url={:?}",
-                identity.steam_id, identity.vanity_url
-            ),
-            None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
-        }
+        bounded_step("details", async {
+            let mut details = provider
+                .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+                .await;
+            if let Ok(receipt) = &details {
+                if recover_connection(
+                    &provider,
+                    "published_file_details",
+                    is_transport_cause(receipt.cause),
+                )
+                .await
+                {
+                    details = provider
+                        .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+                        .await;
+                }
+            }
+            match details {
+                Ok(receipt) => print_published_file_details(&receipt),
+                Err(error) => println!(
+                    "SC_WORKSHOP_DETAILS_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                ),
+            }
+        })
+        .await;
+
+        bounded_step("search", async {
+            let mut search = provider
+                .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+                .await;
+            if let Ok(receipt) = &search {
+                if recover_connection(
+                    &provider,
+                    "published_file_search",
+                    is_transport_cause(receipt.cause),
+                )
+                .await
+                {
+                    search = provider
+                        .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+                        .await;
+                }
+            }
+            match search {
+                Ok(receipt) => print_published_file_search(&receipt),
+                Err(error) => println!(
+                    "SC_WORKSHOP_SEARCH_FAILED stage={:?} cause={:?} result={:?}",
+                    error.stage, error.cause, error.result
+                ),
+            }
+        })
+        .await;
+
+        bounded_step("user_files", async {
+            // The account's own files: the SteamID comes from the caller when given, and otherwise from what
+            // the CM said about the account that just signed in.
+            let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
+            match resolved_steam_id {
+                Some(resolved) => match provider
+                    .read_published_file_user_files(resolved, 431_960, 1, 8)
+                    .await
+                {
+                    Ok(response) => print_user_files(resolved, &response),
+                    Err(error) => println!(
+                        "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
+                        error.stage, error.cause, error.result
+                    ),
+                },
+                None => println!(
+                    "SC_WORKSHOP_USER_FILES_SKIPPED reason=identity_unknown vanity_url={:?}",
+                    identity.as_ref().and_then(|id| id.vanity_url.as_deref())
+                ),
+            }
+        })
+        .await;
+
+        bounded_step("facade", async {
+            // The composed path: the engine builds the Workshop facade over this same session, so the reading
+            // covers what a host would actually call rather than only the provider probe.
+            let engine_session: Arc<dyn sc_content::SessionProvider> = provider.clone();
+            match sc_content::ContentEngine::new(
+                sc_content::ContentEngineOptions::default()
+                    .with_session_provider(engine_session)
+                    .with_session_workshop_provider(),
+            ) {
+                Ok(engine) => {
+                    if let Err(error) = engine.start() {
+                        println!("SC_WORKSHOP_FACADE_FAILED stage=start error={error:?}");
+                    } else {
+                        let workshop = engine.workshop();
+                        match workshop
+                            .details(sc_content::WorkshopId::new(WALLPAPER_ENGINE_ITEM))
+                            .await
+                        {
+                            Ok(detail) => println!(
+                                "SC_WORKSHOP_FACADE item_id={} title_present={} app_id_present={} content_type_present={} tags_present={} subscriptions_present={} favorites_present={} file_size_present={} visibility_present={} source={:?} degraded={}",
+                                detail.value.summary.id.get(),
+                                !matches!(
+                                    detail.value.summary.title,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.summary.app_id,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.summary.content_type,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.summary.tags,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.summary.subscriptions,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.summary.favorites,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.file_size,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                !matches!(
+                                    detail.value.visibility,
+                                    sc_content::Field::Unknown { .. }
+                                ),
+                                detail.report.source,
+                                detail.report.degraded.len(),
+                            ),
+                            Err(error) => {
+                                println!("SC_WORKSHOP_FACADE_FAILED stage=details error={error:?}")
+                            }
+                        }
+                    }
+                }
+                Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=construct error={error:?}"),
+            }
+        })
+        .await;
     }
 
     if probe == AccountProbe::PublishedFileDetails {
