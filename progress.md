@@ -1363,3 +1363,28 @@ had been passing while the static one did not.
 The check is no longer orphaned: `./scripts/check-c.sh` runs it after the linked C smoke test, so the C ABI
 gate now enforces the layout, the public symbol set, C-name hygiene, and shared/static linkage on every run
 rather than only when a person remembered the script existed.
+
+### Bindings and AAR evidence, measured rather than assumed
+
+With the ABI check wired in, the unified binding verification was run end to end:
+
+```text
+== producer and existing binding checks ==
+ABI conformance passed (layout, symbols, shared/static linkage, version, errors, C names)
+dotnet runtime conformance passed: ABI load, lifecycle, event status, stream read, disposal, invalid status
+SC_ANDROID_GRADLE_MISSING: no Gradle executable at
+  /root/.gradle/wrapper/dists/gradle-8.12.1-bin/.../gradle-8.12.1/bin/gradle; set GRADLE to an installed Gradle 8.x
+SC_BINDINGS_ANDROID_AAR_UNAVAILABLE: the ARM64 AAR could not be built, so the Java consumer cannot be verified
+== clean consumer checks (producer toolchains hidden) ==
+clean .NET consumer passed
+clean Node consumer passed
+SC_BINDINGS_CLEAN_CONSUMERS_OK
+SC_BINDINGS_JAVA_SKIPPED: C/C++, .NET, and Node consumers passed; the Java consumer was NOT verified
+SC_BINDINGS_PREVIEW_ONLY: C/C++, .NET, and Node consume current local preview artifacts
+```
+
+So four clean consumers are verified against local preview artifacts and the Java one is not. The reason is
+an environment gap, not a code result: the isolated AAR project pins Android Gradle Plugin 8.7.3, the script
+requires Gradle 8.x at a fixed path, and this machine caches only Gradle 9.3.1 (JDK 17 and the Android NDK
+are present). AGP 8.7.3 does not accept Gradle 9, so the AAR step stays skipped and no Java claim is made -
+`SC_BINDINGS_PREVIEW_ONLY` and `SC_BINDINGS_JAVA_SKIPPED` say exactly that instead of reporting a pass.
