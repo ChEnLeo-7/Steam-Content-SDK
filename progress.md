@@ -1441,14 +1441,18 @@ check-process-resume.sh  PASS             1s
 check-android.sh         PASS             0s
 check-android-aar.sh     SKIP (env)       0s
 check-bindings.sh        PASS (with skip) 12s
-full sweep: 14 pass, 1 pass with an environment skip inside, 1 skipped for the environment, 0 failed
+check-auth-live.sh       PASS             0s
+full sweep: 15 pass, 1 pass with an environment skip inside, 1 skipped for the environment, 0 failed
 ```
 
 A check whose toolchain is missing prints its own `SC_*` marker and is reported as SKIP; a check that
 passes while a sub-step inside it was skipped is reported as `PASS (with skip)`. Neither reads as a plain
 pass, so an absent toolchain or an unverified Java consumer cannot be mistaken for evidence. Device
 conformance scripts stay out of the list because `AGENTS.md` requires them to run only with exactly one
-device attached.
+device attached. `check-auth-live.sh` is new here for the same reason the sweep exists: the live harness
+depends on the public Rust API, so a field or signature change can break it the way one broke the fault
+client, and an operator should never discover that at the start of a live run. It builds the release binary
+and runs the harness's six parsing tests, with no network action and no credential read.
 
 This sweep also supersedes two lines of the round-26 note above: `check-supply-chain` passed here with
 `106 packages, 0 findings` because the owner-reviewed duplicate-version allowlist landed in `936bf8b`, and
