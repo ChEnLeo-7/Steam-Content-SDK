@@ -295,8 +295,24 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   content, a CDN URL, a token or a request code.
 - [ ] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
   redacted lines in `progress.md`.
-- [ ] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
-  `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots.
+- [~] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
+  `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots. The resolution rules were
+  read from the pinned reference rather than assumed (`ContentDownloader.cs` at DepotDownloader
+  `e7474cb9`): a UGC download takes the Consumer App's `depots/workshopdepot` as the depot that carries
+  the item's manifest identity; a depot states `depots/<depot>/manifests/<branch>/gid` itself, and only
+  when that section is absent does `depots/<depot>/depotfromapp` name the App whose AppInfo holds it; the
+  reference deliberately does **not** read `sharedinstall`, whose meaning its own comment calls
+  unestablished ("Rather than relay on the unknown sharedinstall key, just look for manifests"), and it
+  refuses to follow a provider that names the same App. Those three facts are implemented in
+  `sc-content`'s product-info reader as `depot_manifest_source`, `workshop_depot` and
+  `app_is_free_to_download` (`DepotManifestSource::{Own, FromApp, Absent}`), reading **both** document
+  shapes through the same first-byte dispatch as `read_product_info`, because live buffers arrive as text
+  KeyValues with a trailing NUL while the binary shape is observed too. Tests cover a depot's own branch
+  manifest, a shared depot that states no manifests but names a provider (with `sharedinstall` present and
+  ignored), a provider that names the same App, the workshop depot, `FreeToDownload`, and the whole
+  resolution against a text document shaped like a live buffer. What remains is the live half for item
+  1513497429: the Consumer App identity from the published-file route and the AppInfo read itself, which
+  needs the same network path item 5 is waiting on.
 - [~] Download content chunks over the CDN using the granted key and token, with the existing
   `sc-download` scheduler/registry and `sc-stream` Range and cache paths, bounding concurrency and
   retries exactly as ADR 0020 requires. Two of the three edges are in place and tested: `sc-cdn`

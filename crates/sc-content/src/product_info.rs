@@ -828,6 +828,207 @@ pub fn distinct_names(bytes: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, Produc
     Ok(names)
 }
 
+/// Where one depot's manifest comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DepotManifestSource {
+    /// The depot states its own manifest for the requested branch.
+    Own(u64),
+    /// The depot states no manifest and names the App that provides its content.
+    FromApp(u32),
+    /// The depot states no manifest and names no usable provider.
+    Absent,
+}
+
+/// The facts this resolution needs, whatever shape the document arrived in.
+#[derive(Debug, Default)]
+struct AppInfoFacts {
+    /// Depot identity, requested branch, manifest identity.
+    manifests: Vec<(u32, Vec<u8>, u64)>,
+    /// Depot identity and the App it names as its provider.
+    providers: Vec<(u32, u32)>,
+    workshop_depot: Option<u32>,
+    free_to_download: bool,
+}
+
+/// Reads the facts from either shape, using the same first-byte dispatch as [`read_product_info`].
+///
+/// Live AppInfo buffers arrive as text KeyValues terminated by one NUL byte, and the binary shape is
+/// observed too; guessing one encoding is worse than reporting the other, so both are read.
+fn app_info_facts(bytes: &[u8]) -> Result<AppInfoFacts, ProductInfoError> {
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c));
+    match first {
+        Some(b'"') | Some(b'{') => read_text_facts(bytes),
+        Some(byte) if byte <= type_byte::END => read_binary_facts(bytes),
+        Some(_) => Err(ProductInfoError::UnexpectedToken),
+        None => Ok(AppInfoFacts::default()),
+    }
+}
+
+/// Records one `depots`-relative fact, if the path and name describe one.
+fn record_fact(facts: &mut AppInfoFacts, path: &[&[u8]], name: &[u8], value: Option<&[u8]>) {
+    let Some(value) = value else {
+        return;
+    };
+    let identity = std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    if path
+        .last()
+        .is_some_and(|segment| segment.eq_ignore_ascii_case(b"common"))
+        && name.eq_ignore_ascii_case(b"FreeToDownload")
+    {
+        facts.free_to_download = identity == Some(1);
+    }
+    let Some(depots) = path
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case(b"depots"))
+    else {
+        return;
+    };
+    let rest = &path[depots.saturating_add(1)..];
+    if rest.is_empty() {
+        if name.eq_ignore_ascii_case(b"workshopdepot") {
+            facts.workshop_depot = identity
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|depot| *depot != 0);
+        }
+        return;
+    }
+    let Some(depot_id) = parse_identity(rest[0]) else {
+        return;
+    };
+    if rest.len() == 1 && name.eq_ignore_ascii_case(b"depotfromapp") {
+        if let Some(provider) = identity
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|provider| *provider != 0)
+        {
+            facts.providers.push((depot_id, provider));
+        }
+    }
+    if rest.len() == 3
+        && rest[1].eq_ignore_ascii_case(b"manifests")
+        && name.eq_ignore_ascii_case(b"gid")
+        && identity.is_some_and(|gid| gid != 0)
+    {
+        if let Some(gid) = identity {
+            facts.manifests.push((depot_id, rest[2].to_vec(), gid));
+        }
+    }
+}
+
+/// Reads the facts from a binary KeyValues document.
+fn read_binary_facts(bytes: &[u8]) -> Result<AppInfoFacts, ProductInfoError> {
+    let mut facts = AppInfoFacts::default();
+    let mut walker = KeyValuesWalker::new(bytes);
+    walker.walk(|node_path, value| {
+        if node_path.len() < 2 {
+            return true;
+        }
+        let name = node_path[node_path.len() - 1];
+        let parent = &node_path[..node_path.len() - 1];
+        match value {
+            NodeValue::UInt64(inner) => {
+                let text = inner.to_string();
+                record_fact(&mut facts, parent, name, Some(text.as_bytes()));
+            }
+            NodeValue::Int32(inner) => {
+                let text = inner.to_string();
+                record_fact(&mut facts, parent, name, Some(text.as_bytes()));
+            }
+            NodeValue::String(inner) => record_fact(&mut facts, parent, name, Some(inner)),
+            _ => {}
+        }
+        true
+    })?;
+    Ok(facts)
+}
+
+/// Reads the facts from a text KeyValues document.
+fn read_text_facts(bytes: &[u8]) -> Result<AppInfoFacts, ProductInfoError> {
+    let mut facts = AppInfoFacts::default();
+    let mut reader = TextKeyValues::new(bytes);
+    let mut path: Vec<Vec<u8>> = Vec::new();
+    while let Some(token) = reader.next_token()? {
+        match token {
+            TextToken::Open => {}
+            TextToken::Close => {
+                path.pop();
+            }
+            TextToken::Key(name) => {
+                // A name is followed either by its block or by its value, so the pair is consumed here.
+                match reader.next_token()? {
+                    Some(TextToken::Open) => {
+                        if path.len() >= MAX_DEPTH {
+                            return Err(ProductInfoError::TooDeep);
+                        }
+                        path.push(name.to_vec());
+                    }
+                    Some(TextToken::Key(value)) => {
+                        let segments: Vec<&[u8]> =
+                            path.iter().map(|segment| segment.as_slice()).collect();
+                        record_fact(&mut facts, &segments, name, Some(value));
+                    }
+                    Some(TextToken::Close) => {
+                        path.pop();
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(facts)
+}
+
+/// Resolves where one depot's manifest comes from.
+///
+/// The pinned reference (`ContentDownloader.GetSteam3DepotManifest` and `GetSteam3DepotProxyAppId` at
+/// DepotDownloader `e7474cb9`) reads `depots/<depot>/manifests/<branch>/gid` first and consults
+/// `depotfromapp` only when that section is absent; it deliberately does not read `sharedinstall`, whose
+/// meaning its own comment calls unestablished, and it refuses to follow a provider that names the same
+/// App. This reads those same two facts and retains none of the document's strings.
+pub fn depot_manifest_source(
+    bytes: &[u8],
+    depot_id: u32,
+    branch: &str,
+    app_id: u32,
+) -> Result<DepotManifestSource, ProductInfoError> {
+    let facts = app_info_facts(bytes)?;
+    let manifest = facts
+        .manifests
+        .iter()
+        .find(|(depot, name, _)| *depot == depot_id && name.eq_ignore_ascii_case(branch.as_bytes()))
+        .map(|(_, _, gid)| *gid);
+    let provider = facts
+        .providers
+        .iter()
+        .find(|(depot, _)| *depot == depot_id)
+        .map(|(_, provider)| *provider);
+    Ok(match (manifest, provider) {
+        (Some(gid), _) => DepotManifestSource::Own(gid),
+        (None, Some(provider)) if provider != app_id => DepotManifestSource::FromApp(provider),
+        _ => DepotManifestSource::Absent,
+    })
+}
+
+/// The depot a UGC item installs into: the `workshopdepot` value inside a Consumer App's `depots` object.
+///
+/// The pinned reference uses exactly this key for a Workshop download, and gives that depot the same
+/// manifest identity as the item's own depot.
+pub fn workshop_depot(bytes: &[u8]) -> Result<Option<u32>, ProductInfoError> {
+    Ok(app_info_facts(bytes)?.workshop_depot)
+}
+
+/// Whether an App declares itself free to download.
+///
+/// The pinned reference keeps a depot with its own App in that case and otherwise attributes it to the
+/// App named by `depotfromapp`, because that is the App whose license is required.
+pub fn app_is_free_to_download(bytes: &[u8]) -> Result<bool, ProductInfoError> {
+    Ok(app_info_facts(bytes)?.free_to_download)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +1061,14 @@ mod tests {
 
     fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
         parts.iter().flatten().copied().collect()
+    }
+
+    fn uint64_node(name: &str, value: u64) -> Vec<u8> {
+        let mut out = vec![type_byte::UINT64];
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&value.to_le_bytes());
+        out
     }
 
     #[test]
@@ -1167,5 +1376,144 @@ mod tests {
     fn an_empty_document_yields_nothing() {
         let structure = collect_depot_ids(&[]).expect("empty document");
         assert_eq!(structure, ProductInfoStructure::default());
+    }
+    #[test]
+    fn reads_a_depot_own_manifest_for_the_requested_branch() {
+        let depot = object(
+            "431961",
+            &concat(&[
+                object(
+                    "manifests",
+                    &object("public", &uint64_node("gid", 3_687_007_859_740_550_172)),
+                ),
+                object("manifests-beta", &uint64_node("gid", 7)),
+            ]),
+        );
+        let document = object("appinfo", &object("depots", &depot));
+        assert_eq!(
+            depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
+            DepotManifestSource::Own(3_687_007_859_740_550_172)
+        );
+        // Another depot, and another branch, are not this depot's answer.
+        assert_eq!(
+            depot_manifest_source(&document, 431_966, "public", 431_960).unwrap(),
+            DepotManifestSource::Absent
+        );
+        assert_eq!(
+            depot_manifest_source(&document, 431_961, "beta", 431_960).unwrap(),
+            DepotManifestSource::Absent
+        );
+    }
+
+    #[test]
+    fn follows_depotfromapp_only_when_the_depot_states_no_manifest() {
+        // The shape the reference describes for a shared depot: no manifests section, a provider, and the
+        // `sharedinstall` key it explicitly refuses to rely on.
+        let shared = object(
+            "431962",
+            &concat(&[
+                int_node("sharedinstall", 2),
+                int_node("depotfromapp", 111_710),
+            ]),
+        );
+        let document = object("appinfo", &object("depots", &shared));
+        assert_eq!(
+            depot_manifest_source(&document, 431_962, "public", 431_960).unwrap(),
+            DepotManifestSource::FromApp(111_710)
+        );
+
+        // A depot that states its own manifest keeps it, provider or not.
+        let own = object(
+            "431962",
+            &concat(&[
+                int_node("depotfromapp", 111_710),
+                object(
+                    "manifests",
+                    &object("public", &uint64_node("gid", 5_369_633_619_945_201_395)),
+                ),
+            ]),
+        );
+        let document = object("appinfo", &object("depots", &own));
+        assert_eq!(
+            depot_manifest_source(&document, 431_962, "public", 431_960).unwrap(),
+            DepotManifestSource::Own(5_369_633_619_945_201_395)
+        );
+
+        // A provider that names this same App is not followed, so the walk cannot loop.
+        let looping = object("431962", &int_node("depotfromapp", 431_960));
+        let document = object("appinfo", &object("depots", &looping));
+        assert_eq!(
+            depot_manifest_source(&document, 431_962, "public", 431_960).unwrap(),
+            DepotManifestSource::Absent
+        );
+    }
+
+    #[test]
+    fn resolves_a_text_appinfo_document_the_way_live_buffers_arrive() {
+        // Text KeyValues terminated by one NUL byte is the shape live AppInfo buffers have.
+        let mut document = br#"
+"appinfo"
+{
+	"common"
+	{
+		"FreeToDownload"		"0"
+	}
+	"depots"
+	{
+		"workshopdepot"		"431961"
+		"431961"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"3687007859740550172"
+				}
+			}
+		}
+		"431966"
+		{
+			"sharedinstall"		"2"
+			"depotfromapp"		"111710"
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        assert_eq!(workshop_depot(&document).unwrap(), Some(431_961));
+        assert!(!app_is_free_to_download(&document).unwrap());
+        assert_eq!(
+            depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
+            DepotManifestSource::Own(3_687_007_859_740_550_172)
+        );
+        // The shared depot states no manifests, so the provider it names is followed; `sharedinstall` is
+        // present in the document and deliberately not consulted.
+        assert_eq!(
+            depot_manifest_source(&document, 431_966, "public", 431_960).unwrap(),
+            DepotManifestSource::FromApp(111_710)
+        );
+    }
+
+    #[test]
+    fn reads_the_workshop_depot_a_consumer_app_declares() {
+        let depots = concat(&[
+            int_node("workshopdepot", 431_961),
+            object("431961", &int_node("depotid", 431_961)),
+        ]);
+        let document = object("appinfo", &object("depots", &depots));
+        assert_eq!(workshop_depot(&document).unwrap(), Some(431_961));
+        let without = object("appinfo", &object("depots", &int_node("workshopdepot", 0)));
+        assert_eq!(workshop_depot(&without).unwrap(), None);
+    }
+
+    #[test]
+    fn reports_whether_an_app_is_free_to_download() {
+        let free = object("appinfo", &object("common", &int_node("FreeToDownload", 1)));
+        assert!(app_is_free_to_download(&free).unwrap());
+        let paid = object("appinfo", &object("common", &int_node("FreeToDownload", 0)));
+        assert!(!app_is_free_to_download(&paid).unwrap());
+        let absent = object("appinfo", &object("common", &int_node("name", 7)));
+        assert!(!app_is_free_to_download(&absent).unwrap());
     }
 }
