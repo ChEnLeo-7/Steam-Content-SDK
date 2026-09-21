@@ -994,3 +994,20 @@ local file that never reaches any output, and an independent HTTP implementation
 that file while only the status code and response headers are read back. A success there puts the
 fault in this client's HTTP layer; a refusal puts it in the path the router chose, which is an
 environment finding for ADR 0020 rather than a protocol defect.
+
+### W2 live manifest, round 78: the 403 is an intermediate layer, not Valve
+
+The probe wrote the exact URL it would send into a local file and an independent implementation
+(curl) replayed it. The reply was `403` with `Server: Tengine`, `Content-Type: text/html`,
+`Content-Length: 150` and a 150-byte `403 Forbidden` page ending in `openresty`. Tengine is an
+Alibaba nginx fork used by Chinese intermediaries, so this refusal is produced in the path, not by
+Valve's edge, and it explains why every value - request code, token, user agent, host name length,
+query length - matched the reference and the outcome still differed: the two clients did not take
+the same path. The operator confirmed the gateway is a soft router running OpenClash in fake-IP
+mode, which chooses an outbound route per connection from the name it resolved.
+
+The one construction detail never compared is the name the request uses: the pinned reference
+builds its URL with `server.VHost` while requesting the token with `server.Host`. The reference
+probe now reports both lengths for every node and also sends the same URL through a plain .NET
+client, printing only the status and the `Server` header. A differing pair of lengths, or a
+`Server` header that is not Tengine, identifies the remaining difference.
