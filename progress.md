@@ -736,6 +736,53 @@ from live Steam rather than from fixtures. `app_entry_carried_access=false` on b
 the reference sends the entry's access value, and Steam granted a zero value here while reporting
 `missing_access=false`, so the entry form is the reference's and nothing was withheld.
 
+### W2 data-plane live readings (redacted, no manifest yet)
+
+The data plane was then built and driven live for the WallHub target in repeated rounds. Every line
+below is quoted as the probe printed it: counters, statuses, lengths and labels only, never a URL, a
+token, a request code or manifest content. The result is a set of **refusals**, not a manifest, and
+they are recorded as such.
+
+The probe resolves identities, the request code, the CDN node set, one token per node and the Depot
+key, then fetches through `sc-cdn`. A representative run for `431960`/`431961` reported:
+
+```text
+SC_MANIFEST app_id=431960 depot_id=431961 manifest_id=3687007859740550172 received_bytes=0 sha256=
+  files=0 chunks=0 chunks_with_crc=0 chunks_without_crc=0 signature_bytes=0 plain_http_candidates=3
+  cdn_error=Some("unauthorized") cdn_status=Some(403) token_lengths=[48, 74, 75] code_bits=64
+  attempts=[cdn-0-https:transport | cdn-0-http:unauthorized/403 | cdn-1-https:unauthorized/403 | ...]
+  servers=[cdn-0 host_len=20 ipv4=10 ipv6=9 fake=0 source_id=Some(33) ... | ...]
+```
+
+The second Depot of the same App ended differently in several rounds,
+`cause=Some(RemoteClosed)` with `last_failure_stage=Some("transport_receive")`: Steam closed the
+session during that step, which is a session-stability item of its own rather than a CDN reading.
+
+**What the readings excluded, each by observation.** The request code (the reference's own code was
+replayed and was still refused), the CDN token's value (the token of the node the reference had just
+answered on was replayed, `token_reference_matches=1`, and was still refused), the token's spelling
+(a query longer than the granted token revealed that this client escaped bytes the service had
+already encoded; the query now carries the granted token verbatim and its length equals the token's),
+the host name (`host_len` and `vhost_len` are equal on both sides per source id), the request head (a
+loopback capture of the connected reference client, taken with a dummy code and token, is byte for
+byte this client's request apart from the user agent, and both user-agent values were refused), the
+address family and the address itself (each of eight addresses of one node was tried twice on fresh
+connections), and .NET's own resolver (it sees the same real addresses, `fake=0`).
+
+**The refusals come from an intermediary, not from Valve.** Replaying the exact URL this client would
+send through an independent implementation returned `403` with `Server: Tengine` and a 150-byte
+`403 Forbidden` page ending in `openresty`; in the same minutes and the same process the reference
+downloaded the manifest twice (`files=6301`). The gateway here is a soft router running OpenClash in
+fake-IP mode, and turning its proxy off makes even the Steam connection time out, so this network
+reaches Steam only through that proxy while the Valve CDN names are routed directly and refused.
+Routing those names through the proxy changed the failure mode (`transport/ConnectionClosed`) without
+producing a manifest.
+
+So the data-plane code path, its bounds and its counters are in place and tested offline, and the
+missing artifact is an environment that can carry one CDN request to the manifest. That is an
+ADR 0020 evidence-driven stop for this item, not a protocol question, and every reading above is
+retained so the remaining live evidence can be added without repeating the exclusions.
+
 What remains for W2 is the data plane itself: the request code, CDN authorization, the HTTPS fetch,
 Depot-key decryption, and the real envelope, ZIP and CRC verification. None of that exists yet beyond
 the synthetic intermediate model of ADR 0019, and it is the largest remaining block in the project.

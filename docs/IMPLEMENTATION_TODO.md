@@ -299,8 +299,14 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
-- [ ] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
-  redacted lines in `progress.md`.
+- [~] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
+  redacted lines in `progress.md`. The probe has been run live repeatedly and the redacted lines are
+  now recorded there under "W2 data-plane live readings": every run reports `received_bytes=0` with an
+  intermediary's 403 or a transport failure, while the reference client downloaded the same manifest
+  twice on the same machine in the same minutes. The environment cannot carry a CDN request from this
+  host (gateway in fake-IP mode, CDN names routed directly and refused, proxy off means no Steam at
+  all), so the item stays open for the one reading it wants - a manifest line - with all the exclusions
+  it already produced retained in `progress.md` and in this file.
 - [~] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
   `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots. The resolution rules were
   read from the pinned reference rather than assumed (`ContentDownloader.cs` at DepotDownloader
