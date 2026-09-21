@@ -815,3 +815,28 @@ Until optional local inputs are supplied, unattended development continues on de
 protocol, async transport, parser, recovery, composition, binding, documentation, and fault-harness
 work. When a live input is supplied, its result can be recorded as local evidence without changing the
 release status.
+
+### W2 live manifest, round 63: identity confirmed, two request-form divergences fixed
+
+Read from the pinned reference source (`Steam/CDN/Client.cs` at
+`84c990c3982eedb5abd733116b987c9870a0dccb`), only for the wire form: the reference builds
+`http(s)://<server.VHost>:<server.Port>/depot/<depot>/manifest/<manifest>/5/<code>` with the
+CDN token assigned to the query string verbatim, and it omits the `/5/<code>` segment when the
+request code is zero.
+
+- `vhost_differs=false` on all three nodes, so routing on vhost instead of host is not the
+  cause; that hypothesis is withdrawn with this reading.
+- The request code was non-zero in the live run: `DepotAccess::validate` rejects a zero code with
+  `InvalidAccessMaterial` before any request, and the run reached the CDN. That path is excluded.
+- The reference probe's constants are `DepotId=431961, ManifestId=3687007859740550172`, identical
+  to what this SDK resolves from ProductInfo, so manifest identity resolution agrees with the
+  reference and the URL shape matches.
+- Fix (this round): the query-string token is appended verbatim when all its bytes are legal in a
+  query string, matching the reference, instead of escaping every reserved byte.
+- Diagnostic (this round): `probe_manifest` attempts each candidate on its own and records one
+  `label:outcome` entry per attempt, so one live run states what every node answered instead of
+  only the last failure.
+
+The still-unexplained readings are `unauthorized/403` on one depot and `transport/InvalidResponse`
+on the other; the per-candidate report from the next live run decides whether either is a
+transport-layer refusal rather than a rejection of the request.
