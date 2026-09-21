@@ -1383,71 +1383,87 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             receipt.counters = client.counters();
             return Ok(receipt);
         };
-        let Ok(http) =
-            sc_cdn::TlsHttpClient::from_pem_bundle(&bundle, sc_cdn::TlsHttpClientConfig::default())
-        else {
-            receipt.cause = Some(AccountContentProbeCause::Protocol);
-            receipt.counters = client.counters();
-            return Ok(receipt);
+        // Every candidate is attempted on its own so the receipt can report what each node answered.
+        // A single call over all candidates reported only the final failure and hid which candidate
+        // produced it, which is the reading this probe is run for. The loop stops at the first
+        // candidate that answers with a manifest.
+        let note = |word: &str, status: Option<u16>| match status {
+            Some(code) => format!("{word}/{code}"),
+            None => word.to_owned(),
         };
-        let access = sc_cdn::DepotAccess {
-            app_id: sc_types::AppId::new(u64::from(app_id)),
-            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
-            manifest_id: sc_types::ManifestId::new(manifest_id),
-            depot_key,
-            manifest_request_code: request_code,
-            candidates,
-            candidate_authorizations: authorizations,
-        };
-        let config = sc_cdn::CdnConfig {
-            proxy: sc_cdn::ProxyPolicy::Direct,
-            // The pinned reference carries the token in the query string, and a live fetch answered
-            // Unauthorized while this SDK sent it as a header.
-            // The pinned reference carries the token in the query string and nowhere else; a live run that
-            // also sent an Authorization header was refused with 403 over plain HTTP.
-            auth_placement: sc_cdn::AuthPlacement::Query,
-            ..sc_cdn::CdnConfig::default()
-        };
-        let mut cdn = match sc_cdn::CdnClient::new(
-            http,
-            OperatorTrustProfile,
-            sc_cdn::NoAuthorizationRefresh,
-            access,
-            config,
-        ) {
-            Ok(client) => client,
-            Err(error) => {
-                let (word, status, failure) = describe_cdn_error(&error);
-                receipt.cdn_error = Some(word);
-                receipt.cdn_status = status;
-                receipt.cdn_failure = failure;
-                receipt.cause = Some(AccountContentProbeCause::Protocol);
-                receipt.counters = client.counters();
-                return Ok(receipt);
+        let mut attempts: Vec<String> = Vec::new();
+        let mut fetched: Option<Vec<u8>> = None;
+        let mut last: Option<(&'static str, Option<u16>, Option<String>)> = None;
+        let mut authorizations = authorizations.into_iter();
+        for candidate in candidates.into_iter() {
+            let Some(authorization) = authorizations.next() else {
+                break;
+            };
+            let label = candidate.id().to_owned();
+            let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                &bundle,
+                sc_cdn::TlsHttpClientConfig::default(),
+            ) else {
+                attempts.push(format!("{label}:trust_bundle"));
+                break;
+            };
+            let single = sc_cdn::DepotAccess {
+                app_id: sc_types::AppId::new(u64::from(app_id)),
+                depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                manifest_id: sc_types::ManifestId::new(manifest_id),
+                depot_key,
+                manifest_request_code: request_code,
+                candidates: vec![candidate],
+                candidate_authorizations: vec![authorization],
+            };
+            let config = sc_cdn::CdnConfig {
+                proxy: sc_cdn::ProxyPolicy::Direct,
+                // The pinned reference carries the token in the query string and nowhere else.
+                auth_placement: sc_cdn::AuthPlacement::Query,
+                ..sc_cdn::CdnConfig::default()
+            };
+            let mut cdn = match sc_cdn::CdnClient::new(
+                http,
+                OperatorTrustProfile,
+                sc_cdn::NoAuthorizationRefresh,
+                single,
+                config,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    let (word, status, _) = describe_cdn_error(&error);
+                    attempts.push(format!("{label}:{}", note(word, status)));
+                    last = Some((word, status, None));
+                    continue;
+                }
+            };
+            match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+                Ok(Ok(value)) => {
+                    attempts.push(format!("{label}:ok"));
+                    fetched = Some(value);
+                    break;
+                }
+                Ok(Err(error)) => {
+                    let (word, status, failure) = describe_cdn_error(&error);
+                    attempts.push(format!("{label}:{}", note(word, status)));
+                    last = Some((word, status, failure));
+                }
+                Err(_) => {
+                    attempts.push(format!("{label}:join_failed"));
+                    last = Some(("blocking_task_failed", None, None));
+                }
             }
-        };
+        }
+        receipt.attempts = attempts;
         receipt.counters = client.counters();
-
-        // The CDN client's fetch is synchronous, so it runs on a blocking thread rather than stalling the
-        // async session that owns the connection to Steam.
-        let fetched = tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await;
-        let bytes = match fetched {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
-                let (word, status, failure) = describe_cdn_error(&error);
+        let Some(bytes) = fetched else {
+            if let Some((word, status, failure)) = last {
                 receipt.cdn_error = Some(word);
                 receipt.cdn_status = status;
                 receipt.cdn_failure = failure;
-                receipt.cause = Some(AccountContentProbeCause::TransportIo);
-                receipt.counters = client.counters();
-                return Ok(receipt);
             }
-            Err(_) => {
-                receipt.cdn_error = Some("blocking_task_failed");
-                receipt.cause = Some(AccountContentProbeCause::TransportIo);
-                receipt.counters = client.counters();
-                return Ok(receipt);
-            }
+            receipt.cause = Some(AccountContentProbeCause::TransportIo);
+            return Ok(receipt);
         };
         receipt.received_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         receipt.sha256_hex = sc_depot::hex_lower(&sc_depot::received_bytes_sha256(&bytes));
@@ -2746,6 +2762,8 @@ pub struct ManifestReceipt {
     pub signature_bytes: u64,
     /// Candidates whose server record only advertises plain HTTP, so the request had to use it.
     pub plain_http_candidates: u32,
+    /// One record per attempted candidate, in order, as `label:outcome`.
+    pub attempts: Vec<String>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
