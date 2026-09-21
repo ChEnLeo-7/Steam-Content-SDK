@@ -346,6 +346,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   inside the ceiling, a source that keeps failing returning its error instead of looping, a chunk the
   source does not hold not being retried, and the chunk ceiling bounding one call while `not_fetched`
   accounts for the rest.
+
+  **An explicit outbound proxy is now supported, because this environment needs one.** The transport
+  rejected every non-direct policy; it now reaches a target through a caller-named endpoint:
+  `ProxyPolicy::Http { host, port }` sends a plain request with an absolute request target
+  (`GET http://host/path HTTP/1.1`, the form a proxy routes on) and opens a `CONNECT host:port` tunnel
+  before any TLS record for a TLS target, reading the proxy's own status first so a refused tunnel is a
+  proxy failure rather than a TLS failure. `System` and `Profile` still fail closed: discovery is the
+  host's job and this SDK never reads proxy environment variables or guesses an endpoint. Four loopback
+  tests cover the absolute target with its `Host` header, the tunnel being opened before TLS, a proxy
+  that refuses the tunnel, and discovery policies failing closed. The probe takes the endpoint through
+  `ManifestProbeOverrides` and the harness parses `SC_CDN_PROXY=host:port`, so the operator can route one
+  run through a working proxy without the library deciding anything on its own; a run reports
+  `proxy_configured=true` when it did.
 - [x] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
   from committed state rather than from zero. The durable-only property was the gap: every existing
   resume test built the engine once, so its own in-memory state could have supplied the progress.
