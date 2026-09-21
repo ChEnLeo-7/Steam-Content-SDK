@@ -263,6 +263,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   the decoded request to expect the branch: that test failed on the added field and the change was reverted,
   so the tree stayed green.
 
+  **The branch is not the cause, so the next evidence is the node, not the request shape.** Sending
+  `app_branch=public` changed nothing: one depot still answers 403 and the other still returns a response this
+  client refuses, while the reference fetched the manifest through the first server its own call returned, over
+  plain HTTP. Every field of our request now matches what the reference does (path, scheme, query-carried
+  token, branch, depot key), so the remaining suspects are the token value and the node. Both are observable
+  without guessing: record each server record's non-secret fields the probe already receives (`source_id`,
+  `cell_id`, `load`, `vhost`, `steam_china_only`, `https_support`) alongside the candidate it becomes, and
+  print the same fields for the node the black-box reference selects, which currently only reports host, port
+  and protocol. If the reference's node is not in our candidate set, or is a different entry of the same list,
+  the refusal is explained by selection rather than by the request; if it is the same node, the token is the
+  remaining variable and the two tokens can be compared by expiry and by the host they were issued for.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
