@@ -9,15 +9,25 @@
 //! fields does not break the read.
 
 use crate::generated::authentication::{
+    cpublished_file_can_subscribe_request as can_subscribe_request,
+    cpublished_file_can_subscribe_response as can_subscribe_response,
     cpublished_file_get_details_request as get_details_request,
     cpublished_file_get_details_response as get_details_response,
-    published_file_details as details,
+    cpublished_file_query_files_request as query_files_request,
+    cpublished_file_query_files_response as query_files_response,
+    epublished_file_query_type as query_type, published_file_details as details,
 };
 use crate::{
-    push_bool, push_fixed64, push_message, push_string, push_u32, push_u64, read_bool, read_bytes,
-    read_fixed64, read_string, read_u32, read_u64, repeated_count, validate_limits, Field,
-    ProtoError, ProtoLimits, ProtoMessage, Reader,
+    push_bool, push_fixed64, push_i32, push_message, push_string, push_u32, push_u64, read_bool,
+    read_bytes, read_fixed64, read_i32, read_string, read_u32, read_u64, repeated_count,
+    reserve_repeated, validate_limits, Field, ProtoError, ProtoLimits, ProtoMessage, Reader,
 };
+
+/// The `EPublishedFileQueryType` member this SDK uses for a text search.
+///
+/// The value is generated from `steam/enums.proto` at the locked commit, so it is not a hand-copied number.
+pub const QUERY_TYPE_RANKED_BY_TEXT_SEARCH: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTEXTSEARCH;
 
 /// `PublishedFile.GetDetails#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -240,6 +250,206 @@ fn read_nested<T: ProtoMessage>(field: Field<'_>, limits: ProtoLimits) -> Result
     T::decode(&bytes, limits)
 }
 
+/// `PublishedFile.QueryFiles#1`'s request, bounded to the fields this SDK sets.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileQueryFilesRequest {
+    /// The ranking the service should apply; [`QUERY_TYPE_RANKED_BY_TEXT_SEARCH`] for a text search.
+    pub query_type: i32,
+    /// One-based result page.
+    pub page: u32,
+    /// How many items one page may hold.
+    pub num_per_page: u32,
+    /// The App whose Workshop is queried.
+    pub app_id: u32,
+    /// The text to search for, when the caller is searching rather than listing.
+    pub search_text: Option<String>,
+}
+
+impl ProtoMessage for PublishedFileQueryFilesRequest {
+    const FULL_NAME: &'static str = "CPublishedFile_QueryFiles_Request";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.query_type != 0 {
+            push_i32(
+                &mut output,
+                query_files_request::QUERY_TYPE,
+                self.query_type,
+                limits,
+            )?;
+        }
+        if self.page != 0 {
+            push_u32(&mut output, query_files_request::PAGE, self.page, limits)?;
+        }
+        if self.num_per_page != 0 {
+            push_u32(
+                &mut output,
+                query_files_request::NUMPERPAGE,
+                self.num_per_page,
+                limits,
+            )?;
+        }
+        if self.app_id != 0 {
+            push_u32(&mut output, query_files_request::APPID, self.app_id, limits)?;
+        }
+        if let Some(text) = &self.search_text {
+            push_string(&mut output, query_files_request::SEARCH_TEXT, text, limits)?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut request = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                query_files_request::QUERY_TYPE => request.query_type = read_i32(field)?,
+                query_files_request::PAGE => request.page = read_u32(field)?,
+                query_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
+                query_files_request::APPID => request.app_id = read_u32(field)?,
+                query_files_request::SEARCH_TEXT => request.search_text = Some(read_string(field)?),
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// `PublishedFile.QueryFiles#1`'s response: how many items matched and the page that came back.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileQueryFilesResponse {
+    /// How many items the query matched in total.
+    pub total: u32,
+    /// The page the service returned.
+    pub published_file_details: Vec<PublishedFileDetails>,
+    /// The cursor for the next page, when the service offered one.
+    pub next_cursor: Option<String>,
+}
+
+impl ProtoMessage for PublishedFileQueryFilesResponse {
+    const FULL_NAME: &'static str = "CPublishedFile_QueryFiles_Response";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        repeated_count(self.published_file_details.len(), limits)?;
+        let mut output = Vec::new();
+        if self.total != 0 {
+            push_u32(&mut output, query_files_response::TOTAL, self.total, limits)?;
+        }
+        for item in &self.published_file_details {
+            push_message(
+                &mut output,
+                query_files_response::PUBLISHEDFILEDETAILS,
+                item,
+                limits,
+            )?;
+        }
+        if let Some(cursor) = &self.next_cursor {
+            push_string(
+                &mut output,
+                query_files_response::NEXT_CURSOR,
+                cursor,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut response = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                query_files_response::TOTAL => response.total = read_u32(field)?,
+                query_files_response::PUBLISHEDFILEDETAILS => {
+                    reserve_repeated(&mut response.published_file_details, limits)?;
+                    response
+                        .published_file_details
+                        .push(read_nested(field, limits)?);
+                }
+                query_files_response::NEXT_CURSOR => {
+                    response.next_cursor = Some(read_string(field)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(response)
+    }
+}
+
+/// `PublishedFile.CanSubscribe#1`'s request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileCanSubscribeRequest {
+    /// The item the caller is about to offer a subscribe action for.
+    pub published_file_id: u64,
+}
+
+impl ProtoMessage for PublishedFileCanSubscribeRequest {
+    const FULL_NAME: &'static str = "CPublishedFile_CanSubscribe_Request";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.published_file_id != 0 {
+            push_u64(
+                &mut output,
+                can_subscribe_request::PUBLISHEDFILEID,
+                self.published_file_id,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut request = Self::default();
+        while let Some(field) = reader.next()? {
+            if field.number == can_subscribe_request::PUBLISHEDFILEID {
+                request.published_file_id = read_u64(field)?;
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// `PublishedFile.CanSubscribe#1`'s response: whether the service would accept a subscription.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileCanSubscribeResponse {
+    /// Whether the account may subscribe to the item.
+    pub can_subscribe: bool,
+}
+
+impl ProtoMessage for PublishedFileCanSubscribeResponse {
+    const FULL_NAME: &'static str = "CPublishedFile_CanSubscribe_Response";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.can_subscribe {
+            push_bool(
+                &mut output,
+                can_subscribe_response::CAN_SUBSCRIBE,
+                true,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut response = Self::default();
+        while let Some(field) = reader.next()? {
+            if field.number == can_subscribe_response::CAN_SUBSCRIBE {
+                response.can_subscribe = read_bool(field)?;
+            }
+        }
+        Ok(response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +542,95 @@ mod tests {
         .unwrap();
         body.pop();
         assert!(PublishedFileGetDetailsResponse::decode(&body, limits()).is_err());
+    }
+
+    #[test]
+    fn the_query_request_round_trips_with_generated_field_numbers() {
+        let request = PublishedFileQueryFilesRequest {
+            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+            page: 1,
+            num_per_page: 12,
+            app_id: 431_960,
+            search_text: Some("synthetic search text".to_owned()),
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileQueryFilesRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+        // The query type is the generated member, not a number written here.
+        assert_eq!(QUERY_TYPE_RANKED_BY_TEXT_SEARCH, 12);
+        assert_eq!(query_files_request::SEARCH_TEXT, 11);
+    }
+
+    #[test]
+    fn the_query_response_bounds_the_page_it_accepts() {
+        let response = PublishedFileQueryFilesResponse {
+            total: 1_234,
+            published_file_details: vec![PublishedFileDetails {
+                result: 1,
+                published_file_id: 1_513_497_429,
+                title: Some("A synthetic wallpaper".to_owned()),
+                ..PublishedFileDetails::default()
+            }],
+            next_cursor: Some("synthetic-cursor".to_owned()),
+        };
+        let encoded = response.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileQueryFilesResponse::decode(&encoded, limits()).expect("decodes"),
+            response
+        );
+
+        // A page larger than the configured ceiling is refused rather than allocated.
+        let tight = ProtoLimits {
+            max_repeated_items: 1,
+            ..limits()
+        };
+        let two_items = PublishedFileQueryFilesResponse {
+            total: 2,
+            published_file_details: vec![
+                PublishedFileDetails::default(),
+                PublishedFileDetails::default(),
+            ],
+            next_cursor: None,
+        };
+        assert!(two_items.encode(tight).is_err());
+        let mut body = Vec::new();
+        push_message(
+            &mut body,
+            query_files_response::PUBLISHEDFILEDETAILS,
+            &PublishedFileDetails::default(),
+            limits(),
+        )
+        .unwrap();
+        push_message(
+            &mut body,
+            query_files_response::PUBLISHEDFILEDETAILS,
+            &PublishedFileDetails::default(),
+            limits(),
+        )
+        .unwrap();
+        assert!(PublishedFileQueryFilesResponse::decode(&body, tight).is_err());
+    }
+
+    #[test]
+    fn the_can_subscribe_pair_round_trips() {
+        let request = PublishedFileCanSubscribeRequest {
+            published_file_id: 1_513_497_429,
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileCanSubscribeRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+        for can_subscribe in [true, false] {
+            let response = PublishedFileCanSubscribeResponse { can_subscribe };
+            let encoded = response.encode(limits()).expect("encodes");
+            assert_eq!(
+                PublishedFileCanSubscribeResponse::decode(&encoded, limits()).expect("decodes"),
+                response
+            );
+        }
     }
 
     #[test]

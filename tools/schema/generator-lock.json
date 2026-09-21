@@ -4,7 +4,7 @@
     "name": "sc-schema-codegen",
     "version": 1,
     "entrypoint": "tools/schema/generate.js",
-    "sha256": "42b627b74a1d7afa5df3b966aec3724200ff46addae440331e2377046b76c3cd",
+    "sha256": "28e6820f3e2973446c9cc697be2a3e984b51895c66c608cd3ed4ec1f3d5673d4",
     "node": "24.18.0",
     "rustfmt": "rustfmt 1.9.0-stable (88d9e12ae1 2026-08-18)",
     "runtime": "sc-proto-bounded-codec-v1"
@@ -90,10 +90,16 @@
         "CPublishedFile_CanSubscribe_Response",
         "CPublishedFile_Vote_Request"
       ]
+    },
+    {
+      "schemaPath": "steam/enums.proto",
+      "enums": [
+        "EPublishedFileQueryType"
+      ]
     }
   ],
   "output": {
     "path": "crates/sc-proto/src/generated/authentication.rs",
-    "sha256": "af49a385cf835c9b9b22bddec1793f24a62891985a1545368039e2d66d32bdaf"
+    "sha256": "6551b0ba5ef7d854612df9816d11968d7429b6bce3f745bd399ffc80dafd1ab5"
   }
 }

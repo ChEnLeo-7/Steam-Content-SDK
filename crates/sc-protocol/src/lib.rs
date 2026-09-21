@@ -50,12 +50,16 @@ pub use sc_proto::{
     PicsProductPackageInfo as ProtoPicsProductPackageInfo,
     PicsProductPackageInfoRequest as ProtoPicsProductPackageInfoRequest,
     PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoError, ProtoLimits,
-    ProtoMessage, PublishedFileDetails as ProtoPublishedFileDetails,
+    ProtoMessage, PublishedFileCanSubscribeRequest as ProtoPublishedFileCanSubscribeRequest,
+    PublishedFileCanSubscribeResponse as ProtoPublishedFileCanSubscribeResponse,
+    PublishedFileDetails as ProtoPublishedFileDetails,
     PublishedFileGetDetailsRequest as ProtoPublishedFileGetDetailsRequest,
     PublishedFileGetDetailsResponse as ProtoPublishedFileGetDetailsResponse,
+    PublishedFileQueryFilesRequest as ProtoPublishedFileQueryFilesRequest,
+    PublishedFileQueryFilesResponse as ProtoPublishedFileQueryFilesResponse,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
     TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
-    UpdateAuthSessionWithSteamGuardCodeResponse,
+    UpdateAuthSessionWithSteamGuardCodeResponse, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 
 /// A CM message after its protobuf body has been decoded into the narrow typed protocol model.

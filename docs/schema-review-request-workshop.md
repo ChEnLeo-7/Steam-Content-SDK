@@ -99,7 +99,10 @@ option B  not approved
 
 `tools/schema/schema-lock.json` now lists fourteen approved paths, `node tools/schema/fetch.js check-lock`
 accepts the lock, and `node tools/schema/generate.js check` regenerates the committed descriptor table from
-the locked files byte for byte. The generator unit covers `CPublishedFile_GetDetails_Request`,
+the locked files byte for byte. The generator also emits **enum members** now, from the already-approved
+`steam/enums.proto`: a unit may select `enums` as well as `messages`, so a ranking or filter value such as
+`EPublishedFileQueryType`'s `RankedByTextSearch` is a generated constant rather than a number copied by
+hand. The generator unit covers `CPublishedFile_GetDetails_Request`,
 `CPublishedFile_GetDetails_Response`, `PublishedFileDetails` and the query/subscribe/can-subscribe/vote
 request and response messages; the two messages that declare no fields
 (`CPublishedFile_Subscribe_Response`, `CPublishedFile_Vote_Response`) are deliberately absent, because a

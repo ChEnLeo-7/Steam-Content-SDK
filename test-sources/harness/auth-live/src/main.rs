@@ -62,6 +62,7 @@ enum AccountProbe {
     Manifest,
     WorkshopResolution,
     PublishedFileDetails,
+    PublishedFileSearch,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -77,6 +78,7 @@ impl AccountProbe {
             Self::Manifest => "manifest",
             Self::WorkshopResolution => "workshop_resolution",
             Self::PublishedFileDetails => "published_file_details",
+            Self::PublishedFileSearch => "published_file_search",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -241,6 +243,23 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::PublishedFileDetails,
             }
         }
+        Some("workshop-search") => {
+            // A bounded text search on a fresh session: the second call in this harness that is not PICS.
+            let flag = arguments.next().ok_or("workshop-search mode requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-search mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::PublishedFileSearch,
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -358,7 +377,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | manifest \
              --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
              [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
-             depot-key --account <name> \
+             workshop-search --account <name> [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
@@ -819,6 +838,27 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
     );
 }
 
+/// Prints the one published-file search receipt: counts, identities and flags only.
+fn print_published_file_search(receipt: &sc_content::PublishedFileSearchProbe) {
+    println!(
+        "SC_WORKSHOP_SEARCH app_id={} query_present={} page={} num_per_page={} total={} items={} first_item_id={:?} first_result={} any_preview={} any_banned={} has_next_cursor={} cause={:?} emsgs={} envelopes={}",
+        receipt.app_id,
+        receipt.query_present,
+        receipt.page,
+        receipt.num_per_page,
+        receipt.total,
+        receipt.items,
+        receipt.first_item_id,
+        receipt.first_result,
+        receipt.any_preview,
+        receipt.any_banned,
+        receipt.has_next_cursor,
+        receipt.cause,
+        receipt.counters.decoded_emsgs,
+        receipt.counters.completed_envelopes,
+    );
+}
+
 /// Prints the one Workshop resolution receipt, with no URL, token or request code.
 fn print_workshop_resolution(receipt: &sc_content::WorkshopResolutionProbe) {
     println!(
@@ -1192,6 +1232,30 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             Ok(receipt) => print_published_file_details(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_DETAILS_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+    }
+
+    if probe == AccountProbe::PublishedFileSearch {
+        // A fixed synthetic query, so the request is not empty while the receipt still never carries it.
+        const SYNTHETIC_QUERY: &str = "wallpaper";
+        let mut search = provider
+            .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+            .await;
+        if let Ok(receipt) = &search {
+            if recover_connection(&provider, "published_file_search", is_transport_cause(receipt.cause))
+                .await
+            {
+                search = provider
+                    .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+                    .await;
+            }
+        }
+        match search {
+            Ok(receipt) => print_published_file_search(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_SEARCH_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result
             ),
         }

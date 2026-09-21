@@ -26,7 +26,10 @@ pub use authentication::*;
 /// The seed is host-owned and should be stable for one installation. The codec is independently
 /// authored: it emits the three current machine leaves and does not inspect host hardware.
 pub use published_file::{
-    PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
+    PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileDetails,
+    PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
+    PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse,
+    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {

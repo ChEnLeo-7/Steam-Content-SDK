@@ -1712,3 +1712,33 @@ SC_WORKSHOP_DETAILS app_id=431960 published_file_id=1513497429 items=1 result=1 
 `workshop-details` runs as the first and only CM operation on a fresh session, so a failure there says
 something about this call rather than about a connection that sat idle through a data plane. Search,
 subscription, vote and comments remain, and live comments stay gated on option B.
+
+### Search, and enum members that are generated rather than copied
+
+The published-file surface now covers the two read operations Phase 9's exit gate names:
+
+```text
+sc-proto     PublishedFileQueryFilesRequest/Response, PublishedFileCanSubscribeRequest/Response
+             QUERY_TYPE_RANKED_BY_TEXT_SEARCH = generated EPublishedFileQueryType member
+sc-protocol  published_file_query_files -> "PublishedFile.QueryFiles#1"
+             published_file_can_subscribe -> "PublishedFile.CanSubscribe#1"
+sc-content   probe_published_file_search -> PublishedFileSearchProbe
+harness      workshop-search --account <name>
+```
+
+`QueryFiles` needs a ranking, and a ranking is protocol input like a field number is. The generator now
+emits enum members as well as message descriptors, from the already-approved `steam/enums.proto`, so
+`RankedByTextSearch = 12` arrives as `epublished_file_query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTEXTSEARCH`
+and is re-exported as one constant for callers. A unit may select `enums`, `messages` or both; a unit that
+selects neither is refused.
+
+The search receipt is bounded and redacted in the same way the details receipt is: the text that was searched
+for never appears, only whether one was present; the page and page size are validated before any request is
+sent (a zero page or an unbounded page is refused); and the receipt reports the total, the page size, the
+first identity, and whether any item on the page carries a preview or is banned. Offline: 36 `sc-proto` tests
+(three over the new codecs), two loopback dispatch tests in `sc-protocol`, and 106 `sc-content` tests
+including the bounds and guard tests.
+
+Live evidence still owed: `workshop-details` (one item through `PublishedFile.GetDetails#1`) and
+`workshop-search` (a bounded text search through `PublishedFile.QueryFiles#1`). Both are single-purpose modes
+that run as the first and only CM operation on a fresh session.

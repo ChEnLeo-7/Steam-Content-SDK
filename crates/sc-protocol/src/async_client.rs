@@ -11,8 +11,10 @@ use super::{
     ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
     ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
-    ProtoPicsProductPackageInfoRequest, ProtoPublishedFileGetDetailsRequest,
-    ProtoPublishedFileGetDetailsResponse, ProtoSecretU64, RouteError, RouteOutcome,
+    ProtoPicsProductPackageInfoRequest, ProtoPublishedFileCanSubscribeRequest,
+    ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
+    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileQueryFilesResponse, ProtoSecretU64, RouteError, RouteOutcome,
     TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
     UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
     WireJobId, MAX_DISCOVERY_CANDIDATES,
@@ -1847,6 +1849,54 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             )
             .await?;
         Ok(ProtoPublishedFileGetDetailsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Searches Workshop items through `PublishedFile.QueryFiles#1`.
+    ///
+    /// The request and response are the bounded codecs in `sc-proto`; the ranking constant comes from the
+    /// generated `EPublishedFileQueryType` members rather than a number written here.
+    pub async fn published_file_query_files(
+        &mut self,
+        request: &ProtoPublishedFileQueryFilesRequest,
+    ) -> Result<ProtoPublishedFileQueryFilesResponse, AsyncCmClientError> {
+        if request.num_per_page == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.QueryFiles#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileQueryFilesResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Asks whether the account could subscribe to one item, through `PublishedFile.CanSubscribe#1`.
+    pub async fn published_file_can_subscribe(
+        &mut self,
+        published_file_id: u64,
+    ) -> Result<ProtoPublishedFileCanSubscribeResponse, AsyncCmClientError> {
+        if published_file_id == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let request = ProtoPublishedFileCanSubscribeRequest { published_file_id };
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.CanSubscribe#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileCanSubscribeResponse::decode(
             &response.body,
             self.config.proto_limits,
         )?)
@@ -4612,6 +4662,106 @@ mod tests {
             Some("A synthetic wallpaper")
         );
         assert_eq!(response.published_file_details[0].file_size, 4_194_304);
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_searches_workshop_items_through_the_published_file_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected standard service protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::SERVICE_METHOD_CALL_FROM_CLIENT
+            );
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("PublishedFile.QueryFiles#1")
+            );
+            let decoded = super::super::ProtoPublishedFileQueryFilesRequest::decode(
+                request.body,
+                limits.proto_limits,
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.query_type,
+                super::super::QUERY_TYPE_RANKED_BY_TEXT_SEARCH
+            );
+            assert_eq!(decoded.app_id, 431_960);
+            assert_eq!(decoded.num_per_page, 8);
+            assert_eq!(decoded.search_text.as_deref(), Some("synthetic query"));
+
+            let body = super::super::ProtoPublishedFileQueryFilesResponse {
+                total: 1,
+                published_file_details: vec![super::super::ProtoPublishedFileDetails {
+                    result: 1,
+                    published_file_id: 1_513_497_429,
+                    title: Some("A synthetic wallpaper".to_owned()),
+                    ..super::super::ProtoPublishedFileDetails::default()
+                }],
+                next_cursor: None,
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("PublishedFile.QueryFiles#1".to_owned()),
+                    result: Some(1),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .published_file_query_files(&super::super::ProtoPublishedFileQueryFilesRequest {
+                query_type: super::super::QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                page: 1,
+                num_per_page: 8,
+                app_id: 431_960,
+                search_text: Some("synthetic query".to_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.total, 1);
+        assert_eq!(response.published_file_details.len(), 1);
+        assert_eq!(
+            response.published_file_details[0].published_file_id,
+            1_513_497_429
+        );
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
     }

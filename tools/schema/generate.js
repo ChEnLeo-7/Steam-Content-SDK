@@ -32,8 +32,12 @@ function loadGeneratorLock() {
   }
   for (const unit of lock.units) {
     assertSafePath(unit.schemaPath);
-    if (!Array.isArray(unit.messages) || unit.messages.length === 0) {
-      throw new Error(`schema generation messages are required: ${unit.schemaPath}`);
+    // A unit names the messages and enums it wants from one schema file; a file may contribute one or the
+    // other, but not neither.
+    const messages = Array.isArray(unit.messages) ? unit.messages : [];
+    const enums = Array.isArray(unit.enums) ? unit.enums : [];
+    if (messages.length === 0 && enums.length === 0) {
+      throw new Error(`schema generation unit selects nothing: ${unit.schemaPath}`);
     }
   }
   assertSafePath(lock.output.path);
@@ -207,6 +211,31 @@ function findNestedMessages(body) {
   return messages;
 }
 
+/// Collects one enum's members, in declaration order.
+///
+/// Enums are emitted as constants for the same reason messages are: a member's number is protocol input, and
+/// writing it by hand is exactly what a locked schema exists to avoid.
+function parseEnum(source, enumName) {
+  const cleaned = stripComments(source);
+  const pattern = new RegExp(`\\benum\\s+${enumName}\\s*\\{`, 'u');
+  const match = pattern.exec(cleaned);
+  if (!match) {
+    throw new Error(`enum not found: ${enumName}`);
+  }
+  const start = cleaned.indexOf('{', match.index) + 1;
+  const end = findMatchingBrace(cleaned, start - 1);
+  const body = cleaned.slice(start, end);
+  const members = [];
+  const memberPattern = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*;/gmu;
+  for (const member of body.matchAll(memberPattern)) {
+    members.push({ name: member[1], value: Number(member[2]) });
+  }
+  if (members.length === 0) {
+    throw new Error(`enum has no parseable members: ${enumName}`);
+  }
+  return members;
+}
+
 function collectMessageDefinitions(source, messageName) {
   const cleaned = stripComments(source);
   const definitions = [];
@@ -288,7 +317,7 @@ function generateOutput(schemaLock, generatorLock, inputRoot) {
       throw new Error(`generation unit is outside the approved schema closure: ${unit.schemaPath}`);
     }
     const source = fs.readFileSync(path.join(inputRoot, ...unit.schemaPath.split('/')), 'utf8');
-    for (const messageName of unit.messages) {
+    for (const messageName of unit.messages || []) {
       for (const definition of collectMessageDefinitions(source, messageName)) {
         const fields = parseMessageBody(definition.body, definition.fullName);
         const moduleName = rustIdentifier(definition.fullName);
@@ -317,6 +346,26 @@ function generateOutput(schemaLock, generatorLock, inputRoot) {
       lines.push('}');
       lines.push('');
       }
+    }
+  }
+  for (const unit of generatorLock.units) {
+    for (const enumName of unit.enums || []) {
+      const members = parseEnum(
+        fs.readFileSync(path.join(inputRoot, ...unit.schemaPath.split('/')), 'utf8'),
+        enumName
+      );
+      const moduleName = rustIdentifier(enumName);
+      if (generatedModules.has(moduleName)) {
+        throw new Error(`generated module identifier collision: ${moduleName}`);
+      }
+      generatedModules.add(moduleName);
+      lines.push(`/// Members generated from \`${enumName}\` in \`${unit.schemaPath}\`.`);
+      lines.push(`pub mod ${moduleName} {`);
+      for (const member of members) {
+        lines.push(`    pub const ${member.name.toUpperCase()}: i32 = ${member.value};`);
+      }
+      lines.push('}');
+      lines.push('');
     }
   }
   const unformatted = `${lines.join('\n')}\n`;

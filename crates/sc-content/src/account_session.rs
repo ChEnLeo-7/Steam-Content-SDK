@@ -10,8 +10,9 @@ use sc_protocol::{
     AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest, CmClientConfig,
     CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
     PollAuthSessionStatusRequest,
-    ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest, ProtoSecretString,
-    SessionPersistence,
+    ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
+    ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest, ProtoSecretString,
+    SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -2088,6 +2089,75 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// The published file's own identity, the `workshopdepot` the App names for its UGC, and each depot's
     /// manifest source are reported as identities and reason words. No document text, key, token or content
     /// reaches the receipt.
+    /// Searches one App's Workshop through `PublishedFile.QueryFiles#1` and reports a redacted receipt.
+    ///
+    /// The ranking comes from the generated `EPublishedFileQueryType` members and the page bounds are checked
+    /// here, so no caller can ask for an unbounded page.
+    pub async fn probe_published_file_search(
+        &self,
+        app_id: u32,
+        search_text: &str,
+        page: u32,
+        num_per_page: u32,
+    ) -> Result<PublishedFileSearchProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated
+            || !search_bounds_are_valid(page, num_per_page)
+        {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PublishedFileDetails,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let search_text = search_text.trim();
+        let request = PublishedFileQueryFilesRequest {
+            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+            page,
+            num_per_page,
+            app_id,
+            search_text: (!search_text.is_empty()).then(|| search_text.to_owned()),
+        };
+        let mut probe = PublishedFileSearchProbe {
+            app_id,
+            query_present: request.search_text.is_some(),
+            page,
+            num_per_page,
+            ..PublishedFileSearchProbe::default()
+        };
+        let mut client = self.client.lock().await;
+        match client.published_file_query_files(&request).await {
+            Ok(response) => {
+                probe.total = response.total;
+                probe.items =
+                    u32::try_from(response.published_file_details.len()).unwrap_or(u32::MAX);
+                probe.has_next_cursor = response.next_cursor.is_some();
+                if let Some(item) = response.published_file_details.first() {
+                    probe.first_item_id = Some(item.published_file_id);
+                    probe.first_result = item.result;
+                }
+                probe.any_preview = response
+                    .published_file_details
+                    .iter()
+                    .any(|item| item.preview_url.is_some());
+                probe.any_banned = response
+                    .published_file_details
+                    .iter()
+                    .any(|item| item.banned);
+            }
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error);
+                probe.cause = Some(mapped.cause);
+            }
+        }
+        probe.counters = client.counters();
+        Ok(probe)
+    }
+
     /// Reads one Workshop item through `PublishedFile.GetDetails#1` and reports a redacted receipt.
     ///
     /// This is the first operation in this SDK that speaks the published-file service rather than PICS. The
@@ -3510,6 +3580,47 @@ pub struct PublishedFileDetailsProbe {
     pub counters: CmClientCounters,
 }
 
+/// What one published-file search reports: counts, identities and flags only.
+///
+/// The search text itself is never carried: a receipt says whether a query was present, not what it was.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileSearchProbe {
+    /// The App whose Workshop was searched.
+    pub app_id: u32,
+    /// Whether the request carried a search text.
+    pub query_present: bool,
+    /// The page that was requested.
+    pub page: u32,
+    /// How many items one page could hold.
+    pub num_per_page: u32,
+    /// How many items the query matched in total.
+    pub total: u32,
+    /// How many items this page held.
+    pub items: u32,
+    /// The first item's identity, when the page was not empty.
+    pub first_item_id: Option<u64>,
+    /// The first item's own service result.
+    pub first_result: u32,
+    /// Whether any item on the page reported a preview URL.
+    pub any_preview: bool,
+    /// Whether any item on the page is banned.
+    pub any_banned: bool,
+    /// Whether the service offered a cursor for the next page.
+    pub has_next_cursor: bool,
+    /// What stopped the search, when something did.
+    pub cause: Option<AccountContentProbeCause>,
+    /// Counters observed while searching.
+    pub counters: CmClientCounters,
+}
+
+/// Whether a search request's page and page size are inside the bounds this SDK accepts.
+///
+/// A zero-sized page cannot make progress and an unbounded one would let a caller ask for everything at
+/// once, so both are refused before any request is sent.
+const fn search_bounds_are_valid(page: u32, num_per_page: u32) -> bool {
+    page >= 1 && page <= 1_000 && num_per_page >= 1 && num_per_page <= 100
+}
+
 /// What a Workshop resolution reading reports: identities, counts and reason words only.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkshopResolutionProbe {
@@ -3746,6 +3857,20 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_search_page_outside_the_accepted_bounds_is_refused_before_a_request() {
+        // The bounds are checked before the session is even consulted, so a zero-sized page (which cannot
+        // make progress) and an unbounded one (which would ask for everything at once) never reach the wire.
+        assert!(search_bounds_are_valid(1, 1));
+        assert!(search_bounds_are_valid(1_000, 100));
+        for (page, num_per_page) in [(0, 10), (1, 0), (1, 101), (1_001, 10)] {
+            assert!(
+                !search_bounds_are_valid(page, num_per_page),
+                "page {page} size {num_per_page} must be refused"
+            );
+        }
     }
 
     #[test]
