@@ -2054,3 +2054,42 @@ SC_AUTH_LIVE_RETRY attempt=<n>                     then retried, up to three att
 
 Only transport failures are retried. A refused password or Guard code is not, because repeating it would give
 the same answer and risk the account's logon rate limit.
+
+### The published-file service answers, and the drain was starving the probe
+
+The bounded run produced the project's first live published-file readings:
+
+```text
+SC_ACCOUNT_IDENTITY steam_id=Some(76561199190110282) vanity_url=None
+SC_WORKSHOP ... depots=2 numeric_depot_keys=2 structure_error=None sources=[431961:own | 431966:own] cause=None
+SC_WORKSHOP_STEP step=details status=timeout
+SC_WORKSHOP_STEP step=search  status=timeout
+SC_WORKSHOP_USER_FILES steam_id=76561199190110282 app_id=431960 page=1 num_per_page=8
+                       total=0 start_index=1 items=0 first_item_id=None first_result=0
+SC_WORKSHOP_FACADE item_id=1513497429 title_present=true app_id_present=true content_type_present=false
+                   tags_present=false subscriptions_present=true favorites_present=true
+                   file_size_present=true visibility_present=false source=UnifiedMessages degraded=1
+SC_SESSION_MAINTENANCE steps=7 heartbeats=2 reconnects=0 pump_reads=6 messages_drained=17
+```
+
+Three things are settled by it. `PublishedFile.GetUserFiles#1` answered over EMsg 151 with a decodable body
+(`start_index=1` came off the wire), so the method family, the job-name correlation and the codecs are right.
+The composed path works: `engine.workshop().details(...)` returned a real item with the title, App, counts and
+size present, the file-type and visibility meanings unavailable by decision, and one degradation - which is the
+live evidence details was missing. And identity detection works: the SteamID64 came from the logon response.
+
+The two timeouts are explained by the measurement itself. `SC_SESSION_MAINTENANCE` reports `pump_reads=6`, and
+a drain holds the session client for up to the read deadline while it waits for data; a probe step waiting for
+that lock and then for its own response can exceed the 45-second step deadline although the service answered.
+The facade step, taken right after a step that had already drained, completed immediately - the same
+`GetDetails` call that had timed out earlier. So the harness now drains only while a data plane is in flight:
+
+```text
+data_plane_active=false during probe steps    the loop sends heartbeats but does not drain
+data_plane_active=true  around the depot loop a long synchronous fetch is exactly what needs the drain
+```
+
+One reading is a limitation rather than a bug: `GetUserFiles` with the service's documented default
+file-selection returned `total=0`, so author/personal content cannot be built on that default. Naming those
+strings (`type`, `sortmethod`) needs a reviewed schema path, the same kind of decision as option B, and until
+then `AuthorItems` and `PersonalItems` stay unadvertised.

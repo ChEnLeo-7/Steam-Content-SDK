@@ -18,7 +18,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1105,6 +1105,10 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     // Keep the session alive while a probe works. The probes release the session client lock before their data
     // plane runs, so this loop can send a due heartbeat or reconnect during a manifest fetch, a chunk
     // download or a range read; that is the whole point of scheduling it here rather than after the probe.
+    // Draining holds the session client for up to the read deadline, which is exactly what a long data plane
+    // needs and exactly what a CM call the operator is waiting on must not compete with. So the loop drains
+    // only while a data plane is in flight, and a probe step is never starved by its own maintenance.
+    let data_plane_active = Arc::new(AtomicBool::new(false));
     let maintenance_steps = Arc::new(AtomicU64::new(0));
     let heartbeats_sent = Arc::new(AtomicU64::new(0));
     let reconnects = Arc::new(AtomicU64::new(0));
@@ -1117,6 +1121,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         let reconnections = Arc::clone(&reconnects);
         let reads = Arc::clone(&pump_reads);
         let drained = Arc::clone(&messages_drained);
+        let data_plane = Arc::clone(&data_plane_active);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1135,7 +1140,11 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     Ok(_) => {}
                 }
                 // The heartbeat writes; this reads. A peer closes a connection whose socket is never drained,
-                // which is what ended a live manifest run after its data plane, so the loop drains too.
+                // which is what ended a live manifest run after its data plane - but only a data plane needs
+                // this, so a probe step is never left waiting behind a drain.
+                if !data_plane.load(Ordering::Relaxed) {
+                    continue;
+                }
                 match provider.pump().await {
                     Ok(SessionPump::Read { messages }) => {
                         reads.fetch_add(1, Ordering::Relaxed);
@@ -1294,6 +1303,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .map(|(host, port)| (host.as_str(), *port)),
             single_attempt,
         };
+        // The depot loop below is the synchronous data plane: while it runs, nothing else drives the socket.
+        data_plane_active.store(true, Ordering::Relaxed);
         for depot_id in [431_961_u32, 431_966_u32] {
             let mut receipt = provider
                 .probe_manifest(431_960, depot_id, &ca_bundle, overrides)
@@ -1370,6 +1381,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.counters.completed_envelopes,
             );
         }
+        data_plane_active.store(false, Ordering::Relaxed);
     }
     if probe == AccountProbe::Manifest {
         // The Workshop reading reuses this session: which depot the App names for its UGC, whether the
