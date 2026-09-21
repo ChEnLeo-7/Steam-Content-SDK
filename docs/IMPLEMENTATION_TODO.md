@@ -916,9 +916,15 @@ Status: `[~]`
   reconciliation, resume without refetching a committed chunk, atomic publication),
   `sc-stream/examples/range_reads.rs` (chunk-spanning reads, bounded cache reuse, seek generations,
   out-of-bounds rejection, close), and `sc-content/examples/engine_lifecycle.rs` (platform-port
-  validation, tri-state capability report, idempotent shutdown). Each states which input is synthetic.
-  Login, account data, and content resolution still need the live providers before an example could
-  demonstrate them honestly.
+  validation, tri-state capability report, idempotent shutdown). `sc-content/examples/
+  depot_download_and_stream.rs` now demonstrates the composition root itself: one synthetic manifest and
+  one synthetic chunk source go through `download_depot` into a temporary root, the published file is read
+  back and compared with the manifest's payload, the same request reruns to show the warm path fetching and
+  writing nothing, and a range spanning two chunks is served through `open_range_stream` and
+  `read_range_into`. It prints the `DownloadFinished` and `StreamServed` events through the wire encoder, so
+  the example also shows the exact record a frontend receives, and it removes its temporary root. Each
+  example states which input is synthetic. Login, account data, and content resolution still need the live
+  providers before an example could demonstrate them honestly.
 - [x] Add API versioning before stable bindings. `ApplicationApiVersion` carries a major/minor
   contract version with major-version compatibility, `ApplicationContract::for_version` refuses an
   incompatible peer and names both versions, and the published command and event tables are the

@@ -1305,3 +1305,27 @@ shaped like a credential - a test decodes `sc-vocab/1 auth_key=SECRETVALUE` and 
 appears nowhere in the error. The second test decodes a value wider than the model (`app_id` above
 `u32::MAX`) and an outcome code no variant publishes, and both are refused. `./scripts/check.sh` passes with
 102 `sc-content` tests.
+
+### The composition root, demonstrated end to end
+
+`crates/sc-content/examples/depot_download_and_stream.rs` runs the whole composed path offline and prints
+what it observed:
+
+```text
+all inputs below are synthetic; no network or Steam access happens
+cold download: committed_bytes=50 file_bytes=50 matches_manifest=true
+  event sc-vocab/1 event.download_finished outcome=0 network_bytes=50 written_bytes=50 retry_count=0
+        checkpoint_count=3 cache_hits=0 cache_misses=4
+warm download: committed_bytes=50
+  event sc-vocab/1 event.download_finished outcome=0 network_bytes=0 written_bytes=0 retry_count=0
+        checkpoint_count=0 cache_hits=1 cache_misses=0
+range read: bytes=20 text="first span the secon"
+  event sc-vocab/1 event.stream_served bytes=20 cache_hits=0 cache_misses=2
+stream cache: hits=0 misses=2 entries=2 bytes=31
+temporary root removed; nothing was written outside it
+```
+
+The cold run writes the file and commits three checkpoints; the warm run recognises the committed file and
+fetches nothing; the range read starts four bytes into the first chunk and returns twenty bytes spanning
+into the second, which the printed text shows byte for byte. The two events are printed through the wire
+encoder, so the example doubles as the frontend's view of the vocabulary.
