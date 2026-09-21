@@ -231,7 +231,13 @@ impl AsyncTlsTcpChannel {
                 Ok(count)
             }
             Err(error) => {
-                drop(guard);
+                // A read that timed out leaves the stream exactly as it was, so the connection stays usable:
+                // an idle read is not a broken one. Closing it here made one quiet read fatal.
+                if matches!(error, AsyncTcpChannelError::ReadTimeout) {
+                    guard.disarm();
+                } else {
+                    drop(guard);
+                }
                 Err(error)
             }
         }

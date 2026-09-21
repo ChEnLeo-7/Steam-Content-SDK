@@ -2254,6 +2254,15 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     AsyncTcpLinkError::Eof => "transport_eof",
                     AsyncTcpLinkError::InvalidConfiguration => "cm_link",
                 });
+                // A read that timed out says the link was quiet, not that it is broken. The link keeps its
+                // framing state, so the caller can read again; a guard that closed the connection here made
+                // one idle read fatal, and a host could not keep a session alive while its data plane worked.
+                if matches!(
+                    error,
+                    AsyncTcpLinkError::Channel(super::AsyncTcpChannelError::ReadTimeout)
+                ) {
+                    operation.disarm();
+                }
                 return Err(error.into());
             }
         };

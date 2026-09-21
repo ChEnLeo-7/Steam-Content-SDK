@@ -3,13 +3,14 @@ use crate::product_info::{read_product_info, ProductInfoError};
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
     SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
+    SessionPump,
 };
 use sc_protocol::{
     encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
-    AsyncHeartbeatDecision, AuthSessionGuardType, AuthTokenPlatformType,
-    AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest, CmClientConfig,
-    CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
-    PollAuthSessionStatusRequest, ProtoPublishedFileDetails,
+    AsyncHeartbeatDecision, AsyncTcpChannelError, AsyncTcpLinkError, AuthSessionGuardType,
+    AuthTokenPlatformType, AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest,
+    CmClientConfig, CmClientCounters, CmDiscovery, DiscoveryConnectPolicy,
+    PicsProductInfoDiagnostics, PollAuthSessionStatusRequest, ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse,
@@ -3008,6 +3009,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// Reads whatever the peer has already sent, without sending anything.
+    ///
+    /// A heartbeat is a write, and a connection whose socket is never drained is closed by the peer, which is
+    /// what ended a live manifest run after its data plane. A read that times out is an idle link: it reports
+    /// [`SessionPump::Idle`] and leaves the connection and its framing state untouched.
+    pub async fn pump(&self) -> Result<SessionPump, SessionError> {
+        let mut client = self.client.lock().await;
+        match client.receive_typed().await {
+            Ok(messages) => Ok(SessionPump::Read {
+                messages: u32::try_from(messages.len()).unwrap_or(u32::MAX),
+            }),
+            Err(AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+                AsyncTcpChannelError::ReadTimeout,
+            ))) => Ok(SessionPump::Idle),
+            Err(error) => {
+                self.transition(ConnectionState::Disconnected);
+                Err(Self::map_client_error(error))
+            }
+        }
+    }
+
     /// Re-establishes the session after a connection loss using the retained refresh token.
     ///
     /// Pending request correlation is abandoned with a typed disposition and reported to the caller.
@@ -3187,6 +3209,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         policy: AutoReconnectPolicy,
     ) -> BoxFuture<'a, Result<SessionMaintenance, SessionError>> {
         Box::pin(async move { AccountSessionProvider::maintain(self, policy).await })
+    }
+
+    fn pump<'a>(&'a self) -> BoxFuture<'a, Result<SessionPump, SessionError>> {
+        Box::pin(async move { AccountSessionProvider::pump(self).await })
     }
 
     fn restore_session<'a>(

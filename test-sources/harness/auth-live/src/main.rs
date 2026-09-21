@@ -4,7 +4,7 @@ use rustls::RootCertStore;
 use sc_content::{
     AccountContentProbeCause, AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
     ChallengeResponse, InMemoryAccountPasswordProvider, LoginRequest, SessionEvent,
-    SessionMaintenance, SessionProvider,
+    SessionMaintenance, SessionProvider, SessionPump,
 };
 use sc_protocol::{
     AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
@@ -974,11 +974,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     let maintenance_steps = Arc::new(AtomicU64::new(0));
     let heartbeats_sent = Arc::new(AtomicU64::new(0));
     let reconnects = Arc::new(AtomicU64::new(0));
+    let pump_reads = Arc::new(AtomicU64::new(0));
+    let messages_drained = Arc::new(AtomicU64::new(0));
     let maintenance = {
         let provider = Arc::clone(&provider);
         let steps = Arc::clone(&maintenance_steps);
         let beats = Arc::clone(&heartbeats_sent);
         let reconnections = Arc::clone(&reconnects);
+        let reads = Arc::clone(&pump_reads);
+        let drained = Arc::clone(&messages_drained);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -995,6 +999,16 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     // Steam ended the session, or the provider could not keep it: stop rather than spin.
                     Ok(SessionMaintenance::SessionEnded { .. }) | Err(_) => break,
                     Ok(_) => {}
+                }
+                // The heartbeat writes; this reads. A peer closes a connection whose socket is never drained,
+                // which is what ended a live manifest run after its data plane, so the loop drains too.
+                match provider.pump().await {
+                    Ok(SessionPump::Read { messages }) => {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        drained.fetch_add(u64::from(messages), Ordering::Relaxed);
+                    }
+                    Ok(SessionPump::Idle) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -1583,10 +1597,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     }
     maintenance.abort();
     println!(
-        "SC_SESSION_MAINTENANCE steps={} heartbeats={} reconnects={}",
+        "SC_SESSION_MAINTENANCE steps={} heartbeats={} reconnects={} pump_reads={} messages_drained={}",
         maintenance_steps.load(Ordering::Relaxed),
         heartbeats_sent.load(Ordering::Relaxed),
         reconnects.load(Ordering::Relaxed),
+        pump_reads.load(Ordering::Relaxed),
+        messages_drained.load(Ordering::Relaxed),
     );
     let logout_result = provider.logout().await;
     logout_result.map_err(|_| "account logout failed")?;

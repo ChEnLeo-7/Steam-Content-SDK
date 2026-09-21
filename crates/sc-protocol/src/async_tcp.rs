@@ -468,7 +468,14 @@ impl AsyncTcpChannel {
                 Ok(count)
             }
             Err(error) => {
-                drop(guard);
+                // A read that timed out leaves the stream exactly as it was: it wrote nothing, and the bytes
+                // that did arrive have already been handed to the caller. Closing the socket here made one
+                // quiet read fatal, which is not what an idle connection is.
+                if matches!(error, AsyncTcpChannelError::ReadTimeout) {
+                    guard.disarm();
+                } else {
+                    drop(guard);
+                }
                 Err(error)
             }
         }
@@ -650,6 +657,16 @@ impl<C: AsyncCmChannel> AsyncTcpLink<C> {
         let mut operation = LinkOperationGuard::new(&mut self.channel, &mut self.connected);
         let count = match operation.channel().receive(&mut buffer).await {
             Ok(count) => count,
+            // A read timeout is an idle link rather than a protocol failure: the framing decoder keeps whatever
+            // partial frame it holds, so the next read resumes exactly where this one stopped. Closing the
+            // connection here meant a quiet link could never be read again, which is what made a session die
+            // while a caller's data plane worked and nothing drove the socket.
+            Err(AsyncTcpChannelError::ReadTimeout) => {
+                operation.disarm();
+                return Err(AsyncTcpLinkError::Channel(
+                    AsyncTcpChannelError::ReadTimeout,
+                ));
+            }
             Err(error) => return Err(error.into()),
         };
         if count == 0 {
@@ -1059,5 +1076,75 @@ mod tests {
         ));
         assert!(!link.is_connected());
         assert!(!link.channel().is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_read_timeout_leaves_the_link_connected_and_the_next_read_resumes() {
+        // A quiet link is not a broken one: the framing decoder keeps its partial state, so a read that timed
+        // out must leave the connection usable. Before this, one idle read closed the link, which is what made
+        // a session die while a caller's data plane worked and nothing drove the socket.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let envelope_limits = TcpEnvelopeLimits {
+            max_payload_bytes: 128,
+            max_buffered_bytes: 256,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Stay quiet past the client's read timeout, then send one well-formed envelope.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let envelope = super::super::encode_tcp_envelope(b"late", envelope_limits).unwrap();
+            stream.write_all(&envelope).await.unwrap();
+            stream.flush().await.unwrap();
+            // Hold the connection open so the client's next read does not see EOF instead.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+
+        let endpoint =
+            CmEndpoint::new(address.ip().to_string(), address.port(), CmTransport::Tcp).unwrap();
+        let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig {
+            read_timeout: Duration::from_millis(50),
+            ..AsyncTcpChannelConfig::default()
+        })
+        .unwrap();
+        let mut link = AsyncTcpLink::new(
+            channel,
+            AsyncTcpLinkConfig {
+                envelope_limits,
+                receive_buffer_bytes: 64,
+            },
+        )
+        .unwrap();
+        link.connect(&endpoint).await.unwrap();
+
+        let idle = link.receive_payloads().await;
+        assert!(
+            matches!(
+                idle,
+                Err(AsyncTcpLinkError::Channel(
+                    AsyncTcpChannelError::ReadTimeout
+                ))
+            ),
+            "the first read times out: {idle:?}"
+        );
+        assert!(link.is_connected(), "an idle read must not close the link");
+
+        let mut payloads = Vec::new();
+        for _ in 0..8 {
+            match link.receive_payloads().await {
+                Ok(mut values) => {
+                    payloads.append(&mut values);
+                    if !payloads.is_empty() {
+                        break;
+                    }
+                }
+                // Another timeout is still not a failure; the server may not have written yet.
+                Err(AsyncTcpLinkError::Channel(AsyncTcpChannelError::ReadTimeout)) => continue,
+                Err(error) => panic!("unexpected link error: {error}"),
+            }
+        }
+        assert_eq!(payloads, vec![b"late".to_vec()]);
+        assert!(link.is_connected());
+        server.await.unwrap();
     }
 }

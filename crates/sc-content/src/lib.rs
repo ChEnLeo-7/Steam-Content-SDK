@@ -1053,6 +1053,15 @@ pub trait SessionProvider: Send + Sync {
         })
     }
 
+    /// Reads whatever the peer has already sent, without sending anything.
+    ///
+    /// A heartbeat is a write, and a peer closes a connection whose socket is never drained, so a host that
+    /// keeps a session alive while a data plane works calls this between heartbeats. The default reports an
+    /// idle link, which is what a provider with no data plane to keep alive has.
+    fn pump<'a>(&'a self) -> BoxFuture<'a, Result<SessionPump, SessionError>> {
+        Box::pin(async { Ok(SessionPump::Idle) })
+    }
+
     /// Restores a provider session from a host-retained token.
     ///
     /// The default reports an unsupported operation. The token must stay in memory only; a durable
@@ -1105,6 +1114,18 @@ pub enum SessionMaintenance {
     ///
     /// A session that Steam has already ended must not keep reporting `Authenticated`.
     SessionEnded { result: Option<i32> },
+}
+
+/// What one session pump observed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionPump {
+    /// Nothing arrived before the read deadline: an idle link, not a broken one.
+    Idle,
+    /// Bytes arrived and produced this many complete messages.
+    Read {
+        /// How many complete messages the read produced.
+        messages: u32,
+    },
 }
 
 /// A protocol-neutral summary of what a reconnect abandoned.
@@ -1236,6 +1257,18 @@ impl Session {
             .maintain(policy)
             .await
             .map_err(ContentError::Session)
+    }
+
+    /// Performs one host-scheduled read of whatever the peer has already sent.
+    ///
+    /// This is the drain half of session maintenance: a heartbeat writes, and this reads. A host that runs
+    /// both on its own schedule keeps an established connection alive through a long data-plane phase.
+    pub async fn pump(&self) -> Result<SessionPump, ContentError> {
+        self.require(SessionCapability::Maintenance, "session pump")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session pump", Capability::SessionControlPlane)
+        })?;
+        provider.pump().await.map_err(ContentError::Session)
     }
 
     /// Restores a provider-owned session from a host-retained refresh token.

@@ -1871,3 +1871,41 @@ operation means. Closing that needs a schema path that names the mechanism, whic
 not a gap to paper over.
 
 `sc-content` is at 119 tests; `check.sh` passes.
+
+### The maintenance step now drains the socket, and an idle read no longer kills the session
+
+Three guards closed a connection whenever an operation was dropped while still armed: `SendGuard` in the TCP
+and TLS channels, `LinkOperationGuard` in the link, and `ClientOperationGuard` in the client. A read that
+merely timed out therefore took the stream with it, which is why a session died while a data plane worked and
+nothing else drove the socket - and why sending heartbeats could not save it.
+
+Each layer now treats a read timeout as what it is, an idle link:
+
+```text
+AsyncTcpChannel::receive      keeps the stream on ReadTimeout (nothing was written, nothing was lost)
+AsyncTlsChannel::receive      the same
+AsyncTcpLink::receive_payloads keeps the connection and the framing decoder on ReadTimeout
+AsyncCmClient::receive_typed   keeps the connection on ReadTimeout
+```
+
+The framing state lives on the link, so a later read resumes exactly where the timed-out one stopped; the new
+test proves it by keeping a server quiet past the read deadline and then sending an envelope:
+
+```text
+a_read_timeout_leaves_the_link_connected_and_the_next_read_resumes
+  first read  -> Err(Channel(ReadTimeout)), link.is_connected() == true
+  next reads  -> Ok([b"late"])             (the envelope that arrived afterwards)
+```
+
+With that, maintenance has a read half. `SessionPump` reports `Idle` or `Read { messages }`;
+`AccountSessionProvider::pump` implements it, `SessionProvider::pump` defaults to `Idle` so a provider with no
+data plane needs no change, and `ContentEngine::pump` exposes it to a host. The harness maintenance loop now
+calls `maintain` and then `pump` on each tick and reports both:
+
+```text
+SC_SESSION_MAINTENANCE steps=<n> heartbeats=<n> reconnects=<n> pump_reads=<n> messages_drained=<n>
+```
+
+The live expectation is now precise: a `manifest` run should read both depots with `cause=None` **without** an
+`SC_PROBE_RECOVERY` line, and `pump_reads` should be non-zero because the loop drained the socket while the
+chunks were fetched. The recovery helper stays as the field safety net for a peer that closes anyway.
