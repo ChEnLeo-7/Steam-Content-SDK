@@ -1231,7 +1231,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         depot_id: u32,
         ca_bundle_path: &str,
         reference_request_code: Option<u64>,
-        reference_token: Option<(&str, &str)>,
+        reference_token: Option<(i32, &str)>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated {
@@ -1298,6 +1298,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             None => (request_code, "steam"),
         };
         receipt.code_source = code_source;
+        receipt.token_override_loaded = reference_token.is_some();
         let servers = stop_on!(
             client.get_content_servers(0, 8).await,
             AccountContentProbeStage::PicsAccessToken
@@ -1348,11 +1349,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 client.get_cdn_auth_token(app_id, depot_id, &host).await,
                 AccountContentProbeStage::PicsAccessToken
             );
-            // A cross-check may substitute a token the pinned reference obtained for this exact host, so a
+            // A cross-check may substitute a token the pinned reference obtained for this exact node, so a
             // success separates this SDK's token procurement from its request construction. The token is
             // never printed: only which one was used.
             let token_text = match reference_token {
-                Some((reference_host, reference_text)) if reference_host == host => {
+                Some((reference_source, reference_text))
+                    if server.source_id == Some(reference_source) =>
+                {
                     receipt.token_source = "reference";
                     reference_text.to_owned()
                 }
@@ -2802,6 +2805,8 @@ pub struct ManifestReceipt {
     pub code_source: &'static str,
     /// Which CDN token the requests used: `steam` or `reference`.
     pub token_source: &'static str,
+    /// Whether a reference-obtained token was available for this run.
+    pub token_override_loaded: bool,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,

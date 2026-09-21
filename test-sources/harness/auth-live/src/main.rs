@@ -850,10 +850,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| {
+                // The first line is the source id of the node the reference used, which identifies the same
+                // node in this SDK's own server list without comparing host strings.
                 let mut lines = text.lines();
-                let host = lines.next()?.trim().to_owned();
+                let source = lines.next()?.trim().parse::<i32>().ok()?;
                 let token = lines.next()?.trim().to_owned();
-                (!host.is_empty() && !token.is_empty()).then_some((host, token))
+                (!token.is_empty()).then_some((source, token))
             });
         for depot_id in [431_961_u32, 431_966_u32] {
             let receipt = provider
@@ -864,7 +866,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     reference_code,
                     reference_token
                         .as_ref()
-                        .map(|(host, token)| (host.as_str(), token.as_str())),
+                        .map(|(source, token)| (*source, token.as_str())),
                 )
                 .await
                 .map_err(|error| {
@@ -875,7 +877,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} token_source={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} token_source={} token_override_loaded={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -896,6 +898,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.own_code_bits,
                 receipt.code_source,
                 receipt.token_source,
+                receipt.token_override_loaded,
                 receipt.attempts.join(" | "),
                 receipt.server_records.join(" | "),
                 receipt.cause,
