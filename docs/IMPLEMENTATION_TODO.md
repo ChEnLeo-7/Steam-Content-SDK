@@ -859,3 +859,21 @@ The one remaining difference is the request bytes, and `build_request` appended 
 value. The header now carries the port only when it is not the scheme's default, with a unit test
 over all five combinations. `TokenLengths`/`own_code_bits`/`code_source` remain in the receipt so
 the next live run can state whether the manifest arrives.
+
+### W2 live manifest, round 66: the Host header is not the cause either; the token value is the last input
+
+Removing the default port from the `Host` header changed nothing: the next live run still reported
+`unauthorized/403` on every HTTP candidate and transport failures on the HTTPS ones, including on
+the node (`source_id=33`, token length 75) where the reference succeeds. With that, the request URL
+shape, the request code, the node set, the token lengths and the `Host` value all match the
+reference, and every check that could be made without exposing a value has been made.
+
+The remaining input is the CDN auth token's value. Its request is structurally correct:
+`ContentServerDirectory.GetCDNAuthToken#1` with `depot_id=1`, `host_name=2`, `app_id=3`, which is
+the field order the reference's own proto uses, and the granted length per host matches the
+reference's (host 33 grants 75 bytes to both). A value comparison is impossible by policy, so the
+next step is the same local hand-off that excluded the request code: the reference writes the
+token it used, with the host it used it for, into an operator-named file, and this SDK sends the
+identical request with that token to that host. A success then locates the fault in this SDK's
+token procurement; a failure leaves the transport bytes, and the next comparison is a loopback
+capture of the request this client actually writes.
