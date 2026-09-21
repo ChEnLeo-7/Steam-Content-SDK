@@ -452,6 +452,22 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
     Ok(mode)
 }
 
+/// How many logon attempts a transport failure may cost before the run gives up.
+const MAX_LOGON_ATTEMPTS: u32 = 3;
+
+/// Whether a logon failure says the connection failed rather than that the credentials were refused.
+///
+/// Only the former is worth another attempt: repeating a refused password or Guard code would give the same
+/// answer and risk the account's logon rate limit.
+fn is_transport_session_error(error: &sc_content::SessionError) -> bool {
+    matches!(
+        error,
+        sc_content::SessionError::AdapterFailure
+            | sc_content::SessionError::NotConnected { .. }
+            | sc_content::SessionError::Closed
+    )
+}
+
 /// Parses an optional `--steam-id <id>`, then the transport, leaving the iterator after both.
 fn parse_optional_steam_id(
     arguments: &mut impl Iterator<Item = String>,
@@ -1028,7 +1044,9 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         },
         discovery,
         DiscoveryConnectPolicy {
-            max_attempts: 1,
+            // A CM directory lists many nodes and one of them being unreachable is routine, so the run tries
+            // several before giving up rather than failing on the first.
+            max_attempts: 3,
             overall_timeout: PASS_TIMEOUT,
         },
         AccountSessionConfig {
@@ -1050,12 +1068,33 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         password_provider,
     )?);
     let mut events = provider.events();
-    let result = provider.login(LoginRequest::Account { account_name: account }).await;
+    // A logon that failed because the connection did can be tried again with the password already in memory;
+    // a credential answer cannot, so only transport failures are retried.
+    let mut attempt = 1_u32;
+    let result = loop {
+        match provider
+            .login(LoginRequest::Account {
+                account_name: account.clone(),
+            })
+            .await
+        {
+            Ok(()) => break Ok(()),
+            Err(error) => {
+                drain_account_events(&mut events);
+                println!("SC_AUTH_LIVE_FAILED attempt={attempt} category={error}");
+                if !is_transport_session_error(&error) || attempt >= MAX_LOGON_ATTEMPTS {
+                    break Err(error);
+                }
+                attempt = attempt.saturating_add(1);
+                println!("SC_AUTH_LIVE_RETRY attempt={attempt}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
     if let Err(error) = result {
         let _ = provider.logout().await;
         drain_account_events(&mut events);
-        println!("SC_AUTH_LIVE_FAILED category={error}");
-        return Err("account authentication failed".into());
+        return Err(format!("account authentication failed after {attempt} attempts: {error}").into());
     }
     if let Some(challenge_id) = drain_account_events(&mut events) {
         let answer = read_hidden_secret("Steam Guard answer (local only): ")?;

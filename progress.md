@@ -2031,3 +2031,26 @@ SC_ACCOUNT_IDENTITY steam_id=Some(76561199190110282) vanity_url=None
 
 So the account's SteamID64 is learned from the logon response rather than from the operator, and a step that
 never answers is now visible in the log instead of looking like a hang.
+
+### A transient CM failure no longer ends the smoke run
+
+The run after the bounded-step change failed before it began:
+
+```text
+SC_AUTH_LIVE_STATE state=Connecting
+SC_AUTH_LIVE_STATE state=Disconnected
+SC_AUTH_LIVE_FAILED category=protocol adapter failed
+```
+
+That is `SessionError::AdapterFailure`: a CM node that did not answer, not a refused credential - the same
+account had signed in minutes earlier. Two harness weaknesses made it fatal: the discovery policy tried
+exactly one candidate, and a failed logon ended the run. Both are fixed:
+
+```text
+DiscoveryConnectPolicy { max_attempts: 3 }         a bad node is routine in a directory of many
+SC_AUTH_LIVE_FAILED attempt=<n> category=...       each transport failure is reported
+SC_AUTH_LIVE_RETRY attempt=<n>                     then retried, up to three attempts
+```
+
+Only transport failures are retried. A refused password or Guard code is not, because repeating it would give
+the same answer and risk the account's logon rate limit.
