@@ -14,6 +14,7 @@ sc-download.workspace = true
 sc-protocol.workspace = true
 sc-runtime.workspace = true
 sc-session.workspace = true
+sc-storage.workspace = true
 sc-stream.workspace = true
 sc-types.workspace = true
 sc-workshop.workspace = true

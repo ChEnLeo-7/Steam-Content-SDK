@@ -1,5 +1,6 @@
 //! Structured progress for the content data plane.
 
+use sc_download::DownloadOutcome;
 use sc_runtime::EventBus;
 
 /// One stage of the content data plane.
@@ -50,6 +51,27 @@ pub enum ContentEvent {
         absent: u32,
         /// Payloads the batch did not fetch.
         missing: u32,
+    },
+    /// A composed download run reached a terminal state.
+    ///
+    /// The counts are the engine's own durable tallies: `checkpoint_count` is how much recovery state the run
+    /// wrote and `cache_hits`/`cache_misses` are what its staging reuse observed, so a shell reports recovery
+    /// and cache reuse from the run that actually happened rather than from a guess.
+    DownloadFinished {
+        /// Terminal outcome the engine reported.
+        outcome: DownloadOutcome,
+        /// Bytes the transport returned for chunk payloads.
+        network_bytes: u64,
+        /// Bytes written into published files.
+        written_bytes: u64,
+        /// Retries the run spent on transient failures.
+        retry_count: u64,
+        /// Durable checkpoints the run wrote.
+        checkpoint_count: u64,
+        /// Staging or cache hits the run observed.
+        cache_hits: u64,
+        /// Staging or cache misses the run observed.
+        cache_misses: u64,
     },
     /// A bounded range was served by the streaming reader.
     StreamServed {

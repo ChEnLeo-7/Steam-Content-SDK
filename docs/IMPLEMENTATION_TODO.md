@@ -868,8 +868,16 @@ Status: `[~]`
   The versioned application command/event vocabulary, platform-port report, and an anonymous CM
   session provider now compose discovery, CM logon, typed state events, heartbeat configuration, and
   logout through the high-level `ContentEngine`. `ContentEngineOptions` can construct this provider
-  internally and reject incomplete required platform ports before any network action; real
-  account/control/data-plane providers remain.
+  internally and reject incomplete required platform ports before any network action. The download plane now
+  composes in one crate-owned call: `sc-content::composition::download_depot` takes a manifest, a host-owned
+  placement (storage root, safe relative destination, durable journal path) and any bounded `ChunkSource`,
+  builds the validated plan, the `FileStorage` root and the download engine, runs it under the engine's stage
+  budgets and returns the high-level business summary (durably committed bytes only). `open_range_stream`
+  composes the same kind of source into a bounded read-through `RangeStream` through the crate's own retry
+  wrapper, and `read_range_into` serves a range and reports it. A test downloads a manifest through a
+  synthetic source, reads the published file, and reruns the same request against the same root to show the
+  second run returns the committed file without fetching or writing again. Real account, control-plane and
+  CDN providers remain: composition never authenticates and never invents content.
 - [x] Report implemented/configured/blocked capabilities distinctly. `CapabilityState` separates
   engine-implemented behavior, host-configured provider composition, and blocked control planes;
   `CapabilityDescriptor` constructors and `set_configured` keep `available` consistent with the state,
@@ -883,8 +891,13 @@ Status: `[~]`
   non-publishing entry point delegating to the same bounded loop so their rules cannot drift, and a test
   observes both events on a subscriber with their exact counts. The probe drives the live path through the
   publishing entry point and reports `content_events`, so the events are exercised on real content as well.
-  Session and authorization events already flow on the account side; recovery and cache events still need
-  emitters from `sc-download` and `sc-stream` themselves.
+  `ContentEvent::DownloadFinished` now reports a composed run's terminal state from the engine's own durable
+  tallies - outcome, network and written bytes, retries, checkpoints written, cache hits and misses - and
+  `read_range_into` publishes `StreamServed` from the stream's own cache counters, so recovery and cache reuse
+  are emitted by the download and stream planes themselves rather than reconstructed by a caller. A test
+  observes the composed event on a subscriber for both a cold run (two staging probes miss, one checkpoint
+  written) and a warm rerun (the committed file is recognised, nothing misses, nothing is fetched again).
+  Session and authorization events already flow on the account side.
 - [x] Add cancellation and shutdown ordering across all child tasks. Shutdown is now deterministic:
   the engine rejects new tasks and streams as soon as it leaves `Running`, closes stream consumers
   before task producers, closes each group in ascending creation order, publishes one cancel and one

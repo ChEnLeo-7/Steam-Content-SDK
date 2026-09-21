@@ -10,6 +10,7 @@ mod api_version;
 mod cdn_chunk_source;
 mod chunk_download;
 mod chunk_reader;
+mod composition;
 mod device_identity;
 mod events;
 mod host_ports;
@@ -62,6 +63,7 @@ pub use chunk_download::{
     ChunkDownloadLimits, ChunkDownloadReport, ExpectedChunk,
 };
 pub use chunk_reader::SourceChunkReader;
+pub use composition::{download_depot, open_range_stream, read_range_into, DepotDownloadRequest};
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use events::ContentEvent;
 pub use host_ports::{
@@ -72,7 +74,13 @@ pub use product_info::{
     partial_text_names, workshop_depot, DepotManifestSource, KeyValuesWalker, NodeValue,
     ProductInfoError, ProductInfoFingerprint, ProductInfoStructure,
 };
+/// The download engine's own vocabulary, re-exported so an application composes through this crate alone.
+pub use sc_download::{
+    ChunkSource, DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource, TaskControl,
+};
 pub use sc_protocol::CmClientCounters;
+/// The streaming plane's own vocabulary, re-exported for the same reason.
+pub use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
 
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

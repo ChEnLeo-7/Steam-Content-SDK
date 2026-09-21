@@ -1,0 +1,378 @@
+//! The composition root for one depot's content: a manifest becomes durable files and a range stream.
+//!
+//! ADR 0016 makes `sc-content` the only application composition root, and this module is where that happens
+//! for the data plane. It owns the storage root, the durable checkpoint path, the validated plan, the download
+//! engine and the read-through range stream, so an application never assembles them itself and never needs to
+//! know a staging directory, a plan index or a transport. A live session or CDN client is still supplied from
+//! outside as a [`ChunkSource`]: composition here never authenticates and never invents content.
+
+use crate::chunk_reader::SourceChunkReader;
+use crate::events::{publish, ContentEvent};
+use crate::DownloadResult;
+use sc_download::{
+    ChunkSource, DownloadConfig, DownloadEngine, DownloadError, DownloadPlan, DownloadRequest,
+    SharedChunkSource, TaskControl,
+};
+use sc_runtime::EventBus;
+use sc_storage::FileStorage;
+use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
+use sc_types::{DepotManifest, ManifestFile};
+use std::path::PathBuf;
+
+/// Everything one composed depot download needs, with no live provider inside it.
+///
+/// The two paths are deliberately separate: [`Self::storage_root`] owns staging and the published files,
+/// while [`Self::checkpoint_path`] is the journal that makes a resume durable. Only that journal decides what
+/// is already committed, so passing the same request twice after an interruption continues the run instead of
+/// refetching a committed chunk.
+#[derive(Clone, Debug)]
+pub struct DepotDownloadRequest {
+    /// Validated manifest the plan is built from.
+    pub manifest: DepotManifest,
+    /// Root that holds staging, checkpoints and published files.
+    pub storage_root: PathBuf,
+    /// Safe relative destination directory inside [`Self::storage_root`].
+    pub destination: String,
+    /// Journal the durable resume state is read from and written to.
+    pub checkpoint_path: PathBuf,
+    /// Stage budgets and decode limits the run obeys.
+    pub config: DownloadConfig,
+}
+
+impl DepotDownloadRequest {
+    /// Creates a request with the engine's default budgets and limits.
+    pub fn new(
+        manifest: DepotManifest,
+        storage_root: impl Into<PathBuf>,
+        destination: impl Into<String>,
+        checkpoint_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            manifest,
+            storage_root: storage_root.into(),
+            destination: destination.into(),
+            checkpoint_path: checkpoint_path.into(),
+            config: DownloadConfig::default(),
+        }
+    }
+
+    /// Replaces the engine configuration.
+    pub fn with_config(mut self, config: DownloadConfig) -> Self {
+        self.config = config;
+        self
+    }
+}
+
+/// Downloads one depot through a caller-supplied bounded chunk source into a durable storage root.
+///
+/// This is the whole download data plane in one call: the root becomes a `FileStorage`, the manifest a
+/// validated plan, the plan a request, and the run is bounded by the engine's own stage budgets and the
+/// source's own retry ceiling. The returned [`DownloadResult`] is the business summary - durably committed
+/// bytes only - while the engine's own counts, including recovery and cache reuse, are published on the bus as
+/// [`ContentEvent::DownloadFinished`] when one is supplied.
+pub fn download_depot<S: ChunkSource>(
+    request: DepotDownloadRequest,
+    source: &mut S,
+    control: &TaskControl,
+    events: Option<&EventBus<ContentEvent>>,
+) -> Result<DownloadResult, DownloadError> {
+    let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
+    let plan = DownloadPlan::new(request.manifest)?;
+    let download = DownloadRequest::new(plan, request.destination, request.checkpoint_path)?;
+    let engine = DownloadEngine::new(storage, request.config);
+    let result = engine.run(&download, source, control)?;
+    publish(
+        events,
+        ContentEvent::DownloadFinished {
+            outcome: result.outcome,
+            network_bytes: result.telemetry.network_bytes,
+            written_bytes: result.telemetry.written_bytes,
+            retry_count: result.telemetry.retry_count,
+            checkpoint_count: result.telemetry.checkpoint_count,
+            cache_hits: result.telemetry.cache_hits,
+            cache_misses: result.telemetry.cache_misses,
+        },
+    );
+    Ok(DownloadResult {
+        committed_bytes: result.telemetry.committed_bytes,
+    })
+}
+
+/// Opens a bounded read-through range stream over one manifest file and one chunk source.
+///
+/// The reader is the same bounded, transport-only retry wrapper the streaming plane uses, so a player's read
+/// and a download cannot disagree about how a transient failure is treated.
+pub fn open_range_stream<S: SharedChunkSource>(
+    file: ManifestFile,
+    source: S,
+    retry_limit: u32,
+    cache_capacity_bytes: u64,
+) -> Result<RangeStream<SourceChunkReader<S>>, RangeStreamError<DownloadError>> {
+    RangeStream::with_config(
+        file,
+        SourceChunkReader::new(source, retry_limit),
+        RangeStreamConfig {
+            cache_capacity_bytes,
+        },
+    )
+}
+
+/// Fills `destination` from one offset and reports the served range on the bus.
+///
+/// The byte count is what the reader returned and the cache counters are the stream's own totals, so a shell
+/// renders the numbers the reader actually used instead of a second estimate.
+pub fn read_range_into<R: ChunkReader>(
+    stream: &mut RangeStream<R>,
+    offset: u64,
+    destination: &mut [u8],
+    events: Option<&EventBus<ContentEvent>>,
+) -> Result<u64, RangeStreamError<R::Error>> {
+    let read = u64::try_from(stream.read_at(offset, destination)?)
+        .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+    let stats = stream.cache_stats();
+    publish(
+        events,
+        ContentEvent::StreamServed {
+            bytes: read,
+            cache_hits: stats.hits,
+            cache_misses: stats.misses,
+        },
+    );
+    Ok(read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_depot::chunk_checksum;
+    use sc_download::DownloadOutcome;
+    use sc_runtime::EventBus;
+    use sc_types::{
+        AppId, ChunkCompression, ChunkId, DepotId, ManifestChunk, ManifestId, RelativePath,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEST_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+    fn root() -> PathBuf {
+        let suffix = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("sc-content-test-{}-{suffix}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    fn chunk(id: u8, offset: u64, data: &[u8]) -> ManifestChunk {
+        let size = u64::try_from(data.len()).unwrap();
+        ManifestChunk {
+            id: ChunkId::from_bytes([id; 20]),
+            offset,
+            compressed_size: size,
+            uncompressed_size: size,
+            checksum: chunk_checksum(data),
+            compression: ChunkCompression::Stored,
+        }
+    }
+
+    fn manifest_for(payload: &[u8]) -> DepotManifest {
+        DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![ManifestFile {
+                path: RelativePath::new("one.txt").unwrap(),
+                size: u64::try_from(payload.len()).unwrap(),
+                flags: 0,
+                chunks: vec![chunk(1, 0, payload)],
+            }],
+        )
+    }
+
+    /// Serves fixed payloads and counts what was asked for.
+    struct FakeSource {
+        payloads: HashMap<ChunkId, Vec<u8>>,
+    }
+
+    impl ChunkSource for FakeSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    impl SharedChunkSource for FakeSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    fn source(payload: &[u8]) -> FakeSource {
+        let mut payloads = HashMap::new();
+        payloads.insert(ChunkId::from_bytes([1; 20]), payload.to_vec());
+        FakeSource { payloads }
+    }
+
+    #[test]
+    fn a_composed_download_publishes_the_file_and_reports_its_terminal_state() {
+        let payload = b"composed payload";
+        let root = root();
+        let bus = EventBus::new(8).unwrap();
+        let mut receiver = bus.subscribe();
+        let request = DepotDownloadRequest::new(
+            manifest_for(payload),
+            &root,
+            "output",
+            root.join("checkpoint.journal"),
+        );
+
+        let result = download_depot(
+            request,
+            &mut source(payload),
+            &TaskControl::default(),
+            Some(&bus),
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.committed_bytes,
+            u64::try_from(payload.len()).unwrap()
+        );
+        assert_eq!(
+            fs::read(root.join("output").join("one.txt")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            ContentEvent::DownloadFinished {
+                outcome: DownloadOutcome::Completed,
+                network_bytes: u64::try_from(payload.len()).unwrap(),
+                written_bytes: u64::try_from(payload.len()).unwrap(),
+                retry_count: 0,
+                checkpoint_count: 1,
+                cache_hits: 0,
+                // A cold run probes each file and each chunk once, so both probes miss.
+                cache_misses: 2,
+            }
+        );
+
+        // The same request against the same root runs again from the durable state, which the second run's
+        // own counters show: the committed file is recognised before its chunks are reconsidered, so nothing
+        // misses and nothing is fetched again.
+        let second_bus = EventBus::new(8).unwrap();
+        let mut second_receiver = second_bus.subscribe();
+        let second = download_depot(
+            DepotDownloadRequest::new(
+                manifest_for(payload),
+                &root,
+                "output",
+                root.join("checkpoint.journal"),
+            ),
+            &mut source(payload),
+            &TaskControl::default(),
+            Some(&second_bus),
+        )
+        .unwrap();
+        assert_eq!(second.committed_bytes, 16);
+        assert_eq!(
+            second_receiver.try_recv().unwrap(),
+            ContentEvent::DownloadFinished {
+                outcome: DownloadOutcome::Completed,
+                network_bytes: 0,
+                // Nothing is written and no checkpoint is needed: the committed file is already the answer.
+                written_bytes: 0,
+                retry_count: 0,
+                checkpoint_count: 0,
+                cache_hits: 1,
+                cache_misses: 0,
+            }
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_composed_run_without_a_bus_still_completes() {
+        let payload = b"quiet";
+        let root = root();
+        let request = DepotDownloadRequest::new(
+            manifest_for(payload),
+            &root,
+            "output",
+            root.join("checkpoint.journal"),
+        );
+
+        let result =
+            download_depot(request, &mut source(payload), &TaskControl::default(), None).unwrap();
+
+        assert_eq!(result.committed_bytes, 5);
+    }
+
+    #[test]
+    fn a_composed_range_stream_serves_and_reports_its_cache() {
+        let payload = b"range payload";
+        let file = manifest_for(payload).files.remove(0);
+        let bus = EventBus::new(8).unwrap();
+        let mut receiver = bus.subscribe();
+        let mut stream = open_range_stream(file, source(payload), 1, 4096).unwrap();
+        let mut destination = [0_u8; 5];
+
+        let read = read_range_into(&mut stream, 0, &mut destination, Some(&bus)).unwrap();
+
+        assert_eq!(read, 5);
+        assert_eq!(&destination, b"range");
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            ContentEvent::StreamServed {
+                bytes: 5,
+                cache_hits: 0,
+                cache_misses: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unsafe_storage_root_is_rejected_before_any_work() {
+        let payload = b"no root";
+        let file = ManifestFile {
+            path: RelativePath::new("escape").unwrap(),
+            size: 6,
+            flags: 0,
+            chunks: vec![chunk(1, 0, payload)],
+        };
+        let root = root();
+        fs::create_dir_all(&root).unwrap();
+        let escape = root.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &escape).unwrap();
+
+        let request = DepotDownloadRequest::new(
+            DepotManifest::new(
+                AppId::new(1),
+                DepotId::new(2),
+                ManifestId::new(3),
+                vec![file],
+            ),
+            &escape,
+            "output",
+            root.join("checkpoint.journal"),
+        );
+
+        let outcome = download_depot(request, &mut source(payload), &TaskControl::default(), None);
+        #[cfg(unix)]
+        match outcome {
+            Err(DownloadError::Storage(_)) => {}
+            Ok(_) => panic!("a symlinked storage root must be refused"),
+            Err(other) => panic!("a symlinked storage root must fail as storage: {other:?}"),
+        }
+        // On a platform without symlinks the root is ordinary and there is nothing to refuse.
+        #[cfg(not(unix))]
+        let _ = outcome;
+        let _ = fs::remove_dir_all(&root);
+    }
+}

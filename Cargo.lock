@@ -539,6 +539,7 @@ dependencies = [
  "sc-protocol",
  "sc-runtime",
  "sc-session",
+ "sc-storage",
  "sc-stream",
  "sc-types",
  "sc-workshop",

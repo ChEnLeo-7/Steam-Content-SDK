@@ -1180,3 +1180,41 @@ as **431960, its own App id**, the published file's identity is not one of its d
 collected no numeric depot ids at all - while the identity probe read `431961` and `431966` from the same
 App. That difference is recorded as an open reconciliation point about which section each read receives,
 not resolved by assumption.
+
+### Phase 8: the data plane composes through one crate-owned call
+
+`sc-content::composition` is now the place the download and streaming planes are assembled, and nothing
+outside it builds a plan, a storage root or an engine:
+
+```text
+DepotDownloadRequest { manifest, storage_root, destination, checkpoint_path, config }
+  -> FileStorage::new(storage_root)        // rejects an unsafe root before any work
+  -> DownloadPlan::new(manifest)           // validates the chunk layout
+  -> DownloadRequest::new(plan, destination, checkpoint_path)
+  -> DownloadEngine::new(storage, config).run(&request, source, control)
+  -> DownloadResult { committed_bytes }    // the business summary: durable bytes only
+  + ContentEvent::DownloadFinished { .. }  // counts, on the bus, when one is subscribed
+```
+
+`open_range_stream` composes the same kind of `ChunkSource` into a bounded read-through `RangeStream`
+through the crate's own `SourceChunkReader`, and `read_range_into` serves a range and publishes
+`StreamServed` from the stream's own cache counters. The engine's own vocabulary is re-exported from
+`sc-content`, so an application composes through the high-level crate alone and still writes down no
+transport, plan or staging detail.
+
+Readings from the offline test that exercises it (synthetic manifest, synthetic source, a temp root):
+
+```text
+cold run: DownloadFinished { outcome: Completed, network_bytes: 16, written_bytes: 16, retry_count: 0,
+                              checkpoint_count: 1, cache_hits: 0, cache_misses: 2 }
+           published file reads back as the payload
+warm run: DownloadFinished { outcome: Completed, network_bytes: 0, written_bytes: 0, retry_count: 0,
+                              checkpoint_count: 0, cache_hits: 1, cache_misses: 0 }
+           committed_bytes = 16, nothing fetched, nothing written
+```
+
+The two cache misses on the cold run are the two staging probes (one file, one chunk); the warm run
+recognises the committed file before its chunks are reconsidered, so it misses nothing. That pair is
+recovery and cache reporting emitted by the download plane itself, which is what the events item was
+still missing; the stream side reports its own cache through `StreamServed`. `./scripts/check.sh` passes
+with 90 `sc-content` tests.
