@@ -360,6 +360,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   run through a working proxy without the library deciding anything on its own; a run reports
   `proxy_configured=true` when it did.
 
+  **The fetch-and-verify path no longer depends on a download model it does not use.**
+  `ChunkSource::fetch` takes a full `ManifestChunk`, whose compression the intermediate manifest model
+  deliberately does not record (ADR 0019), so a real manifest could not be fed to the chunk loop even though
+  a request states only an identity and a compressed size. `ExpectedChunk { id, compressed_size, checksum }`
+  and `download_expected_chunks(fetch, chunks, limits)` are that path: the caller supplies the fields a
+  request and a checksum comparison need, and the bounded loop, retry rule and checksum rule are literally
+  the same code as `download_chunks` (both delegate to one private loop). Two tests cover the entry point:
+  one fetch of three chunks that reports a match, a mismatch and an absent checksum with byte totals, and one
+  that shows the same retry ceiling, including a fetch that keeps failing.
+
   The operator confirmed this host sits behind a soft-router gateway (OpenClash) that is already the
   default proxy for the LAN, and that no proxy port is listening on this host; the default gateway is
   `192.168.2.1`. A transparent route is therefore already in effect for these requests, which is why the

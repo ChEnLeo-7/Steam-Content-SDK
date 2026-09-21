@@ -54,7 +54,10 @@ pub use account_session::{
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
-pub use chunk_download::{download_chunks, ChunkDownloadLimits, ChunkDownloadReport};
+pub use chunk_download::{
+    download_chunks, download_expected_chunks, ChunkDownloadLimits, ChunkDownloadReport,
+    ExpectedChunk,
+};
 pub use chunk_reader::SourceChunkReader;
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use host_ports::{

@@ -57,26 +57,42 @@ fn is_retryable(error: &DownloadError) -> bool {
     matches!(error, DownloadError::Source(_))
 }
 
-/// Fetches chunks in order through a chunk source and counts what their bytes are worth.
+/// One chunk a caller expects to fetch.
 ///
-/// Only a transport failure is retried, and only up to the ceiling: a source that keeps failing returns
-/// its error rather than being called forever. A chunk whose checksum is absent or zero cannot be compared
-/// and is counted as absent, so "nothing to check" never becomes "checked and equal". The comparison uses
-/// the same checksum rule as [`sc_depot::verify_chunk_checksums`].
-pub fn download_chunks<S: ChunkSource>(
-    source: &mut S,
-    chunks: &[ManifestChunk],
+/// It carries exactly what a fetch and a checksum comparison need: the identity and compressed size a request
+/// states, and the checksum the bytes must carry. Compression is deliberately absent because the intermediate
+/// manifest model does not record it (ADR 0019) and nothing on this path needs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpectedChunk {
+    /// Chunk identity the request names.
+    pub id: sc_types::ChunkId,
+    /// Compressed size the request states.
+    pub compressed_size: u64,
+    /// Checksum the received bytes must carry; zero means the manifest states none.
+    pub checksum: u32,
+}
+
+/// The bounded loop both entry points share, driven by an accessor and a fetch.
+fn run<C, A, F>(
+    items: &[C],
+    accessor: A,
+    mut fetch: F,
     limits: ChunkDownloadLimits,
-) -> Result<ChunkDownloadReport, DownloadError> {
+) -> Result<ChunkDownloadReport, DownloadError>
+where
+    A: Fn(&C) -> (sc_types::ChunkId, u64, u32),
+    F: FnMut(&C) -> Result<Vec<u8>, DownloadError>,
+{
     let mut report = ChunkDownloadReport::default();
-    let taken = u32::try_from(chunks.len())
+    let taken = u32::try_from(items.len())
         .unwrap_or(u32::MAX)
         .min(limits.max_chunks);
     let taken = usize::try_from(taken).unwrap_or(usize::MAX);
-    for chunk in chunks.iter().take(taken) {
+    for item in items.iter().take(taken) {
+        let (_, _, checksum) = accessor(item);
         let mut attempt = 0_u32;
         let payload = loop {
-            match source.fetch(chunk) {
+            match fetch(item) {
                 Ok(payload) => break payload,
                 Err(error) if attempt < limits.max_attempts_per_chunk && is_retryable(&error) => {
                     attempt = attempt.saturating_add(1);
@@ -89,7 +105,7 @@ pub fn download_chunks<S: ChunkSource>(
         report.bytes = report
             .bytes
             .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
-        match chunk.checksum {
+        match checksum {
             0 => report.absent = report.absent.saturating_add(1),
             expected if chunk_crc32(&payload) == expected => {
                 report.matched = report.matched.saturating_add(1);
@@ -97,10 +113,50 @@ pub fn download_chunks<S: ChunkSource>(
             _ => report.mismatched = report.mismatched.saturating_add(1),
         }
     }
-    report.not_fetched = u32::try_from(chunks.len())
+    report.not_fetched = u32::try_from(items.len())
         .unwrap_or(u32::MAX)
         .saturating_sub(report.downloaded);
     Ok(report)
+}
+
+/// Fetches chunks in order through a chunk source and counts what their bytes are worth.
+///
+/// Only a transport failure is retried, and only up to the ceiling: a source that keeps failing returns
+/// its error rather than being called forever. A chunk whose checksum is absent or zero cannot be compared
+/// and is counted as absent, so "nothing to check" never becomes "checked and equal". The comparison uses
+/// the same checksum rule as [`sc_depot::verify_chunk_checksums`].
+pub fn download_chunks<S: ChunkSource>(
+    source: &mut S,
+    chunks: &[ManifestChunk],
+    limits: ChunkDownloadLimits,
+) -> Result<ChunkDownloadReport, DownloadError> {
+    run(
+        chunks,
+        |chunk| (chunk.id, chunk.compressed_size, chunk.checksum),
+        |chunk| source.fetch(chunk),
+        limits,
+    )
+}
+
+/// Fetches expected chunks in order through a caller-supplied fetch and counts what their bytes are worth.
+///
+/// This is the entry point for a caller that holds the fields a request needs but no download model - a real
+/// Steam manifest, whose intermediate model records no compression - so the fetch-and-verify path does not
+/// depend on metadata this path never uses. Bounds and retry rules are those of [`download_chunks`].
+pub fn download_expected_chunks<F>(
+    fetch: &mut F,
+    chunks: &[ExpectedChunk],
+    limits: ChunkDownloadLimits,
+) -> Result<ChunkDownloadReport, DownloadError>
+where
+    F: FnMut(&ExpectedChunk) -> Result<Vec<u8>, DownloadError>,
+{
+    run(
+        chunks,
+        |chunk| (chunk.id, chunk.compressed_size, chunk.checksum),
+        |chunk| fetch(chunk),
+        limits,
+    )
 }
 
 #[cfg(test)]
@@ -252,5 +308,86 @@ mod tests {
         assert_eq!(report.matched, 2);
         assert_eq!(report.not_fetched, 1);
         assert_eq!(report.total(), 3);
+    }
+    #[test]
+    fn fetches_expected_chunks_without_a_download_model() {
+        let first = ExpectedChunk {
+            id: id(10),
+            compressed_size: 5,
+            checksum: chunk_crc32(b"alpha"),
+        };
+        let second = ExpectedChunk {
+            id: id(11),
+            compressed_size: 5,
+            checksum: chunk_crc32(b"not-bravo"),
+        };
+        let third = ExpectedChunk {
+            id: id(12),
+            compressed_size: 5,
+            checksum: 0,
+        };
+        let mut payloads = std::collections::HashMap::new();
+        payloads.insert(first.id, b"alpha".to_vec());
+        payloads.insert(second.id, b"bravo".to_vec());
+        payloads.insert(third.id, b"charl".to_vec());
+        let report = download_expected_chunks(
+            &mut |chunk: &ExpectedChunk| {
+                payloads
+                    .get(&chunk.id)
+                    .cloned()
+                    .ok_or(DownloadError::MissingChunk(chunk.id))
+            },
+            &[first, second, third],
+            ChunkDownloadLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.downloaded, 3);
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.mismatched, 1);
+        assert_eq!(report.absent, 1);
+        assert_eq!(report.bytes, 15);
+        assert_eq!(report.not_fetched, 0);
+    }
+
+    #[test]
+    fn an_expected_chunk_fetch_obeys_the_same_retry_ceiling() {
+        let only = ExpectedChunk {
+            id: id(13),
+            compressed_size: 5,
+            checksum: chunk_crc32(b"alpha"),
+        };
+        let mut attempts = 0_u32;
+        let report = download_expected_chunks(
+            &mut |_chunk: &ExpectedChunk| {
+                attempts = attempts.saturating_add(1);
+                if attempts < 3 {
+                    return Err(DownloadError::Source("transport failure".to_owned()));
+                }
+                Ok(b"alpha".to_vec())
+            },
+            &[only],
+            ChunkDownloadLimits {
+                max_chunks: 4,
+                max_attempts_per_chunk: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.retried, 2);
+
+        let mut always = |_chunk: &ExpectedChunk| {
+            Err::<Vec<u8>, _>(DownloadError::Source("transport failure".to_owned()))
+        };
+        assert!(matches!(
+            download_expected_chunks(
+                &mut always,
+                &[only],
+                ChunkDownloadLimits {
+                    max_chunks: 4,
+                    max_attempts_per_chunk: 1,
+                },
+            ),
+            Err(DownloadError::Source(_))
+        ));
     }
 }
