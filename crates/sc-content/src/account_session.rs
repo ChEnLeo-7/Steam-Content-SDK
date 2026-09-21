@@ -1851,6 +1851,82 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                 Some("blocking_task_failed");
                                         }
                                     }
+                                    // The same node and key then drive the streaming reader over a bounded
+                                    // range of the manifest's first file, so the Range and cache paths run
+                                    // on real payloads. The stream's cache is in memory: nothing is written.
+                                    let model =
+                                        sc_depot::validated_to_download_manifest(&validated);
+                                    if let Some(file) = model
+                                        .files
+                                        .into_iter()
+                                        .find(|file| !file.chunks.is_empty() && file.size > 0)
+                                    {
+                                        if let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                                            &bundle,
+                                            sc_cdn::TlsHttpClientConfig::default(),
+                                        ) {
+                                            let stream_access = sc_cdn::DepotAccess {
+                                                app_id: sc_types::AppId::new(u64::from(app_id)),
+                                                depot_id: sc_types::DepotId::new(u64::from(
+                                                    depot_id,
+                                                )),
+                                                manifest_id: sc_types::ManifestId::new(manifest_id),
+                                                depot_key,
+                                                manifest_request_code: request_code,
+                                                candidates: vec![chunk_candidate.clone()],
+                                                candidate_authorizations: vec![
+                                                    chunk_authorization.clone()
+                                                ],
+                                            };
+                                            let stream_config = sc_cdn::CdnConfig {
+                                                proxy: match overrides.proxy {
+                                                    Some((host, port)) => {
+                                                        sc_cdn::ProxyPolicy::Http {
+                                                            host: host.to_owned(),
+                                                            port,
+                                                        }
+                                                    }
+                                                    None => sc_cdn::ProxyPolicy::Direct,
+                                                },
+                                                auth_placement: sc_cdn::AuthPlacement::Query,
+                                                omit_connection_close: true,
+                                                prefer_ipv4: true,
+                                                ..sc_cdn::CdnConfig::default()
+                                            };
+                                            if let Ok(client) = sc_cdn::CdnClient::new(
+                                                http,
+                                                OperatorTrustProfile,
+                                                sc_cdn::NoAuthorizationRefresh,
+                                                stream_access,
+                                                stream_config,
+                                            ) {
+                                                let source = crate::DecodingCdnSource::new(
+                                                    client, depot_key,
+                                                );
+                                                let wanted = file.size.min(PROBE_STREAM_BYTES);
+                                                if let Ok(mut stream) = sc_stream::RangeStream::new(
+                                                    file,
+                                                    crate::SourceChunkReader::new(source, 1),
+                                                    PROBE_STREAM_CACHE_BYTES,
+                                                ) {
+                                                    let mut buffer = vec![
+                                                        0_u8;
+                                                        usize::try_from(wanted)
+                                                            .unwrap_or(0)
+                                                    ];
+                                                    receipt.stream_bytes_read = stream
+                                                        .read_at(0, &mut buffer)
+                                                        .map(|count| {
+                                                            u64::try_from(count).unwrap_or(0)
+                                                        })
+                                                        .unwrap_or(0);
+                                                    let stats = stream.cache_stats();
+                                                    receipt.stream_cache_hits = stats.hits;
+                                                    receipt.stream_cache_misses = stats.misses;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3301,6 +3377,12 @@ fn describe_download_error(error: &sc_download::DownloadError) -> &'static str {
     }
 }
 
+/// How many bytes of the first file one probe run streams. A bounded range keeps the reading short.
+const PROBE_STREAM_BYTES: u64 = 256 * 1024;
+
+/// How much decoded payload the streaming reader may cache in memory for that reading.
+const PROBE_STREAM_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// How many chunks one probe run downloads. A bounded sample keeps a diagnostic run short while the
 /// checksum counts still come from real bytes.
 const PROBE_CHUNK_SAMPLE: u32 = 64;
@@ -3385,6 +3467,12 @@ pub struct ManifestReceipt {
     pub parse_error_shape: Option<String>,
     /// Whether the chunk checksums were compared against the payload the manifest hashes.
     pub chunk_checksum_verified: bool,
+    /// Bytes the streaming reader returned for a bounded range of the first file.
+    pub stream_bytes_read: u64,
+    /// Cache hits that read observed.
+    pub stream_cache_hits: u64,
+    /// Cache misses that read observed.
+    pub stream_cache_misses: u64,
     /// Why the chunk phase stopped, when it did, as a short word with no transport detail.
     pub chunk_phase_error: Option<&'static str>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
