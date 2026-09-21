@@ -162,17 +162,26 @@ pub fn decrypt_manifest_filename(
     if encrypted.len() % BLOCK != 0 {
         return Err(FilenameDecryptError::NotBlockAligned);
     }
-    let cipher = Aes256::new_from_slice(key).map_err(|_| FilenameDecryptError::InvalidKeyLength)?;
+    let mut plaintext = decrypt_iv_prefixed_cbc(encrypted, key)?;
+    if plaintext.last() == Some(&0) {
+        plaintext.pop();
+    }
+    if plaintext.len() > MAX_DECRYPTED_NAME_BYTES {
+        return Err(FilenameDecryptError::DecodedTooLong);
+    }
+    let text = String::from_utf8(plaintext).map_err(|_| FilenameDecryptError::InvalidUtf8)?;
+    Ok(text.replace('\\', "/"))
+}
 
-    // The IV prefix is recovered by decrypting the first block with no padding.
+/// The shared envelope: an ECB-decrypted IV prefix followed by CBC/PKCS7.
+fn decrypt_iv_prefixed_cbc(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>, FilenameDecryptError> {
+    let cipher = Aes256::new_from_slice(key).map_err(|_| FilenameDecryptError::InvalidKeyLength)?;
     let mut iv: [u8; BLOCK] = encrypted[..BLOCK]
         .try_into()
         .map_err(|_| FilenameDecryptError::TooShort)?;
     let mut iv_block = Block::clone_from_slice(&iv);
     cipher.decrypt_block(&mut iv_block);
     iv.copy_from_slice(&iv_block);
-
-    // The remainder is CBC with that IV, so each block is XORed with the previous ciphertext block.
     let mut buffer = encrypted[BLOCK..].to_vec();
     let mut previous = iv;
     for chunk in buffer.chunks_exact_mut(BLOCK) {
@@ -184,15 +193,7 @@ pub fn decrypt_manifest_filename(
         previous.copy_from_slice(chunk);
         chunk.copy_from_slice(&block);
     }
-    let mut plaintext = pkcs7_unpad(&buffer)?.to_vec();
-    if plaintext.last() == Some(&0) {
-        plaintext.pop();
-    }
-    if plaintext.len() > MAX_DECRYPTED_NAME_BYTES {
-        return Err(FilenameDecryptError::DecodedTooLong);
-    }
-    let text = String::from_utf8(plaintext).map_err(|_| FilenameDecryptError::InvalidUtf8)?;
-    Ok(text.replace('\\', "/"))
+    Ok(pkcs7_unpad(&buffer)?.to_vec())
 }
 
 /// Decrypts the names a decoded Manifest payload still holds encrypted.

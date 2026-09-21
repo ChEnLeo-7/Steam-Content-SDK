@@ -1379,6 +1379,22 @@ impl ChunkChecksumCounts {
     }
 }
 
+/// Steam's Adler-32 variant, which is the checksum a manifest chunk states for its **decompressed**
+/// payload.
+///
+/// The reference hashes the decompressed bytes with this function after decrypting and decompressing them
+/// (`DepotChunk.Process`), which is why a chunk checksum cannot be compared against the bytes as fetched.
+pub fn chunk_checksum(payload: &[u8]) -> u32 {
+    const BASE: u32 = 65_521;
+    let mut first = 0_u32;
+    let mut second = 0_u32;
+    for byte in payload {
+        first = (first + u32::from(*byte)) % BASE;
+        second = (second + first) % BASE;
+    }
+    (second << 16) | first
+}
+
 /// The checksum a manifest chunk states for its bytes.
 ///
 /// This is the same function `verify_chunk_checksums` compares against, exposed so a caller that holds
@@ -5226,5 +5242,30 @@ mod tests {
         assert_eq!(counts.absent, 0);
         assert_eq!(counts.missing, 1);
         assert_eq!(counts.total(), 1);
+    }
+    #[test]
+    fn the_two_decoders_agree_on_the_reference_envelope() {
+        let key = [7_u8; 32];
+        let iv = [9_u8; 16];
+        let plaintext = b"chunk payload bytes";
+        let encrypted = encrypt_manifest_filename_for_fixture(plaintext, &key, &iv).unwrap();
+        // A filename and a depot chunk share one envelope, so the chunk decoder the download path already
+        // uses and the name decoder must accept the same ciphertext.
+        assert_eq!(decrypt_chunk_payload(&encrypted, &key).unwrap(), plaintext);
+        assert_eq!(
+            decrypt_manifest_filename(&encrypted, &key).unwrap(),
+            String::from_utf8(plaintext.to_vec()).unwrap()
+        );
+    }
+
+    #[test]
+    fn computes_steams_chunk_checksum() {
+        assert_eq!(chunk_checksum(b""), 0);
+        assert_eq!(chunk_checksum(b"a"), 0x0061_0061);
+        // A payload larger than the modulus exercises the reduction rather than only the first block. The
+        // vectors were computed with an independent implementation of the same definition.
+        let payload = vec![0xFF_u8; 1024];
+        assert_eq!(chunk_checksum(&payload), 0x75a6_fc2d);
+        assert_eq!(chunk_checksum(b"chunk payload bytes"), 0x49cc_076a);
     }
 }
