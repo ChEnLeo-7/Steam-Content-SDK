@@ -927,8 +927,18 @@ Status: `[~]`
   refused. `APPLICATION_API_VERSION` stays as the major for existing callers.
 - [~] Define the stable business API vocabulary for both graphical frontends: versioned command names,
   event families, platform-port boundaries, and secret-redaction rules are implemented in `sc-content`;
-  composition-root construction and port validation are implemented; serialization, ABI compatibility,
-  and generated binding surfaces remain.
+  composition-root construction and port validation are implemented. Serialization is now implemented for
+  the data-plane vocabulary: `sc-content::wire` publishes the record each command name and content event
+  carries as one line, `sc-vocab/1 <record> [<field>=<value>]...`, where a value is a decimal integer and
+  the record and field names come from this repository. That grammar is what makes the secret boundary
+  structural rather than a filter: a password, Guard code, refresh token or signed URL has no spelling in
+  it, the commands whose payload is host- or user-entered material (`session.login` with an account name,
+  `session.respond_to_challenge`) are refused as `LocalOnly`, the one command without a wire form yet
+  (`workshop.query`) is refused as `Unmapped`, and a peer's record name is echoed in a diagnostic only when
+  it matches the same grammar this build writes. A test walks the published command table against the
+  encoding table, so a command cannot be added without deciding what it carries, and the closed outcome set
+  is published as `DOWNLOAD_OUTCOMES` with a test holding it against the encoder. ABI compatibility and
+  generated binding surfaces remain.
 
 Exit gate: application code uses only high-level Rust APIs and does not depend on transport/schema
 details.

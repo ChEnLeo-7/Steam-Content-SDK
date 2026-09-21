@@ -1261,3 +1261,47 @@ gate: record(1000, 5000) -> closed at 5999 (1ms left), open at 6000; a later sho
 
 Live typed dispatch, the real details/search operations and permitted live smoke tests remain blocked on
 the reviewed schema path recorded above, and nothing here guesses a field number to move them.
+
+### Phase 8: the vocabulary gets a wire form with no text in it
+
+`sc-content::wire` publishes the record each command name and content event is written as:
+
+```text
+sc-vocab/1 <record> [<field>=<value>]...
+
+sc-vocab/1 engine.start
+sc-vocab/1 download.start app_id=431960 depot_id=431966 manifest_id=5369633619945201395
+sc-vocab/1 event.stream_served bytes=262144 cache_hits=0 cache_misses=1
+sc-vocab/1 event.download_finished outcome=2 network_bytes=3417900 written_bytes=0 retry_count=2
+          checkpoint_count=7 cache_hits=0 cache_misses=0
+```
+
+A value is a decimal integer, never text. That is the secret boundary made structural: a password, Guard
+code, refresh token or signed URL has no spelling in this grammar, so it cannot be written by accident and
+does not depend on a filter that a later edit could forget. A closed set of meanings such as the terminal
+outcome is published as its own table (`DOWNLOAD_OUTCOMES`) rather than as a word, and the reverse mapping
+is held against it by a test.
+
+The command direction is partial by decision and the decision is published, not implied:
+
+```text
+cache.evict cache.set_limit download.cancel download.pause download.resume download.start
+engine.close engine.start session.login session.logout session.restore storage.reconcile
+stream.close stream.open workshop.resolve       -> Supported, with their field names in order
+session.respond_to_challenge                     -> LocalOnly  (the answer is user-entered)
+workshop.query                                   -> Unmapped   (no wire form yet)
+```
+
+`session.login` writes only its anonymous form; the account form is refused as `LocalOnly`, because the
+account name reaches the session through the host's own local channel and this one never carries it. A test
+walks `ApplicationContract::COMMANDS` against `COMMAND_ENCODINGS`, so a command cannot be added to the
+published surface without deciding what it carries, and the encoded form of every supported record
+round-trips.
+
+Refusals are typed and never echo the peer: `MissingVersion`, `UnknownRecord`, `Malformed { record }` and
+`OutOfRange { record, field }` name only this build's own record and field spelling. A record name is echoed
+only when it matches the grammar this build writes, so a peer cannot make a diagnostic print something
+shaped like a credential - a test decodes `sc-vocab/1 auth_key=SECRETVALUE` and asserts the rejected text
+appears nowhere in the error. The second test decodes a value wider than the model (`app_id` above
+`u32::MAX`) and an outcome code no variant publishes, and both are refused. `./scripts/check.sh` passes with
+102 `sc-content` tests.

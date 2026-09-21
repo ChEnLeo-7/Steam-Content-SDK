@@ -15,6 +15,7 @@ mod device_identity;
 mod events;
 mod host_ports;
 mod product_info;
+mod wire;
 
 pub use sc_runtime::{
     CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
@@ -83,6 +84,11 @@ pub use sc_download::{
 pub use sc_protocol::CmClientCounters;
 /// The streaming plane's own vocabulary, re-exported for the same reason.
 pub use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
+pub use wire::{
+    command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,
+    is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,
+    CONTENT_EVENT_RECORDS, DOWNLOAD_OUTCOMES, WIRE_VERSION,
+};
 
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
