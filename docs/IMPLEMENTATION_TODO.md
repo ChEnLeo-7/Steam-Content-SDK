@@ -380,6 +380,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   validated. What remains for this item is a live reading driven through the engine and read back through
   `sc-stream`; the fetch, decryption, decompression and checksum stages are already live-verified.
 
+  **One run closes the last two readings.** The probe now reports, per depot, the streaming reading as
+  `stream_bytes_read`, `stream_cache_hits` and `stream_cache_misses` alongside the chunk counts, and it
+  reports the Workshop resolution as `SC_WORKSHOP`. What closes this item is a run in which
+  `stream_bytes_read` is non-zero with `chunk_checksum_verified=true` and `crc_mismatched=0`, and what
+  closes the Workshop item is a run in which `SC_WORKSHOP` names either a `workshop_depot` or
+  `published_file_is_depot=true` - or, if neither appears, a reading that shows the item does not resolve
+  through a depot at all, which is a finding rather than a failure. Neither reading needs anything the
+  repository cannot already do: the manifest and chunk fetches succeed from this host, so the remaining
+  input is one operator run.
+
   **An explicit outbound proxy is now supported, because this environment needs one.** The transport
   rejected every non-direct policy; it now reaches a target through a caller-named endpoint:
   `ProxyPolicy::Http { host, port }` sends a plain request with an absolute request target
