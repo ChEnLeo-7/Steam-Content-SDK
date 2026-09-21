@@ -1028,3 +1028,22 @@ picks the outbound route per connection. Which path a connection takes is outsid
 next reading is environmental: replay the same request with the gateway's proxy bypassed or from a
 different egress. A success there proves the SDK's request is correct and places the fault in the
 route; a continued 403 leaves the SDK's own transport as the suspect.
+
+### W2 live manifest, round 80: no fake addresses, a direct path and an edge that refuses
+
+With the gateway's proxy restored the probe reported `fake=0` for every CDN name, with `ipv4=16
+ipv6=8`, `ipv4=10 ipv6=9` and `ipv4=1 ipv6=1`: the router does not take these Valve names over, so
+this client connects directly to one of a dozen real addresses per name and reaches an edge that
+answers with an intermediary's 403. Turning the gateway's proxy off is not a usable control at all -
+even the Steam connection then times out, so this network reaches Steam only through the proxy.
+
+Together with the previous round, the readings are: SteamKit's client downloaded the manifest, a
+plain .NET client and an independent implementation both received the same 403 for the same URL on
+the same machine, and this client always connects to a real address that refuses. With a dozen
+addresses per name the likeliest remaining difference is which address is used. The next step is
+address-level failover inside one candidate - attempt the request against each resolved address of
+the same node and keep the first that answers with a manifest - which is both the reading that
+settles this and a resilience property this client should have on its own.
+
+Recorded for ADR 0020: this environment reaches Steam only through the gateway's proxy, and the
+CDN names are not covered by its fake-IP handling.
