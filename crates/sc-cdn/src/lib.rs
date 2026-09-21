@@ -422,6 +422,12 @@ pub enum ProxyPolicy {
     System,
     /// Use a caller-defined opaque proxy profile, resolved by the injected client.
     Profile(String),
+    /// Reach the target through this explicit HTTP proxy.
+    ///
+    /// The endpoint is host-supplied. This SDK never reads proxy environment variables and never guesses an
+    /// endpoint, because a proxy chosen without the operator's knowledge changes which network path a
+    /// request takes and hides that from the caller.
+    Http { host: String, port: u16 },
 }
 
 /// Percent-encodes one query value, leaving RFC 3986 unreserved characters alone.

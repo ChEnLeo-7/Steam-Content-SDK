@@ -1230,9 +1230,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         depot_id: u32,
         ca_bundle_path: &str,
-        reference_request_code: Option<u64>,
-        reference_token: Option<(i32, &str)>,
-        url_out: Option<&str>,
+        overrides: ManifestProbeOverrides<'_>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated {
@@ -1294,12 +1292,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // success separates this SDK's request construction from its request-code resolution. Both codes
         // stay in the process; the receipt records only their bit lengths and which one was used.
         receipt.own_code_bits = u64::BITS - request_code.leading_zeros();
-        let (request_code, code_source) = match reference_request_code {
+        let (request_code, code_source) = match overrides.reference_request_code {
             Some(value) => (value, "reference"),
             None => (request_code, "steam"),
         };
         receipt.code_source = code_source;
-        receipt.token_override_loaded = reference_token.is_some();
+        receipt.token_override_loaded = overrides.reference_token.is_some();
+        receipt.proxy_configured = overrides.proxy.is_some();
         let servers = stop_on!(
             client.get_content_servers(0, 8).await,
             AccountContentProbeStage::PicsAccessToken
@@ -1392,7 +1391,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // A cross-check may substitute a token the pinned reference obtained for this exact node, so a
             // success separates this SDK's token procurement from its request construction. The token is
             // never printed: only which one was used.
-            let token_text = match reference_token {
+            let token_text = match overrides.reference_token {
                 Some((reference_source, reference_text))
                     if server.source_id == Some(reference_source) =>
                 {
@@ -1434,7 +1433,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     continue;
                 };
                 let matches_reference = matches!(
-                    (scheme, reference_token),
+                    (scheme, overrides.reference_token),
                     (sc_cdn::CandidateScheme::Http, Some((source, _)))
                         if server.source_id == Some(source)
                 );
@@ -1514,7 +1513,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     candidate_authorizations: vec![authorization.clone()],
                 };
                 let config = sc_cdn::CdnConfig {
-                    proxy: sc_cdn::ProxyPolicy::Direct,
+                    proxy: match overrides.proxy {
+                        Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                            host: host.to_owned(),
+
+                            port,
+                        },
+
+                        None => sc_cdn::ProxyPolicy::Direct,
+                    },
                     // The pinned reference carries the token in the query string and nowhere else.
                     auth_placement: sc_cdn::AuthPlacement::Query,
                     omit_connection_close: true,
@@ -1542,7 +1549,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     // A diagnostic may hand this exact URL to an independent HTTP implementation, so the
                     // shape report and the replay describe the same request. The file holds the token and
                     // the request code, so nothing reads it back into any output.
-                    if let Some(path) = url_out {
+                    if let Some(path) = overrides.url_out {
                         let _ = std::fs::write(path, url.as_bytes());
                     }
                     let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
@@ -1617,7 +1624,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             candidate_authorizations: vec![failover_authorization.clone()],
                         };
                         let config = sc_cdn::CdnConfig {
-                            proxy: sc_cdn::ProxyPolicy::Direct,
+                            proxy: match overrides.proxy {
+                                Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                                    host: host.to_owned(),
+
+                                    port,
+                                },
+
+                                None => sc_cdn::ProxyPolicy::Direct,
+                            },
                             auth_placement: sc_cdn::AuthPlacement::Query,
                             omit_connection_close: true,
                             address_override: Some(address),
@@ -2954,6 +2969,23 @@ impl From<EventBusError> for AccountSessionProviderError {
 ///
 /// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
 /// manifest request code never leave this call.
+/// Operator-supplied diagnostic overrides for the manifest probe.
+///
+/// Every field is optional and a normal run leaves all of them unset. They exist so an operator can replay
+/// material the pinned reference obtained, hand the exact request URL to an independent client, or route the
+/// request through an explicit proxy - none of which the SDK decides on its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ManifestProbeOverrides<'a> {
+    /// A request code the pinned reference obtained for this App, Depot and manifest.
+    pub reference_request_code: Option<u64>,
+    /// A `(source id, token)` pair the pinned reference obtained for one node.
+    pub reference_token: Option<(i32, &'a str)>,
+    /// A local file to receive the exact URL this probe would send. It holds a token, so nothing reads it back.
+    pub url_out: Option<&'a str>,
+    /// An explicit outbound HTTP proxy endpoint. Never taken from the environment by the SDK itself.
+    pub proxy: Option<(&'a str, u16)>,
+}
+
 /// Counts the character classes of a token so a placement question can be answered without its value.
 fn classify_secret(value: &str) -> String {
     let mut alnum = 0_u32;
@@ -3018,6 +3050,8 @@ pub struct ManifestReceipt {
     pub token_reference_matches: u32,
     /// Whether a reference-obtained token was available for this run.
     pub token_override_loaded: bool,
+    /// Whether the operator configured an explicit outbound proxy for this run.
+    pub proxy_configured: bool,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,

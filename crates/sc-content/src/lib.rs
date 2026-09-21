@@ -48,8 +48,8 @@ pub use account_session::{
     AccountAppContentProbe, AccountContentProbeCause, AccountContentProbeError,
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
     AccountSessionProvider, AccountSessionProviderError, DepotKeyProbe,
-    InMemoryAccountPasswordProvider, ManifestAccessProbe, ManifestReceipt, PackageDepotProbe,
-    PicsEmptyRequestProbe, ProductInfoDiagnosis, ProductInfoDiagnosisKind,
+    InMemoryAccountPasswordProvider, ManifestAccessProbe, ManifestProbeOverrides, ManifestReceipt,
+    PackageDepotProbe, PicsEmptyRequestProbe, ProductInfoDiagnosis, ProductInfoDiagnosisKind,
     ProductInfoDiagnosisStep, SessionLivenessReport, SessionLivenessRound,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};

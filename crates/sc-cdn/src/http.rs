@@ -140,20 +140,47 @@ impl HttpClient for TlsHttpClient {
     type Body = InMemoryByteSource;
 
     fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
-        if !matches!(request.proxy, super::ProxyPolicy::Direct) {
-            return Err(HttpError::ProxyFailure);
-        }
         let target = ParsedUrl::parse(&request.url)?;
+        // Only an explicitly configured endpoint is used. Discovery is the host's job: an opaque profile is
+        // resolved before a request reaches this client, and this client never reads the environment.
+        let proxy = match &request.proxy {
+            super::ProxyPolicy::Direct => None,
+            super::ProxyPolicy::Http { host, port } => {
+                if host.is_empty() || *port == 0 {
+                    return Err(HttpError::ProxyFailure);
+                }
+                Some((host.clone(), *port))
+            }
+            super::ProxyPolicy::System | super::ProxyPolicy::Profile(_) => {
+                return Err(HttpError::ProxyFailure)
+            }
+        };
         let started = Instant::now();
         let total_deadline = deadline(started, request.deadlines.total)?;
         let connect_deadline = deadline(started, request.deadlines.connect)?.min(total_deadline);
+        let (connect_host, connect_port) = match &proxy {
+            Some((host, port)) => (host.as_str(), *port),
+            None => (target.host.as_str(), target.port),
+        };
         let stream = connect_tcp(
-            &target,
+            connect_host,
+            connect_port,
             connect_deadline,
             self.config.max_address_candidates,
             request.prefer_ipv4,
-            request.address_override,
+            // An address override names the target, never the proxy.
+            proxy
+                .is_none()
+                .then_some(request.address_override)
+                .flatten(),
         )?;
+        // A TLS target behind a proxy needs a tunnel before any TLS record is written; a plain target is
+        // sent with an absolute request target instead, which is the form a proxy routes on.
+        if let Some((_, _)) = &proxy {
+            if target.tls {
+                open_proxy_tunnel(&stream, &target, request, total_deadline)?;
+            }
+        }
         // A second handle to the same socket, so the readers keep applying their per-phase timeouts without
         // the exchange having to give up the stream itself.
         let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
@@ -164,7 +191,12 @@ impl HttpClient for TlsHttpClient {
             total_deadline,
             HttpError::TotalDeadlineExceeded,
         )?;
-        let wire_request = build_request(&target, request)?;
+        let target_form = if proxy.is_some() && !target.tls {
+            TargetForm::Absolute
+        } else {
+            TargetForm::Origin
+        };
+        let wire_request = build_request(&target, request, target_form)?;
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
         if target.tls {
             let server_name =
@@ -327,16 +359,80 @@ fn host_header_for(host: &str, port: u16, tls: bool) -> String {
     }
 }
 
-fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, HttpError> {
+/// Which request-target form one request uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetForm {
+    /// `path?query`, the form a request sent to the origin itself uses.
+    Origin,
+    /// `http://host[:port]/path?query`, the form an HTTP proxy routes on.
+    Absolute,
+}
+
+/// Opens a tunnel through the connected proxy for a TLS target.
+///
+/// The proxy is answered its own request and its status is read before any TLS record is written, so a
+/// proxy that refuses the tunnel is reported as a proxy failure rather than as a TLS failure.
+fn open_proxy_tunnel(
+    stream: &TcpStream,
+    target: &ParsedUrl,
+    request: &HttpRequest,
+    total_deadline: Instant,
+) -> Result<(), HttpError> {
+    // A tunnel authority always carries the port, including 443: the proxy routes the tunnel on it.
+    let authority = format!("{}:{}", target.host, target.port);
+    let connect_request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n"
+    );
+    // `Write` is implemented for `&TcpStream`, so a shared handle is enough to write through it.
+    let mut writer = stream;
+    writer
+        .write_all(connect_request.as_bytes())
+        .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    writer
+        .flush()
+        .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    let headers_deadline = total_deadline;
+    let mut reader = stream;
+    let (head, _) = read_headers(
+        &mut reader,
+        stream,
+        headers_deadline,
+        total_deadline,
+        u64::from(request.body_limits.max_header_value_bytes),
+    )?;
+    let parsed = parse_head(&head, request.body_limits.max_headers)?;
+    if !(200..300).contains(&parsed.status) {
+        return Err(HttpError::ProxyFailure);
+    }
+    Ok(())
+}
+
+fn build_request(
+    target: &ParsedUrl,
+    request: &HttpRequest,
+    target_form: TargetForm,
+) -> Result<String, HttpError> {
     let host_header = host_header_for(&target.host, target.port, target.tls);
     // The pinned reference sends a User-Agent and nothing else beyond Host, and an offline capture of
     // its bytes confirmed that: `Host` and `User-Agent` only. Edge rules that refuse a request with no
     // User-Agent answer 403, which is what every node returned to this client while the reference used
     // the same node, request code and token. This client sends its own product token, never the
     // reference's.
+    let request_target = match target_form {
+        TargetForm::Origin => target.path.clone(),
+        TargetForm::Absolute => {
+            let scheme = if target.tls { "https" } else { "http" };
+            let default_port = if target.tls { 443 } else { 80 };
+            if target.port == default_port {
+                format!("{scheme}://{}{}", target.host, target.path)
+            } else {
+                format!("{scheme}://{}:{}{}", target.host, target.port, target.path)
+            }
+        }
+    };
     let mut output = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
-        target.path,
+        request_target,
         host_header,
         request.user_agent_override.as_deref().unwrap_or(USER_AGENT)
     );
@@ -356,7 +452,8 @@ fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, Ht
 }
 
 fn connect_tcp(
-    target: &ParsedUrl,
+    host: &str,
+    port: u16,
     deadline: Instant,
     max_candidates: u32,
     prefer_ipv4: bool,
@@ -364,8 +461,8 @@ fn connect_tcp(
 ) -> Result<TcpStream, HttpError> {
     // A diagnostic can pin one address, which is how the caller walks a name's addresses one at a time.
     let mut addresses: Vec<_> = match address_override {
-        Some(address) => vec![SocketAddr::new(address, target.port)],
-        None => (target.host.as_str(), target.port)
+        Some(address) => vec![SocketAddr::new(address, port)],
+        None => (host, port)
             .to_socket_addrs()
             .map_err(|_| HttpError::Other)?
             .collect(),
@@ -1016,6 +1113,128 @@ mod tests {
         println!("CAPTURED_HEAD_BEGIN{head}CAPTURED_HEAD_END");
         assert!(head.starts_with("GET /depot/11/manifest/22/5/33?TESTTOKEN HTTP/1.1\r\n"));
         assert!(head.contains(&format!("User-Agent: {USER_AGENT}\r\n")));
+    }
+
+    /// Runs one request through a loopback proxy and returns the proxy's capture and the client's result.
+    fn through_proxy(
+        url: &str,
+        proxy_reply: &[u8],
+    ) -> (String, Result<HttpResponse<InMemoryByteSource>, HttpError>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        let (capture_sender, capture_receiver) = mpsc::channel();
+        let reply = proxy_reply.to_vec();
+        let server = thread::spawn(move || {
+            ready_sender.send(()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            capture_sender
+                .send(String::from_utf8_lossy(&request).into_owned())
+                .unwrap();
+            let _ = stream.write_all(&reply);
+            let _ = stream.flush();
+        });
+        ready_receiver.recv().unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        let mut prepared = request(String::new(), None);
+        prepared.authorization = None;
+        prepared.url = url.to_owned();
+        prepared.proxy = ProxyPolicy::Http {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        let result = client.get(&prepared);
+        let captured = capture_receiver.recv().unwrap();
+        let _ = server.join();
+        (captured, result)
+    }
+
+    #[test]
+    fn a_plain_http_request_through_a_proxy_uses_an_absolute_target() {
+        let path = "/depot/11/chunk/ab";
+        let (captured, result) = through_proxy(
+            &format!("http://cdn.example{path}"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        assert!(
+            captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
+            "{captured}"
+        );
+        assert!(captured.contains("Host: cdn.example\r\n"), "{captured}");
+        let response = result.unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    #[test]
+    fn an_https_request_opens_a_tunnel_before_tls() {
+        // The proxy answers the tunnel and then closes, so the handshake that follows must fail for its own
+        // reason: reaching that point is what proves the CONNECT happened first.
+        let (captured, result) = through_proxy(
+            "https://cdn.example/depot/11/chunk/ab",
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        );
+        assert!(
+            captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"),
+            "{captured}"
+        );
+        assert!(captured.contains("Host: cdn.example:443\r\n"), "{captured}");
+        assert!(
+            !matches!(result, Err(HttpError::ProxyFailure)),
+            "a completed tunnel must not be reported as a proxy failure"
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_proxy_that_refuses_the_tunnel_is_a_proxy_failure() {
+        let (captured, result) = through_proxy(
+            "https://cdn.example/depot/11/chunk/ab",
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"));
+        assert!(matches!(result, Err(HttpError::ProxyFailure)));
+    }
+
+    #[test]
+    fn discovery_policies_are_never_resolved_by_this_client() {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        for policy in [
+            ProxyPolicy::System,
+            ProxyPolicy::Profile("corp".to_owned()),
+            ProxyPolicy::Http {
+                host: String::new(),
+                port: 0,
+            },
+        ] {
+            let mut prepared = request(String::new(), None);
+            prepared.url = "http://cdn.example/depot/11/chunk/ab".to_owned();
+            prepared.proxy = policy;
+            assert!(matches!(
+                client.get(&prepared),
+                Err(HttpError::ProxyFailure)
+            ));
+        }
     }
 }
 

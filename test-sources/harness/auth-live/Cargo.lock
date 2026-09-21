@@ -548,9 +548,11 @@ version = "0.1.0"
 dependencies = [
  "sc-cdn",
  "sc-depot",
+ "sc-download",
  "sc-protocol",
  "sc-runtime",
  "sc-session",
+ "sc-stream",
  "sc-types",
  "sc-workshop",
  "tokio",
@@ -628,6 +630,14 @@ version = "0.1.0"
 dependencies = [
  "sc-types",
  "sha1",
+]
+
+[[package]]
+name = "sc-stream"
+version = "0.1.0"
+dependencies = [
+ "sc-storage",
+ "sc-types",
 ]
 
 [[package]]

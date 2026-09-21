@@ -851,6 +851,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         let url_out = std::env::var("SC_MANIFEST_URL_OUT")
             .ok()
             .filter(|path| !path.is_empty());
+        // An explicit outbound proxy may be configured by the operator. The SDK never reads the
+        // environment itself, so the harness parses this and passes the endpoint in.
+        let proxy = std::env::var("SC_CDN_PROXY")
+            .ok()
+            .and_then(|value| {
+                let (host, port) = value.trim().rsplit_once(':')?;
+                let port = port.parse::<u16>().ok()?;
+                (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
+            });
         let reference_token = std::env::var("SC_MANIFEST_TOKEN_FILE")
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -868,11 +877,16 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     431_960,
                     depot_id,
                     &ca_bundle,
-                    reference_code,
-                    reference_token
-                        .as_ref()
-                        .map(|(source, token)| (*source, token.as_str())),
-                    url_out.as_deref(),
+                    sc_content::ManifestProbeOverrides {
+                        reference_request_code: reference_code,
+                        reference_token: reference_token
+                            .as_ref()
+                            .map(|(source, token)| (*source, token.as_str())),
+                        url_out: url_out.as_deref(),
+                        proxy: proxy
+                            .as_ref()
+                            .map(|(host, port)| (host.as_str(), *port)),
+                    },
                 )
                 .await
                 .map_err(|error| {
@@ -883,7 +897,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} crc_matched={} crc_mismatched={} crc_absent={} crc_missing={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} token_classes={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} attempts=[{}] url_shapes=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} crc_matched={} crc_mismatched={} crc_absent={} crc_missing={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} token_classes={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} proxy_configured={} attempts=[{}] url_shapes=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -910,6 +924,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.code_source,
                 receipt.token_reference_matches,
                 receipt.token_override_loaded,
+                receipt.proxy_configured,
                 receipt.attempts.join(" | "),
                 receipt.url_shapes.join(" | "),
                 receipt.server_records.join(" | "),
