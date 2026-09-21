@@ -1347,6 +1347,17 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
         const SYNTHETIC_QUERY: &str = "wallpaper";
 
+        // What Steam said about the account, first: the later steps use it, and reporting it here means one run
+        // answers both "which account signed in" and "what does the service see".
+        let identity = provider.account_identity().await;
+        match &identity {
+            Some(identity) => println!(
+                "SC_ACCOUNT_IDENTITY steam_id={:?} vanity_url={:?}",
+                identity.steam_id, identity.vanity_url
+            ),
+            None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
+        }
+
         let mut resolution = provider
             .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
             .await;
@@ -1415,7 +1426,6 @@ async fn run_account<C: AsyncCmChannel + 'static>(
 
         // The account's own files: the SteamID comes from the caller when given, and otherwise from what the
         // CM said about the account that just signed in.
-        let identity = provider.account_identity().await;
         let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
         match resolved_steam_id {
             Some(resolved) => match provider
