@@ -297,9 +297,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   redacted lines in `progress.md`.
 - [ ] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
   `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots.
-- [ ] Download content chunks over the CDN using the granted key and token, with the existing
+- [~] Download content chunks over the CDN using the granted key and token, with the existing
   `sc-download` scheduler/registry and `sc-stream` Range and cache paths, bounding concurrency and
-  retries exactly as ADR 0020 requires.
+  retries exactly as ADR 0020 requires. Two of the three edges are in place and tested: `sc-cdn`
+  already implements `sc_download::ChunkSource` for `CdnClient` (chunk request with `Range` and a
+  matching `206`, mapped to `DownloadError`), and the composition root `sc-content` now carries
+  `SourceChunkReader` (`crates/sc-content/src/chunk_reader.rs`), which serves `sc_stream::ChunkReader`
+  from a `SharedChunkSource` with an explicit retry ceiling: only a transport failure is retried, a
+  missing chunk is returned at once, and retries are counted. Five tests cover the reader on its own
+  and, through `sc_stream::RangeStream`, a range that spans two chunks which is then served from the
+  stream cache with the source asked exactly once per chunk. What remains is the live half: real chunk
+  bytes from a reachable CDN, the scheduler's concurrency budget applied to several chunks at once, and
+  the CRC counts item 3 reports from those bytes.
 - [ ] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
   from committed state rather than from zero.
 - [x] Write the owner-approved signature policy (record, do not verify) into ADR 0019 and the release

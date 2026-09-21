@@ -10,9 +10,11 @@ repository.workspace = true
 [dependencies]
 sc-cdn.workspace = true
 sc-depot.workspace = true
+sc-download.workspace = true
 sc-protocol.workspace = true
 sc-runtime.workspace = true
 sc-session.workspace = true
+sc-stream.workspace = true
 sc-types.workspace = true
 sc-workshop.workspace = true
 tokio.workspace = true
