@@ -23,11 +23,25 @@ use crate::{
     reserve_repeated, validate_limits, Field, ProtoError, ProtoLimits, ProtoMessage, Reader,
 };
 
-/// The `EPublishedFileQueryType` member this SDK uses for a text search.
+/// The `EPublishedFileQueryType` members this SDK maps a seam sort onto.
 ///
-/// The value is generated from `steam/enums.proto` at the locked commit, so it is not a hand-copied number.
+/// Each value is generated from `steam/enums.proto` at the locked commit, so none of them is a hand-copied
+/// number. Which member a seam sort maps to is a judgement recorded where the mapping lives, not here.
 pub const QUERY_TYPE_RANKED_BY_TEXT_SEARCH: i32 =
     query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTEXTSEARCH;
+/// The service's default vote ranking.
+pub const QUERY_TYPE_RANKED_BY_VOTE: i32 = query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYVOTE;
+/// The most recently published first.
+pub const QUERY_TYPE_RANKED_BY_PUBLICATION_DATE: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYPUBLICATIONDATE;
+/// The most recently updated first.
+pub const QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYLASTUPDATEDDATE;
+/// The most subscribed first.
+pub const QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTOTALUNIQUESUBSCRIPTIONS;
+/// The service's trend ranking.
+pub const QUERY_TYPE_RANKED_BY_TREND: i32 = query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTREND;
 
 /// `PublishedFile.GetDetails#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -307,6 +321,10 @@ pub struct PublishedFileQueryFilesRequest {
     pub app_id: u32,
     /// The text to search for, when the caller is searching rather than listing.
     pub search_text: Option<String>,
+    /// Tags every returned item must carry, when the caller asked for any.
+    pub required_tags: Vec<String>,
+    /// Whether `required_tags` must all match rather than any of them.
+    pub match_all_tags: bool,
 }
 
 impl ProtoMessage for PublishedFileQueryFilesRequest {
@@ -340,6 +358,18 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
         if let Some(text) = &self.search_text {
             push_string(&mut output, query_files_request::SEARCH_TEXT, text, limits)?;
         }
+        repeated_count(self.required_tags.len(), limits)?;
+        for tag in &self.required_tags {
+            push_string(&mut output, query_files_request::REQUIREDTAGS, tag, limits)?;
+        }
+        if self.match_all_tags {
+            push_bool(
+                &mut output,
+                query_files_request::MATCH_ALL_TAGS,
+                true,
+                limits,
+            )?;
+        }
         Ok(output)
     }
 
@@ -353,6 +383,11 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 query_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
                 query_files_request::APPID => request.app_id = read_u32(field)?,
                 query_files_request::SEARCH_TEXT => request.search_text = Some(read_string(field)?),
+                query_files_request::REQUIREDTAGS => {
+                    reserve_repeated(&mut request.required_tags, limits)?;
+                    request.required_tags.push(read_string(field)?);
+                }
+                query_files_request::MATCH_ALL_TAGS => request.match_all_tags = read_bool(field)?,
                 _ => {}
             }
         }
@@ -601,6 +636,8 @@ mod tests {
             num_per_page: 12,
             app_id: 431_960,
             search_text: Some("synthetic search text".to_owned()),
+            required_tags: vec!["Synthetic".to_owned()],
+            match_all_tags: true,
         };
         let encoded = request.encode(limits()).expect("encodes");
         assert_eq!(

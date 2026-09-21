@@ -59,7 +59,10 @@ pub use sc_proto::{
     PublishedFileQueryFilesResponse as ProtoPublishedFileQueryFilesResponse,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
     TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
-    UpdateAuthSessionWithSteamGuardCodeResponse, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    UpdateAuthSessionWithSteamGuardCodeResponse, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+    QUERY_TYPE_RANKED_BY_PUBLICATION_DATE, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS, QUERY_TYPE_RANKED_BY_TREND,
+    QUERY_TYPE_RANKED_BY_VOTE,
 };
 
 /// A CM message after its protobuf body has been decoded into the narrow typed protocol model.

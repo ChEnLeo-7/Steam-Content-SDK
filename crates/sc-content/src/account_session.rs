@@ -2187,6 +2187,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             num_per_page,
             app_id,
             search_text: (!search_text.is_empty()).then(|| search_text.to_owned()),
+            // The probe searches by text alone, so no tag filter and the service's own default matching.
+            required_tags: Vec::new(),
+            match_all_tags: false,
         };
         let mut probe = PublishedFileSearchProbe {
             app_id,
@@ -4044,6 +4047,8 @@ mod tests {
                 num_per_page: 8,
                 app_id: 431_960,
                 search_text: Some("synthetic".to_owned()),
+                required_tags: Vec::new(),
+                match_all_tags: false,
             }
         ))));
         assert!(refusal(futures_block_on(

@@ -4753,6 +4753,8 @@ mod tests {
                 num_per_page: 8,
                 app_id: 431_960,
                 search_text: Some("synthetic query".to_owned()),
+                required_tags: Vec::new(),
+                match_all_tags: false,
             })
             .await
             .unwrap();

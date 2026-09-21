@@ -17,6 +17,7 @@ mod host_ports;
 mod product_info;
 mod published_file_model;
 mod wire;
+mod workshop_session;
 
 pub use sc_runtime::{
     CancellationToken, Capability, CapabilityDescriptor, CapabilityReport, CapabilityState,
@@ -92,6 +93,7 @@ pub use wire::{
     is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,
     CONTENT_EVENT_RECORDS, DOWNLOAD_OUTCOMES, WIRE_VERSION,
 };
+pub use workshop_session::SessionWorkshopProvider;
 
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -29,7 +29,9 @@ pub use published_file::{
     PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileDetails,
     PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
     PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse,
-    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
+    QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE,
 };
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {

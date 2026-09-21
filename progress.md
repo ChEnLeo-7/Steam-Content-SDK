@@ -1793,3 +1793,33 @@ which is also why the details read now asks for tags, since the seam's model map
 `check.sh` passes. The provider that consumes this seam - `WorkshopProvider` over `Arc<dyn
 PublishedFileSource>`, with `details` and `search` implemented and the rest reporting `Unsupported` - is the
 next slice.
+
+### A Workshop provider over the real session
+
+Phase 9's exit gate asks for one high-level interface. `sc-content::SessionWorkshopProvider` is the first
+implementation of that interface backed by the real session rather than by a synthetic fixture:
+
+```text
+SessionWorkshopProvider::new(Arc<dyn PublishedFileSource>)
+  WorkshopProvider::details(item_id) -> GetDetails + detail_from_published_file
+  WorkshopProvider::search(query)    -> QueryFiles + summary_from_published_file, page and next window
+  author_items | personal_items | comments | set_subscribed | set_favorited -> Unsupported
+  capabilities()                     -> Details and Search available, the rest not advertised
+```
+
+Three refusals are deliberate. A query with no App filter is `InvalidInput`; a content-type or visibility
+filter is `Unsupported`, because expressing either needs the enum that names those numbers and that enum is
+outside the approved closure; and a sort with no ranking member this build can justify - `MostFavorited` - is
+`Unsupported` rather than approximated by a different ordering. The ranking members themselves are the
+generated `EPublishedFileQueryType` constants, and the seam's `TagMatch` is carried into `match_all_tags` so
+"any tag" is not read as "all tags". A failure maps by cause: transport becomes `TemporarilyUnavailable` with
+an automatic retry, a refusal before the wire becomes `InvalidInput` with no retry, and a token or service
+refusal becomes `AccessDenied`. The service's own per-item result is carried, not interpreted: only `1` is
+success.
+
+The tests drive the provider through the seam's own `WorkshopClient`, which applies the field-source,
+degradation-uniqueness and page-window contracts, so the mapping is checked against the seam rather than only
+against this file's expectations. `sc-content` is at 118 tests; `check.sh` and the full sweep pass. What
+remains for Phase 9: author and personal content (`GetUserFiles`), subscribe and vote (which mutate account
+state and will be implemented without running them against a real account), comments (option B is not
+approved), and the live readings for details and search.

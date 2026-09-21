@@ -1,0 +1,746 @@
+//! A Workshop seam implementation over the real session's published-file reads.
+//!
+//! This is the composition root's Workshop provider: it holds an injected [`PublishedFileSource`] rather than
+//! a concrete session, maps its typed reads onto the seam's model, and states honestly which operations it
+//! does not implement. `details` and `search` are implemented; author, personal, comment, subscribe and
+//! favorite operations report [`WorkshopErrorCode::Unsupported`], and the capability report advertises the
+//! same matrix, so a caller learns what is missing before it asks.
+//!
+//! Two refusals are deliberate rather than incidental:
+//!
+//! * A query filter this build cannot express is refused instead of being dropped. A content-type or
+//!   visibility filter needs the enum that names those numbers, which is outside the approved schema closure,
+//!   so a search that asks for one reports `Unsupported` rather than silently returning everything.
+//! * A sort without a ranking member this build can justify is refused the same way.
+//!
+//! The provider never fabricates a field: the item mapping decides what is known, and a value the service did
+//! not report stays [`Field::Unknown`].
+
+use crate::account_session::{
+    AccountContentProbeCause, AccountContentProbeError, PublishedFileSource,
+};
+use crate::published_file_model::{detail_from_published_file, summary_from_published_file};
+use sc_protocol::{
+    ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
+    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+};
+use sc_types::WorkshopId;
+use sc_workshop::{
+    AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentQuery, DataSource,
+    Degradation, DegradationReason, Field, InteractionRequest, InteractionResult, PageRequest,
+    PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced, TagMatch,
+    WorkshopCapability, WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopPage,
+    WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
+};
+use std::sync::Arc;
+
+/// The ranking member a seam sort maps to, or `None` when this build cannot justify one.
+///
+/// The numbers themselves come from the generated `EPublishedFileQueryType` members; the choice of member is
+/// a judgement recorded here, and a sort with no defensible member returns `None` so the caller is told
+/// rather than given a different ordering than it asked for.
+fn query_type_for(sort: WorkshopSort, searching: bool) -> Option<u32> {
+    let member = match sort {
+        // A text search is its own ranking; a browse with no text uses the service's default vote ranking.
+        WorkshopSort::Relevance if searching => QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+        WorkshopSort::Relevance => sc_protocol::QUERY_TYPE_RANKED_BY_VOTE,
+        WorkshopSort::MostRecent => sc_protocol::QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+        WorkshopSort::LastUpdated => sc_protocol::QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        WorkshopSort::MostSubscribed => {
+            sc_protocol::QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS
+        }
+        WorkshopSort::MostPopular => sc_protocol::QUERY_TYPE_RANKED_BY_TREND,
+        // No member names a favourites ranking, so this sort is reported rather than approximated.
+        WorkshopSort::MostFavorited => return None,
+    };
+    u32::try_from(member).ok()
+}
+
+/// Maps one published-file failure onto the seam's error.
+fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
+    match error.cause {
+        AccountContentProbeCause::RemoteClosed
+        | AccountContentProbeCause::ReadTimeout
+        | AccountContentProbeCause::TransportIo
+        | AccountContentProbeCause::TransportOther => WorkshopError::new(
+            WorkshopErrorCode::TemporarilyUnavailable,
+            "the connection failed before the service answered",
+            RetryAdvice::Immediately,
+        ),
+        // The request never left this process: a caller that retries the same call repeats the same refusal.
+        AccountContentProbeCause::Protocol => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the request was refused before it was sent",
+            RetryAdvice::Never,
+        ),
+        AccountContentProbeCause::PicsTokenDenied
+        | AccountContentProbeCause::PicsTokenMissing
+        | AccountContentProbeCause::RemoteResult => WorkshopError::new(
+            WorkshopErrorCode::AccessDenied,
+            "the service refused the request",
+            RetryAdvice::Never,
+        ),
+        _ => WorkshopError::new(
+            WorkshopErrorCode::ProviderContractViolation,
+            "the response could not be read as this service's model",
+            RetryAdvice::Never,
+        ),
+    }
+}
+
+/// The error an operation this provider does not implement reports.
+fn unsupported() -> WorkshopError {
+    WorkshopError::new(
+        WorkshopErrorCode::Unsupported,
+        "this provider does not implement the operation",
+        RetryAdvice::Never,
+    )
+}
+
+/// A Workshop provider whose reads come from the real session.
+pub struct SessionWorkshopProvider<S: PublishedFileSource + ?Sized> {
+    source: Arc<S>,
+}
+
+impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
+    /// Creates a provider over an injected published-file source.
+    pub fn new(source: Arc<S>) -> Self {
+        Self { source }
+    }
+
+    /// Returns the injected source.
+    pub fn source(&self) -> &Arc<S> {
+        &self.source
+    }
+
+    /// Builds the advertised capability matrix: what this provider implements, and what it does not.
+    fn capability_report(&self) -> CapabilityReport {
+        let descriptor = |capability, available, authorization| CapabilityDescriptor {
+            capability,
+            available,
+            authorization,
+        };
+        CapabilityReport {
+            sources: vec![SourceCapabilities {
+                source: DataSource::UnifiedMessages,
+                capabilities: vec![
+                    // The authenticated session is supplied by the host, not by the caller, so the two
+                    // implemented operations require no caller-supplied authorization.
+                    descriptor(
+                        WorkshopCapability::Details,
+                        true,
+                        sc_workshop::AuthorizationRequirement::None,
+                    ),
+                    descriptor(
+                        WorkshopCapability::Search,
+                        true,
+                        sc_workshop::AuthorizationRequirement::None,
+                    ),
+                    descriptor(
+                        WorkshopCapability::AuthorItems,
+                        false,
+                        sc_workshop::AuthorizationRequirement::SignedIn,
+                    ),
+                    descriptor(
+                        WorkshopCapability::PersonalItems,
+                        false,
+                        sc_workshop::AuthorizationRequirement::SignedIn,
+                    ),
+                    descriptor(
+                        WorkshopCapability::Comments,
+                        false,
+                        sc_workshop::AuthorizationRequirement::SignedIn,
+                    ),
+                    descriptor(
+                        WorkshopCapability::Subscribe,
+                        false,
+                        sc_workshop::AuthorizationRequirement::AccountOwner,
+                    ),
+                    descriptor(
+                        WorkshopCapability::Favorite,
+                        false,
+                        sc_workshop::AuthorizationRequirement::AccountOwner,
+                    ),
+                ],
+            }],
+        }
+    }
+
+    /// Turns one seam query into the service request, or reports why it cannot.
+    fn request_for(
+        &self,
+        query: WorkshopQuery,
+    ) -> WorkshopResult<(QueryFilesRequest, PageRequest)> {
+        let Some(app_id) = query.filter.app_id else {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "a Workshop search needs an App",
+                RetryAdvice::Never,
+            ));
+        };
+        if !query.filter.content_types.is_empty()
+            || query.filter.visibility != sc_workshop::VisibilityFilter::Any
+        {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "this provider cannot express a content-type or visibility filter",
+                RetryAdvice::Never,
+            ));
+        }
+        let page = query.page;
+        let query_type = query_type_for(query.sort, query.text.is_some()).ok_or_else(|| {
+            WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "this provider has no ranking member for the requested sort",
+                RetryAdvice::Never,
+            )
+        })?;
+        let num_per_page = u32::try_from(page.limit).map_err(|_| {
+            WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the page size cannot be represented",
+                RetryAdvice::Never,
+            )
+        })?;
+        let page_number = u32::try_from(page.offset / page.limit).map_err(|_| {
+            WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the page number cannot be represented",
+                RetryAdvice::Never,
+            )
+        })?;
+        let request = QueryFilesRequest {
+            query_type: i32::try_from(query_type).unwrap_or(0),
+            // The service numbers pages from one, while the seam counts entries from zero.
+            page: page_number.saturating_add(1),
+            num_per_page,
+            app_id: u32::try_from(app_id.get()).unwrap_or(0),
+            search_text: query.text.map(|text| text.into_string()),
+            // The seam's tag match mode is carried through, so "any tag" is not silently read as "all tags".
+            required_tags: query
+                .filter
+                .tags
+                .iter()
+                .map(|tag| tag.as_str().to_owned())
+                .collect(),
+            match_all_tags: query.filter.tag_match == TagMatch::All,
+        };
+        Ok((request, page))
+    }
+
+    /// Maps one service page onto the seam's page, including the next window when more items remain.
+    fn page_from_response(
+        &self,
+        response: sc_protocol::ProtoPublishedFileQueryFilesResponse,
+        request: PageRequest,
+    ) -> Sourced<WorkshopPage<WorkshopSummary>> {
+        let items: Vec<WorkshopSummary> = response
+            .published_file_details
+            .iter()
+            .map(|item| summary_from_published_file(item).value)
+            .collect();
+        let returned = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        let total = u64::from(response.total);
+        let more = request
+            .offset
+            .checked_add(returned)
+            .is_some_and(|end| end < total && returned > 0);
+        let next = more
+            .then(|| PageRequest {
+                offset: request.offset.saturating_add(returned),
+                limit: request.limit,
+            })
+            .filter(|next| next.end().is_ok());
+        // One degradation covers every field the mapping left unknown: the report is per source, not per
+        // field, and a page whose first item carried an unavailable field says so once.
+        let degraded = response
+            .published_file_details
+            .first()
+            .is_some_and(|item| !summary_from_published_file(item).report.degraded.is_empty());
+        Sourced {
+            value: WorkshopPage {
+                items,
+                request,
+                next,
+                total: Field::Value {
+                    value: total,
+                    source: DataSource::UnifiedMessages,
+                },
+            },
+            report: SourceReport {
+                source: DataSource::UnifiedMessages,
+                degraded: if degraded {
+                    vec![Degradation {
+                        source: DataSource::UnifiedMessages,
+                        reason: DegradationReason::FieldUnavailable,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
+}
+
+impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWorkshopProvider<S> {
+    fn capabilities(&self) -> CapabilityReport {
+        self.capability_report()
+    }
+
+    fn details<'a>(
+        &'a self,
+        item_id: WorkshopId,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+        Box::pin(async move {
+            let items = self
+                .source
+                .published_file_details(None, &[item_id.get()])
+                .await
+                .map_err(workshop_error)?;
+            let item = items
+                .iter()
+                .find(|item| item.published_file_id == item_id.get())
+                .ok_or_else(|| {
+                    WorkshopError::new(
+                        WorkshopErrorCode::NotFound,
+                        "the service returned no item with this identity",
+                        RetryAdvice::Never,
+                    )
+                })?;
+            ensure_success(item)?;
+            Ok(detail_from_published_file(item))
+        })
+    }
+
+    fn search<'a>(
+        &'a self,
+        query: WorkshopQuery,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>> {
+        Box::pin(async move {
+            let (request, page) = self.request_for(query)?;
+            let response = self
+                .source
+                .published_file_search(request)
+                .await
+                .map_err(workshop_error)?;
+            Ok(self.page_from_response(response, page))
+        })
+    }
+
+    fn author_items<'a>(
+        &'a self,
+        _query: AuthorQuery,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>> {
+        Box::pin(async move { Err(unsupported()) })
+    }
+
+    fn personal_items<'a>(
+        &'a self,
+        _authorization: Authorization,
+        _query: PersonalQuery,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>> {
+        Box::pin(async move { Err(unsupported()) })
+    }
+
+    fn comments<'a>(
+        &'a self,
+        _query: CommentQuery,
+    ) -> sc_workshop::BoxFuture<
+        'a,
+        WorkshopResult<Sourced<WorkshopPage<sc_workshop::WorkshopComment>>>,
+    > {
+        Box::pin(async move { Err(unsupported()) })
+    }
+
+    fn set_subscribed<'a>(
+        &'a self,
+        _request: InteractionRequest,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+        Box::pin(async move { Err(unsupported()) })
+    }
+
+    fn set_favorited<'a>(
+        &'a self,
+        _request: InteractionRequest,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
+        Box::pin(async move { Err(unsupported()) })
+    }
+}
+
+/// Whether the service's own result for one item is the success result.
+///
+/// The result number is carried, not interpreted: only `1` is treated as success, and anything else is
+/// reported as a refusal rather than translated into a guessed meaning.
+fn ensure_success(item: &ProtoPublishedFileDetails) -> WorkshopResult<()> {
+    if item.result == 1 {
+        return Ok(());
+    }
+    Err(WorkshopError::new(
+        WorkshopErrorCode::AccessDenied,
+        "the service did not return this item",
+        RetryAdvice::Never,
+    ))
+}
+
+/// The account identity used by interaction tests.
+#[cfg(test)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_types::Utf8Text;
+    use sc_workshop::AccountId;
+    use std::sync::Mutex;
+
+    /// A synthetic source: fixed items and pages, and a recorded request log.
+    struct SyntheticSource {
+        details: Vec<ProtoPublishedFileDetails>,
+        page: sc_protocol::ProtoPublishedFileQueryFilesResponse,
+        failure: Option<AccountContentProbeCause>,
+        requests: Mutex<Vec<QueryFilesRequest>>,
+    }
+
+    impl SyntheticSource {
+        fn new(details: Vec<ProtoPublishedFileDetails>, total: u32) -> Self {
+            Self {
+                details: details.clone(),
+                page: sc_protocol::ProtoPublishedFileQueryFilesResponse {
+                    total,
+                    published_file_details: details,
+                    next_cursor: None,
+                },
+                failure: None,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing(cause: AccountContentProbeCause) -> Self {
+            Self {
+                details: Vec::new(),
+                page: sc_protocol::ProtoPublishedFileQueryFilesResponse::default(),
+                failure: Some(cause),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    fn error(cause: AccountContentProbeCause) -> AccountContentProbeError {
+        AccountContentProbeError {
+            stage: crate::AccountContentProbeStage::PublishedFileDetails,
+            cause,
+            result: None,
+            product_info_pages_received: None,
+            product_info_response_pending: None,
+            product_info_diagnostics: None,
+        }
+    }
+
+    impl PublishedFileSource for SyntheticSource {
+        fn published_file_details<'a>(
+            &'a self,
+            _app_id: Option<u32>,
+            _published_file_ids: &'a [u64],
+        ) -> crate::BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>
+        {
+            Box::pin(async move {
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(self.details.clone()),
+                }
+            })
+        }
+
+        fn published_file_search<'a>(
+            &'a self,
+            request: QueryFilesRequest,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                self.requests.lock().expect("lock").push(request);
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(self.page.clone()),
+                }
+            })
+        }
+
+        fn published_file_can_subscribe<'a>(
+            &'a self,
+            _published_file_id: u64,
+        ) -> crate::BoxFuture<'a, Result<bool, AccountContentProbeError>> {
+            Box::pin(async move { Ok(true) })
+        }
+    }
+
+    fn item(id: u64) -> ProtoPublishedFileDetails {
+        ProtoPublishedFileDetails {
+            result: 1,
+            published_file_id: id,
+            creator: Some(76_561_197_999_999_999),
+            consumer_app_id: Some(431_960),
+            title: Some("A synthetic wallpaper".to_owned()),
+            file_size: 4_194_304,
+            preview_url: Some("https://example.invalid/preview.jpg".to_owned()),
+            time_created: 1_700_000_000,
+            time_updated: 1_700_000_100,
+            subscriptions: 12,
+            favorited: 3,
+            tags: vec!["Synthetic".to_owned()],
+            ..ProtoPublishedFileDetails::default()
+        }
+    }
+
+    fn provider(source: SyntheticSource) -> SessionWorkshopProvider<SyntheticSource> {
+        SessionWorkshopProvider::new(Arc::new(source))
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn the_capability_report_advertises_what_is_implemented_and_what_is_not() {
+        let capabilities = provider(SyntheticSource::new(Vec::new(), 0)).capabilities();
+        assert!(capabilities.supports(WorkshopCapability::Details));
+        assert!(capabilities.supports(WorkshopCapability::Search));
+        for missing in [
+            WorkshopCapability::AuthorItems,
+            WorkshopCapability::PersonalItems,
+            WorkshopCapability::Comments,
+            WorkshopCapability::Subscribe,
+            WorkshopCapability::Favorite,
+        ] {
+            assert!(
+                !capabilities.supports(missing),
+                "{missing:?} is not implemented and must not be advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn details_maps_the_item_and_reports_a_missing_one_as_not_found() {
+        let details =
+            block_on(provider(SyntheticSource::new(vec![item(7)], 0)).details(WorkshopId::new(7)))
+                .expect("details");
+        assert_eq!(details.value.summary.id, WorkshopId::new(7));
+        assert_eq!(
+            details.value.summary.title,
+            Field::Value {
+                value: Utf8Text::new("A synthetic wallpaper"),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            details.value.file_size,
+            Field::Value {
+                value: 4_194_304,
+                source: DataSource::UnifiedMessages
+            }
+        );
+
+        // An item the service did not return is not found, and an item it returned with another result is a
+        // refusal: neither becomes a fabricated detail.
+        let missing =
+            block_on(provider(SyntheticSource::new(vec![item(8)], 0)).details(WorkshopId::new(7)))
+                .expect_err("must not be found");
+        assert_eq!(missing.code, WorkshopErrorCode::NotFound);
+
+        let mut refused = item(7);
+        refused.result = 9;
+        let refused =
+            block_on(provider(SyntheticSource::new(vec![refused], 0)).details(WorkshopId::new(7)))
+                .expect_err("must be refused");
+        assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn a_transport_failure_is_reported_as_retryable_and_a_protocol_one_is_not() {
+        let transport = block_on(
+            provider(SyntheticSource::failing(
+                AccountContentProbeCause::RemoteClosed,
+            ))
+            .details(WorkshopId::new(7)),
+        )
+        .expect_err("transport failure");
+        assert_eq!(transport.code, WorkshopErrorCode::TemporarilyUnavailable);
+        assert!(transport.retry.is_automatic());
+
+        let protocol = block_on(
+            provider(SyntheticSource::failing(AccountContentProbeCause::Protocol))
+                .details(WorkshopId::new(7)),
+        )
+        .expect_err("protocol failure");
+        assert_eq!(protocol.code, WorkshopErrorCode::InvalidInput);
+        assert!(!protocol.retry.is_automatic());
+    }
+
+    #[test]
+    fn a_search_builds_the_page_and_the_next_window_from_the_total() {
+        let source = SyntheticSource::new(vec![item(1), item(2)], 5);
+        let result = block_on(provider(source).search(WorkshopQuery {
+            text: Some(Utf8Text::new("synthetic")),
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 2).expect("page"),
+            ..WorkshopQuery::default()
+        }))
+        .expect("search");
+        assert_eq!(result.value.items.len(), 2);
+        assert_eq!(
+            result.value.total,
+            Field::Value {
+                value: 5,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            result.value.next,
+            Some(PageRequest {
+                offset: 2,
+                limit: 2
+            })
+        );
+        assert_eq!(
+            result.value.request,
+            PageRequest {
+                offset: 0,
+                limit: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_search_refuses_a_filter_or_sort_this_build_cannot_express() {
+        let source = SyntheticSource::new(vec![item(1)], 1);
+        // No App, a content-type filter and a visibility filter are all refused rather than dropped.
+        let no_app =
+            block_on(provider(source).search(WorkshopQuery::default())).expect_err("needs an app");
+        assert_eq!(no_app.code, WorkshopErrorCode::InvalidInput);
+
+        let source = SyntheticSource::new(vec![item(1)], 1);
+        let filtered = block_on(provider(source).search(WorkshopQuery {
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                content_types: vec![sc_workshop::WorkshopContentType::Video],
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            ..WorkshopQuery::default()
+        }))
+        .expect_err("cannot express a content type");
+        assert_eq!(filtered.code, WorkshopErrorCode::Unsupported);
+
+        let source = SyntheticSource::new(vec![item(1)], 1);
+        let sort = block_on(provider(source).search(WorkshopQuery {
+            sort: WorkshopSort::MostFavorited,
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            ..WorkshopQuery::default()
+        }))
+        .expect_err("no favourites ranking");
+        assert_eq!(sort.code, WorkshopErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn the_seam_client_accepts_the_providers_details_and_search() {
+        // The client applies the seam's own contract validation - field sources, degradation uniqueness, page
+        // windows - so driving the provider through it is what proves the mapping satisfies the seam rather
+        // than only looking right.
+        let source = SyntheticSource::new(vec![item(7)], 1);
+        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(source)));
+        let details = block_on(client.details(WorkshopId::new(7))).expect("client details");
+        assert_eq!(details.value.summary.id, WorkshopId::new(7));
+        assert_eq!(details.report.source, DataSource::UnifiedMessages);
+
+        let source = SyntheticSource::new(vec![item(1), item(2)], 5);
+        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(source)));
+        let page = block_on(client.search(WorkshopQuery {
+            text: Some(Utf8Text::new("synthetic")),
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 2).expect("page"),
+            ..WorkshopQuery::default()
+        }))
+        .expect("client search");
+        assert_eq!(page.value.items.len(), 2);
+        assert_eq!(
+            page.value.next,
+            Some(PageRequest {
+                offset: 2,
+                limit: 2
+            })
+        );
+
+        // A capability the provider does not advertise is refused by the client before the provider runs.
+        let refused = block_on(client.author_items(sc_workshop::AuthorQuery {
+            author_id: AccountId::new(1),
+            sort: WorkshopSort::Relevance,
+            filter: sc_workshop::WorkshopFilter::default(),
+            page: PageRequest::new(0, 10).expect("page"),
+        }))
+        .expect_err("unadvertised capability");
+        assert_eq!(refused.code, WorkshopErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn every_unimplemented_operation_reports_unsupported() {
+        let provider = provider(SyntheticSource::new(vec![item(1)], 1));
+        let account = AccountId::new(1);
+        let authorization = Authorization {
+            account_id: account,
+        };
+        let interaction = InteractionRequest {
+            item_id: WorkshopId::new(1),
+            authorization,
+            enabled: true,
+        };
+        assert_eq!(
+            block_on(provider.author_items(AuthorQuery {
+                author_id: account,
+                sort: WorkshopSort::Relevance,
+                filter: sc_workshop::WorkshopFilter::default(),
+                page: PageRequest::new(0, 10).expect("page"),
+            }))
+            .expect_err("author items")
+            .code,
+            WorkshopErrorCode::Unsupported
+        );
+        assert_eq!(
+            block_on(provider.personal_items(
+                authorization,
+                sc_workshop::PersonalQuery {
+                    account_id: account,
+                    list: sc_workshop::PersonalList::Published,
+                    sort: WorkshopSort::Relevance,
+                    filter: sc_workshop::WorkshopFilter::default(),
+                    page: PageRequest::new(0, 10).expect("page"),
+                }
+            ))
+            .expect_err("personal items")
+            .code,
+            WorkshopErrorCode::Unsupported
+        );
+        assert_eq!(
+            block_on(provider.set_subscribed(interaction))
+                .expect_err("subscribe")
+                .code,
+            WorkshopErrorCode::Unsupported
+        );
+        assert_eq!(
+            block_on(provider.set_favorited(interaction))
+                .expect_err("favorite")
+                .code,
+            WorkshopErrorCode::Unsupported
+        );
+    }
+}

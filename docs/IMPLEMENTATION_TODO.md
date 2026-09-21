@@ -998,7 +998,14 @@ Status: `[~]`
   `read_published_file_details`, `search_published_files` and `read_published_file_can_subscribe` - behind
   the `PublishedFileSource` trait, so a Workshop provider can hold the seam instead of the concrete session
   type; the receipt-returning probes wrap those same reads rather than duplicating the call path. Details and
-  search have typed calls and harness modes:
+  search are now served by a real provider: `sc-content::SessionWorkshopProvider` implements the seam's
+  `WorkshopProvider` over an injected `Arc<dyn PublishedFileSource>`, mapping `details` and `search` onto the
+  published-file reads and reporting `Unsupported` for author, personal, comment, subscribe and favorite
+  operations, with a capability matrix that advertises exactly that. A query filter or sort this build cannot
+  express is refused rather than dropped, so a caller is told instead of silently getting something else.
+  Driving the provider through the seam's own `WorkshopClient` is what its tests assert, so the mapping
+  satisfies the seam's field-source, degradation and page-window contracts. Details and search also have
+  typed calls and harness modes:
   `workshop-details` reads one item through `PublishedFile.GetDetails#1`, `workshop-search` runs a bounded
   text search through `PublishedFile.QueryFiles#1` (page and page size validated before any request, ranking
   taken from the generated `EPublishedFileQueryType` member), and `CanSubscribe` has its codec and client
