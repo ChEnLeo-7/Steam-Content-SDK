@@ -1374,7 +1374,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
         }
 
-        bounded_step("resolution", async {
+        if bounded_step("resolution", async {
             let mut resolution = provider
                 .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
                 .await;
@@ -1393,9 +1393,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 ),
             }
         })
-        .await;
+        .await
+        .is_none()
+        {
+            // A step that expired left a read in flight, and dropping it closed the link; reconnect so the
+            // remaining steps report their own behaviour rather than a connection the deadline took down.
+            recover_connection(&provider, "after_timeout", true).await;
+        }
 
-        bounded_step("details", async {
+        if bounded_step("details", async {
             let mut details = provider
                 .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
                 .await;
@@ -1420,9 +1426,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 ),
             }
         })
-        .await;
+        .await
+        .is_none()
+        {
+            // A step that expired left a read in flight, and dropping it closed the link; reconnect so the
+            // remaining steps report their own behaviour rather than a connection the deadline took down.
+            recover_connection(&provider, "after_timeout", true).await;
+        }
 
-        bounded_step("search", async {
+        if bounded_step("search", async {
             let mut search = provider
                 .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
                 .await;
@@ -1447,9 +1459,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 ),
             }
         })
-        .await;
+        .await
+        .is_none()
+        {
+            // A step that expired left a read in flight, and dropping it closed the link; reconnect so the
+            // remaining steps report their own behaviour rather than a connection the deadline took down.
+            recover_connection(&provider, "after_timeout", true).await;
+        }
 
-        bounded_step("user_files", async {
+        if bounded_step("user_files", async {
             // The account's own files: the SteamID comes from the caller when given, and otherwise from what
             // the CM said about the account that just signed in.
             let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
@@ -1470,9 +1488,15 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 ),
             }
         })
-        .await;
+        .await
+        .is_none()
+        {
+            // A step that expired left a read in flight, and dropping it closed the link; reconnect so the
+            // remaining steps report their own behaviour rather than a connection the deadline took down.
+            recover_connection(&provider, "after_timeout", true).await;
+        }
 
-        bounded_step("facade", async {
+        if bounded_step("facade", async {
             // The composed path: the engine builds the Workshop facade over this same session, so the reading
             // covers what a host would actually call rather than only the provider probe.
             let engine_session: Arc<dyn sc_content::SessionProvider> = provider.clone();
@@ -1537,7 +1561,13 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=construct error={error:?}"),
             }
         })
-        .await;
+        .await
+        .is_none()
+        {
+            // A step that expired left a read in flight, and dropping it closed the link; reconnect so the
+            // remaining steps report their own behaviour rather than a connection the deadline took down.
+            recover_connection(&provider, "after_timeout", true).await;
+        }
     }
 
     if probe == AccountProbe::PublishedFileDetails {
