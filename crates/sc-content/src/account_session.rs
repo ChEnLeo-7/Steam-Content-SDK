@@ -1321,7 +1321,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             };
             let id = format!("cdn-{index}");
             receipt.server_records.push(format!(
-                "{id} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
+                "{id} host_len={} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
+                host.len(),
                 server.source_id,
                 server.cell_id,
                 server.load,
