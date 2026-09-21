@@ -957,7 +957,11 @@ need Steam's published-file service methods, and neither `tools/schema/schema-lo
 method. The repository policy requires exact, individually reviewed schema paths with commit and SHA-256
 locks for external protocol inputs, so this is a governance step rather than a coding one: the exact path
 must be named, reviewed and locked before any typed dispatch is written, and guessing field numbers is
-prohibited by ADR 0020. What can proceed without that decision is everything that does not speak to Steam -
+prohibited by ADR 0020. The exact decision the owner is asked to make, with the candidate files, their SHA-256s, their import
+closure and the method inventory, is written down in `docs/schema-review-request-workshop.md`; that file is a
+request, not an approval.
+
+What can proceed without that decision is everything that does not speak to Steam -
 the provider seam (done), synthetic fixtures, and availability, rate-limit and retry policy over the
 existing seam. The `depots=0` reconciliation point recorded in `progress.md` is resolved and pinned
 offline: the depot set had been read by a walker that only understood the binary encoding while
