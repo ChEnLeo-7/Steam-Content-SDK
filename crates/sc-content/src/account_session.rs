@@ -1304,6 +1304,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 continue;
             };
             let id = format!("cdn-{index}");
+            receipt.server_records.push(format!(
+                "{id} source_id={:?} cell_id={:?} load={:?} vhost_present={} china_only={:?} https_support={:?}",
+                server.source_id,
+                server.cell_id,
+                server.load,
+                server.vhost.as_deref().is_some_and(|value| !value.is_empty()),
+                server.use_as_proxy,
+                server.https_support,
+            ));
             // A record that mandates HTTPS, or that says nothing, is tried over HTTPS first; the plain HTTP
             // form is added as a second candidate unless the record forbids it, because the pinned reference
             // reaches these nodes over HTTP and an https-only attempt was refused. Failover then decides which
@@ -2731,6 +2740,9 @@ pub struct ManifestReceipt {
     pub signature_bytes: u64,
     /// Candidates whose server record only advertises plain HTTP, so the request had to use it.
     pub plain_http_candidates: u32,
+    /// One redacted line per server record the probe received, so node selection can be compared field by field
+    /// with the reference. Hosts, tokens and paths never appear here.
+    pub server_records: Vec<String>,
     /// Whether the validated model still holds encrypted names.
     pub filenames_encrypted: bool,
     /// Short stable word for the CDN failure, so a live line separates auth from TLS from network.
