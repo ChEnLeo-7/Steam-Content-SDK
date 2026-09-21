@@ -1647,3 +1647,38 @@ re-issuing it would only repeat the answer. `reconnect` never re-sends an operat
 deliberately the host's own decision. The product-side follow-up - a maintenance step that also drains the
 socket, so a long data plane does not need a recovery at all - is the next slice, and it needs a bounded
 read path plus tests rather than a line change.
+
+### Both depots and the Workshop resolution, in one live session
+
+The run that follows the recovery change is the first complete one since the W2 closing session:
+
+```text
+SC_MANIFEST depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
+  sha256=54c125cf... files=6301 chunks=5153 crc_matched=64 crc_mismatched=0
+  chunk_checksum_verified=true stream_bytes_read=310 content_events=2 signature_bytes=128
+  attempts=[cdn-0-https-ownua:ok]
+SC_MANIFEST depot_id=431966 manifest_id=5369633619945201395 received_bytes=9643
+  sha256=e1297b2c... files=76 chunks=74 chunks_downloaded=64 chunk_bytes=7294991
+  crc_matched=64 crc_mismatched=0 chunk_checksum_verified=true stream_bytes_read=262144
+  content_events=2 signature_bytes=128 cause=None
+  attempts=[cdn-0 https both transport | cdn-0-http-ownua:unauthorized/403 | cdn-1 https both
+            transport | cdn-1-http-ownua:ok]
+SC_PROBE_RECOVERY probe=workshop reconnected=true replayable=0 abandoned=0
+SC_WORKSHOP depots=2 buffer_bytes=12821 numeric_depot_keys=2 structure_error=None
+  facts_error=None workshop_depot=Some(431960) sources=[431961:own | 431966:own] cause=None
+SC_SESSION_MAINTENANCE steps=5 heartbeats=0 reconnects=0
+```
+
+Three things this establishes. Depot 431966's reading reproduces the closing session's numbers exactly
+(`9643` bytes, SHA-256 `e1297b2c...`, 76 files, 74 chunks), so the pipeline is stable across sessions and not
+a lucky run. The Workshop resolution was delivered by the recovery path - the probe that runs last found a
+dead connection, `reconnected=true`, and the re-issue returned `depots=2` with `structure_error=None`,
+which is the reading the `depots=0` investigation set out to obtain. And a `403` on one candidate
+(`cdn-0-http-ownua:unauthorized/403`) was followed by failover to `cdn-1` rather than a failed run, which is
+the CDN failover design doing its job on live content.
+
+`heartbeats=0` in this run is itself informative: our own CM traffic kept refreshing `last_sent`, so
+maintenance found nothing due at each tick. Together with the previous run's `heartbeats=1` and a connection
+that still died, the evidence says a heartbeat is not what keeps this connection alive - a maintenance step
+that also reads the socket is the product-side fix still owed, and the host-level recovery is what delivered
+this reading in the meantime.
