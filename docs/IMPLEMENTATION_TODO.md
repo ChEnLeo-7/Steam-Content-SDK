@@ -356,6 +356,21 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   source does not hold not being retried, and the chunk ceiling bounding one call while `not_fetched`
   accounts for the rest.
 
+  **What is now live-verified, and what is not.** The live runs fetch chunks over the CDN with the granted
+  key and token and verify them: depots 431961 and 431966 each reported `crc_matched=64
+  crc_mismatched=0` with `chunk_checksum_verified=true`, after decrypting each chunk, decompressing it by
+  the payload's own four-byte magic and hashing the result with Steam's Adler-32. The fetch, decryption,
+  decompression, checksum rule and the ADR 0020 bounds (a 64-chunk sample, two attempts per chunk) are
+  therefore exercised on real content.
+
+  Still not live-verified: driving that work through the `sc-download` engine and reading it through
+  `sc-stream`. The blocker is named rather than suspected: the engine decodes through
+  `sc_depot::decode_chunk`, which dispatches on the download model's `compression`, and a real manifest
+  carries no compression at all - its payload declares it. `decode_self_describing_chunk` exists for that
+  reason and is what the live path uses, so the engine path needs either a model value meaning "take it
+  from the payload" or a call site that routes a real manifest to the self-describing decoder. Both are
+  small, and the evidence for choosing is the reference reading recorded in ADR 0019.
+
   **An explicit outbound proxy is now supported, because this environment needs one.** The transport
   rejected every non-direct policy; it now reaches a target through a caller-named endpoint:
   `ProxyPolicy::Http { host, port }` sends a plain request with an absolute request target
