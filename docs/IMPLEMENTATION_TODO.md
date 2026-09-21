@@ -99,7 +99,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   download item lands a checksummed chunk is reported as missing and an unchecked one as absent, so the
   line already distinguishes coverage from verification.
 
-- [ ] Add the `manifest` live probe. The wiring is scoped: build `sc_cdn::DepotAccess` from the
+- [x] Add the `manifest` live probe. It runs as `manifest --account <name>` and its `SC_MANIFEST` line
+  reports exactly the approved set and nothing else: `received_bytes`, its `sha256`, `files`, `chunks`,
+  `chunks_with_crc`, `chunks_without_crc`, `crc_matched`, `crc_mismatched`, `crc_absent`, `crc_missing`,
+  `signature_bytes`, `filenames_encrypted`, the structural-preflight outcome (`cause`/`result`) and the
+  redacted diagnostics this work needed (`attempts`, `url_shapes`, `servers` by source id and lengths,
+  token lengths and character classes, code bit length). No URL, token, request code or manifest content
+  is ever printed: the URL is built inside `sc-cdn`, the shapes report only segment/length counts, and the
+  repository secret scan runs in `./scripts/check.sh`. The probe has been run live repeatedly; item 5
+  below is the reading that its output still needs.
+- [ ] Original wiring note, kept for the record: build `sc_cdn::DepotAccess` from the
   identities the provider already resolves (App, Depot, manifest, the granted Depot key, the request
   code) plus `Vec<CdnCandidate>` and one `CandidateAuthorization` per candidate, construct
   `CdnClient::new`, call `fetch_manifest`, then `parse_downloaded_manifest`. It must stay inside the
