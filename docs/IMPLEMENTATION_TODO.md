@@ -362,8 +362,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 
 ## Cleanups And Open Decisions
 
-- [ ] Remove or justify the now-unused `send_legacy_request` path and the matching legacy branch whose
-  only caller was the fabricated `ClientGetLicenses` request.
+- [x] Remove or justify the now-unused `send_legacy_request` path and the matching legacy branch whose
+  only caller was the fabricated `ClientGetLicenses` request. Removal was the honest choice: the path had
+  no caller anywhere in the workspace or the harnesses, the depot-key request the legacy family exists for
+  travels as a typed message (`TypedMessage::ClientGetDepotDecryptionKey`), and the pinned commit has no
+  such EMsg at all, so the justification the doc comment carried was superseded by evidence. Removed with
+  the path: `AsyncCmClientError::InvalidLegacyRequest`, `LegacyMessageKind::ClientGetLicenses`,
+  `DispatchedMessage::LegacyClientGetLicenses`, `DispatchError::{BasicHeaderRequired, InvalidLegacyBody}`,
+  the message-id constant for the absent EMsg, the decode branch that only that request reached, the
+  service-layer arm that mapped its error, and the two tests that exercised the fabricated request.
+  `./scripts/check.sh` and `./scripts/check-schema.sh` both pass afterwards.
 - [ ] Decide the `App -> PackageId` route. The license list is never pushed to this session, so the
   Package link needs a reviewed route outside the current schema closure, or an explicit decision that
   the Depot key is the operative authorization evidence.

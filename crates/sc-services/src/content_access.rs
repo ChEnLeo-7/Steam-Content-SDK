@@ -355,8 +355,7 @@ fn map_async_provider_error(
         | AsyncCmClientError::InvalidContentServerRequest
         | AsyncCmClientError::ContentServerListTooLarge { .. }
         | AsyncCmClientError::Typed(_)
-        | AsyncCmClientError::LicensePackageIdInvalid
-        | AsyncCmClientError::InvalidLegacyRequest => ContentAccessFailure::InvalidResponse,
+        | AsyncCmClientError::LicensePackageIdInvalid => ContentAccessFailure::InvalidResponse,
         _ => ContentAccessFailure::Transport,
     };
     ContentAccessProviderError { stage, failure }

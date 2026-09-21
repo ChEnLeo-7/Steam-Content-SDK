@@ -1,5 +1,5 @@
 use super::{
-    BasicHeader, EMsg, LegacyHeaderKind, MessageError, MessageLimits, MessageRouter, ProtoError,
+    EMsg, LegacyHeaderKind, MessageError, MessageLimits, MessageRouter, ProtoError,
     ProtoHeaderFields, ProtoLimits, RouteError, RouteOutcome, TypedCmMessage,
 };
 use sc_proto::{ClientServiceMethodLegacy, ClientServiceMethodLegacyResponse, ProtoMessage};
@@ -15,7 +15,6 @@ pub enum LegacyMessageKind {
     ClientLoggedOff,
     ClientGetDepotDecryptionKey,
     ClientGetDepotDecryptionKeyResponse,
-    ClientGetLicenses,
     ServiceMethod,
     ServiceMethodResponse,
     Unknown,
@@ -35,7 +34,6 @@ impl LegacyMessageKind {
             super::message_ids::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE => {
                 Self::ClientGetDepotDecryptionKeyResponse
             }
-            super::message_ids::CLIENT_GET_LICENSES => Self::ClientGetLicenses,
             super::message_ids::CLIENT_SERVICE_METHOD_LEGACY => Self::ServiceMethod,
             super::message_ids::CLIENT_SERVICE_METHOD_LEGACY_RESPONSE => {
                 Self::ServiceMethodResponse
@@ -64,9 +62,6 @@ pub struct LegacyServiceMethodResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchedMessage {
     Typed(TypedCmMessage),
-    LegacyClientGetLicenses {
-        header: BasicHeader,
-    },
     LegacyServiceMethod {
         message: LegacyServiceMethod,
         header: ProtoHeaderFields,
@@ -84,8 +79,6 @@ pub enum DispatchError {
     Typed(super::TypedMessageError),
     MissingMethodName,
     InvalidMethodResponse { expected: String, actual: String },
-    BasicHeaderRequired { emsg: EMsg },
-    InvalidLegacyBody { emsg: EMsg, actual: u64 },
     Route(RouteError),
 }
 
@@ -101,12 +94,6 @@ impl fmt::Display for DispatchError {
                     formatter,
                     "service method response {actual} does not match {expected}"
                 )
-            }
-            Self::BasicHeaderRequired { emsg } => {
-                write!(formatter, "legacy message {emsg} requires a basic header")
-            }
-            Self::InvalidLegacyBody { emsg, actual } => {
-                write!(formatter, "legacy message {emsg} has body length {actual}")
             }
             Self::Route(error) => error.fmt(formatter),
         }
@@ -174,19 +161,6 @@ pub fn dispatch_message(
                 header,
             })
         }
-        LegacyMessageKind::ClientGetLicenses => {
-            let super::MessageHeader::Basic(header) = message.header else {
-                return Err(DispatchError::BasicHeaderRequired { emsg: message.emsg });
-            };
-            if !message.body.is_empty() {
-                return Err(DispatchError::InvalidLegacyBody {
-                    emsg: message.emsg,
-                    actual: u64::try_from(message.body.len())
-                        .map_err(|_| DispatchError::Proto(ProtoError::ArithmeticOverflow))?,
-                });
-            }
-            Ok(DispatchedMessage::LegacyClientGetLicenses { header })
-        }
         _ => Ok(DispatchedMessage::Typed(super::decode_typed_message(
             input,
             legacy_header,
@@ -232,7 +206,7 @@ pub fn validate_service_method_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{encode_basic_message, encode_protobuf_message_with_header, WireJobId};
+    use crate::{encode_protobuf_message_with_header, WireJobId};
 
     fn limits() -> (MessageLimits, ProtoLimits) {
         (
@@ -327,50 +301,6 @@ mod tests {
         assert!(matches!(
             validate_service_method_response(&request, &response),
             Err(DispatchError::InvalidMethodResponse { .. })
-        ));
-    }
-
-    #[test]
-    fn dispatches_empty_legacy_license_request_and_rejects_body() {
-        let (message_limits, proto_limits) = limits();
-        let request = encode_basic_message(
-            EMsg::new(crate::message_ids::CLIENT_GET_LICENSES),
-            crate::BasicHeader {
-                source_job: WireJobId::new(9),
-                ..crate::BasicHeader::default()
-            },
-            &[],
-            message_limits,
-        )
-        .unwrap();
-        let DispatchedMessage::LegacyClientGetLicenses { header } = dispatch_message(
-            &request,
-            LegacyHeaderKind::Basic,
-            message_limits,
-            proto_limits,
-            2,
-        )
-        .unwrap() else {
-            panic!("expected legacy license request")
-        };
-        assert_eq!(header.source_job, WireJobId::new(9));
-
-        let with_body = encode_basic_message(
-            EMsg::new(crate::message_ids::CLIENT_GET_LICENSES),
-            crate::BasicHeader::default(),
-            &[1],
-            message_limits,
-        )
-        .unwrap();
-        assert!(matches!(
-            dispatch_message(
-                &with_body,
-                LegacyHeaderKind::Basic,
-                message_limits,
-                proto_limits,
-                2,
-            ),
-            Err(DispatchError::InvalidLegacyBody { .. })
         ));
     }
 }

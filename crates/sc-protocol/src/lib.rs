@@ -351,7 +351,6 @@ pub mod message_ids {
     /// Returns the requested Depot decryption key.
     pub const CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE: u32 = 5_439;
     /// Requests the authenticated account's legacy package license list.
-    pub const CLIENT_GET_LICENSES: u32 = 728;
     /// Returns the authenticated account's package license list.
     pub const CLIENT_LICENSE_LIST: u32 = 780;
     /// PICS access-token request.

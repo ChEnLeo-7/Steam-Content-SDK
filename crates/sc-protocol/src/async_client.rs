@@ -1,9 +1,9 @@
 use super::{
-    decode_message, decode_typed_message, encode_client_heartbeat, encode_extended_message,
+    decode_message, decode_typed_message, encode_client_heartbeat,
     encode_protobuf_message_with_header, AsyncCmChannel, AsyncTcpChannel, AsyncTcpLink,
     AsyncTcpLinkConfig, AsyncTcpLinkError, BeginAuthSessionViaCredentialsRequest,
     BeginAuthSessionViaCredentialsResponse, ClientHeartbeat, CmClientConfig, CmDiscovery,
-    CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg, ExtendedHeader,
+    CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg,
     GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse, LegacyHeaderKind,
     MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoClientHello,
     ProtoError, ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse,
@@ -91,7 +91,6 @@ pub enum AsyncCmClientError {
         result: Option<i32>,
     },
     InvalidDepotKeyRequest,
-    InvalidLegacyRequest,
     DepotKeyFailed {
         result: i32,
     },
@@ -169,9 +168,6 @@ impl fmt::Display for AsyncCmClientError {
             }
             Self::InvalidDepotKeyRequest => {
                 formatter.write_str("Depot Key request identities must be non-zero")
-            }
-            Self::InvalidLegacyRequest => {
-                formatter.write_str("legacy request must not carry the protobuf EMsg flag")
             }
             Self::DepotKeyFailed { result } => {
                 write!(formatter, "Depot Key request failed with result {result}")
@@ -1035,53 +1031,6 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             safety,
         )
         .await
-    }
-
-    /// Sends a basic-header legacy request with a bounded body.
-    ///
-    /// Some older client EMsgs, including `ClientGetLicenses`, are not protobuf-framed requests
-    /// even though their corresponding response is a protobuf message.
-    pub async fn send_legacy_request(
-        &mut self,
-        emsg: EMsg,
-        body: &[u8],
-    ) -> Result<(RequestId, WireJobId), AsyncCmClientError> {
-        self.ensure_session_alive()?;
-        if emsg.is_protobuf() {
-            return Err(AsyncCmClientError::InvalidLegacyRequest);
-        }
-        let body_length =
-            u64::try_from(body.len()).map_err(|_| AsyncCmClientError::AllocationFailed)?;
-        if body_length > self.config.message_limits.max_body_bytes {
-            return Err(super::MessageError::BodyTooLarge {
-                actual: body_length,
-                limit: self.config.message_limits.max_body_bytes,
-            }
-            .into());
-        }
-        let job = self.allocate_wire_job()?;
-        let request_id = self.router.register(emsg)?;
-        let mut pending = PendingRequestGuard::new(&mut self.router, request_id);
-        // The legacy client messages travel under the extended header, which is the only one that can
-        // carry the session identity the pinned reference stamps on every outgoing message. A basic
-        // header has room for the two job identities alone, and a request without identity is a request
-        // the reference never makes - the same defect class that kept PICS ProductInfo unanswered.
-        let payload = encode_extended_message(
-            emsg,
-            ExtendedHeader {
-                source_job: job,
-                steam_id: self.session_steam_id.unwrap_or_default(),
-                session_id: self.session_client_id.unwrap_or_default(),
-                ..ExtendedHeader::default()
-            },
-            body,
-            self.config.message_limits,
-        )?;
-        pending.bind_job(job)?;
-        self.link.send_payload(&payload).await?;
-        self.last_sent = Instant::now();
-        pending.disarm();
-        Ok((request_id, job))
     }
 
     /// Sends a typed request with caller-selected bounded common-header fields.
