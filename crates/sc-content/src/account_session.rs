@@ -1,3 +1,4 @@
+use crate::chunk_download::{ChunkDownloadLimits, ExpectedChunk};
 use crate::product_info::read_product_info;
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
@@ -1472,6 +1473,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             None => word.to_owned(),
         };
         let mut attempts: Vec<String> = Vec::new();
+        // The client that fetched the manifest is consumed by the fetch, so the node and authorization that
+        // answered are kept here and a client over them drives the bounded chunk download below.
+        let mut successful: Option<(sc_cdn::CdnCandidate, sc_cdn::CandidateAuthorization)> = None;
         // The shape of the URL each attempt actually sends, without any value from it: the number of path
         // segments, the length of the last segment and the query's length. A missing token or request code
         // shows up here.
@@ -1566,6 +1570,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
                     Ok(Ok(value)) => {
                         attempts.push(format!("{attempt_label}:ok"));
+                        successful = Some((candidate.clone(), authorization.clone()));
                         fetched = Some(value);
                         break;
                     }
@@ -1705,11 +1710,108 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 receipt.chunks = summary.chunks;
                 receipt.chunks_with_crc = summary.chunks_with_crc;
                 receipt.chunks_without_crc = summary.chunks_without_crc;
-                // No chunk bytes are downloaded yet, so a chunk that states a checksum is reported as missing
-                // rather than as verified, and one without a checksum as absent. The download item replaces
-                // these with the counts `sc_depot::verify_chunk_checksums` produces from real bytes.
+                // A bounded sample of the manifest's chunks is fetched through the node that answered, so the
+                // checksum counts below come from received bytes rather than from coverage alone. Chunks the
+                // ceiling leaves out stay counted as missing, never as verified.
                 receipt.crc_absent = summary.chunks_without_crc;
                 receipt.crc_missing = summary.chunks_with_crc;
+                if let Some((chunk_candidate, chunk_authorization)) = successful.as_ref() {
+                    if let Ok(container) = sc_depot::extract_manifest_container(
+                        &bytes,
+                        sc_depot::ManifestContainerLimits::default(),
+                    ) {
+                        if let Ok(validated) = sc_depot::decode_content_manifest_envelope_with_key(
+                            identity,
+                            &container,
+                            sc_depot::ContentManifestDecodeLimits::default(),
+                            sc_depot::ContentManifestLimits::default(),
+                            Some(&depot_key),
+                        ) {
+                            let expected: Vec<ExpectedChunk> = validated
+                                .files()
+                                .iter()
+                                .flat_map(|file| file.chunks().iter())
+                                .map(|chunk| ExpectedChunk {
+                                    id: chunk.id(),
+                                    compressed_size: chunk.size_compressed(),
+                                    checksum: chunk.crc(),
+                                })
+                                .collect();
+                            let limits = ChunkDownloadLimits {
+                                max_chunks: PROBE_CHUNK_SAMPLE,
+                                max_attempts_per_chunk: 2,
+                            };
+                            if let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                                &bundle,
+                                sc_cdn::TlsHttpClientConfig::default(),
+                            ) {
+                                let single = sc_cdn::DepotAccess {
+                                    app_id: sc_types::AppId::new(u64::from(app_id)),
+                                    depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                                    manifest_id: sc_types::ManifestId::new(manifest_id),
+                                    depot_key,
+                                    manifest_request_code: request_code,
+                                    candidates: vec![chunk_candidate.clone()],
+                                    candidate_authorizations: vec![chunk_authorization.clone()],
+                                };
+                                let config = sc_cdn::CdnConfig {
+                                    proxy: match overrides.proxy {
+                                        Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                                            host: host.to_owned(),
+                                            port,
+                                        },
+                                        None => sc_cdn::ProxyPolicy::Direct,
+                                    },
+                                    auth_placement: sc_cdn::AuthPlacement::Query,
+                                    omit_connection_close: true,
+                                    prefer_ipv4: true,
+                                    ..sc_cdn::CdnConfig::default()
+                                };
+                                if let Ok(mut client) = sc_cdn::CdnClient::new(
+                                    http,
+                                    OperatorTrustProfile,
+                                    sc_cdn::NoAuthorizationRefresh,
+                                    single,
+                                    config,
+                                ) {
+                                    let chunks = expected.clone();
+                                    let download = tokio::task::spawn_blocking(move || {
+                                        crate::download_expected_chunks(
+                                            &mut |chunk: &ExpectedChunk| {
+                                                client
+                                                    .fetch_chunk(chunk.id, chunk.compressed_size)
+                                                    .map_err(|error| {
+                                                        sc_download::DownloadError::Source(
+                                                            error.to_string(),
+                                                        )
+                                                    })
+                                            },
+                                            &chunks,
+                                            limits,
+                                        )
+                                    })
+                                    .await;
+                                    if let Ok(Ok(report)) = download {
+                                        receipt.crc_matched = report.matched;
+                                        receipt.crc_mismatched = report.mismatched;
+                                        receipt.crc_absent = report.absent;
+                                        receipt.crc_missing = report.not_fetched.saturating_add(
+                                            report.downloaded.saturating_sub(
+                                                report
+                                                    .matched
+                                                    .saturating_add(report.mismatched)
+                                                    .saturating_add(report.absent),
+                                            ),
+                                        );
+                                        receipt.chunks_downloaded = report.downloaded;
+                                        receipt.chunk_bytes = report.bytes;
+                                        receipt.chunks_not_fetched = report.not_fetched;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 receipt.signature_bytes = summary.signature_bytes;
                 receipt.filenames_encrypted = summary.filenames_encrypted;
             }
@@ -2986,6 +3088,10 @@ pub struct ManifestProbeOverrides<'a> {
     pub proxy: Option<(&'a str, u16)>,
 }
 
+/// How many chunks one probe run downloads. A bounded sample keeps a diagnostic run short while the
+/// checksum counts still come from real bytes.
+const PROBE_CHUNK_SAMPLE: u32 = 64;
+
 /// Counts the character classes of a token so a placement question can be answered without its value.
 fn classify_secret(value: &str) -> String {
     let mut alnum = 0_u32;
@@ -3052,6 +3158,12 @@ pub struct ManifestReceipt {
     pub token_override_loaded: bool,
     /// Whether the operator configured an explicit outbound proxy for this run.
     pub proxy_configured: bool,
+    /// Chunks whose bytes were fetched and compared in this run.
+    pub chunks_downloaded: u32,
+    /// Total bytes those fetched chunks held.
+    pub chunk_bytes: u64,
+    /// Chunks this run's ceiling left unfetched.
+    pub chunks_not_fetched: u32,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,

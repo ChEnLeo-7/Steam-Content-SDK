@@ -370,6 +370,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   one fetch of three chunks that reports a match, a mismatch and an absent checksum with byte totals, and one
   that shows the same retry ceiling, including a fetch that keeps failing.
 
+  **The probe now drives that path, so its checksum counts come from received bytes.** After a manifest
+  parses, the node that answered is reused (the fetching client is consumed by the fetch, so its candidate
+  and authorization are kept) and a bounded sample of up to 64 chunks is fetched through
+  `download_expected_chunks` with two attempts per chunk. The receipt reports `chunks_downloaded`,
+  `chunk_bytes`, `chunks_not_fetched` and real `crc_matched`/`crc_mismatched`/`crc_absent`/`crc_missing`
+  values, and chunks the ceiling leaves out stay counted as missing rather than as verified. The line still
+  cannot be produced here because no run reaches a manifest, but the path it will exercise is complete and
+  its pieces are covered offline (chunk requests with `Range` and a matching `206` in `sc-cdn`, the bounded
+  loop, the stream bridge, and the engine with its checkpoints and registry).
+
   The operator confirmed this host sits behind a soft-router gateway (OpenClash) that is already the
   default proxy for the LAN, and that no proxy port is listening on this host; the default gateway is
   `192.168.2.1`. A transparent route is therefore already in effect for these requests, which is why the
