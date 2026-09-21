@@ -1178,8 +1178,9 @@ decompression, the checksum rule and the Range and cache paths all ran on real c
 The Workshop line is a reading rather than a resolution: the consumer App names `depots/workshopdepot`
 as **431960, its own App id**, the published file's identity is not one of its depots, and this read
 collected no numeric depot ids at all - while the identity probe read `431961` and `431966` from the same
-App. That difference is recorded as an open reconciliation point about which section each read receives,
-not resolved by assumption.
+App. That difference was recorded as an open reconciliation point about which section each read receives,
+not resolved by assumption. It is resolved below (see "The `depots=0` reconciliation"): the two readers
+dispatched on the document's shape differently, and the `workshopdepot` value is a genuine declaration.
 
 ### Phase 8: the data plane composes through one crate-owned call
 
@@ -1458,3 +1459,39 @@ This sweep also supersedes two lines of the round-26 note above: `check-supply-c
 `106 packages, 0 findings` because the owner-reviewed duplicate-version allowlist landed in `936bf8b`, and
 `check-android` passed because the NDK tool wrappers are now exported as that note's fix describes. Both
 of those note lines describe what the suite said before those fixes, not the current state.
+
+### The `depots=0` reconciliation
+
+The open point was not that two probes received different sections. Both read the same AppInfo buffer, and
+they disagreed because they dispatched on its shape differently:
+
+```text
+SC_WORKSHOP ... depots=0 buffer_bytes=<text AppInfo> has_depots=? depot_section_keys=? numeric_depot_keys=?
+                 workshop_depot=Some(431960) ... cause=None
+```
+
+`workshop_depot()` chose its reader from the first byte and read the text document, so it returned the value
+the App declares. The depot set came from `collect_depot_ids()`, which only walked the binary encoding: on a
+text document it fails rather than parsing, and the probe turned that failure into `unwrap_or_default()`, so
+the reading showed an App with no depots and `cause=None` - the two facts came from two readers, one of which
+had never read the document at all. `01a2f57` moved the probe onto the dispatching `read_product_info`, and
+this round pins the whole thing offline:
+
+- `both_readers_agree_on_the_same_consumer_app_info_buffer` reads one live-shaped document through both entry
+  points and records what each does. The binary walker's rejection on that document is
+  `Err(ProductInfoError::NameTooLong)` - not a clean "unsupported encoding", which is exactly why it read as
+  silence. The dispatching reader returns depots `[431961, 431966]` from a section holding three keys, two of
+  them numeric, with `workshopdepot` = `431960`; the two depot manifests resolve as `Own(3687007859740550172)`
+  and `FromApp(111710)`.
+- The synthetic fixture used for that document now carries the value the live read actually produced,
+  `depots/workshopdepot = 431960` (the App's own id), rather than the invented `431961` it had before. The two
+  are different facts: this App *defines* 431961 and 431966 and *names* 431960 as the depot its Workshop
+  content installs into.
+- `WorkshopResolutionProbe` no longer reports zeros for a document it could not read. It carries
+  `structure_error` and `facts_error`, one per reader, and `a_reading_that_could_not_be_parsed_reports_the_reader_error_instead_of_no_depots`
+  holds both the rejected case (`UnexpectedToken`, no depots, no cause) and the accepted one (two identities,
+  no error). The live line prints both fields, so the next reading says whether an App named no workshop
+  depot or a reader failed.
+
+`sc-content` is at 104 tests and `./scripts/check.sh` passes. The live re-run of the `manifest` mode is the
+remaining confirmation of this reading, not a prerequisite for the explanation.

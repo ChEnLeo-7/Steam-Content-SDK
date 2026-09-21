@@ -968,7 +968,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
         match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
             Ok(receipt) => println!(
-                "SC_WORKSHOP app_id={} published_file_id={} depots={} buffer_bytes={} has_depots={} depot_section_keys={} numeric_depot_keys={} workshop_depot={:?} published_file_is_depot={} sources=[{}] cause={:?} emsgs={} envelopes={}",
+                "SC_WORKSHOP app_id={} published_file_id={} depots={} buffer_bytes={} has_depots={} depot_section_keys={} numeric_depot_keys={} structure_error={:?} facts_error={:?} workshop_depot={:?} published_file_is_depot={} sources=[{}] cause={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.published_file_id,
                 receipt.depots,
@@ -976,6 +976,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.has_depots,
                 receipt.depot_section_keys,
                 receipt.numeric_depot_keys,
+                receipt.structure_error,
+                receipt.facts_error,
                 receipt.workshop_depot,
                 receipt.published_file_is_depot,
                 receipt.depot_sources.join(" | "),

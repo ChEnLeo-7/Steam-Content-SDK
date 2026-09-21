@@ -1,5 +1,5 @@
 use crate::chunk_download::{ChunkDownloadLimits, ExpectedChunk};
-use crate::product_info::read_product_info;
+use crate::product_info::{read_product_info, ProductInfoError};
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
     SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
@@ -2149,13 +2149,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // The reader that dispatches on the document's shape, not the binary-only walker: live AppInfo
         // buffers are text KeyValues, and the binary walker rejects them outright, which silently left this
         // probe reporting no depots while `workshop_depot`, which does dispatch, read the same buffer fine.
-        let (structure, _names) = read_product_info(buffer, 64).unwrap_or_default();
-        probe.has_depots = structure.has_depots;
-        probe.depot_section_keys = structure.depot_section_keys;
-        probe.numeric_depot_keys = structure.depot_section_numeric_keys;
-        let depot_ids = structure.depot_ids;
+        let depot_ids = apply_app_info_structure(&mut probe, buffer);
         probe.depots = u32::try_from(depot_ids.len()).unwrap_or(u32::MAX);
-        probe.workshop_depot = crate::workshop_depot(buffer).ok().flatten();
+        match crate::workshop_depot(buffer) {
+            Ok(depot) => probe.workshop_depot = depot,
+            Err(error) => probe.facts_error = Some(error),
+        }
         probe.published_file_is_depot = u32::try_from(published_file_id)
             .ok()
             .is_some_and(|id| depot_ids.contains(&id));
@@ -2476,17 +2475,17 @@ impl sc_cdn::TrustProvider for OperatorTrustProfile {
 }
 
 /// A short stable word for a product-info rejection, safe to report.
-fn product_info_error_word(error: crate::ProductInfoError) -> &'static str {
+fn product_info_error_word(error: ProductInfoError) -> &'static str {
     match error {
-        crate::ProductInfoError::Truncated => "truncated",
-        crate::ProductInfoError::Unterminated => "unterminated",
-        crate::ProductInfoError::TooDeep => "too_deep",
-        crate::ProductInfoError::TooManyNodes => "too_many_nodes",
-        crate::ProductInfoError::NameTooLong => "name_too_long",
-        crate::ProductInfoError::StringTooLong => "string_too_long",
-        crate::ProductInfoError::UnknownType(_) => "unknown_type",
-        crate::ProductInfoError::TooManyDepots => "too_many_depots",
-        crate::ProductInfoError::UnexpectedToken => "unexpected_token",
+        ProductInfoError::Truncated => "truncated",
+        ProductInfoError::Unterminated => "unterminated",
+        ProductInfoError::TooDeep => "too_deep",
+        ProductInfoError::TooManyNodes => "too_many_nodes",
+        ProductInfoError::NameTooLong => "name_too_long",
+        ProductInfoError::StringTooLong => "string_too_long",
+        ProductInfoError::UnknownType(_) => "unknown_type",
+        ProductInfoError::TooManyDepots => "too_many_depots",
+        ProductInfoError::UnexpectedToken => "unexpected_token",
     }
 }
 
@@ -3375,6 +3374,26 @@ impl From<EventBusError> for AccountSessionProviderError {
 ///
 /// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
 /// manifest request code never leave this call.
+/// Applies one AppInfo buffer's structural read to a probe and returns the depot identities it declared.
+///
+/// A document the reader rejects leaves its own error in the probe and contributes no identity, so a reading
+/// can never show "no depots" for a document that was not read. This is a free function so the rule is
+/// testable without a session.
+fn apply_app_info_structure(probe: &mut WorkshopResolutionProbe, buffer: &[u8]) -> Vec<u32> {
+    match read_product_info(buffer, 64) {
+        Ok((structure, _names)) => {
+            probe.has_depots = structure.has_depots;
+            probe.depot_section_keys = structure.depot_section_keys;
+            probe.numeric_depot_keys = structure.depot_section_numeric_keys;
+            structure.depot_ids
+        }
+        Err(error) => {
+            probe.structure_error = Some(error);
+            Vec::new()
+        }
+    }
+}
+
 /// What a Workshop resolution reading reports: identities, counts and reason words only.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkshopResolutionProbe {
@@ -3398,6 +3417,16 @@ pub struct WorkshopResolutionProbe {
     pub depot_section_keys: u32,
     /// How many of those keys were numeric, the shape that carries a depot identity.
     pub numeric_depot_keys: u32,
+    /// What the structural reader rejected, when it rejected the document.
+    ///
+    /// Reporting zeros for a document that was never read is what made an earlier live reading ambiguous, so
+    /// a reader failure is recorded as itself instead of looking like an App that declares no depots.
+    pub structure_error: Option<ProductInfoError>,
+    /// What the fact reader rejected, when it rejected the document.
+    ///
+    /// The two readers walk a document differently and can disagree, so each failure is reported separately;
+    /// `workshop_depot` staying `None` therefore says whether the App named no depot or the read failed.
+    pub facts_error: Option<ProductInfoError>,
     /// What stopped the reading, when something did.
     pub cause: Option<AccountContentProbeCause>,
     /// Counters observed while reading.
@@ -4017,5 +4046,55 @@ mod tests {
             )),
         );
         assert_eq!(timeout.cause, AccountContentProbeCause::ReadTimeout);
+    }
+
+    #[test]
+    fn a_reading_that_could_not_be_parsed_reports_the_reader_error_instead_of_no_depots() {
+        // The failure mode that hid a live `depots=0`: a document no encoding accepts used to leave the probe
+        // reporting zeros with no cause, which reads exactly like an App that declares no depots.
+        let mut rejected = WorkshopResolutionProbe::default();
+        let ids = apply_app_info_structure(&mut rejected, b"appinfo");
+        assert!(ids.is_empty());
+        assert_eq!(
+            rejected.structure_error,
+            Some(ProductInfoError::UnexpectedToken)
+        );
+        assert!(!rejected.has_depots);
+        assert_eq!(rejected.depot_section_keys, 0);
+        assert_eq!(rejected.numeric_depot_keys, 0);
+
+        // The same rule on the document shape a live read produced: two identities, no error.
+        let mut document = br#"
+"appinfo"
+{
+	"depots"
+	{
+		"workshopdepot"		"431960"
+		"431961"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"3687007859740550172"
+				}
+			}
+		}
+		"431966"
+		{
+			"depotfromapp"		"111710"
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        let mut read = WorkshopResolutionProbe::default();
+        let ids = apply_app_info_structure(&mut read, &document);
+        assert_eq!(ids, vec![431_961, 431_966]);
+        assert_eq!(read.structure_error, None);
+        assert!(read.has_depots);
+        assert_eq!(read.depot_section_keys, 3);
+        assert_eq!(read.numeric_depot_keys, 2);
     }
 }

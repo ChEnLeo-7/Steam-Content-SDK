@@ -1473,19 +1473,20 @@ mod tests {
         assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
     }
 
-    #[test]
-    fn resolves_a_text_appinfo_document_the_way_live_buffers_arrive() {
-        // Text KeyValues terminated by one NUL byte is the shape live AppInfo buffers have.
+    /// The Consumer App shape one live read produced: text KeyValues, one trailing NUL, `depots` whose child
+    /// keys are the depot identities themselves, and a `workshopdepot` naming the App's own id.
+    fn live_shaped_consumer_app_info() -> Vec<u8> {
         let mut document = br#"
 "appinfo"
 {
+	"appid"		"431960"
 	"common"
 	{
 		"FreeToDownload"		"0"
 	}
 	"depots"
 	{
-		"workshopdepot"		"431961"
+		"workshopdepot"		"431960"
 		"431961"
 		{
 			"manifests"
@@ -1506,7 +1507,46 @@ mod tests {
 "#
         .to_vec();
         document.push(0);
-        assert_eq!(workshop_depot(&document).unwrap(), Some(431_961));
+        document
+    }
+
+    #[test]
+    fn both_readers_agree_on_the_same_consumer_app_info_buffer() {
+        // This is the reconciliation the live `depots=0` reading needed: one buffer, read through both entry
+        // points. The binary-only walker rejects a text document outright, which is how the probe silently
+        // reported no depots while `workshop_depot` read the very same buffer without complaint. The two
+        // dispatching readers must see the same document, and the depot identities and the declared workshop
+        // depot are different facts: this App defines depots 431961 and 431966 and names 431960 - its own id -
+        // as the depot its Workshop content installs into.
+        let document = live_shaped_consumer_app_info();
+        assert_eq!(
+            collect_depot_ids(&document),
+            Err(ProductInfoError::NameTooLong),
+            "the binary-only walker misreads a text document as binary and fails inside a name"
+        );
+
+        let (structure, _names) = read_product_info(&document, 64).expect("valid text document");
+        assert!(structure.has_depots);
+        assert_eq!(structure.depot_ids, vec![431_961, 431_966]);
+        // Three keys in the section: the named `workshopdepot`, then the two identity-carrying keys.
+        assert_eq!(structure.depot_section_keys, 3);
+        assert_eq!(structure.depot_section_numeric_keys, 2);
+        assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
+        assert_eq!(
+            depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
+            DepotManifestSource::Own(3_687_007_859_740_550_172)
+        );
+        assert_eq!(
+            depot_manifest_source(&document, 431_966, "public", 431_960).unwrap(),
+            DepotManifestSource::FromApp(111_710)
+        );
+    }
+
+    #[test]
+    fn resolves_a_text_appinfo_document_the_way_live_buffers_arrive() {
+        // Text KeyValues terminated by one NUL byte is the shape live AppInfo buffers have.
+        let document = live_shaped_consumer_app_info();
+        assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
         assert!(!app_is_free_to_download(&document).unwrap());
         assert_eq!(
             depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
