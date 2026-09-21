@@ -440,6 +440,11 @@ fn encode_query_value(value: &str) -> String {
     out
 }
 
+/// Whether a byte may appear unescaped in a query string this client builds.
+fn is_literal_query_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+}
+
 /// The transport a CDN candidate must be reached over, as its server record reports it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CandidateScheme {
@@ -830,7 +835,17 @@ impl<H, T, A> CdnClient<H, T, A> {
             AuthPlacement::Header => {}
             AuthPlacement::Query => {
                 if let Some(token) = request.authorization.take() {
-                    request.url = format!("{}?{}", request.url, encode_query_value(token.expose()));
+                    // The pinned reference assigns the token to the URL's query string verbatim, so the
+                    // bytes the CDN compares are the token's own. Escaping every reserved byte was tried
+                    // first and was refused, so the token is appended as it is when all of its bytes are
+                    // legal in a query string and escaped only when one is not.
+                    let raw = token.expose();
+                    let value = if raw.bytes().all(is_literal_query_byte) {
+                        raw.to_owned()
+                    } else {
+                        encode_query_value(raw)
+                    };
+                    request.url = format!("{}?{}", request.url, value);
                 }
             }
             AuthPlacement::QueryToken | AuthPlacement::HeaderAndQueryToken => {
