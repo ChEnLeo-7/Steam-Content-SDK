@@ -232,11 +232,12 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   and the client only ever speaks TLS. The plain-HTTP candidates this SDK now generates therefore fail
   before a socket is opened, which is why `plain_http_candidates=3` changed nothing. The reference fetched
   the same manifest over plain HTTP on port 80, so the node this account is given does not serve the
-  manifest over TLS. Two options, and the choice is an owner decision because one of them sends the CDN
-  token in clear text: (a) implement a plain-HTTP transport path in the client, gated by the candidate
-  scheme and reported through `plain_http_candidates` as it already is; or (b) stay HTTPS-only and accept
-  that this account cannot fetch manifests until an HTTPS-capable node is offered. Either way the fix is in
-  `sc-cdn/src/http.rs`, and a loopback fixture should cover whichever path is added.
+  **The owner approved plain HTTP when a node requires it**, matching what the reference does. The work is in
+  `sc-cdn/src/http.rs`: let the URL parser accept both schemes and return which one it saw, add a plain-TCP
+  request path that sends the same request line, `Host` header and optional authorization over an unencrypted
+  socket, and keep the TLS path for `https`. HTTPS candidates stay first, so plain HTTP is only reached by
+  failover, `plain_http_candidates` continues to report it explicitly, and a loopback fixture should cover the
+  plain path so it is not merely exercised by live runs.
 
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
