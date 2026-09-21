@@ -251,6 +251,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   is not exercised only by live runs.
 
 
+
+  **Transport fixed; the answer is now a readable 403 and the next difference is a request field.** With
+  plain HTTP implemented and the token carried only where the reference carries it, the CDN answers
+  `cdn_status=403` on both depots instead of an unparseable response, so the exchange is understood and the
+  request is being refused on its content. Comparing the two requests field by field found one concrete
+  difference: `CContentServerDirectory_GetManifestRequestCode_Request` has an `app_branch` field, the pinned
+  reference passes the branch explicitly (public by default, which is the branch this SDK resolves its
+  manifest identity from), and this SDK sends the three identities with nothing else. A request code issued
+  without the branch need not be accepted for the manifest it names. Landing it needs the test that compares
+  the decoded request to expect the branch: that test failed on the added field and the change was reverted,
+  so the tree stayed green.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
