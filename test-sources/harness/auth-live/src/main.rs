@@ -313,7 +313,16 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 )?,
             }
         }
-        _ => return Err("usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | session-liveness --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop --app <id> --item <id>)".into()),
+        _ => return Err(
+            "usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> \
+             [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | manifest \
+             --account <name> [--transport tcp|wss] | depot-key --account <name> \
+             [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
+             --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
+             [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
+             --app <id> --item <id>)"
+                .into(),
+        ),
     };
     Ok(mode)
 }
