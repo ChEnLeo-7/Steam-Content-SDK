@@ -67,8 +67,52 @@ pub enum FilenameDecryptError {
     InvalidUtf8,
     /// The decoded name exceeded [`MAX_DECRYPTED_NAME_BYTES`].
     DecodedTooLong,
-    /// The stored name was not valid Base64.
-    InvalidBase64,
+    /// The stored name was not valid Base64, described by its shape rather than its bytes.
+    InvalidBase64(StoredNameShape),
+}
+
+/// The shape of one stored name: its length and character-class counts.
+///
+/// A name that fails to decode can be described by this without printing it, which is what a live
+/// diagnostic needs. Nothing of the name itself is retained.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StoredNameShape {
+    /// Length in bytes.
+    pub length: usize,
+    /// Letters and digits.
+    pub alnum: u32,
+    /// `+` or `/`, the standard alphabet's two non-alphanumeric characters.
+    pub plus_or_slash: u32,
+    /// `-` or `_`, the URL-safe alphabet's two.
+    pub minus_or_underscore: u32,
+    /// `=` padding characters.
+    pub padding: u32,
+    /// Anything else, which no Base64 alphabet uses.
+    pub other: u32,
+    /// Whether the last byte is NUL.
+    pub trailing_nul: bool,
+    /// Length modulo four, which padding must complete.
+    pub length_mod_four: u8,
+}
+
+/// Classifies one stored name.
+pub fn stored_name_shape(value: &str) -> StoredNameShape {
+    let mut shape = StoredNameShape {
+        length: value.len(),
+        length_mod_four: u8::try_from(value.len() % 4).unwrap_or(0),
+        trailing_nul: value.ends_with('\0'),
+        ..StoredNameShape::default()
+    };
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => shape.alnum = shape.alnum.saturating_add(1),
+            b'+' | b'/' => shape.plus_or_slash = shape.plus_or_slash.saturating_add(1),
+            b'-' | b'_' => shape.minus_or_underscore = shape.minus_or_underscore.saturating_add(1),
+            b'=' => shape.padding = shape.padding.saturating_add(1),
+            _ => shape.other = shape.other.saturating_add(1),
+        }
+    }
+    shape
 }
 
 impl fmt::Display for FilenameDecryptError {
@@ -83,7 +127,7 @@ impl fmt::Display for FilenameDecryptError {
             Self::InvalidPadding => "manifest filename padding is invalid",
             Self::InvalidUtf8 => "decrypted manifest filename is not valid UTF-8",
             Self::DecodedTooLong => "decrypted manifest filename exceeds the accepted length",
-            Self::InvalidBase64 => "stored manifest filename is not valid Base64",
+            Self::InvalidBase64(_) => "stored manifest filename is not valid Base64",
         };
         formatter.write_str(text)
     }
@@ -175,14 +219,16 @@ pub fn decrypt_payload_filenames(
 /// precisely because padding may be present or absent, so a decoder that insists on padding would reject a
 /// name the reference accepts.
 fn decode_base64(value: &str) -> Result<Vec<u8>, FilenameDecryptError> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
-    let standard = base64::engine::general_purpose::STANDARD;
-    standard
+    // The reference decodes with `Convert.TryFromBase64Chars`, which tolerates missing padding and accepts
+    // the URL-safe alphabet as well as the standard one, so all four spellings are tried before failing.
+    STANDARD
         .decode(value)
-        .or_else(|_| {
-            base64::engine::general_purpose::STANDARD_NO_PAD.decode(value.trim_end_matches('='))
-        })
-        .map_err(|_| FilenameDecryptError::InvalidBase64)
+        .or_else(|_| STANDARD_NO_PAD.decode(value.trim_end_matches('=')))
+        .or_else(|_| URL_SAFE.decode(value))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(value.trim_end_matches('=')))
+        .map_err(|_| FilenameDecryptError::InvalidBase64(stored_name_shape(value)))
 }
 
 /// Builds the ciphertext this module decrypts, for tests and for synthetic fixtures.
@@ -254,10 +300,10 @@ mod tests {
                 ..sc_proto::ManifestFile::default()
             }],
         };
-        assert_eq!(
+        assert!(matches!(
             decrypt_payload_filenames(&mut payload, &KEY),
-            Err(FilenameDecryptError::InvalidBase64)
-        );
+            Err(FilenameDecryptError::InvalidBase64(shape)) if shape.length == "not base64 ***".len()
+        ));
     }
 
     #[test]

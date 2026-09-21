@@ -43,7 +43,7 @@ mod filename;
 use aes::Aes256;
 pub use filename::{
     decrypt_manifest_filename, decrypt_payload_filenames, encrypt_manifest_filename_for_fixture,
-    FilenameDecryptError,
+    stored_name_shape, FilenameDecryptError, StoredNameShape,
 };
 use sc_proto::{
     ContentManifestMetadata as WireContentManifestMetadata,
@@ -1419,7 +1419,7 @@ pub fn downloaded_manifest_rejection(error: &DownloadedManifestError) -> &'stati
                 FilenameDecryptError::InvalidPadding => "manifest_filename_padding",
                 FilenameDecryptError::InvalidUtf8 => "manifest_filename_utf8",
                 FilenameDecryptError::DecodedTooLong => "manifest_filename_decoded_too_long",
-                FilenameDecryptError::InvalidBase64 => "manifest_filename_base64",
+                FilenameDecryptError::InvalidBase64(_) => "manifest_filename_base64",
             },
             ContentManifestError::IdentityMismatch(reason) => reason,
             ContentManifestError::FilenamesEncrypted => "manifest_filenames_encrypted",

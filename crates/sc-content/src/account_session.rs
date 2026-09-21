@@ -1827,6 +1827,25 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 receipt.cause = Some(AccountContentProbeCause::Protocol);
                 // Which stage refused the bytes, as a reason word with nothing from the document in it.
                 receipt.parse_error = Some(sc_depot::downloaded_manifest_rejection(&error));
+                // A name the decoder refused is described by its shape, never by its bytes.
+                if let sc_depot::DownloadedManifestError::Manifest(
+                    sc_depot::ContentManifestError::FilenameDecryption(
+                        sc_depot::FilenameDecryptError::InvalidBase64(shape),
+                    ),
+                ) = &error
+                {
+                    receipt.parse_error_shape = Some(format!(
+                        "len={} alnum={} plus_slash={} minus_underscore={} padding={} other={} trailing_nul={} mod4={}",
+                        shape.length,
+                        shape.alnum,
+                        shape.plus_or_slash,
+                        shape.minus_or_underscore,
+                        shape.padding,
+                        shape.other,
+                        shape.trailing_nul,
+                        shape.length_mod_four
+                    ));
+                }
             }
         }
         receipt.counters = client.counters();
@@ -3183,6 +3202,8 @@ pub struct ManifestReceipt {
     pub addresses_tried: Vec<String>,
     /// Why the fetched bytes were refused, as a redaction-safe reason word.
     pub parse_error: Option<&'static str>,
+    /// The shape of a name the decoder refused, as character-class counts with no name in it.
+    pub parse_error_shape: Option<String>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
