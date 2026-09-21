@@ -371,6 +371,15 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   from the payload" or a call site that routes a real manifest to the self-describing decoder. Both are
   small, and the evidence for choosing is the reference reading recorded in ADR 0019.
 
+  **The engine-side blocker is gone.** `decode_chunk_auto` takes the method from the payload when the
+  model states `Stored` and honours the model otherwise, so an SCMF manifest keeps its authoritative
+  method while a real manifest can drive the same engine call site, which now uses it; the existing chunk
+  tests confirm the stated-method behaviour is unchanged. `validated_to_download_manifest` then turns a
+  validated real manifest into the download model with that documented placeholder, carrying identities,
+  paths, sizes, offsets and checksums across unchanged and reusing the path the intermediate model already
+  validated. What remains for this item is a live reading driven through the engine and read back through
+  `sc-stream`; the fetch, decryption, decompression and checksum stages are already live-verified.
+
   **An explicit outbound proxy is now supported, because this environment needs one.** The transport
   rejected every non-direct policy; it now reaches a target through a caller-named endpoint:
   `ProxyPolicy::Http { host, port }` sends a plain request with an absolute request target

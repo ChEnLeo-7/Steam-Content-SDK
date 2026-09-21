@@ -2319,6 +2319,45 @@ impl From<ManifestError> for DepotError {
     }
 }
 
+/// Builds the download model from a validated real manifest.
+///
+/// The intermediate model deliberately records no compression: a real payload declares its own in its first
+/// four decrypted bytes, which `decode_chunk_auto` reads. The download model requires a value, so every
+/// chunk states `Stored` here as the placeholder that makes the decoder take the method from the payload.
+/// Identities, paths, sizes, offsets and checksums cross unchanged, and each path is the one the
+/// intermediate model already validated through the single path constructor.
+pub fn validated_to_download_manifest(
+    manifest: &StructurallyValidatedContentManifest,
+) -> DepotManifest {
+    let files = manifest
+        .files()
+        .iter()
+        .map(|file| ManifestFile {
+            path: file.filename().clone(),
+            size: file.size(),
+            flags: file.flags(),
+            chunks: file
+                .chunks()
+                .iter()
+                .map(|chunk| ManifestChunk {
+                    id: chunk.id(),
+                    offset: chunk.offset(),
+                    compressed_size: chunk.size_compressed(),
+                    uncompressed_size: chunk.size_original(),
+                    checksum: chunk.crc(),
+                    compression: ChunkCompression::Stored,
+                })
+                .collect(),
+        })
+        .collect();
+    DepotManifest::new(
+        manifest.app_id(),
+        manifest.depot_id(),
+        manifest.manifest_id(),
+        files,
+    )
+}
+
 /// Decodes and verifies a chunk payload, taking the method from the payload when the model states none.
 ///
 /// A real depot manifest carries no compression at all - the payload declares it in its first four decrypted
@@ -5367,5 +5406,34 @@ mod tests {
         let payload = vec![0xFF_u8; 1024];
         assert_eq!(chunk_checksum(&payload), 0x75a6_fc2d);
         assert_eq!(chunk_checksum(b"chunk payload bytes"), 0x49cc_076a);
+    }
+    #[test]
+    fn converts_a_validated_manifest_into_the_download_model() {
+        let validated = decode_content_manifest_envelope(
+            ContentManifestIdentity {
+                app_id: AppId::new(7),
+                depot_id: DepotId::new(8),
+                manifest_id: ManifestId::new(9),
+            },
+            &real_manifest_envelope(),
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+        )
+        .unwrap();
+        let download = validated_to_download_manifest(&validated);
+        assert_eq!(download.app_id, AppId::new(7));
+        assert_eq!(download.depot_id, DepotId::new(8));
+        assert_eq!(download.manifest_id, ManifestId::new(9));
+        assert_eq!(download.files.len(), 1);
+        let file = &download.files[0];
+        assert_eq!(file.path.as_str(), "media/demo.bin");
+        assert_eq!(file.chunks.len(), 1);
+        // A real manifest records no compression, so the placeholder is `Stored` and the decoder reads the
+        // payload's own magic; every other field crosses unchanged.
+        assert_eq!(file.chunks[0].compression, ChunkCompression::Stored);
+        assert_eq!(file.chunks[0].checksum, 0x1122_3344);
+        assert_eq!(file.chunks[0].uncompressed_size, 4);
+        assert_eq!(file.chunks[0].compressed_size, 5);
+        assert_eq!(file.size, validated.files()[0].size());
     }
 }
