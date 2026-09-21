@@ -2093,3 +2093,28 @@ One reading is a limitation rather than a bug: `GetUserFiles` with the service's
 file-selection returned `total=0`, so author/personal content cannot be built on that default. Naming those
 strings (`type`, `sortmethod`) needs a reviewed schema path, the same kind of decision as option B, and until
 then `AuthorItems` and `PersonalItems` stay unadvertised.
+
+### The drain was not the cause, and the next reading has to separate two shapes
+
+The bounded run after the drain gate still timed out on details and search while `pump_reads=0`, so the drain
+was not starving those steps; and the facade step, which calls the very same `GetDetails`, succeeded. The two
+requests differ in exactly one field: the probe sends `app_id = Some(431960)` while the composed facade sends
+`app_id = None`. The manifest run in the same session also showed a second problem: depot 431961 read
+completely and then depot 431966 was refused with `stage=PicsProductInfo cause=Protocol`, which is the guard
+reporting a session that is no longer authenticated - `pump` had turned a failed read into a state change.
+
+Both are addressed, and the next run is built to answer the open question rather than to guess at it:
+
+```text
+pump() no longer changes session state      a passive read reports; an operation decides
+AccountSessionProvider::counters()          so a step can report how many messages arrived while it waited
+SC_WORKSHOP_DETAILS_VARIANT shape=with_app_id|without_app_id
+                                            the same call both ways, with the counter delta for each
+SC_WORKSHOP_SEARCH_VARIANT shape=without_app_id
+                                            the search question without the App filter
+manifest loop                                a refused probe is reconnected and re-issued once, not fatal
+```
+
+If `without_app_id` succeeds where `with_app_id` times out, the field is the difference and the probe stops
+sending it; if both time out, the service is answering nothing and the counter delta says whether it answered
+something we failed to correlate.

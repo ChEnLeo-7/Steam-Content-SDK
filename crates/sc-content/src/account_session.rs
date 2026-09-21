@@ -3041,11 +3041,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             Err(AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
                 AsyncTcpChannelError::ReadTimeout,
             ))) => Ok(SessionPump::Idle),
-            Err(error) => {
-                self.transition(ConnectionState::Disconnected);
-                Err(Self::map_client_error(error))
-            }
+            // A read that failed for another reason is reported, not turned into a state change: the session's
+            // state changes when an operation fails, and a passive drain that flipped it to `Disconnected`
+            // made the next probe refuse before it sent anything.
+            Err(error) => Err(Self::map_client_error(error)),
         }
+    }
+
+    /// The CM counters this session has observed.
+    pub async fn counters(&self) -> CmClientCounters {
+        self.client.lock().await.counters()
     }
 
     /// What Steam reported about the signed-in account, when a session is established.

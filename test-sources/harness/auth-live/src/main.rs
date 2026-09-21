@@ -1306,16 +1306,34 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         // The depot loop below is the synchronous data plane: while it runs, nothing else drives the socket.
         data_plane_active.store(true, Ordering::Relaxed);
         for depot_id in [431_961_u32, 431_966_u32] {
-            let mut receipt = provider
+            // A probe that refuses because the connection ended - the guard reports `Protocol` when the
+            // session is no longer authenticated - is reconnected and re-issued once, exactly like a transport
+            // failure inside the probe, rather than ending a run that still has depots to read.
+            let mut receipt = match provider
                 .probe_manifest(431_960, depot_id, &ca_bundle, overrides)
                 .await
-                .map_err(|error| {
+            {
+                Ok(receipt) => receipt,
+                Err(error) => {
                     println!(
                         "SC_MANIFEST_FAILED stage={:?} cause={:?} result={:?}",
                         error.stage, error.cause, error.result
                     );
-                    "manifest probe failed"
-                })?;
+                    if !recover_connection(&provider, "manifest_refused", true).await {
+                        continue;
+                    }
+                    provider
+                        .probe_manifest(431_960, depot_id, &ca_bundle, overrides)
+                        .await
+                        .map_err(|error| {
+                            println!(
+                                "SC_MANIFEST_FAILED stage={:?} cause={:?} result={:?}",
+                                error.stage, error.cause, error.result
+                            );
+                            "manifest probe failed"
+                        })?
+                }
+            };
             // A transport failure says nothing about this depot's content, so the host reconnects once and
             // re-issues the probe instead of reporting a content reading it never obtained.
             if recover_connection(&provider, "manifest", is_transport_cause(receipt.cause)).await {
@@ -1517,6 +1535,77 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             // remaining steps report their own behaviour rather than a connection the deadline took down.
             recover_connection(&provider, "after_timeout", true).await;
         }
+
+        bounded_step("details_variants", async {
+            // Two request shapes on one connection. A service that never answers times out for both; a shape the
+            // service refuses to answer shows up as one succeeding and the other not, and the counter delta says
+            // whether anything arrived at all while a shape waited.
+            for (label, app_id) in [("with_app_id", Some(431_960_u32)), ("without_app_id", None)] {
+                let before = provider.counters().await.decoded_emsgs;
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    provider.read_published_file_details(app_id, &[WALLPAPER_ENGINE_ITEM]),
+                )
+                .await
+                {
+                    Ok(Ok(items)) => println!(
+                        "SC_WORKSHOP_DETAILS_VARIANT shape={label} outcome=ok items={} first_result={} emsgs_delta={}",
+                        items.len(),
+                        items.first().map(|item| item.result).unwrap_or(0),
+                        provider.counters().await.decoded_emsgs.saturating_sub(before),
+                    ),
+                    Ok(Err(error)) => println!(
+                        "SC_WORKSHOP_DETAILS_VARIANT shape={label} outcome=failed cause={:?} emsgs_delta={}",
+                        error.cause,
+                        provider.counters().await.decoded_emsgs.saturating_sub(before),
+                    ),
+                    Err(_) => println!(
+                        "SC_WORKSHOP_DETAILS_VARIANT shape={label} outcome=timeout emsgs_delta={}",
+                        provider.counters().await.decoded_emsgs.saturating_sub(before),
+                    ),
+                }
+                // A read dropped by the deadline closes the link, so the second shape starts fresh.
+                recover_connection(&provider, "variant", true).await;
+            }
+        })
+        .await;
+
+        bounded_step("search_without_app_id", async {
+            let request = sc_protocol::ProtoPublishedFileQueryFilesRequest {
+                query_type: sc_protocol::QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                page: 1,
+                num_per_page: 8,
+                // The probe's own search sends the App filter; this asks the same question without it.
+                app_id: 0,
+                search_text: Some(SYNTHETIC_QUERY.to_owned()),
+                required_tags: Vec::new(),
+                match_all_tags: false,
+            };
+            let before = provider.counters().await.decoded_emsgs;
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                provider.search_published_files(request),
+            )
+            .await
+            {
+                Ok(Ok(response)) => println!(
+                    "SC_WORKSHOP_SEARCH_VARIANT shape=without_app_id outcome=ok total={} items={} emsgs_delta={}",
+                    response.total,
+                    response.published_file_details.len(),
+                    provider.counters().await.decoded_emsgs.saturating_sub(before),
+                ),
+                Ok(Err(error)) => println!(
+                    "SC_WORKSHOP_SEARCH_VARIANT shape=without_app_id outcome=failed cause={:?} emsgs_delta={}",
+                    error.cause,
+                    provider.counters().await.decoded_emsgs.saturating_sub(before),
+                ),
+                Err(_) => println!(
+                    "SC_WORKSHOP_SEARCH_VARIANT shape=without_app_id outcome=timeout emsgs_delta={}",
+                    provider.counters().await.decoded_emsgs.saturating_sub(before),
+                ),
+            }
+        })
+        .await;
 
         if bounded_step("user_files", async {
             // The account's own files: the SteamID comes from the caller when given, and otherwise from what
