@@ -225,6 +225,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   One of those is almost certainly a real over-strictness (a non-UTF-8 head would do it on its own), and the
   same instrument-first step has already found three genuine defects on this path.
 
+
+  **ROOT CAUSE of the remaining failure, from the code itself.** Naming the parser checks did not change
+  the result (`transport`/`InvalidResponse`), which excludes all five named sites and points before the
+  connection: `parse_url` in `sc-cdn/src/http.rs` does `url.strip_prefix("https://").ok_or(HttpError::Other)`
+  and the client only ever speaks TLS. The plain-HTTP candidates this SDK now generates therefore fail
+  before a socket is opened, which is why `plain_http_candidates=3` changed nothing. The reference fetched
+  the same manifest over plain HTTP on port 80, so the node this account is given does not serve the
+  manifest over TLS. Two options, and the choice is an owner decision because one of them sends the CDN
+  token in clear text: (a) implement a plain-HTTP transport path in the client, gated by the candidate
+  scheme and reported through `plain_http_candidates` as it already is; or (b) stay HTTPS-only and accept
+  that this account cannot fetch manifests until an HTTPS-capable node is offered. Either way the fix is in
+  `sc-cdn/src/http.rs`, and a loopback fixture should cover whichever path is added.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
