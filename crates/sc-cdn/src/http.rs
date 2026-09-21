@@ -307,6 +307,9 @@ impl ParsedUrl {
     }
 }
 
+/// This client's own product token. It never impersonates another implementation's user agent.
+const USER_AGENT: &str = "sc-content-sdk/0.1";
+
 /// The `Host` header value for a target: the port appears only when it is not the scheme's default.
 ///
 /// The pinned reference sends `Host: <host>` for a plain-HTTP CDN node and Valve's edge routes on that
@@ -324,9 +327,14 @@ fn host_header_for(host: &str, port: u16, tls: bool) -> String {
 
 fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, HttpError> {
     let host_header = host_header_for(&target.host, target.port, target.tls);
+    // The pinned reference sends a User-Agent and nothing else beyond Host, and an offline capture of
+    // its bytes confirmed that: `Host` and `User-Agent` only. Edge rules that refuse a request with no
+    // User-Agent answer 403, which is what every node returned to this client while the reference used
+    // the same node, request code and token. This client sends its own product token, never the
+    // reference's.
     let mut output = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/octet-stream\r\n",
-        target.path, host_header
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
+        target.path, host_header, USER_AGENT
     );
     if let Some(authorization) = &request.authorization {
         output.push_str("Authorization: ");

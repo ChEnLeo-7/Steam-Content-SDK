@@ -877,3 +877,29 @@ token it used, with the host it used it for, into an operator-named file, and th
 identical request with that token to that host. A success then locates the fault in this SDK's
 token procurement; a failure leaves the transport bytes, and the next comparison is a loopback
 capture of the request this client actually writes.
+
+### W2 live manifest, round 71: the request head is the difference, and it is now measured
+
+The reference was changed to try every node and hand over the token of the node that had just
+answered. It reported `REF_MANIFEST ok=True source_id=29 files=6301` and wrote that node's token;
+this SDK then used that token and the reference's own request code against the same node
+(`code_source=reference`, `token_reference_matches=1`) and was refused with 403 over both HTTP and
+HTTPS. Every input the reference supplies is therefore proven acceptable, and only the request
+bytes differ.
+
+To measure those bytes without contacting Steam, the reference was pointed at a loopback listener
+with a dummy token, which captured its request head verbatim:
+
+```
+GET /depot/11/manifest/22/5/33?TESTTOKEN HTTP/1.1
+Host: 127.0.0.1:44067
+User-Agent: SteamKit/3.4.0
+```
+
+This confirmed the bare-token query form and the default-port-free Host header, and it showed the
+one difference that remained: the reference always sends a `User-Agent`, while this client sent
+`Accept: application/octet-stream` and no user agent at all. A request with no user agent is a
+common edge-rule rejection, which matches a uniform 403 while the reference passes on the same
+node. This client now sends `User-Agent: sc-content-sdk/0.1` - its own token, never the
+reference's - and no longer sends `Accept`. The claim is a hypothesis until the next live run
+reports a manifest.
