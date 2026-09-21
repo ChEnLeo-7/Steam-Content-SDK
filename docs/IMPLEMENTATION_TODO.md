@@ -972,3 +972,25 @@ The query now carries every graphic byte verbatim, escaping only a byte such as 
 the request target, which is what the reference's assignment does. Both sides also report the
 character-class counts of their token (letters/digits, punctuation, `%`, other) so the next live
 reading explains the difference without exposing a value.
+
+### W2 live manifest, round 77: the token matches the reference byte for byte, and the gateway is a FakeIP router
+
+After the verbatim-query fix the reported query length equals the granted token length on every
+node, and the character-class counts for the same node match the reference exactly
+(`source_id=29 alnum=69 punct=3 other=2`, length 74 on both sides). Every value and every header of
+the request now matches the reference, and the run still returned 403 on the node the reference had
+just answered on. The address-family check added in the same round reported `ipv4=10 ipv6=9` for a
+CDN name, and preferring IPv4 changed nothing.
+
+Ten IPv4 and nine IPv6 addresses for one CDN name is a fake-IP pool, and the operator confirmed the
+gateway is a soft router running OpenClash in fake-IP mode. The addresses this client connects to
+are therefore the router's own, and the outbound path is chosen per connection by the router rather
+than by the name. That reframes the reading: the same URL, token and request code can be answered
+by Valve through one path and refused through another, which is consistent with the reference's own
+intermittent `TaskCanceledException` on one node in earlier rounds.
+
+The next reading separates the two: the probe can now write the exact URL it would send into a
+local file that never reaches any output, and an independent HTTP implementation replays it from
+that file while only the status code and response headers are read back. A success there puts the
+fault in this client's HTTP layer; a refusal puts it in the path the router chose, which is an
+environment finding for ADR 0020 rather than a protocol defect.

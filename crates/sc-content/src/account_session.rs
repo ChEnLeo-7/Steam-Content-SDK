@@ -1232,6 +1232,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         ca_bundle_path: &str,
         reference_request_code: Option<u64>,
         reference_token: Option<(i32, &str)>,
+        url_out: Option<&str>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated {
@@ -1511,6 +1512,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                 };
                 if let Ok(url) = cdn.preview_manifest_url(0) {
+                    // A diagnostic may hand this exact URL to an independent HTTP implementation, so the
+                    // shape report and the replay describe the same request. The file holds the token and
+                    // the request code, so nothing reads it back into any output.
+                    if let Some(path) = url_out {
+                        let _ = std::fs::write(path, url.as_bytes());
+                    }
                     let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
                     let authority_end = rest.find('/').unwrap_or(rest.len());
                     let target = &rest[authority_end..];

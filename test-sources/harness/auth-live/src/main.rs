@@ -846,6 +846,11 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .and_then(|text| text.trim().parse::<u64>().ok());
         // The same hand-off is available for the CDN token: the file holds the host on its first line and
         // the token on its second, and both stay in this process. It is never printed or logged.
+        // A diagnostic may name a local file to receive the exact URL this probe would send, so an
+        // independent HTTP implementation can replay it. The file holds the token and never any output.
+        let url_out = std::env::var("SC_MANIFEST_URL_OUT")
+            .ok()
+            .filter(|path| !path.is_empty());
         let reference_token = std::env::var("SC_MANIFEST_TOKEN_FILE")
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -867,6 +872,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     reference_token
                         .as_ref()
                         .map(|(source, token)| (*source, token.as_str())),
+                    url_out.as_deref(),
                 )
                 .await
                 .map_err(|error| {
