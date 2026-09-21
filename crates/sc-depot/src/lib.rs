@@ -553,6 +553,16 @@ pub enum ContentManifestError {
     InvalidChunkLayout {
         file: u64,
         chunk: u64,
+        /// Which invariant the layout broke, as a word with nothing from the document in it.
+        reason: &'static str,
+        /// The file size the document states for this file.
+        file_size: u64,
+        /// The chunk's offset, or the running total where no single chunk applies.
+        offset: u64,
+        /// The chunk's original size, zero where no single chunk applies.
+        size_original: u64,
+        /// The chunk's compressed size, zero where no single chunk applies.
+        size_compressed: u64,
     },
     SizeLimitExceeded {
         kind: SizeKind,
@@ -667,9 +677,14 @@ impl fmt::Display for ContentManifestError {
                 formatter,
                 "Manifest file {file} chunk {chunk} has SHA length {length}, expected 20"
             ),
-            Self::InvalidChunkLayout { file, chunk } => write!(
+            Self::InvalidChunkLayout {
+                file,
+                chunk,
+                reason,
+                ..
+            } => write!(
                 formatter,
-                "Manifest file {file} has invalid chunk layout at chunk {chunk}"
+                "Manifest file {file} has invalid chunk layout at chunk {chunk}: {reason}"
             ),
             Self::SizeLimitExceeded {
                 kind,
@@ -990,14 +1005,37 @@ pub fn validate_content_manifest(
             let end = offset
                 .checked_add(size_original)
                 .ok_or(ContentManifestError::ArithmeticOverflow)?;
-            if size_original == 0
-                || size_compressed == 0
-                || offset != expected_offset
-                || end > file_size
-            {
+            if size_original == 0 || size_compressed == 0 {
                 return Err(ContentManifestError::InvalidChunkLayout {
                     file: file_index,
                     chunk: chunk_index,
+                    reason: "zero_size",
+                    file_size,
+                    offset,
+                    size_original,
+                    size_compressed,
+                });
+            }
+            if offset != expected_offset {
+                return Err(ContentManifestError::InvalidChunkLayout {
+                    file: file_index,
+                    chunk: chunk_index,
+                    reason: "offset_gap",
+                    file_size,
+                    offset,
+                    size_original,
+                    size_compressed,
+                });
+            }
+            if end > file_size {
+                return Err(ContentManifestError::InvalidChunkLayout {
+                    file: file_index,
+                    chunk: chunk_index,
+                    reason: "beyond_file_size",
+                    file_size,
+                    offset,
+                    size_original,
+                    size_compressed,
                 });
             }
             expected_offset = end;
@@ -1034,6 +1072,11 @@ pub fn validate_content_manifest(
             return Err(ContentManifestError::InvalidChunkLayout {
                 file: file_index,
                 chunk: chunk_count,
+                reason: "chunk_total_differs_from_file_size",
+                file_size,
+                offset: expected_offset,
+                size_original: 0,
+                size_compressed: 0,
             });
         }
         files.push(StructurallyValidatedContentManifestFile {
@@ -1435,7 +1478,7 @@ pub fn downloaded_manifest_rejection(error: &DownloadedManifestError) -> &'stati
             ContentManifestError::UnsupportedLinkTarget { .. } => "manifest_link_target",
             ContentManifestError::MissingChunkField { .. } => "manifest_missing_chunk_field",
             ContentManifestError::InvalidChunkId { .. } => "manifest_invalid_chunk_id",
-            ContentManifestError::InvalidChunkLayout { .. } => "manifest_invalid_chunk_layout",
+            ContentManifestError::InvalidChunkLayout { reason, .. } => reason,
             ContentManifestError::SizeLimitExceeded { .. } => "manifest_size_limit",
             ContentManifestError::MetadataMismatch { .. } => "manifest_metadata_mismatch",
             ContentManifestError::UniqueChunkCountMismatch { .. } => "manifest_unique_chunk_count",

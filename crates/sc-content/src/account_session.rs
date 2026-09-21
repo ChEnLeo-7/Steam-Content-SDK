@@ -1829,6 +1829,21 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 receipt.parse_error = Some(sc_depot::downloaded_manifest_rejection(&error));
                 // A name the decoder refused is described by its shape, never by its bytes.
                 if let sc_depot::DownloadedManifestError::Manifest(
+                    sc_depot::ContentManifestError::InvalidChunkLayout {
+                        reason,
+                        file_size,
+                        offset,
+                        size_original,
+                        size_compressed,
+                        ..
+                    },
+                ) = &error
+                {
+                    receipt.parse_error_shape = Some(format!(
+                        "{reason} file_size={file_size} offset={offset} size_original={size_original} size_compressed={size_compressed}"
+                    ));
+                }
+                if let sc_depot::DownloadedManifestError::Manifest(
                     sc_depot::ContentManifestError::FilenameDecryption(
                         sc_depot::FilenameDecryptError::InvalidBase64(shape),
                     ),
