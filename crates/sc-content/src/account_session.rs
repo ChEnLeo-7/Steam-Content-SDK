@@ -1487,6 +1487,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let Some(authorization) = authorizations.next() else {
                 break;
             };
+            if overrides.single_attempt && !attempts.is_empty() {
+                break;
+            }
             let label = candidate.id().to_owned();
             // The head this client writes is byte-identical to a captured reference head except for the
             // user agent's value, and `Connection: close` was excluded by a live reading. The value is the
@@ -1590,7 +1593,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
         receipt.url_shapes = url_shapes;
-        if fetched.is_none() {
+        if fetched.is_none() && !overrides.single_attempt {
             // One node answers for a dozen addresses and an edge among them can refuse, so the same request
             // is tried against each address of one node until one of them returns a manifest.
             if let Some((failover_candidate, failover_authorization)) = failover_parts {
@@ -1715,7 +1718,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 // ceiling leaves out stay counted as missing, never as verified.
                 receipt.crc_absent = summary.chunks_without_crc;
                 receipt.crc_missing = summary.chunks_with_crc;
-                if let Some((chunk_candidate, chunk_authorization)) = successful.as_ref() {
+                if let Some((chunk_candidate, chunk_authorization)) =
+                    successful.as_ref().filter(|_| !overrides.single_attempt)
+                {
                     if let Ok(container) = sc_depot::extract_manifest_container(
                         &bytes,
                         sc_depot::ManifestContainerLimits::default(),
@@ -3086,6 +3091,11 @@ pub struct ManifestProbeOverrides<'a> {
     pub url_out: Option<&'a str>,
     /// An explicit outbound HTTP proxy endpoint. Never taken from the environment by the SDK itself.
     pub proxy: Option<(&'a str, u16)>,
+    /// Sends exactly one CDN request and skips the address walk and the chunk phase.
+    ///
+    /// The reference makes one request per run; this mode is the same shape, so a run says whether this
+    /// client's result depends on how many requests it makes rather than on what they contain.
+    pub single_attempt: bool,
 }
 
 /// How many chunks one probe run downloads. A bounded sample keeps a diagnostic run short while the
