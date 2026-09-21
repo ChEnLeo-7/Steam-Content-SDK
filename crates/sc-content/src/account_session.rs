@@ -1388,7 +1388,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             proxy: sc_cdn::ProxyPolicy::Direct,
             // The pinned reference carries the token in the query string, and a live fetch answered
             // Unauthorized while this SDK sent it as a header.
-            auth_placement: sc_cdn::AuthPlacement::HeaderAndQueryToken,
+            // The pinned reference carries the token in the query string and nowhere else; a live run that
+            // also sent an Authorization header was refused with 403 over plain HTTP.
+            auth_placement: sc_cdn::AuthPlacement::Query,
             ..sc_cdn::CdnConfig::default()
         };
         let mut cdn = match sc_cdn::CdnClient::new(
