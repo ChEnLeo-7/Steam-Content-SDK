@@ -1009,7 +1009,12 @@ Status: `[~]`
   unlocked `type`/`sortmethod` strings deliberately omitted so the service's documented defaults apply), and
   a harness mode `workshop-user-files --account <name> --steam-id <id>` reads one account's own files. The
   provider does not advertise `AuthorItems` or `PersonalItems` yet: that waits on the live reading that shows
-  what the service's default file selection returns. Details and search also have
+  what the service's default file selection returns. Subscription is implemented as the one operation that
+  changes account state: `Subscribe#1` and `Unsubscribe#1` share a request body, so the direction is which
+  method is called, and the provider confirms exactly the state the caller asked for after the service
+  accepts it. A favorite operation is deliberately not implemented: the service's `Vote` method and the
+  item's `favorited` field are not the same thing as a favourite RPC, and mapping one onto the other would be
+  a guess, so the capability stays unadvertised until a schema path names the mechanism. Details and search also have
   typed calls and harness modes:
   `workshop-details` reads one item through `PublishedFile.GetDetails#1`, `workshop-search` runs a bounded
   text search through `PublishedFile.QueryFiles#1` (page and page size validated before any request, ranking

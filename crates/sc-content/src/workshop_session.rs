@@ -153,8 +153,8 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                     ),
                     descriptor(
                         WorkshopCapability::Subscribe,
-                        false,
-                        sc_workshop::AuthorizationRequirement::AccountOwner,
+                        true,
+                        sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                     descriptor(
                         WorkshopCapability::Favorite,
@@ -354,9 +354,27 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
 
     fn set_subscribed<'a>(
         &'a self,
-        _request: InteractionRequest,
+        request: InteractionRequest,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
-        Box::pin(async move { Err(unsupported()) })
+        Box::pin(async move {
+            self.source
+                .published_file_set_subscribed(request.item_id.get(), request.enabled)
+                .await
+                .map_err(workshop_error)?;
+            // The service's answer to subscribe and unsubscribe carries no fields this SDK reads, so the
+            // confirmed state is the state that was requested, reported from the same source as every read.
+            Ok(Sourced {
+                value: InteractionResult {
+                    item_id: request.item_id,
+                    account_id: request.authorization.account_id,
+                    enabled: request.enabled,
+                },
+                report: SourceReport {
+                    source: DataSource::UnifiedMessages,
+                    degraded: Vec::new(),
+                },
+            })
+        })
     }
 
     fn set_favorited<'a>(
@@ -465,6 +483,19 @@ mod tests {
             })
         }
 
+        fn published_file_set_subscribed<'a>(
+            &'a self,
+            _published_file_id: u64,
+            _subscribed: bool,
+        ) -> crate::BoxFuture<'a, Result<(), AccountContentProbeError>> {
+            Box::pin(async move {
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(()),
+                }
+            })
+        }
+
         fn published_file_user_files<'a>(
             &'a self,
             _steam_id: u64,
@@ -530,11 +561,11 @@ mod tests {
         let capabilities = provider(SyntheticSource::new(Vec::new(), 0)).capabilities();
         assert!(capabilities.supports(WorkshopCapability::Details));
         assert!(capabilities.supports(WorkshopCapability::Search));
+        assert!(capabilities.supports(WorkshopCapability::Subscribe));
         for missing in [
             WorkshopCapability::AuthorItems,
             WorkshopCapability::PersonalItems,
             WorkshopCapability::Comments,
-            WorkshopCapability::Subscribe,
             WorkshopCapability::Favorite,
         ] {
             assert!(
@@ -715,6 +746,45 @@ mod tests {
     }
 
     #[test]
+    fn the_seam_client_accepts_a_subscription_change_and_refuses_a_favorite_one() {
+        // The client validates that the confirmed state matches the request and that the selected source
+        // advertises the capability, so a subscription driven through it is checked against the seam.
+        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(SyntheticSource::new(
+            vec![item(7)],
+            1,
+        ))));
+        let account = AccountId::new(1);
+        let authorization = Authorization {
+            account_id: account,
+        };
+        let subscribed = block_on(client.set_subscribed(InteractionRequest {
+            item_id: WorkshopId::new(1_513_497_429),
+            authorization,
+            enabled: true,
+        }))
+        .expect("subscribe");
+        assert_eq!(
+            subscribed.value,
+            InteractionResult {
+                item_id: WorkshopId::new(1_513_497_429),
+                account_id: account,
+                enabled: true,
+            }
+        );
+        assert_eq!(subscribed.report.source, DataSource::UnifiedMessages);
+
+        // No favorite RPC in the locked schema maps onto this operation, so the seam refuses it rather than
+        // reporting a favourite state nothing changed.
+        let favorite = block_on(client.set_favorited(InteractionRequest {
+            item_id: WorkshopId::new(1_513_497_429),
+            authorization,
+            enabled: true,
+        }))
+        .expect_err("favorite is not implemented");
+        assert_eq!(favorite.code, WorkshopErrorCode::Unsupported);
+    }
+
+    #[test]
     fn every_unimplemented_operation_reports_unsupported() {
         let provider = provider(SyntheticSource::new(vec![item(1)], 1));
         let account = AccountId::new(1);
@@ -752,11 +822,17 @@ mod tests {
             .code,
             WorkshopErrorCode::Unsupported
         );
+        // Subscribe is implemented; favorite is not, and the refusal comes from the provider rather than
+        // from the client's capability check when the provider is called directly.
         assert_eq!(
             block_on(provider.set_subscribed(interaction))
-                .expect_err("subscribe")
-                .code,
-            WorkshopErrorCode::Unsupported
+                .expect("subscribe")
+                .value,
+            InteractionResult {
+                item_id: WorkshopId::new(1),
+                account_id: account,
+                enabled: true,
+            }
         );
         assert_eq!(
             block_on(provider.set_favorited(interaction))

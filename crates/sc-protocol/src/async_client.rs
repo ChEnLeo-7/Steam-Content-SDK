@@ -15,8 +15,8 @@ use super::{
     ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
     ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
-    ProtoPublishedFileQueryFilesResponse, ProtoSecretU64, RouteError, RouteOutcome,
-    TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
+    ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscribeRequest, ProtoSecretU64,
+    RouteError, RouteOutcome, TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
     UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
     WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
@@ -1878,6 +1878,37 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &response.body,
             self.config.proto_limits,
         )?)
+    }
+
+    /// Subscribes to or unsubscribes from one item.
+    ///
+    /// The service has two methods that take the same body, so the direction is which method is called, not a
+    /// field. The response carries no fields this SDK reads, so a success is the empty answer.
+    pub async fn published_file_set_subscribed(
+        &mut self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> Result<(), AsyncCmClientError> {
+        if published_file_id == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let request = ProtoPublishedFileSubscribeRequest {
+            published_file_id,
+            notify_client: true,
+        };
+        let body = request.encode(self.config.proto_limits)?;
+        let method = if subscribed {
+            "PublishedFile.Subscribe#1"
+        } else {
+            "PublishedFile.Unsubscribe#1"
+        };
+        self.service_method_standard(
+            method,
+            &body,
+            EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Lists one account's Workshop files through `PublishedFile.GetUserFiles#1`.

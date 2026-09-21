@@ -59,6 +59,7 @@ pub use sc_proto::{
     PublishedFileGetUserFilesResponse as ProtoPublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest as ProtoPublishedFileQueryFilesRequest,
     PublishedFileQueryFilesResponse as ProtoPublishedFileQueryFilesResponse,
+    PublishedFileSubscribeRequest as ProtoPublishedFileSubscribeRequest,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
     TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
     UpdateAuthSessionWithSteamGuardCodeResponse, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,

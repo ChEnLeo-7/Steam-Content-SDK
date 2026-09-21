@@ -2141,6 +2141,26 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .map_err(published_file_call_error)
     }
 
+    /// Subscribes to or unsubscribes from one Workshop item.
+    ///
+    /// This is the one operation in this file that changes account state, so nothing calls it without a
+    /// caller that asked for the change.
+    pub async fn set_published_file_subscribed(
+        &self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> Result<(), AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
+            return Err(published_file_guard_error());
+        }
+        let mut client = self.client.lock().await;
+        client
+            .published_file_set_subscribed(published_file_id, subscribed)
+            .await
+            .map_err(published_file_call_error)
+    }
+
     /// Lists one account's Workshop files for one App.
     ///
     /// `type` and `sortmethod` are deliberately not sent: the accepted vocabulary for both is a string set
@@ -3741,6 +3761,13 @@ pub trait PublishedFileSource: Send + Sync {
         request: PublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>>;
 
+    /// Subscribes to or unsubscribes from one item.
+    fn published_file_set_subscribed<'a>(
+        &'a self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> BoxFuture<'a, Result<(), AccountContentProbeError>>;
+
     /// Lists one account's Workshop files for one App.
     fn published_file_user_files<'a>(
         &'a self,
@@ -3776,6 +3803,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         request: PublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>> {
         Box::pin(async move { self.search_published_files(request).await })
+    }
+
+    fn published_file_set_subscribed<'a>(
+        &'a self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> BoxFuture<'a, Result<(), AccountContentProbeError>> {
+        Box::pin(async move {
+            self.set_published_file_subscribed(published_file_id, subscribed)
+                .await
+        })
     }
 
     fn published_file_user_files<'a>(
@@ -4117,6 +4155,12 @@ mod tests {
         )));
         assert!(refusal(futures_block_on(
             provider.read_published_file_user_files(0, 431_960, 1, 8)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.set_published_file_subscribed(1_513_497_429, true)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.set_published_file_subscribed(0, true)
         )));
     }
 

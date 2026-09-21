@@ -1847,3 +1847,27 @@ deliberate: the call sends no file-selection string, so what the service returns
 this account's own files - is a live question. Advertising the capability before a reading shows what it
 returns would be claiming behavior nothing observed. The harness mode answers that question, and the provider
 gains the two operations once it does.
+
+### Subscription is implemented; a favourite is deliberately not
+
+`PublishedFile.Subscribe#1` and `PublishedFile.Unsubscribe#1` are now reachable and mapped onto the seam's
+`set_subscribed`:
+
+```text
+sc-proto     PublishedFileSubscribeRequest: the two methods share this body, so nothing in it names a direction
+sc-protocol  published_file_set_subscribed(id, subscribed) -> the method name carries the direction
+sc-content   set_published_file_subscribed -> PublishedFileSource -> SessionWorkshopProvider::set_subscribed
+harness      (no live mode: this is the one operation that changes account state)
+```
+
+The provider confirms exactly the state the caller asked for, from the same source as every read, and the seam
+client checks that the confirmed state matches the request. The capability report now advertises `Subscribe`
+as available under `SignedIn`, and the tests drive a subscription through the seam's own client.
+
+`Favorite` stays unadvertised and `set_favorited` still reports `Unsupported`. The service has a `Vote` method
+and the item model has a `favorited` field, but neither is a favourite RPC: a `Vote` sets a vote and
+`favorited` is a count of accounts, so mapping either onto "favourite this item" would be guessing what the
+operation means. Closing that needs a schema path that names the mechanism, which is a decision for the owner,
+not a gap to paper over.
+
+`sc-content` is at 119 tests; `check.sh` passes.

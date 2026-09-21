@@ -17,6 +17,7 @@ use crate::generated::authentication::{
     cpublished_file_get_user_files_response as get_user_files_response,
     cpublished_file_query_files_request as query_files_request,
     cpublished_file_query_files_response as query_files_response,
+    cpublished_file_subscribe_request as subscribe_request,
     epublished_file_query_type as query_type, published_file_details as details,
 };
 use crate::{
@@ -459,6 +460,52 @@ impl ProtoMessage for PublishedFileQueryFilesResponse {
     }
 }
 
+/// `PublishedFile.Subscribe#1` and `PublishedFile.Unsubscribe#1`'s request.
+///
+/// The two methods take the same body; which one is called decides the direction, so nothing in this request
+/// says whether the caller is subscribing or unsubscribing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileSubscribeRequest {
+    /// The item being subscribed to or unsubscribed from.
+    pub published_file_id: u64,
+    /// Whether the service should notify the client of the change.
+    pub notify_client: bool,
+}
+
+impl ProtoMessage for PublishedFileSubscribeRequest {
+    const FULL_NAME: &'static str = "CPublishedFile_Subscribe_Request";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.published_file_id != 0 {
+            push_u64(
+                &mut output,
+                subscribe_request::PUBLISHEDFILEID,
+                self.published_file_id,
+                limits,
+            )?;
+        }
+        if self.notify_client {
+            push_bool(&mut output, subscribe_request::NOTIFY_CLIENT, true, limits)?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut request = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                subscribe_request::PUBLISHEDFILEID => request.published_file_id = read_u64(field)?,
+                subscribe_request::NOTIFY_CLIENT => request.notify_client = read_bool(field)?,
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
 /// `PublishedFile.GetUserFiles#1`'s request, bounded to the fields this SDK sets.
 ///
 /// `type` and `sortmethod` are strings whose accepted vocabulary is not in the locked schema, so this codec
@@ -832,6 +879,24 @@ mod tests {
         )
         .unwrap();
         assert!(PublishedFileQueryFilesResponse::decode(&body, tight).is_err());
+    }
+
+    #[test]
+    fn the_subscribe_request_round_trips_without_stating_a_direction() {
+        let request = PublishedFileSubscribeRequest {
+            published_file_id: 1_513_497_429,
+            notify_client: true,
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileSubscribeRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+        // The two methods share this body, so nothing here names a direction.
+        assert_eq!(subscribe_request::PUBLISHEDFILEID, 1);
+        assert_eq!(subscribe_request::NOTIFY_CLIENT, 4);
+        assert_eq!(subscribe_request::LIST_TYPE, 2);
+        assert!(!encoded.contains(&0x10));
     }
 
     #[test]
