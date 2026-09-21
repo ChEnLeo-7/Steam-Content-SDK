@@ -239,6 +239,15 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   failover, `plain_http_candidates` continues to report it explicitly, and a loopback fixture should cover the
   plain path so it is not merely exercised by live runs.
 
+  **First attempt reverted, with the obstacle identified.** The transport branch needs three helpers that
+  are currently pinned to the concrete TLS stream type (`StreamOwned<ClientConnection, TcpStream>`) at lines
+  353, 473 and 557: one writes the prepared request and two read the head and body. `ParsedUrl` also gains a
+  `tls` flag so the default port follows the scheme. Widen 473 and 557 to `&mut impl Read` and check whether
+  353 is a writer that needs `&mut impl Write`, reborrow with `&mut *stream` at the call sites, extract the
+  post-connect exchange into a free function taking those bounds, then branch in `get()` on `target.tls`. The
+  attempt that skipped this ordering left the file uncompilable and was reverted, so the tree stayed green.
+
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
