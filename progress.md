@@ -1329,3 +1329,37 @@ The cold run writes the file and commits three checkpoints; the warm run recogni
 fetches nothing; the range read starts four bytes into the first chunk and returns twenty bytes spanning
 into the second, which the printed text shows byte for byte. The two events are printed through the wire
 encoder, so the example doubles as the frontend's view of the vocabulary.
+
+### The ABI conformance check was red and nothing ran it
+
+Running the binding checks by hand surfaced two things about `scripts/check-abi.sh`: it failed, and no other
+script or the repository guidelines referenced it, so nothing had noticed. The failure was a false positive
+in the static-archive comparison:
+
+```text
+--- expected-symbols.txt
++++ public-symbols-static.txt
++sc_muladd
+static public sc_* symbol set differs from the source-controlled allowlist
+```
+
+`sc_muladd` is not ours. A static archive bundles every dependency's objects, and `ring`'s curve25519 C code
+defines a **local** helper with that name; the check's `nm --defined-only` filter saw it because it kept
+local and global definitions alike. A public ABI is made of global definitions, so the static comparison now
+keeps only those, and the evidence is unambiguous:
+
+```text
+$ nm --defined-only --format=posix target/debug/libsc_content_ffi.a | awk '$1 ~ /^sc_/ { print $2 }' | sort | uniq -c
+     17 T
+      1 t
+$ ... | awk '$1 ~ /^sc_/ && $2 ~ /^[a-z]$/ { print $1 }' | sort -u
+sc_muladd
+```
+
+Seventeen global definitions, exactly the allowlist; one local symbol, reported as local. The dynamic
+comparisons never needed the filter because a dynamic symbol table has no local entries, which is why they
+had been passing while the static one did not.
+
+The check is no longer orphaned: `./scripts/check-c.sh` runs it after the linked C smoke test, so the C ABI
+gate now enforces the layout, the public symbol set, C-name hygiene, and shared/static linkage on every run
+rather than only when a person remembered the script existed.

@@ -8,7 +8,8 @@ framework. The `sc-` prefix is temporary and does not make a package-name or tra
 ## Required checks
 
 Run `./scripts/check.sh` from the repository root. It runs formatting, locked offline tests, and
-Clippy with warnings denied. Run `./scripts/check-c.sh` for the linked C ABI smoke test. Android
+Clippy with warnings denied. Run `./scripts/check-c.sh` for the linked C ABI smoke test; it also runs the ABI layout, public-symbol,
+C-name, and shared/static-linkage conformance check. Android
 cross-builds use `./scripts/check-android.sh` and are build checks only until a device conformance
 harness exists.
 

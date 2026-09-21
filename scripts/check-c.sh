@@ -6,6 +6,10 @@ export PATH="/root/.cargo/bin:${PATH}"
 command -v cc >/dev/null
 cargo build -p sc-content-ffi --offline --locked
 
+# The linked smoke test proves the C ABI is usable; the conformance check proves the surface it exposes is
+# still the source-controlled one (layout, public symbols, shared and static linkage, version, errors).
+./scripts/check-abi.sh
+
 temporary_dir="$(mktemp -d)"
 trap 'rm -rf "${temporary_dir}"' EXIT
 cc -std=c11 -Wall -Wextra -Werror \

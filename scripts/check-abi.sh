@@ -37,9 +37,13 @@ if ! diff -u "${expected_symbols}" "${actual}"; then
   exit 1
 fi
 
+# A static archive bundles every dependency's objects, and a dependency may define a local helper whose
+# name happens to share the prefix - `ring`'s curve25519 C code defines a local `sc_muladd`, for instance.
+# Only global definitions can be part of a public ABI, so the static set is filtered to them; the dynamic
+# comparisons above need no filter because a dynamic symbol table has no local entries.
 actual="${temporary_dir}/public-symbols-static.txt"
 nm --defined-only --format=posix target/debug/libsc_content_ffi.a \
-  | awk '$1 ~ /^sc_/ { print $1 }' | sort -u > "${actual}"
+  | awk '$1 ~ /^sc_/ && $2 ~ /^[A-Z]$/ { print $1 }' | sort -u > "${actual}"
 if ! diff -u "${expected_symbols}" "${actual}"; then
   printf '%s\n' "static public sc_* symbol set differs from the source-controlled allowlist" >&2
   exit 1

@@ -990,7 +990,14 @@ one high-level interface.
 
 Status: `[~]`
 
-- [x] Build preview C ABI, C/C++ RAII, C# SafeHandle, Node N-API, and Android JNI/AAR boundaries.
+- [x] Build preview C ABI, C/C++ RAII, C# SafeHandle, Node N-API, and Android JNI/AAR boundaries. The
+  ABI conformance check now runs as part of `./scripts/check-c.sh` instead of only by hand: it compiles and
+  runs the layout and runtime probes, compares the shared and static public `sc_*` symbol sets against the
+  source-controlled allowlist, rejects C++-mangled exports, and checks shared and static linkage. The static
+  comparison counts only *global* definitions, because a static archive also bundles dependency objects that
+  may define local helpers sharing our prefix - `ring`'s curve25519 C code defines a local `sc_muladd` - and
+  a local symbol is not part of a public ABI. With that filter the archive's 17 global `sc_*` definitions are
+  exactly the allowlist, and the one local `sc_*` symbol is reported as such.
 - [ ] Write the stable C ABI ADR after real Rust APIs are proven.
 - [ ] Define version negotiation, ownership, thread safety, events, and buffers.
 - [ ] Package supported NuGet, npm, AAR/Maven, and C/C++ artifacts.
