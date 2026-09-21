@@ -776,11 +776,14 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             machine_id: Some(sc_protocol::synthetic_machine_id(b"sc-auth-live-machine")),
             cell_id: Some(211),
             // Heartbeats are host-scheduled by design: nothing ticks inside the provider, so a host that
-            // never calls `maintain` leaves an idle connection to be closed by the peer. A ten-second
-            // interval with a thirty-second timeout is what this harness asks for while a probe runs.
+            // never calls `maintain` leaves an idle connection to be closed by the peer. The interval is what
+            // keeps the link warm during a data-plane phase; the timeout is a liveness bound for a peer that
+            // has stopped answering, not a deadline for our own download, so it is set well above the longest
+            // probe this harness runs. A timeout would make maintenance reconnect mid-probe and reset the
+            // counters the receipt reports.
             heartbeat_policy: Some(sc_protocol::AsyncHeartbeatPolicy {
                 interval: Duration::from_secs(10),
-                timeout: Duration::from_secs(30),
+                timeout: Duration::from_secs(300),
             }),
         },
         password_provider,
