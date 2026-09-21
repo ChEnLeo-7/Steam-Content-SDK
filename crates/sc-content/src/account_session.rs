@@ -1432,58 +1432,69 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 break;
             };
             let label = candidate.id().to_owned();
-            let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
-                &bundle,
-                sc_cdn::TlsHttpClientConfig::default(),
-            ) else {
-                attempts.push(format!("{label}:trust_bundle"));
-                break;
-            };
-            let single = sc_cdn::DepotAccess {
-                app_id: sc_types::AppId::new(u64::from(app_id)),
-                depot_id: sc_types::DepotId::new(u64::from(depot_id)),
-                manifest_id: sc_types::ManifestId::new(manifest_id),
-                depot_key,
-                manifest_request_code: request_code,
-                candidates: vec![candidate],
-                candidate_authorizations: vec![authorization],
-            };
-            let config = sc_cdn::CdnConfig {
-                proxy: sc_cdn::ProxyPolicy::Direct,
-                // The pinned reference carries the token in the query string and nowhere else.
-                auth_placement: sc_cdn::AuthPlacement::Query,
-                ..sc_cdn::CdnConfig::default()
-            };
-            let mut cdn = match sc_cdn::CdnClient::new(
-                http,
-                OperatorTrustProfile,
-                sc_cdn::NoAuthorizationRefresh,
-                single,
-                config,
-            ) {
-                Ok(client) => client,
-                Err(error) => {
-                    let (word, status, _) = describe_cdn_error(&error);
-                    attempts.push(format!("{label}:{}", note(word, status)));
-                    last = Some((word, status, None));
-                    continue;
-                }
-            };
-            match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
-                Ok(Ok(value)) => {
-                    attempts.push(format!("{label}:ok"));
-                    fetched = Some(value);
+            // The reference sends no `Connection: close`, and this client has always sent it, so both
+            // forms are tried on the same candidate in one run and the reading says which one the node
+            // accepts.
+            for omit_close in [false, true] {
+                let profile = if omit_close { "keepalive" } else { "close" };
+                let attempt_label = format!("{label}-{profile}");
+                let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                    &bundle,
+                    sc_cdn::TlsHttpClientConfig::default(),
+                ) else {
+                    attempts.push(format!("{attempt_label}:trust_bundle"));
                     break;
+                };
+                let single = sc_cdn::DepotAccess {
+                    app_id: sc_types::AppId::new(u64::from(app_id)),
+                    depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                    manifest_id: sc_types::ManifestId::new(manifest_id),
+                    depot_key,
+                    manifest_request_code: request_code,
+                    candidates: vec![candidate.clone()],
+                    candidate_authorizations: vec![authorization.clone()],
+                };
+                let config = sc_cdn::CdnConfig {
+                    proxy: sc_cdn::ProxyPolicy::Direct,
+                    // The pinned reference carries the token in the query string and nowhere else.
+                    auth_placement: sc_cdn::AuthPlacement::Query,
+                    omit_connection_close: omit_close,
+                    ..sc_cdn::CdnConfig::default()
+                };
+                let mut cdn = match sc_cdn::CdnClient::new(
+                    http,
+                    OperatorTrustProfile,
+                    sc_cdn::NoAuthorizationRefresh,
+                    single,
+                    config,
+                ) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        let (word, status, _) = describe_cdn_error(&error);
+                        attempts.push(format!("{attempt_label}:{}", note(word, status)));
+                        last = Some((word, status, None));
+                        continue;
+                    }
+                };
+                match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+                    Ok(Ok(value)) => {
+                        attempts.push(format!("{attempt_label}:ok"));
+                        fetched = Some(value);
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        let (word, status, failure) = describe_cdn_error(&error);
+                        attempts.push(format!("{attempt_label}:{}", note(word, status)));
+                        last = Some((word, status, failure));
+                    }
+                    Err(_) => {
+                        attempts.push(format!("{attempt_label}:join_failed"));
+                        last = Some(("blocking_task_failed", None, None));
+                    }
                 }
-                Ok(Err(error)) => {
-                    let (word, status, failure) = describe_cdn_error(&error);
-                    attempts.push(format!("{label}:{}", note(word, status)));
-                    last = Some((word, status, failure));
-                }
-                Err(_) => {
-                    attempts.push(format!("{label}:join_failed"));
-                    last = Some(("blocking_task_failed", None, None));
-                }
+            }
+            if fetched.is_some() {
+                break;
             }
         }
         receipt.attempts = attempts;

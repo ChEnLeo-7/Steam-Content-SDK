@@ -485,6 +485,9 @@ pub struct HttpRequest {
     pub url: String,
     /// Authorization header, if required.
     pub authorization: Option<Secret>,
+    /// Sends `Connection: close` with the request. The pinned reference does not send it, and a live
+    /// comparison tests both forms on the same candidate in one run.
+    pub omit_connection_close: bool,
     /// Host proxy policy.
     pub proxy: ProxyPolicy,
     /// Sanitized trust profile identifier.
@@ -618,6 +621,8 @@ pub struct CdnConfig {
     pub use_chunk_ranges: bool,
     /// Where the authorization token is carried.
     pub auth_placement: AuthPlacement,
+    /// Omits `Connection: close` from requests, as the pinned reference does.
+    pub omit_connection_close: bool,
 }
 
 impl Default for CdnConfig {
@@ -629,6 +634,7 @@ impl Default for CdnConfig {
             observed_throughput_bytes_per_second: 0,
             use_chunk_ranges: true,
             auth_placement: AuthPlacement::Header,
+            omit_connection_close: false,
         }
     }
 }
@@ -818,6 +824,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             trust_profile: self.trust.profile_id().to_owned(),
             deadlines,
             body_limits: self.config.body_limits,
+            omit_connection_close: self.config.omit_connection_close,
             range: match resource {
                 CdnRequest::Chunk {
                     expected_length, ..
@@ -1436,6 +1443,7 @@ mod tests {
             observed_throughput_bytes_per_second: 2,
             use_chunk_ranges: false,
             auth_placement: AuthPlacement::Header,
+            omit_connection_close: false,
         }
     }
 

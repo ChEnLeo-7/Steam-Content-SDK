@@ -903,3 +903,13 @@ common edge-rule rejection, which matches a uniform 403 while the reference pass
 node. This client now sends `User-Agent: sc-content-sdk/0.1` - its own token, never the
 reference's - and no longer sends `Accept`. The claim is a hypothesis until the next live run
 reports a manifest.
+
+### W2 live manifest, round 73: only `Connection: close` still differs from the captured head
+
+The strongest control run yet: the reference answered on node `source_id=29` (`host_len=16`) and
+handed over that node's token and its own request code; this SDK sent both to the same node
+(`code_source=reference`, `token_reference_matches=1`, `host_len=16` on both sides) and was refused
+with 403 over HTTP and HTTPS. Host names, request code, token, node set and request line therefore
+all match, and after the `User-Agent` change the only header this client sends that the captured
+reference head does not is `Connection: close`. A config knob now omits that header, and the probe
+tries both forms on every candidate in one run so the reading decides instead of a hunch.

@@ -333,9 +333,12 @@ fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, Ht
     // the same node, request code and token. This client sends its own product token, never the
     // reference's.
     let mut output = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
         target.path, host_header, USER_AGENT
     );
+    if !request.omit_connection_close {
+        output.push_str("Connection: close\r\n");
+    }
     if let Some(authorization) = &request.authorization {
         output.push_str("Authorization: ");
         output.push_str(authorization.expose());
@@ -823,6 +826,7 @@ mod tests {
     fn request(path: String, range: Option<ByteRange>) -> HttpRequest {
         HttpRequest {
             url: format!("https://localhost{path}"),
+            omit_connection_close: false,
             authorization: Some(Secret::new("Bearer local-test-token").unwrap()),
             proxy: ProxyPolicy::Direct,
             trust_profile: "loopback-test".to_owned(),
