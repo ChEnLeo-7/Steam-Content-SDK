@@ -934,3 +934,26 @@ in the URL values, which the reference's own success then has to be re-explained
 Also repeated in this round: depot 431966 again ended with `manifest_id=0`, `cause=RemoteClosed`
 and `last_failure_stage=transport_receive`, so Steam's CM closed the session during the second
 depot's product-info step. That is a session-stability item of its own and is not a CDN reading.
+
+### W2 live manifest, round 75: the head is byte-identical apart from the user agent's value
+
+Two local readings closed the remaining gaps. A new loopback test captures the bytes this client
+writes for a plain-HTTP manifest request:
+
+```
+GET /depot/11/manifest/22/5/33?TESTTOKEN HTTP/1.1
+Host: 127.0.0.1:45857
+User-Agent: sc-content-sdk/0.1
+Connection: close
+```
+
+Against the captured reference head, the request line, path, query form and `Host` are identical;
+`Connection: close` was already excluded by a live reading; the user agent's value is the only
+difference. A second new test proves the token reaches the URL through `AuthPlacement::Query`
+(`https://cdn.example/.../chunk/<id>?initial-token`), which the head capture could not show because
+it supplies its own query.
+
+The probe therefore tries both user agents on each candidate in one run: this client's own product
+token first, then the exact value the reference sends, which exists only as a probe constant and is
+never a shipped default. If only the second is accepted, the CDN's answer depends on that value and
+the shipping choice becomes an owner decision recorded in ADR 0019 rather than a code change.

@@ -334,7 +334,9 @@ fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, Ht
     // reference's.
     let mut output = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n",
-        target.path, host_header, USER_AGENT
+        target.path,
+        host_header,
+        request.user_agent_override.as_deref().unwrap_or(USER_AGENT)
     );
     if !request.omit_connection_close {
         output.push_str("Connection: close\r\n");
@@ -827,6 +829,7 @@ mod tests {
         HttpRequest {
             url: format!("https://localhost{path}"),
             omit_connection_close: false,
+            user_agent_override: None,
             authorization: Some(Secret::new("Bearer local-test-token").unwrap()),
             proxy: ProxyPolicy::Direct,
             trust_profile: "loopback-test".to_owned(),
@@ -945,6 +948,58 @@ mod tests {
             try_decode_chunked(b"3\r\nabcX\r\n0\r\n\r\n", limits),
             Err(HttpError::Other)
         ));
+    }
+    #[test]
+    fn plain_http_request_head_is_captured_exactly() {
+        // Reads back the bytes this client actually writes for a plain-HTTP manifest request, so the head
+        // can be compared with a captured reference head instead of being inferred from the source.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        let (head_sender, head_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            ready_sender.send(()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            head_sender
+                .send(String::from_utf8_lossy(&request).into_owned())
+                .unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        ready_receiver.recv().unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        let path = "/depot/11/manifest/22/5/33";
+        let mut prepared = request(path.to_owned(), None);
+        // The query placement takes the authorization out of the request and into the URL, so the captured
+        // head is the one a live plain-HTTP manifest fetch writes.
+        prepared.authorization = None;
+        prepared.url = format!("http://127.0.0.1:{port}{path}?TESTTOKEN");
+        let _ = client.get(&prepared);
+        let head = head_receiver.recv().unwrap();
+        server.join().unwrap();
+        println!("CAPTURED_HEAD_BEGIN{head}CAPTURED_HEAD_END");
+        assert!(head.starts_with("GET /depot/11/manifest/22/5/33?TESTTOKEN HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("User-Agent: {USER_AGENT}\r\n")));
     }
 }
 

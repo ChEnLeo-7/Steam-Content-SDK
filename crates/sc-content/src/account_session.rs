@@ -1432,11 +1432,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 break;
             };
             let label = candidate.id().to_owned();
-            // The reference sends no `Connection: close`, and this client has always sent it, so both
-            // forms are tried on the same candidate in one run and the reading says which one the node
-            // accepts.
-            for omit_close in [false, true] {
-                let profile = if omit_close { "keepalive" } else { "close" };
+            // The head this client writes is byte-identical to a captured reference head except for the
+            // user agent's value, and `Connection: close` was excluded by a live reading. The value is the
+            // last variable, so a diagnostic run tries this client's own product token and then the exact
+            // value the reference sends. The override is probe-only: no shipped default carries another
+            // implementation's token.
+            for user_agent in [None, Some(REFERENCE_USER_AGENT.to_owned())] {
+                let profile = if user_agent.is_some() {
+                    "refua"
+                } else {
+                    "ownua"
+                };
                 let attempt_label = format!("{label}-{profile}");
                 let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
                     &bundle,
@@ -1458,7 +1464,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     proxy: sc_cdn::ProxyPolicy::Direct,
                     // The pinned reference carries the token in the query string and nowhere else.
                     auth_placement: sc_cdn::AuthPlacement::Query,
-                    omit_connection_close: omit_close,
+                    omit_connection_close: true,
+                    user_agent_override: user_agent,
                     ..sc_cdn::CdnConfig::default()
                 };
                 let mut cdn = match sc_cdn::CdnClient::new(
@@ -2788,6 +2795,10 @@ impl From<EventBusError> for AccountSessionProviderError {
 ///
 /// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
 /// manifest request code never leave this call.
+/// The user agent the pinned reference sends. It is used only by a diagnostic probe to decide
+/// whether the CDN's answer depends on this value; this client ships its own product token.
+const REFERENCE_USER_AGENT: &str = "SteamKit/3.4.0";
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ManifestReceipt {
     pub app_id: u32,

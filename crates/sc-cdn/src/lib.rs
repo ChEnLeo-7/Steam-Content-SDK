@@ -488,6 +488,8 @@ pub struct HttpRequest {
     /// Sends `Connection: close` with the request. The pinned reference does not send it, and a live
     /// comparison tests both forms on the same candidate in one run.
     pub omit_connection_close: bool,
+    /// Replaces this client's own product token for a diagnostic run. Never set in a shipped default.
+    pub user_agent_override: Option<String>,
     /// Host proxy policy.
     pub proxy: ProxyPolicy,
     /// Sanitized trust profile identifier.
@@ -623,6 +625,8 @@ pub struct CdnConfig {
     pub auth_placement: AuthPlacement,
     /// Omits `Connection: close` from requests, as the pinned reference does.
     pub omit_connection_close: bool,
+    /// Diagnostic only: overrides the request's user agent. Shipped defaults leave this unset.
+    pub user_agent_override: Option<String>,
 }
 
 impl Default for CdnConfig {
@@ -635,6 +639,7 @@ impl Default for CdnConfig {
             use_chunk_ranges: true,
             auth_placement: AuthPlacement::Header,
             omit_connection_close: false,
+            user_agent_override: None,
         }
     }
 }
@@ -825,6 +830,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             deadlines,
             body_limits: self.config.body_limits,
             omit_connection_close: self.config.omit_connection_close,
+            user_agent_override: self.config.user_agent_override.clone(),
             range: match resource {
                 CdnRequest::Chunk {
                     expected_length, ..
@@ -1444,6 +1450,7 @@ mod tests {
             use_chunk_ranges: false,
             auth_placement: AuthPlacement::Header,
             omit_connection_close: false,
+            user_agent_override: None,
         }
     }
 
@@ -1491,6 +1498,29 @@ mod tests {
             format!("https://cdn.example/cache/root/depot/20/chunk/{id}")
         );
         assert!(!client.http.requests[0].url.contains("AB"));
+    }
+
+    #[test]
+    fn query_placement_carries_the_token_into_the_request_url() {
+        // The live manifest fetch depends on the token reaching the URL, and that path is not covered by
+        // the loopback head capture, which supplies its own query.
+        let http = FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+        let mut placement = config(8);
+        placement.auth_placement = AuthPlacement::Query;
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            placement,
+        )
+        .unwrap();
+        let id = ChunkId::from_bytes([0xAB; 20]);
+        let _ = client.fetch_chunk(id, 2);
+        let url = &client.http.requests[0].url;
+        println!("PLACEMENT_URL={url}");
+        assert!(url.contains('?'), "the token never reached the url: {url}");
+        assert_eq!(url.matches('?').count(), 1);
     }
 
     #[test]
