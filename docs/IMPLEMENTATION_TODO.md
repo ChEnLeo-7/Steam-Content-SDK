@@ -359,6 +359,13 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `ManifestProbeOverrides` and the harness parses `SC_CDN_PROXY=host:port`, so the operator can route one
   run through a working proxy without the library deciding anything on its own; a run reports
   `proxy_configured=true` when it did.
+
+  The operator confirmed this host sits behind a soft-router gateway (OpenClash) that is already the
+  default proxy for the LAN, and that no proxy port is listening on this host; the default gateway is
+  `192.168.2.1`. A transparent route is therefore already in effect for these requests, which is why the
+  refusals above are intermediary answers rather than a missing proxy. The explicit-proxy support stays
+  in place as an available option - the harness takes `SC_CDN_PROXY=host:port`, and the gateway may expose
+  its own HTTP port - but it is not the chosen route, and no live manifest line has been obtained.
 - [x] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
   from committed state rather than from zero. The durable-only property was the gap: every existing
   resume test built the engine once, so its own in-memory state could have supplied the progress.
