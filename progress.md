@@ -785,6 +785,14 @@ user-agent profile on the first candidate and skips the address walk and the chu
 were still refused - `attempts=[cdn-0-https-ownua:transport | cdn-0-https-refua:transport]` for one depot,
 `unauthorized/403` for the other - so burst size is not the difference either.
 
+The last measurable axis was the address, and it is excluded too. Walking one node's addresses with the
+reference's own request code and token, pinned one at a time, returned `403 (server=nginx)` for **all
+sixteen** of its IPv4 addresses - all of them Chinese ISP edges - and a connection failure for all eight
+IPv6 ones, in the same run in which the reference's own client reported
+`REF_MANIFEST ok=True source_id=29 files=6301`. The addresses this probe walks are a subset of that
+refused set, so no choice of address explains the difference, and the plain .NET client and curl were
+already shown to fail on the very same URL.
+
 So the data-plane code path, its bounds and its counters are in place and tested offline, and the
 missing artifact is an environment that can carry one CDN request to the manifest. That is an
 ADR 0020 evidence-driven stop for this item, not a protocol question, and every reading above is
