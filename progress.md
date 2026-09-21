@@ -1682,3 +1682,33 @@ maintenance found nothing due at each tick. Together with the previous run's `he
 that still died, the evidence says a heartbeat is not what keeps this connection alive - a maintenance step
 that also reads the socket is the product-side fix still owed, and the host-level recovery is what delivered
 this reading in the meantime.
+
+### The first typed call to the published-file service
+
+Following the schema decision, the details operation now exists end to end up to the live edge:
+
+```text
+tools/schema/schema-lock.json        steam/steammessages_publishedfile.steamclient.proto + enums_productinfo.proto
+tools/schema/generator-lock.json     PublishedFileDetails, GetDetails request/response, query/subscribe/vote messages
+crates/sc-proto/src/published_file.rs bounded codecs; field numbers are the generated constants
+crates/sc-protocol                   published_file_get_details -> "PublishedFile.GetDetails#1" on EMsg 151
+crates/sc-content                    probe_published_file_details -> PublishedFileDetailsProbe
+test-sources/harness/auth-live       workshop-details --account <name>
+```
+
+The receipt is redacted by construction: it carries the item identity, how many items came back, the service
+result, and presence flags for the title, file name and preview URL, plus the counts and timestamps. The
+title, the file name and the URL never enter it, so the line is safe to log and paste. An offline test holds
+the guard that keeps an unauthenticated session from attempting the call at all, and the client-level loopback
+test holds the method name, the encoded request and the decoded response.
+
+The live reading this needs is one line:
+
+```text
+SC_WORKSHOP_DETAILS app_id=431960 published_file_id=1513497429 items=1 result=1 title_present=? ...
+                    file_size=? consumer_app_id=431960 ... cause=None
+```
+
+`workshop-details` runs as the first and only CM operation on a fresh session, so a failure there says
+something about this call rather than about a connection that sat idle through a data plane. Search,
+subscription, vote and comments remain, and live comments stay gated on option B.

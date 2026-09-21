@@ -56,7 +56,8 @@ pub use account_session::{
     AccountSessionProvider, AccountSessionProviderError, DepotKeyProbe,
     InMemoryAccountPasswordProvider, ManifestAccessProbe, ManifestProbeOverrides, ManifestReceipt,
     PackageDepotProbe, PicsEmptyRequestProbe, ProductInfoDiagnosis, ProductInfoDiagnosisKind,
-    ProductInfoDiagnosisStep, SessionLivenessReport, SessionLivenessRound, WorkshopResolutionProbe,
+    ProductInfoDiagnosisStep, PublishedFileDetailsProbe, SessionLivenessReport,
+    SessionLivenessRound, WorkshopResolutionProbe,
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};

@@ -9,7 +9,9 @@ use sc_protocol::{
     AsyncHeartbeatDecision, AuthSessionGuardType, AuthTokenPlatformType,
     AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest, CmClientConfig,
     CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
-    PollAuthSessionStatusRequest, ProtoSecretString, SessionPersistence,
+    PollAuthSessionStatusRequest,
+    ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest, ProtoSecretString,
+    SessionPersistence,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -157,6 +159,8 @@ pub enum AccountContentProbeStage {
     Licenses,
     PicsAccessToken,
     PicsProductInfo,
+    /// The published-file service, which is where Workshop item details and searches live.
+    PublishedFileDetails,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2084,6 +2088,70 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// The published file's own identity, the `workshopdepot` the App names for its UGC, and each depot's
     /// manifest source are reported as identities and reason words. No document text, key, token or content
     /// reaches the receipt.
+    /// Reads one Workshop item through `PublishedFile.GetDetails#1` and reports a redacted receipt.
+    ///
+    /// This is the first operation in this SDK that speaks the published-file service rather than PICS. The
+    /// schema path behind the method name and its fields was reviewed and locked for exactly this call, and
+    /// the request and response codecs are the bounded ones in `sc-proto`, whose field numbers are generated
+    /// from that locked file.
+    pub async fn probe_published_file_details(
+        &self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> Result<PublishedFileDetailsProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PublishedFileDetails,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let request = PublishedFileGetDetailsRequest {
+            published_file_ids: vec![published_file_id],
+            include_tags: false,
+            // The caller's own vote state is one of the facts a details read can answer, so it is asked for.
+            include_votes: true,
+            app_id: Some(app_id),
+        };
+        let mut probe = PublishedFileDetailsProbe {
+            app_id,
+            published_file_id,
+            ..PublishedFileDetailsProbe::default()
+        };
+        let mut client = self.client.lock().await;
+        match client.published_file_get_details(&request).await {
+            Ok(response) => {
+                probe.items =
+                    u32::try_from(response.published_file_details.len()).unwrap_or(u32::MAX);
+                if let Some(item) = response.published_file_details.first() {
+                    probe.result = item.result;
+                    probe.title_present = item.title.is_some();
+                    probe.file_name_present = item.file_name.is_some();
+                    probe.preview_present = item.preview_url.is_some();
+                    probe.file_size = item.file_size;
+                    probe.creator_app_id = item.creator_app_id;
+                    probe.consumer_app_id = item.consumer_app_id;
+                    probe.visibility = item.visibility;
+                    probe.banned = item.banned;
+                    probe.subscriptions = item.subscriptions;
+                    probe.favorited = item.favorited;
+                    probe.time_created = item.time_created;
+                }
+            }
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error);
+                probe.cause = Some(mapped.cause);
+            }
+        }
+        probe.counters = client.counters();
+        Ok(probe)
+    }
+
     pub async fn probe_workshop_resolution(
         &self,
         app_id: u32,
@@ -3400,6 +3468,48 @@ fn apply_app_info_structure(probe: &mut WorkshopResolutionProbe, buffer: &[u8]) 
     }
 }
 
+/// What one published-file details read reports: identities, counts and presence flags only.
+///
+/// The item's title, file name and preview URL are never carried here; a caller that needs them reads the
+/// typed response, and a receipt that a log can hold says only whether each was present.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileDetailsProbe {
+    /// The App whose Workshop was asked.
+    pub app_id: u32,
+    /// The published file that was asked about.
+    pub published_file_id: u64,
+    /// How many items the response held.
+    pub items: u32,
+    /// The service's result for the first item; `1` is success.
+    pub result: u32,
+    /// Whether the service reported a title.
+    pub title_present: bool,
+    /// Whether the service reported a file name.
+    pub file_name_present: bool,
+    /// Whether the service reported a preview URL.
+    pub preview_present: bool,
+    /// The item's content size in bytes.
+    pub file_size: u64,
+    /// The App that created the item, when the service reported it.
+    pub creator_app_id: Option<u32>,
+    /// The App the item is consumed by, when the service reported it.
+    pub consumer_app_id: Option<u32>,
+    /// The item's visibility.
+    pub visibility: u32,
+    /// Whether the item is banned.
+    pub banned: bool,
+    /// How many accounts subscribe to the item.
+    pub subscriptions: u32,
+    /// How many accounts have favourited the item.
+    pub favorited: u32,
+    /// When the item was created, in Unix seconds.
+    pub time_created: u32,
+    /// What stopped the read, when something did.
+    pub cause: Option<AccountContentProbeCause>,
+    /// Counters observed while reading.
+    pub counters: CmClientCounters,
+}
+
 /// What a Workshop resolution reading reports: identities, counts and reason words only.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkshopResolutionProbe {
@@ -3632,6 +3742,46 @@ mod tests {
         assert!(matches!(
             futures_block_on(provider.probe_pics_empty_request()),
             Err(AccountContentProbeError {
+                cause: AccountContentProbeCause::Protocol,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_unauthenticated_provider_refuses_the_published_file_details_probe() {
+        // The guard that keeps a details read from being attempted on a session that is not authenticated: the
+        // published-file call is the first thing in this SDK that speaks that service, and it must refuse
+        // before sending anything rather than reporting an empty item list.
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        let provider = AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+                heartbeat_policy: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider");
+        assert!(matches!(
+            futures_block_on(provider.probe_published_file_details(431_960, 1_513_497_429)),
+            Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::PublishedFileDetails,
                 cause: AccountContentProbeCause::Protocol,
                 ..
             })

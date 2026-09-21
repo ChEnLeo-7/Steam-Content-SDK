@@ -981,9 +981,17 @@ Status: `[~]`
 
 - [x] Establish provider-backed details/search/comments/author/personal/subscribe/favorite seams,
   pagination validation, degradation reporting, and redacted errors.
-- [ ] Implement live typed Workshop dispatch.
+- [ ] Implement live typed Workshop dispatch. Started: the published-file schema path is locked
+  (`docs/schema-review-request-workshop.md`, option A), `sc-proto` carries bounded codecs for
+  `PublishedFile.GetDetails#1` whose field numbers are the generated descriptor constants, `sc-protocol`
+  sends the method, and `sc-content` exposes `probe_published_file_details`, a redacted receipt that reports
+  the item's presence flags and counts but never its title, file name or preview URL. The harness mode
+  `workshop-details --account <name>` calls it on a fresh session for App 431960 and its one published file,
+  which is the live evidence this item still needs. Search, subscribe, vote and comments are not started;
+  live comments are additionally gated on an unapproved schema path (option B).
 - [ ] Implement details, search, comments, author, personal content, subscription, and favorite
-  operations through the real account session.
+  operations through the real account session. Details is the first one with a typed call and a harness mode;
+  the rest follow it.
 - [x] Add source/field availability, authorization, rate-limit, and retry semantics. Source and field
   availability, degradation reporting and authorization requirements were already part of the provider
   seam and are validated by the client. The rate-limit and retry semantics are now a real mechanism

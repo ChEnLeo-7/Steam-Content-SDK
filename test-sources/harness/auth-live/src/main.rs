@@ -61,6 +61,7 @@ enum AccountProbe {
     DepotKey,
     Manifest,
     WorkshopResolution,
+    PublishedFileDetails,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -75,6 +76,7 @@ impl AccountProbe {
             Self::DepotKey => "depot_key",
             Self::Manifest => "manifest",
             Self::WorkshopResolution => "workshop_resolution",
+            Self::PublishedFileDetails => "published_file_details",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -222,6 +224,23 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::WorkshopResolution,
             }
         }
+        Some("workshop-details") => {
+            // The published-file service read: the first call in this harness that is not PICS.
+            let flag = arguments.next().ok_or("workshop-details mode requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-details mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::PublishedFileDetails,
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -338,7 +357,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             "usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> \
              [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | manifest \
              --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
-             [--transport tcp|wss] | depot-key --account <name> \
+             [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
+             depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
@@ -774,6 +794,31 @@ async fn recover_connection<
     }
 }
 
+/// Prints the one published-file details receipt: identities, counts and presence flags only.
+fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe) {
+    println!(
+        "SC_WORKSHOP_DETAILS app_id={} published_file_id={} items={} result={} title_present={} file_name_present={} preview_present={} file_size={} creator_app_id={:?} consumer_app_id={:?} visibility={} banned={} subscriptions={} favorited={} time_created={} cause={:?} emsgs={} envelopes={}",
+        receipt.app_id,
+        receipt.published_file_id,
+        receipt.items,
+        receipt.result,
+        receipt.title_present,
+        receipt.file_name_present,
+        receipt.preview_present,
+        receipt.file_size,
+        receipt.creator_app_id,
+        receipt.consumer_app_id,
+        receipt.visibility,
+        receipt.banned,
+        receipt.subscriptions,
+        receipt.favorited,
+        receipt.time_created,
+        receipt.cause,
+        receipt.counters.decoded_emsgs,
+        receipt.counters.completed_envelopes,
+    );
+}
+
 /// Prints the one Workshop resolution receipt, with no URL, token or request code.
 fn print_workshop_resolution(receipt: &sc_content::WorkshopResolutionProbe) {
     println!(
@@ -1122,6 +1167,31 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             Ok(receipt) => print_workshop_resolution(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+    }
+
+    if probe == AccountProbe::PublishedFileDetails {
+        // One published-file read on a session that has done nothing else, so a failure says something about
+        // this call rather than about a connection that has been idle through a data plane.
+        const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
+        let mut details = provider
+            .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+            .await;
+        if let Ok(receipt) = &details {
+            if recover_connection(&provider, "published_file_details", is_transport_cause(receipt.cause))
+                .await
+            {
+                details = provider
+                    .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+                    .await;
+            }
+        }
+        match details {
+            Ok(receipt) => print_published_file_details(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_DETAILS_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result
             ),
         }
