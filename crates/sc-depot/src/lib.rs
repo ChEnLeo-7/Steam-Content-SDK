@@ -1385,14 +1385,7 @@ impl ChunkChecksumCounts {
 /// The reference hashes the decompressed bytes with this function after decrypting and decompressing them
 /// (`DepotChunk.Process`), which is why a chunk checksum cannot be compared against the bytes as fetched.
 pub fn chunk_checksum(payload: &[u8]) -> u32 {
-    const BASE: u32 = 65_521;
-    let mut first = 0_u32;
-    let mut second = 0_u32;
-    for byte in payload {
-        first = (first + u32::from(*byte)) % BASE;
-        second = (second + first) % BASE;
-    }
-    (second << 16) | first
+    adler32_checksum(payload)
 }
 
 /// The checksum a manifest chunk states for its bytes.
@@ -1415,7 +1408,8 @@ where
             (None, _) => counts.absent = counts.absent.saturating_add(1),
             (Some(_), None) => counts.missing = counts.missing.saturating_add(1),
             (Some(expected), Some(bytes)) => {
-                if crc32(bytes) == expected {
+                // A manifest chunk's checksum is Steam's Adler-32 over the decompressed payload, not a CRC-32.
+                if chunk_checksum(bytes) == expected {
                     counts.matched = counts.matched.saturating_add(1);
                 } else {
                     counts.mismatched = counts.mismatched.saturating_add(1);
@@ -2377,6 +2371,37 @@ pub fn decode_chunk(
         return Err(DepotError::ChecksumMismatch {
             expected: metadata.checksum,
             actual: checksum,
+        });
+    }
+    Ok(decoded)
+}
+
+/// Decodes a depot chunk whose compression the payload itself declares.
+///
+/// A real depot manifest carries no compression field, so the reference reads the method from the decrypted
+/// payload's own first four bytes - `VSZa` for Zstandard, `VZa` for LZMA, `PK\x03\x04` for PKZIP
+/// (`DepotChunk.Process` at SteamKit2 `9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4`) - and then hashes the
+/// decompressed bytes with Steam's Adler-32. This mirrors that order; a payload with none of those magics
+/// is treated as stored and must already be the stated length.
+pub fn decode_self_describing_chunk(
+    payload: &[u8],
+    uncompressed_size: u64,
+    checksum: u32,
+    key: &[u8; 32],
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, DepotError> {
+    let decrypted = decrypt_chunk(payload, key)?;
+    let decoded = match decrypted.as_slice() {
+        [b'V', b'S', b'Z', b'a', ..] => decode_vzstd(&decrypted, uncompressed_size, limits)?,
+        [b'V', b'Z', b'a', ..] => decode_vzip(&decrypted, uncompressed_size, limits)?,
+        [b'P', b'K', 0x03, 0x04, ..] => decode_zip_stored(&decrypted, uncompressed_size, limits)?,
+        _ => decode_stored(&decrypted, uncompressed_size, limits)?,
+    };
+    let actual = adler32_checksum(&decoded);
+    if actual != checksum {
+        return Err(DepotError::ChecksumMismatch {
+            expected: checksum,
+            actual,
         });
     }
     Ok(decoded)
@@ -5135,7 +5160,7 @@ mod tests {
         file.size = Some(size);
         file.chunks[0] = ContentManifestChunk {
             sha: Some(vec![3; 20]),
-            crc: Some(crc32(payload)),
+            crc: Some(chunk_checksum(payload)),
             offset: Some(0),
             size_original: Some(chunk_size),
             size_compressed: Some(chunk_size),
@@ -5209,11 +5234,14 @@ mod tests {
     fn counts_chunk_checksums_by_outcome() {
         let payload = b"checked bytes";
         let counts = count_chunk_checksums(vec![
-            (Some(crc32(payload)), Some(payload.as_slice())),
-            (Some(crc32(payload) ^ 0xFFFF_FFFF), Some(payload.as_slice())),
+            (Some(chunk_checksum(payload)), Some(payload.as_slice())),
+            (
+                Some(chunk_checksum(payload) ^ 0xFFFF_FFFF),
+                Some(payload.as_slice()),
+            ),
             (Some(0), Some(payload.as_slice())),
             (None, Some(payload.as_slice())),
-            (Some(crc32(payload)), None),
+            (Some(chunk_checksum(payload)), None),
         ]);
         assert_eq!(counts.matched, 1);
         assert_eq!(counts.mismatched, 1);

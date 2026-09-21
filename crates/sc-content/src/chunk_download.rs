@@ -1,6 +1,6 @@
 //! Bounded chunk downloads over any chunk source, with checksum accounting.
 
-use sc_depot::chunk_crc32;
+use sc_depot::chunk_checksum;
 use sc_download::{ChunkSource, DownloadError};
 use sc_types::ManifestChunk;
 
@@ -59,17 +59,21 @@ fn is_retryable(error: &DownloadError) -> bool {
 
 /// One chunk a caller expects to fetch.
 ///
-/// It carries exactly what a fetch and a checksum comparison need: the identity and compressed size a request
-/// states, and the checksum the bytes must carry. Compression is deliberately absent because the intermediate
-/// manifest model does not record it (ADR 0019) and nothing on this path needs it.
+/// It carries exactly what a fetch, a decode and a checksum comparison need: the identity and compressed size
+/// a request states, the decompressed size and checksum the manifest states for the payload. Compression is
+/// deliberately absent: a real chunk declares its own method in its first four decrypted bytes, which is what
+/// [`sc_depot::decode_self_describing_chunk`] reads. The checksum a manifest states is Steam's Adler-32 over
+/// the **decompressed** payload, so a caller must supply decoded bytes for it to mean anything.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExpectedChunk {
     /// Chunk identity the request names.
     pub id: sc_types::ChunkId,
     /// Compressed size the request states.
     pub compressed_size: u64,
-    /// Checksum the received bytes must carry; zero means the manifest states none.
+    /// Checksum the received payload must carry; zero means the manifest states none.
     pub checksum: u32,
+    /// Decompressed size the manifest states for this chunk.
+    pub uncompressed_size: u64,
 }
 
 /// The bounded loop both entry points share, driven by an accessor and a fetch.
@@ -107,7 +111,7 @@ where
             .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
         match checksum {
             0 => report.absent = report.absent.saturating_add(1),
-            expected if chunk_crc32(&payload) == expected => {
+            expected if chunk_checksum(&payload) == expected => {
                 report.matched = report.matched.saturating_add(1);
             }
             _ => report.mismatched = report.mismatched.saturating_add(1),
@@ -138,7 +142,7 @@ pub fn download_chunks<S: ChunkSource>(
     )
 }
 
-/// Fetches expected chunks in order through a caller-supplied fetch and counts what their bytes are worth.
+/// Fetches expected chunks in order through a caller-supplied fetch and counts what their payloads are worth.
 ///
 /// This is the entry point for a caller that holds the fields a request needs but no download model - a real
 /// Steam manifest, whose intermediate model records no compression - so the fetch-and-verify path does not
@@ -221,8 +225,8 @@ mod tests {
         let bad = id(2);
         let mut source = FakeSource::new([(good, b"alpha".to_vec()), (bad, b"bravo".to_vec())]);
         let chunks = [
-            chunk(good, b"alpha", chunk_crc32(b"alpha")),
-            chunk(bad, b"bravo", chunk_crc32(b"not-bravo")),
+            chunk(good, b"alpha", chunk_checksum(b"alpha")),
+            chunk(bad, b"bravo", chunk_checksum(b"not-bravo")),
         ];
         let report = download_chunks(&mut source, &chunks, ChunkDownloadLimits::default()).unwrap();
         assert_eq!(report.downloaded, 2);
@@ -251,7 +255,7 @@ mod tests {
     fn retries_a_transport_failure_within_the_ceiling() {
         let only = id(4);
         let mut source = FakeSource::new([(only, b"alpha".to_vec())]).fail_first(only, 1);
-        let chunks = [chunk(only, b"alpha", chunk_crc32(b"alpha"))];
+        let chunks = [chunk(only, b"alpha", chunk_checksum(b"alpha"))];
         let report = download_chunks(&mut source, &chunks, ChunkDownloadLimits::default()).unwrap();
         assert_eq!(report.downloaded, 1);
         assert_eq!(report.matched, 1);
@@ -262,7 +266,7 @@ mod tests {
     fn stops_at_the_retry_ceiling_instead_of_retrying_forever() {
         let only = id(5);
         let mut source = FakeSource::new([(only, b"alpha".to_vec())]).fail_first(only, 9);
-        let chunks = [chunk(only, b"alpha", chunk_crc32(b"alpha"))];
+        let chunks = [chunk(only, b"alpha", chunk_checksum(b"alpha"))];
         let limits = ChunkDownloadLimits {
             max_chunks: 8,
             max_attempts_per_chunk: 2,
@@ -277,7 +281,7 @@ mod tests {
     fn does_not_retry_a_chunk_the_source_does_not_hold() {
         let only = id(6);
         let mut source = FakeSource::new([]);
-        let chunks = [chunk(only, b"alpha", chunk_crc32(b"alpha"))];
+        let chunks = [chunk(only, b"alpha", chunk_checksum(b"alpha"))];
         assert!(matches!(
             download_chunks(&mut source, &chunks, ChunkDownloadLimits::default()),
             Err(DownloadError::MissingChunk(_))
@@ -295,9 +299,9 @@ mod tests {
             (third, b"charl".to_vec()),
         ]);
         let chunks = [
-            chunk(first, b"alpha", chunk_crc32(b"alpha")),
-            chunk(second, b"bravo", chunk_crc32(b"bravo")),
-            chunk(third, b"charl", chunk_crc32(b"charl")),
+            chunk(first, b"alpha", chunk_checksum(b"alpha")),
+            chunk(second, b"bravo", chunk_checksum(b"bravo")),
+            chunk(third, b"charl", chunk_checksum(b"charl")),
         ];
         let limits = ChunkDownloadLimits {
             max_chunks: 2,
@@ -314,17 +318,20 @@ mod tests {
         let first = ExpectedChunk {
             id: id(10),
             compressed_size: 5,
-            checksum: chunk_crc32(b"alpha"),
+            checksum: chunk_checksum(b"alpha"),
+            uncompressed_size: 5,
         };
         let second = ExpectedChunk {
             id: id(11),
             compressed_size: 5,
-            checksum: chunk_crc32(b"not-bravo"),
+            checksum: chunk_checksum(b"not-bravo"),
+            uncompressed_size: 5,
         };
         let third = ExpectedChunk {
             id: id(12),
             compressed_size: 5,
             checksum: 0,
+            uncompressed_size: 5,
         };
         let mut payloads = std::collections::HashMap::new();
         payloads.insert(first.id, b"alpha".to_vec());
@@ -354,7 +361,8 @@ mod tests {
         let only = ExpectedChunk {
             id: id(13),
             compressed_size: 5,
-            checksum: chunk_crc32(b"alpha"),
+            checksum: chunk_checksum(b"alpha"),
+            uncompressed_size: 5,
         };
         let mut attempts = 0_u32;
         let report = download_expected_chunks(

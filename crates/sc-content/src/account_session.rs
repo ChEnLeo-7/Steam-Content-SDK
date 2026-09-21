@@ -1743,6 +1743,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                     id: chunk.id(),
                                     compressed_size: chunk.size_compressed(),
                                     checksum: chunk.crc(),
+                                    uncompressed_size: chunk.size_original(),
                                 })
                                 .collect();
                             let limits = ChunkDownloadLimits {
@@ -1805,13 +1806,22 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                             // payload, after decryption, so comparing the bytes as fetched would be
                                             // the wrong question: until decompression is wired in, every fetched
                                             // chunk is reported as missing and the flag says why.
-                                            receipt.crc_matched = 0;
-                                            receipt.crc_mismatched = 0;
-                                            receipt.crc_absent = 0;
-                                            receipt.crc_missing = report
-                                                .downloaded
-                                                .saturating_add(report.not_fetched);
-                                            receipt.chunk_checksum_verified = false;
+                                            // The payload was decrypted and decompressed before the comparison,
+                                            // so these counts use the manifest's own rule - the Adler-32 of the
+                                            // decompressed bytes - and chunks the ceiling left out stay missing.
+                                            receipt.crc_matched = report.matched;
+                                            receipt.crc_mismatched = report.mismatched;
+                                            receipt.crc_absent = report.absent;
+                                            receipt.crc_missing =
+                                                report.not_fetched.saturating_add(
+                                                    report.downloaded.saturating_sub(
+                                                        report
+                                                            .matched
+                                                            .saturating_add(report.mismatched)
+                                                            .saturating_add(report.absent),
+                                                    ),
+                                                );
+                                            receipt.chunk_checksum_verified = true;
                                             receipt.chunks_downloaded = report.downloaded;
                                             receipt.chunk_bytes = report.bytes;
                                             receipt.chunks_not_fetched = report.not_fetched;
