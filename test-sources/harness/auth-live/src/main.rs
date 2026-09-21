@@ -64,6 +64,7 @@ enum AccountProbe {
     PublishedFileDetails,
     PublishedFileSearch,
     PublishedFileUserFiles { steam_id: u64 },
+    WorkshopSmoke { steam_id: u64 },
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -81,6 +82,7 @@ impl AccountProbe {
             Self::PublishedFileDetails => "published_file_details",
             Self::PublishedFileSearch => "published_file_search",
             Self::PublishedFileUserFiles { .. } => "published_file_user_files",
+            Self::WorkshopSmoke { .. } => "workshop_smoke",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -293,6 +295,36 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::PublishedFileUserFiles { steam_id },
             }
         }
+        Some("workshop-smoke") => {
+            // Every read-only Workshop reading in one session, so one login produces them all.
+            let flag = arguments.next().ok_or("workshop-smoke mode requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-smoke mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let id_flag = arguments
+                .next()
+                .ok_or("workshop-smoke mode requires --steam-id <id>")?;
+            if id_flag != "--steam-id" {
+                return Err("workshop-smoke mode requires --steam-id <id>".into());
+            }
+            let steam_id = arguments
+                .next()
+                .ok_or("steam id is required")?
+                .parse::<u64>()?;
+            if steam_id == 0 {
+                return Err("steam id must be non-zero".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::WorkshopSmoke { steam_id },
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -411,6 +443,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
              [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
              workshop-search --account <name> [--transport tcp|wss] | workshop-user-files \
+             --account <name> --steam-id <id> [--transport tcp|wss] | workshop-smoke \
              --account <name> --steam-id <id> [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
@@ -872,6 +905,31 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
     );
 }
 
+/// Prints one account's own-files page: counts, identities and flags only.
+fn print_user_files(steam_id: u64, response: &sc_protocol::ProtoPublishedFileGetUserFilesResponse) {
+    println!(
+        "SC_WORKSHOP_USER_FILES steam_id={} app_id=431960 page=1 num_per_page=8 total={} start_index={} items={} first_item_id={:?} first_result={} any_preview={} any_banned={}",
+        steam_id,
+        response.total,
+        response.start_index,
+        response.published_file_details.len(),
+        response
+            .published_file_details
+            .first()
+            .map(|item| item.published_file_id),
+        response
+            .published_file_details
+            .first()
+            .map(|item| item.result)
+            .unwrap_or(0),
+        response
+            .published_file_details
+            .iter()
+            .any(|item| item.preview_url.is_some()),
+        response.published_file_details.iter().any(|item| item.banned),
+    );
+}
+
 /// Prints the one published-file search receipt: counts, identities and flags only.
 fn print_published_file_search(receipt: &sc_content::PublishedFileSearchProbe) {
     println!(
@@ -1260,6 +1318,135 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         }
     }
 
+    if let AccountProbe::WorkshopSmoke { steam_id } = probe {
+        // Five readings, in the order a caller would meet them: which depot the App names for its UGC, one
+        // item's typed details, a typed text search, the account's own files, and the same details read
+        // through the composed engine facade a host actually uses.
+        const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
+        const SYNTHETIC_QUERY: &str = "wallpaper";
+
+        let mut resolution = provider
+            .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+            .await;
+        if let Ok(receipt) = &resolution {
+            if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
+                resolution = provider
+                    .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+                    .await;
+            }
+        }
+        match resolution {
+            Ok(receipt) => print_workshop_resolution(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+
+        let mut details = provider
+            .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+            .await;
+        if let Ok(receipt) = &details {
+            if recover_connection(
+                &provider,
+                "published_file_details",
+                is_transport_cause(receipt.cause),
+            )
+            .await
+            {
+                details = provider
+                    .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
+                    .await;
+            }
+        }
+        match details {
+            Ok(receipt) => print_published_file_details(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_DETAILS_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+
+        let mut search = provider
+            .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+            .await;
+        if let Ok(receipt) = &search {
+            if recover_connection(
+                &provider,
+                "published_file_search",
+                is_transport_cause(receipt.cause),
+            )
+            .await
+            {
+                search = provider
+                    .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
+                    .await;
+            }
+        }
+        match search {
+            Ok(receipt) => print_published_file_search(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_SEARCH_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+
+        match provider
+            .read_published_file_user_files(steam_id, 431_960, 1, 8)
+            .await
+        {
+            Ok(response) => print_user_files(steam_id, &response),
+            Err(error) => println!(
+                "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+
+        // The composed path: the engine builds the Workshop facade over this same session, so the reading
+        // covers what a host would actually call rather than only the provider probe.
+        let engine_session: Arc<dyn sc_content::SessionProvider> = provider.clone();
+        match sc_content::ContentEngine::new(
+            sc_content::ContentEngineOptions::default()
+                .with_session_provider(engine_session)
+                .with_session_workshop_provider(),
+        ) {
+            Ok(engine) => {
+                if let Err(error) = engine.start() {
+                    println!("SC_WORKSHOP_FACADE_FAILED stage=start error={error:?}");
+                } else {
+                    let workshop = engine.workshop();
+                    match workshop.details(sc_content::WorkshopId::new(WALLPAPER_ENGINE_ITEM)).await {
+                        Ok(detail) => println!(
+                            "SC_WORKSHOP_FACADE item_id={} title_present={} app_id_present={} content_type_present={} tags_present={} subscriptions_present={} favorites_present={} file_size_present={} visibility_present={} source={:?} degraded={}",
+                            detail.value.summary.id.get(),
+                            !matches!(detail.value.summary.title, sc_content::Field::Unknown { .. }),
+                            !matches!(detail.value.summary.app_id, sc_content::Field::Unknown { .. }),
+                            !matches!(
+                                detail.value.summary.content_type,
+                                sc_content::Field::Unknown { .. }
+                            ),
+                            !matches!(detail.value.summary.tags, sc_content::Field::Unknown { .. }),
+                            !matches!(
+                                detail.value.summary.subscriptions,
+                                sc_content::Field::Unknown { .. }
+                            ),
+                            !matches!(
+                                detail.value.summary.favorites,
+                                sc_content::Field::Unknown { .. }
+                            ),
+                            !matches!(detail.value.file_size, sc_content::Field::Unknown { .. }),
+                            !matches!(detail.value.visibility, sc_content::Field::Unknown { .. }),
+                            detail.report.source,
+                            detail.report.degraded.len(),
+                        ),
+                        Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=details error={error:?}"),
+                    }
+                }
+            }
+            Err(error) => println!("SC_WORKSHOP_FACADE_FAILED stage=construct error={error:?}"),
+        }
+    }
+
     if probe == AccountProbe::PublishedFileDetails {
         // One published-file read on a session that has done nothing else, so a failure says something about
         // this call rather than about a connection that has been idle through a data plane.
@@ -1316,27 +1503,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .read_published_file_user_files(steam_id, 431_960, 1, 8)
             .await
         {
-            Ok(response) => println!(
-                "SC_WORKSHOP_USER_FILES steam_id={} app_id=431960 page=1 num_per_page=8 total={} start_index={} items={} first_item_id={:?} first_result={} any_preview={} any_banned={}",
-                steam_id,
-                response.total,
-                response.start_index,
-                response.published_file_details.len(),
-                response
-                    .published_file_details
-                    .first()
-                    .map(|item| item.published_file_id),
-                response
-                    .published_file_details
-                    .first()
-                    .map(|item| item.result)
-                    .unwrap_or(0),
-                response
-                    .published_file_details
-                    .iter()
-                    .any(|item| item.preview_url.is_some()),
-                response.published_file_details.iter().any(|item| item.banned),
-            ),
+            Ok(response) => print_user_files(steam_id, &response),
             Err(error) => println!(
                 "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result

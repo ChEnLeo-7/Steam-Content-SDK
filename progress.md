@@ -1967,3 +1967,23 @@ The test drives the whole path with the anonymous session provider: without the 
 unsupported, with it the facade advertises exactly Details, Search and Subscribe, a read reaches the session
 and reports its refusal as a Workshop error rather than as an item, and an explicitly supplied provider still
 takes precedence. `sc-content` is at 124 tests; `check.sh` passes.
+
+### One command for the whole read-only Workshop smoke
+
+The four separate live modes existed for diagnosis; an operator should not enter a password four times. The
+harness gains `workshop-smoke --account <name> --steam-id <id>`, which logs in once and produces every
+read-only Workshop reading in order:
+
+```text
+SC_WORKSHOP              the App's resolution reading (depot set, workshopdepot, sources)
+SC_WORKSHOP_DETAILS      one item through PublishedFile.GetDetails#1
+SC_WORKSHOP_SEARCH       a bounded text search through PublishedFile.QueryFiles#1
+SC_WORKSHOP_USER_FILES   the account's own files through PublishedFile.GetUserFiles#1
+SC_WORKSHOP_FACADE       the same details read through engine.workshop(), the composed path a host calls
+```
+
+The facade line is the composition proof: it goes through `ContentEngine` +
+`with_session_workshop_provider()` + `engine.workshop().details(...)`, so the reading covers the path WallHub
+would use rather than only the provider probe, and reports per-field presence plus the source and degradation
+count instead of any title or URL text. Each step reuses the recovery helper, so a connection that dies
+between steps is reconnected and the step re-issued once rather than reported as a content failure.
