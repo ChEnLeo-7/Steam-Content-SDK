@@ -154,25 +154,35 @@ pub fn decrypt_payload_filenames(
     payload: &mut crate::WireContentManifestPayload,
     key: &[u8],
 ) -> Result<u32, FilenameDecryptError> {
-    use base64::Engine;
-
     let mut decrypted = 0_u32;
     for mapping in &mut payload.mappings {
         if let Some(name) = mapping.filename.as_deref() {
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(name)
-                .map_err(|_| FilenameDecryptError::InvalidBase64)?;
+            let raw = decode_base64(name)?;
             mapping.filename = Some(decrypt_manifest_filename(&raw, key)?);
             decrypted = decrypted.saturating_add(1);
         }
         if let Some(link) = mapping.linktarget.as_deref() {
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(link)
-                .map_err(|_| FilenameDecryptError::InvalidBase64)?;
+            let raw = decode_base64(link)?;
             mapping.linktarget = Some(decrypt_manifest_filename(&raw, key)?);
         }
     }
     Ok(decrypted)
+}
+
+/// Decodes one stored name, accepting the padded and unpadded alphabets Steam uses.
+///
+/// The reference decodes with `Convert.TryFromBase64Chars` and sizes its buffer as `length / 4 * 3`
+/// precisely because padding may be present or absent, so a decoder that insists on padding would reject a
+/// name the reference accepts.
+fn decode_base64(value: &str) -> Result<Vec<u8>, FilenameDecryptError> {
+    use base64::Engine;
+    let standard = base64::engine::general_purpose::STANDARD;
+    standard
+        .decode(value)
+        .or_else(|_| {
+            base64::engine::general_purpose::STANDARD_NO_PAD.decode(value.trim_end_matches('='))
+        })
+        .map_err(|_| FilenameDecryptError::InvalidBase64)
 }
 
 /// Builds the ciphertext this module decrypts, for tests and for synthetic fixtures.
