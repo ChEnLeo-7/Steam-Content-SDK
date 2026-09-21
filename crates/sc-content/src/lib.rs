@@ -11,6 +11,7 @@ mod cdn_chunk_source;
 mod chunk_download;
 mod chunk_reader;
 mod device_identity;
+mod events;
 mod host_ports;
 mod product_info;
 
@@ -57,11 +58,12 @@ pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderEr
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
 pub use cdn_chunk_source::DecodingCdnSource;
 pub use chunk_download::{
-    download_chunks, download_expected_chunks, ChunkDownloadLimits, ChunkDownloadReport,
-    ExpectedChunk,
+    download_chunks, download_expected_chunks, download_expected_chunks_with_events,
+    ChunkDownloadLimits, ChunkDownloadReport, ExpectedChunk,
 };
 pub use chunk_reader::SourceChunkReader;
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
+pub use events::ContentEvent;
 pub use host_ports::{
     HostPortError, HostProxyPolicy, HostTrustRoots, MAX_TRUST_ROOTS, MAX_TRUST_ROOT_BYTES,
 };

@@ -1784,38 +1784,86 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                     config,
                                 ) {
                                     let chunks = expected.clone();
-                                    let download = tokio::task::spawn_blocking(move || {
-                                        crate::download_expected_chunks(
-                                            &mut |chunk: &ExpectedChunk| {
-                                                let payload = client
-                                                    .fetch_chunk(chunk.id, chunk.compressed_size)
+                                    // The batch reports its stages on a bus, and this run counts what a
+                                    // subscriber would have seen, so the live path exercises the events a
+                                    // frontend will render from.
+                                    let content_bus = sc_runtime::EventBus::new(16).ok();
+                                    let mut content_events =
+                                        content_bus.as_ref().map(|bus| bus.subscribe());
+                                    let bus_for_task = content_bus.clone();
+                                    let download =
+                                        tokio::task::spawn_blocking(move || match bus_for_task {
+                                            Some(bus) => {
+                                                crate::download_expected_chunks_with_events(
+                                                    &mut |chunk: &ExpectedChunk| {
+                                                        let payload = client
+                                                            .fetch_chunk(
+                                                                chunk.id,
+                                                                chunk.compressed_size,
+                                                            )
+                                                            .map_err(|error| {
+                                                                sc_download::DownloadError::Source(
+                                                                    error.to_string(),
+                                                                )
+                                                            })?;
+                                                        // The manifest states no compression and its checksum covers the
+                                                        // decompressed payload, so this decrypts, decompresses by the
+                                                        // payload's own magic and verifies that checksum, in the order
+                                                        // the reference uses.
+                                                        sc_depot::decode_self_describing_chunk(
+                                                            &payload,
+                                                            chunk.uncompressed_size,
+                                                            chunk.checksum,
+                                                            &depot_key,
+                                                            sc_depot::DecodeLimits::default(),
+                                                        )
+                                                        .map_err(|error| {
+                                                            sc_download::DownloadError::Source(
+                                                                error.to_string(),
+                                                            )
+                                                        })
+                                                    },
+                                                    &chunks,
+                                                    limits,
+                                                    &bus,
+                                                )
+                                            }
+                                            None => crate::download_expected_chunks(
+                                                &mut |chunk: &ExpectedChunk| {
+                                                    let payload = client
+                                                        .fetch_chunk(
+                                                            chunk.id,
+                                                            chunk.compressed_size,
+                                                        )
+                                                        .map_err(|error| {
+                                                            sc_download::DownloadError::Source(
+                                                                error.to_string(),
+                                                            )
+                                                        })?;
+                                                    sc_depot::decode_self_describing_chunk(
+                                                        &payload,
+                                                        chunk.uncompressed_size,
+                                                        chunk.checksum,
+                                                        &depot_key,
+                                                        sc_depot::DecodeLimits::default(),
+                                                    )
                                                     .map_err(|error| {
                                                         sc_download::DownloadError::Source(
                                                             error.to_string(),
                                                         )
-                                                    })?;
-                                                // The manifest states no compression and its checksum covers the
-                                                // decompressed payload, so this decrypts, decompresses by the
-                                                // payload's own magic and verifies that checksum, in the order
-                                                // the reference uses.
-                                                sc_depot::decode_self_describing_chunk(
-                                                    &payload,
-                                                    chunk.uncompressed_size,
-                                                    chunk.checksum,
-                                                    &depot_key,
-                                                    sc_depot::DecodeLimits::default(),
-                                                )
-                                                .map_err(|error| {
-                                                    sc_download::DownloadError::Source(
-                                                        error.to_string(),
-                                                    )
-                                                })
-                                            },
-                                            &chunks,
-                                            limits,
-                                        )
-                                    })
-                                    .await;
+                                                    })
+                                                },
+                                                &chunks,
+                                                limits,
+                                            ),
+                                        })
+                                        .await;
+                                    if let Some(receiver) = content_events.as_mut() {
+                                        while receiver.try_recv().is_ok() {
+                                            receipt.content_events =
+                                                receipt.content_events.saturating_add(1);
+                                        }
+                                    }
                                     match download {
                                         Ok(Ok(report)) => {
                                             // The manifest's chunk checksum is the Adler-32 of the decompressed
@@ -3483,6 +3531,8 @@ pub struct ManifestReceipt {
     pub parse_error_shape: Option<String>,
     /// Whether the chunk checksums were compared against the payload the manifest hashes.
     pub chunk_checksum_verified: bool,
+    /// How many content events a subscriber would have received for this run.
+    pub content_events: u32,
     /// Bytes the streaming reader returned for a bounded range of the first file.
     pub stream_bytes_read: u64,
     /// Cache hits that read observed.

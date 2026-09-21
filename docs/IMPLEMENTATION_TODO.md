@@ -875,7 +875,16 @@ Status: `[~]`
   `CapabilityDescriptor` constructors and `set_configured` keep `available` consistent with the state,
   `is_consistent` asserts the invariant, and a bare engine now reports provider-backed capabilities as
   configured-but-unavailable instead of available.
-- [ ] Add structured session, authorization, download, recovery, cache, and stream events.
+- [~] Add structured session, authorization, download, recovery, cache, and stream events. The content
+  data plane now reports its stages on the runtime's own bus: `ContentEvent` carries `ManifestFetched`,
+  `ManifestParsed`, `ChunksFetched`, `ChunksVerified` and `StreamServed`, every field a count, an identity or
+  a flag, so a shell renders progress without receiving a path, key, token or payload byte.
+  `download_expected_chunks_with_events` publishes the batch's two stages as it completes, with the
+  non-publishing entry point delegating to the same bounded loop so their rules cannot drift, and a test
+  observes both events on a subscriber with their exact counts. The probe drives the live path through the
+  publishing entry point and reports `content_events`, so the events are exercised on real content as well.
+  Session and authorization events already flow on the account side; recovery and cache events still need
+  emitters from `sc-download` and `sc-stream` themselves.
 - [x] Add cancellation and shutdown ordering across all child tasks. Shutdown is now deterministic:
   the engine rejects new tasks and streams as soon as it leaves `Running`, closes stream consumers
   before task producers, closes each group in ascending creation order, publishes one cancel and one

@@ -1,7 +1,9 @@
 //! Bounded chunk downloads over any chunk source, with checksum accounting.
 
+use crate::events::{publish, ContentEvent};
 use sc_depot::chunk_checksum;
 use sc_download::{ChunkSource, DownloadError};
+use sc_runtime::EventBus;
 use sc_types::ManifestChunk;
 
 /// The bounds one download obeys. Concurrency is supplied by the source's own shared boundary; this type
@@ -82,6 +84,7 @@ fn run<C, A, F>(
     accessor: A,
     mut fetch: F,
     limits: ChunkDownloadLimits,
+    events: Option<&EventBus<ContentEvent>>,
 ) -> Result<ChunkDownloadReport, DownloadError>
 where
     A: Fn(&C) -> (sc_types::ChunkId, u64, u32),
@@ -120,6 +123,23 @@ where
     report.not_fetched = u32::try_from(items.len())
         .unwrap_or(u32::MAX)
         .saturating_sub(report.downloaded);
+    publish(
+        events,
+        ContentEvent::ChunksFetched {
+            downloaded: report.downloaded,
+            retried: report.retried,
+            bytes: report.bytes,
+        },
+    );
+    publish(
+        events,
+        ContentEvent::ChunksVerified {
+            matched: report.matched,
+            mismatched: report.mismatched,
+            absent: report.absent,
+            missing: report.not_fetched,
+        },
+    );
     Ok(report)
 }
 
@@ -139,6 +159,7 @@ pub fn download_chunks<S: ChunkSource>(
         |chunk| (chunk.id, chunk.compressed_size, chunk.checksum),
         |chunk| source.fetch(chunk),
         limits,
+        None,
     )
 }
 
@@ -160,6 +181,29 @@ where
         |chunk| (chunk.id, chunk.compressed_size, chunk.checksum),
         |chunk| fetch(chunk),
         limits,
+        None,
+    )
+}
+
+/// The same bounded download, reporting each stage on a bus as it completes.
+///
+/// Events carry counts and identities only, so a graphical shell can render progress without receiving a
+/// path, a key, a token or a payload byte.
+pub fn download_expected_chunks_with_events<F>(
+    fetch: &mut F,
+    chunks: &[ExpectedChunk],
+    limits: ChunkDownloadLimits,
+    events: &EventBus<ContentEvent>,
+) -> Result<ChunkDownloadReport, DownloadError>
+where
+    F: FnMut(&ExpectedChunk) -> Result<Vec<u8>, DownloadError>,
+{
+    run(
+        chunks,
+        |chunk| (chunk.id, chunk.compressed_size, chunk.checksum),
+        |chunk| fetch(chunk),
+        limits,
+        Some(events),
     )
 }
 
@@ -313,6 +357,57 @@ mod tests {
         assert_eq!(report.not_fetched, 1);
         assert_eq!(report.total(), 3);
     }
+    #[test]
+    fn reports_each_stage_on_a_bus() {
+        let bus = EventBus::new(8).unwrap();
+        let mut receiver = bus.subscribe();
+        let first = ExpectedChunk {
+            id: id(20),
+            compressed_size: 5,
+            checksum: chunk_checksum(b"alpha"),
+            uncompressed_size: 5,
+        };
+        let second = ExpectedChunk {
+            id: id(21),
+            compressed_size: 5,
+            checksum: 0,
+            uncompressed_size: 5,
+        };
+        let mut payloads = std::collections::HashMap::new();
+        payloads.insert(first.id, b"alpha".to_vec());
+        payloads.insert(second.id, b"charl".to_vec());
+        let report = download_expected_chunks_with_events(
+            &mut |chunk: &ExpectedChunk| {
+                payloads
+                    .get(&chunk.id)
+                    .cloned()
+                    .ok_or(DownloadError::MissingChunk(chunk.id))
+            },
+            &[first, second],
+            ChunkDownloadLimits::default(),
+            &bus,
+        )
+        .unwrap();
+        assert_eq!(report.matched, 1);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            ContentEvent::ChunksFetched {
+                downloaded: 2,
+                retried: 0,
+                bytes: 10,
+            }
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            ContentEvent::ChunksVerified {
+                matched: 1,
+                mismatched: 0,
+                absent: 1,
+                missing: 0,
+            }
+        );
+    }
+
     #[test]
     fn fetches_expected_chunks_without_a_download_model() {
         let first = ExpectedChunk {
