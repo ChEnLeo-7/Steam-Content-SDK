@@ -959,7 +959,11 @@ locks for external protocol inputs, so this is a governance step rather than a c
 must be named, reviewed and locked before any typed dispatch is written, and guessing field numbers is
 prohibited by ADR 0020. What can proceed without that decision is everything that does not speak to Steam -
 the provider seam (done), synthetic fixtures, and availability, rate-limit and retry policy over the
-existing seam.
+existing seam. The `depots=0` reconciliation point recorded in `progress.md` is resolved and pinned
+offline: the depot set had been read by a walker that only understood the binary encoding while
+`workshopdepot` dispatched on the document's shape, so one of the two facts came from a document that was
+never read; `probe_workshop_resolution` now reads through the dispatching reader and reports
+`structure_error`/`facts_error` instead of silently reporting an App with no depots.
 
 Status: `[~]`
 
