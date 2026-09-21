@@ -307,12 +307,23 @@ impl ParsedUrl {
     }
 }
 
-fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, HttpError> {
-    let host_header = if target.port == 443 {
-        target.host.clone()
+/// The `Host` header value for a target: the port appears only when it is not the scheme's default.
+///
+/// The pinned reference sends `Host: <host>` for a plain-HTTP CDN node and Valve's edge routes on that
+/// exact value. Sending the `:80` suffix is a different value, and a live run was refused with 403 by
+/// every node while the reference reached the same node with the same request code and a token of the
+/// same length.
+fn host_header_for(host: &str, port: u16, tls: bool) -> String {
+    let default_port = if tls { 443 } else { 80 };
+    if port == default_port {
+        host.to_owned()
     } else {
-        format!("{}:{}", target.host, target.port)
-    };
+        format!("{host}:{port}")
+    }
+}
+
+fn build_request(target: &ParsedUrl, request: &HttpRequest) -> Result<String, HttpError> {
+    let host_header = host_header_for(&target.host, target.port, target.tls);
     let mut output = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/octet-stream\r\n",
         target.path, host_header
@@ -940,5 +951,20 @@ mod head_tests {
     fn accepts_an_http_1_0_status_line() {
         let head = b"HTTP/1.0 206 Partial Content\r\nContent-Length: 3\r\n\r\n";
         assert_eq!(parse_head(head, 32).unwrap().status, 206);
+    }
+
+    #[test]
+    fn host_header_omits_only_the_scheme_default_port() {
+        assert_eq!(host_header_for("cdn.example", 80, false), "cdn.example");
+        assert_eq!(host_header_for("cdn.example", 443, true), "cdn.example");
+        assert_eq!(
+            host_header_for("cdn.example", 8080, false),
+            "cdn.example:8080"
+        );
+        assert_eq!(
+            host_header_for("cdn.example", 443, false),
+            "cdn.example:443"
+        );
+        assert_eq!(host_header_for("cdn.example", 80, true), "cdn.example:80");
     }
 }

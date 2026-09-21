@@ -837,9 +837,16 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         // implicitly. Only the receipt is printed: no URL, token or request code.
         let ca_bundle = std::env::var("SC_CA_BUNDLE")
             .unwrap_or_else(|_| "/etc/ssl/certs/ca-certificates.crt".to_owned());
+        // An operator may hand this probe a request code that the pinned reference obtained by naming a
+        // local file that holds it. The value stays in the process: it is never printed, logged or sent
+        // anywhere else.
+        let reference_code = std::env::var("SC_MANIFEST_CODE_FILE")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok());
         for depot_id in [431_961_u32, 431_966_u32] {
             let receipt = provider
-                .probe_manifest(431_960, depot_id, &ca_bundle)
+                .probe_manifest(431_960, depot_id, &ca_bundle, reference_code)
                 .await
                 .map_err(|error| {
                     println!(
@@ -849,7 +856,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -867,6 +874,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.cdn_failure,
                 receipt.token_lengths,
                 receipt.code_bits,
+                receipt.own_code_bits,
+                receipt.code_source,
                 receipt.attempts.join(" | "),
                 receipt.server_records.join(" | "),
                 receipt.cause,

@@ -840,3 +840,22 @@ request code is zero.
 The still-unexplained readings are `unauthorized/403` on one depot and `transport/InvalidResponse`
 on the other; the per-candidate report from the next live run decides whether either is a
 transport-layer refusal rather than a rejection of the request.
+
+### W2 live manifest, round 65: the request code is excluded, the `Host` header is not
+
+Cross-check run: the reference wrote its own request code to a local file and this SDK sent the
+identical request with that code. It was refused with 403 on every HTTP candidate, so the
+request-code resolution is not the cause; `own_code_bits=64` and `code_bits=64` also matched in
+that run. In the same round the reference itself failed with `TaskCanceledException` after it
+picked the node whose token is 48 bytes long, and in round 64 it succeeded only on the node whose
+token is 75 bytes long - the same length this SDK receives for that node. Neither the placement
+nor the value of the query token is therefore the cause: the 3.4.0 assembly contains no `t=`
+string and builds `depot/<depot>/manifest/<manifest>/<version>/<code>` with the token assigned to
+the query verbatim.
+
+The one remaining difference is the request bytes, and `build_request` appended the port to the
+`Host` header whenever the port was not 443. A plain-HTTP CDN node therefore received
+`Host: <host>:80` where the reference sends `Host: <host>`, and Valve's edge routes on that exact
+value. The header now carries the port only when it is not the scheme's default, with a unit test
+over all five combinations. `TokenLengths`/`own_code_bits`/`code_source` remain in the receipt so
+the next live run can state whether the manifest arrives.

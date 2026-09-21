@@ -1230,6 +1230,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         depot_id: u32,
         ca_bundle_path: &str,
+        reference_request_code: Option<u64>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated {
@@ -1287,6 +1288,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .await,
             AccountContentProbeStage::PicsProductInfo
         );
+        // A cross-check runs the same request with a request code the pinned reference obtained, so a
+        // success separates this SDK's request construction from its request-code resolution. Both codes
+        // stay in the process; the receipt records only their bit lengths and which one was used.
+        receipt.own_code_bits = u64::BITS - request_code.leading_zeros();
+        let (request_code, code_source) = match reference_request_code {
+            Some(value) => (value, "reference"),
+            None => (request_code, "steam"),
+        };
+        receipt.code_source = code_source;
         let servers = stop_on!(
             client.get_content_servers(0, 8).await,
             AccountContentProbeStage::PicsAccessToken
@@ -2774,6 +2784,10 @@ pub struct ManifestReceipt {
     pub token_lengths: Vec<usize>,
     /// Bit length of the resolved manifest request code.
     pub code_bits: u32,
+    /// Bit length of the request code this SDK resolved itself.
+    pub own_code_bits: u32,
+    /// Which request code the request used: `steam` or `reference`.
+    pub code_source: &'static str,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
