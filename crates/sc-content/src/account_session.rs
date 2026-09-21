@@ -1835,12 +1835,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 ) = &error
                 {
                     receipt.parse_error_shape = Some(format!(
-                        "len={} alnum={} plus_slash={} minus_underscore={} padding={} other={} trailing_nul={} mod4={}",
+                        "len={} alnum={} plus_slash={} minus_underscore={} padding={} whitespace={} nul={} other={} trailing_nul={} mod4={}",
                         shape.length,
                         shape.alnum,
                         shape.plus_or_slash,
                         shape.minus_or_underscore,
                         shape.padding,
+                        shape.whitespace,
+                        shape.nul,
                         shape.other,
                         shape.trailing_nul,
                         shape.length_mod_four

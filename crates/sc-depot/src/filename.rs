@@ -87,7 +87,11 @@ pub struct StoredNameShape {
     pub minus_or_underscore: u32,
     /// `=` padding characters.
     pub padding: u32,
-    /// Anything else, which no Base64 alphabet uses.
+    /// ASCII whitespace, which the reference's decoder ignores.
+    pub whitespace: u32,
+    /// NUL bytes, which no stored name should carry.
+    pub nul: u32,
+    /// Anything else, which no Base64 alphabet uses and no decoder ignores.
     pub other: u32,
     /// Whether the last byte is NUL.
     pub trailing_nul: bool,
@@ -109,6 +113,10 @@ pub fn stored_name_shape(value: &str) -> StoredNameShape {
             b'+' | b'/' => shape.plus_or_slash = shape.plus_or_slash.saturating_add(1),
             b'-' | b'_' => shape.minus_or_underscore = shape.minus_or_underscore.saturating_add(1),
             b'=' => shape.padding = shape.padding.saturating_add(1),
+            byte if byte.is_ascii_whitespace() => {
+                shape.whitespace = shape.whitespace.saturating_add(1);
+            }
+            0 => shape.nul = shape.nul.saturating_add(1),
             _ => shape.other = shape.other.saturating_add(1),
         }
     }
@@ -221,13 +229,18 @@ pub fn decrypt_payload_filenames(
 fn decode_base64(value: &str) -> Result<Vec<u8>, FilenameDecryptError> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
-    // The reference decodes with `Convert.TryFromBase64Chars`, which tolerates missing padding and accepts
-    // the URL-safe alphabet as well as the standard one, so all four spellings are tried before failing.
+    // The reference decodes with `Convert.TryFromBase64Chars`, which ignores whitespace, tolerates missing
+    // padding and accepts the URL-safe alphabet; a live name carried two whitespace bytes between 103
+    // alphanumerics and one padding character, which made every strict decoder refuse it.
+    let cleaned: String = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace() && *character != '\0')
+        .collect();
     STANDARD
-        .decode(value)
-        .or_else(|_| STANDARD_NO_PAD.decode(value.trim_end_matches('=')))
-        .or_else(|_| URL_SAFE.decode(value))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(value.trim_end_matches('=')))
+        .decode(&cleaned)
+        .or_else(|_| STANDARD_NO_PAD.decode(cleaned.trim_end_matches('=')))
+        .or_else(|_| URL_SAFE.decode(&cleaned))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.trim_end_matches('=')))
         .map_err(|_| FilenameDecryptError::InvalidBase64(stored_name_shape(value)))
 }
 
