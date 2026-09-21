@@ -3221,6 +3221,8 @@ pub struct ManifestReceipt {
     pub parse_error: Option<&'static str>,
     /// The shape of a name the decoder refused, as character-class counts with no name in it.
     pub parse_error_shape: Option<String>,
+    /// Whether the chunk checksums were compared against the payload the manifest hashes.
+    pub chunk_checksum_verified: bool,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,

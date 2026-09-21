@@ -810,6 +810,27 @@ token had no leading `?`. With the fix, a live run fetches real manifests:
 `received_bytes=919493 sha256=54c125cf...` for depot 431961 and `received_bytes=9643
 sha256=e1297b2c...` for depot 431966, each through `attempts=[... :ok]`.
 
+**A real manifest now parses end to end.** After the query fix and three corrections the live run
+produced for depot 431966:
+
+```text
+SC_MANIFEST app_id=431960 depot_id=431966 manifest_id=5369633619945201395 received_bytes=9643
+  sha256=e1297b2ceac06d15bf1706b47ebec39762e06de362e9fb1368e06fd8c3ba953b files=76 chunks=74
+  chunks_with_crc=74 chunks_without_crc=0 chunks_downloaded=64 chunk_bytes=1540368
+  chunks_not_fetched=10 signature_bytes=128 parse_error=None
+```
+
+That is the container unzipped, the envelope decoded, the encrypted filenames decrypted and the
+structural preflight passed, with the signature recorded by presence and length only as the approved
+policy requires. The corrections were: whitespace-tolerant base64 for the encrypted names (the live name
+carried two whitespace bytes and a length that was not a multiple of four, which every strict decoder
+refused), and a chunk-coverage check that no longer assumes the payload lists chunks in offset order -
+depot 431961's first chunk sat at 2 MiB with its size completing the file exactly, which is contiguous
+coverage in another order. The same reference reading that settled the layout also settled what a chunk
+checksum is: the Adler-32 of the *decompressed* payload, after decryption, with the compression detected
+from the payload's own magic. The probe therefore reports fetched chunks as missing rather than matched
+until decompression is wired into that path, and says so in `chunk_checksum_verified`.
+
 **What that run then showed is a parse rejection, not a fetch failure.** Both manifests arrived and both
 were refused by the local chain with `cause=Some(Protocol)`, so the probe now reports which stage refused
 them as a redaction-safe reason word in `parse_error`, and the next run names it.

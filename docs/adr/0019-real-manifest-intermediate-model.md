@@ -63,6 +63,26 @@ Unifying them needs one piece of evidence: a live manifest observed with its com
 with what the reference does with each value. Until then, mapping a real manifest into the download model
 would be an assumption, and this ADR records that it is not made.
 
+## Amendment: chunks self-describe their compression, and the checksum is over decompressed bytes
+
+Three facts a live manifest and the pinned reference settled, which together close the question this ADR
+left open about compression.
+
+A depot chunk arrives **encrypted**, with the same scheme as an encrypted filename: the first sixteen bytes
+are an ECB-encrypted IV and the remainder is CBC/PKCS7 (`DepotChunk.Process` at SteamKit2
+`9c7f3c3fab6a8cf4ddd6cc7fe11bee70154e82d4`).
+
+**Compression is not in the manifest at all.** After decryption the reference reads the payload's first four
+bytes - `VSZa` for Zstandard, `VZa` for LZMA, `PK\x03\x04` for PKZIP - and refuses anything else. So the
+intermediate model needs no compression field: a chunk states its own compression, which is why the earlier
+amendment's "wait for compression semantics" is answered by the payload rather than by the manifest.
+
+The manifest's chunk `crc` field is **not a CRC-32**: the reference hashes the *decompressed* payload with
+Steam's Adler-32 variant and compares that. Verifying a chunk therefore means decrypt, decompress, hash -
+three steps, and a comparison over the bytes as fetched is simply the wrong question. Until this SDK wires
+decompression into that path, the probe reports fetched chunks as missing rather than as matched or
+mismatched, and its `chunk_checksum_verified` field says so.
+
 ## Consequences
 
 - Real protobuf payloads cannot be silently treated as synthetic SCMF data.

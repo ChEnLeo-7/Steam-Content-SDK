@@ -902,7 +902,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} crc_matched={} crc_mismatched={} crc_absent={} crc_missing={} chunks_downloaded={} chunk_bytes={} chunks_not_fetched={} signature_bytes={} parse_error={:?} parse_error_shape={:?} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} token_classes={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} proxy_configured={} single_attempt={} attempts=[{}] url_shapes=[{}] addresses_tried={:?} servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} crc_matched={} crc_mismatched={} crc_absent={} crc_missing={} chunks_downloaded={} chunk_bytes={} chunks_not_fetched={} chunk_checksum_verified={} signature_bytes={} parse_error={:?} parse_error_shape={:?} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} token_classes={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} proxy_configured={} single_attempt={} attempts=[{}] url_shapes=[{}] addresses_tried={:?} servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -919,6 +919,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.chunks_downloaded,
                 receipt.chunk_bytes,
                 receipt.chunks_not_fetched,
+                receipt.chunk_checksum_verified,
                 receipt.signature_bytes,
                 receipt.parse_error,
                 receipt.parse_error_shape,

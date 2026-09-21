@@ -953,7 +953,7 @@ pub fn validate_content_manifest(
         chunks
             .try_reserve(mapping.chunks.len())
             .map_err(|_| ContentManifestError::AllocationFailed)?;
-        let mut expected_offset = 0_u64;
+        let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
         for (chunk_index, chunk) in mapping.chunks.iter().enumerate() {
             let chunk_index =
                 u64::try_from(chunk_index).map_err(|_| ContentManifestError::ArithmeticOverflow)?;
@@ -1005,22 +1005,15 @@ pub fn validate_content_manifest(
             let end = offset
                 .checked_add(size_original)
                 .ok_or(ContentManifestError::ArithmeticOverflow)?;
+            // The chunks cover the file; their order in the payload is not part of the format, so the coverage
+            // is checked after the walk instead of requiring array order. A live manifest placed the last
+            // chunk's offset exactly one chunk past the first, which is contiguous coverage in another order.
+            ranges.push((offset, end, chunk_index));
             if size_original == 0 || size_compressed == 0 {
                 return Err(ContentManifestError::InvalidChunkLayout {
                     file: file_index,
                     chunk: chunk_index,
                     reason: "zero_size",
-                    file_size,
-                    offset,
-                    size_original,
-                    size_compressed,
-                });
-            }
-            if offset != expected_offset {
-                return Err(ContentManifestError::InvalidChunkLayout {
-                    file: file_index,
-                    chunk: chunk_index,
-                    reason: "offset_gap",
                     file_size,
                     offset,
                     size_original,
@@ -1038,7 +1031,6 @@ pub fn validate_content_manifest(
                     size_compressed,
                 });
             }
-            expected_offset = end;
             total_original = total_original
                 .checked_add(size_original)
                 .ok_or(ContentManifestError::ArithmeticOverflow)?;
@@ -1068,13 +1060,33 @@ pub fn validate_content_manifest(
                 size_compressed,
             });
         }
-        if expected_offset != file_size {
+        ranges.sort_unstable_by_key(|(start, _, _)| *start);
+        let mut covered = 0_u64;
+        for (start, end, chunk) in &ranges {
+            if *start != covered {
+                return Err(ContentManifestError::InvalidChunkLayout {
+                    file: file_index,
+                    chunk: *chunk,
+                    reason: if *start < covered {
+                        "chunk_range_overlap"
+                    } else {
+                        "chunk_range_gap"
+                    },
+                    file_size,
+                    offset: *start,
+                    size_original: end.saturating_sub(*start),
+                    size_compressed: 0,
+                });
+            }
+            covered = *end;
+        }
+        if covered != file_size || (file_size == 0 && !ranges.is_empty()) {
             return Err(ContentManifestError::InvalidChunkLayout {
                 file: file_index,
                 chunk: chunk_count,
-                reason: "chunk_total_differs_from_file_size",
+                reason: "chunk_ranges_do_not_cover_file",
                 file_size,
-                offset: expected_offset,
+                offset: covered,
                 size_original: 0,
                 size_compressed: 0,
             });
