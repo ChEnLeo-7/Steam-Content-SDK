@@ -1322,9 +1322,26 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 continue;
             };
             let id = format!("cdn-{index}");
+            // A name that resolves to both families can be decided by the family the client picks, which no
+            // other reading in this receipt shows.
+            let (mut ipv4, mut ipv6) = (0_u32, 0_u32);
+            {
+                use std::net::ToSocketAddrs;
+                if let Ok(addresses) = (host.as_str(), 80_u16).to_socket_addrs() {
+                    for address in addresses {
+                        if address.is_ipv4() {
+                            ipv4 = ipv4.saturating_add(1);
+                        } else {
+                            ipv6 = ipv6.saturating_add(1);
+                        }
+                    }
+                }
+            }
             receipt.server_records.push(format!(
-                "{id} host_len={} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
+                "{id} host_len={} ipv4={} ipv6={} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
                 host.len(),
+                ipv4,
+                ipv6,
                 server.source_id,
                 server.cell_id,
                 server.load,
@@ -1474,6 +1491,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     auth_placement: sc_cdn::AuthPlacement::Query,
                     omit_connection_close: true,
                     user_agent_override: user_agent,
+                    // A refused IPv6 edge must not decide the request before the IPv4 one is tried.
+                    prefer_ipv4: true,
                     ..sc_cdn::CdnConfig::default()
                 };
                 let mut cdn = match sc_cdn::CdnClient::new(

@@ -151,6 +151,7 @@ impl HttpClient for TlsHttpClient {
             &target,
             connect_deadline,
             self.config.max_address_candidates,
+            request.prefer_ipv4,
         )?;
         // A second handle to the same socket, so the readers keep applying their per-phase timeouts without
         // the exchange having to give up the stream itself.
@@ -357,11 +358,18 @@ fn connect_tcp(
     target: &ParsedUrl,
     deadline: Instant,
     max_candidates: u32,
+    prefer_ipv4: bool,
 ) -> Result<TcpStream, HttpError> {
-    let addresses = (target.host.as_str(), target.port)
+    let mut addresses: Vec<_> = (target.host.as_str(), target.port)
         .to_socket_addrs()
-        .map_err(|_| HttpError::Other)?;
-    for (index, address) in addresses.enumerate() {
+        .map_err(|_| HttpError::Other)?
+        .collect();
+    if prefer_ipv4 {
+        // A name can resolve to both families, and an edge that refuses the request would otherwise decide
+        // its fate before the other family is ever tried.
+        addresses.sort_by_key(|address| !address.is_ipv4());
+    }
+    for (index, address) in addresses.into_iter().enumerate() {
         if u32::try_from(index).map_err(|_| HttpError::Other)? >= max_candidates {
             break;
         }
@@ -830,6 +838,7 @@ mod tests {
             url: format!("https://localhost{path}"),
             omit_connection_close: false,
             user_agent_override: None,
+            prefer_ipv4: false,
             authorization: Some(Secret::new("Bearer local-test-token").unwrap()),
             proxy: ProxyPolicy::Direct,
             trust_profile: "loopback-test".to_owned(),

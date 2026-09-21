@@ -495,6 +495,8 @@ pub struct HttpRequest {
     pub omit_connection_close: bool,
     /// Replaces this client's own product token for a diagnostic run. Never set in a shipped default.
     pub user_agent_override: Option<String>,
+    /// Tries IPv4 addresses of a resolved name before IPv6 ones.
+    pub prefer_ipv4: bool,
     /// Host proxy policy.
     pub proxy: ProxyPolicy,
     /// Sanitized trust profile identifier.
@@ -632,6 +634,8 @@ pub struct CdnConfig {
     pub omit_connection_close: bool,
     /// Diagnostic only: overrides the request's user agent. Shipped defaults leave this unset.
     pub user_agent_override: Option<String>,
+    /// Tries a name's IPv4 addresses before its IPv6 ones.
+    pub prefer_ipv4: bool,
 }
 
 impl Default for CdnConfig {
@@ -645,6 +649,7 @@ impl Default for CdnConfig {
             auth_placement: AuthPlacement::Header,
             omit_connection_close: false,
             user_agent_override: None,
+            prefer_ipv4: false,
         }
     }
 }
@@ -867,6 +872,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             body_limits: self.config.body_limits,
             omit_connection_close: self.config.omit_connection_close,
             user_agent_override: self.config.user_agent_override.clone(),
+            prefer_ipv4: self.config.prefer_ipv4,
             range: match resource {
                 CdnRequest::Chunk {
                     expected_length, ..
@@ -1487,6 +1493,7 @@ mod tests {
             auth_placement: AuthPlacement::Header,
             omit_connection_close: false,
             user_agent_override: None,
+            prefer_ipv4: false,
         }
     }
 
