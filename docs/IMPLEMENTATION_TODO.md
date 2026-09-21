@@ -213,6 +213,18 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   mapping in `sc-cdn`, reported through the receipt as short words, and it is the same instrument-first
   pattern that resolved the session identity, the manifest encoding and the head parser.
 
+
+  **The failure is now inside our own response parser again.** With both schemes offered and failover
+  enabled, both depots end in `cdn_error=transport` with `cdn_failure=InvalidResponse` and no 4xx status at
+  all (`cdn_status=None`, `plain_http_candidates=3`), so the plain-HTTP response is being rejected by this
+  client before any status decision rather than refused by the CDN. `HttpError::Other` is the catch-all for
+  that path, which is why the reason is invisible. The next instrument is to split it at each rejection site
+  in `parse_head` and the body reader - non-UTF-8 head, unrecognised status line, a non-empty line without a
+  colon, too many headers, a header bound exceeded, `Transfer-Encoding` other than chunked, chunked together
+  with `Content-Length`, and a body length mismatch - give each a short word, and surface it on the receipt.
+  One of those is almost certainly a real over-strictness (a non-UTF-8 head would do it on its own), and the
+  same instrument-first step has already found three genuine defects on this path.
+
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
