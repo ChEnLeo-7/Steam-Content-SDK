@@ -1610,6 +1610,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 addresses.dedup();
                 addresses.sort_by_key(|address| !address.is_ipv4());
                 addresses.truncate(8);
+                // Which addresses this walk tried, so the set can be compared with the one the reference used.
+                // Edge addresses are not secrets; the URL, token and request code still never appear.
+                receipt.addresses_tried = addresses.iter().map(ToString::to_string).collect();
                 // A refusal can come from the route a single connection took, not from the address, so each
                 // address is tried twice before the walk gives up on it.
                 for round in 0..2_u32 {
@@ -3174,6 +3177,8 @@ pub struct ManifestReceipt {
     pub chunk_bytes: u64,
     /// Chunks this run's ceiling left unfetched.
     pub chunks_not_fetched: u32,
+    /// The CDN node addresses this run tried, in the order it tried them.
+    pub addresses_tried: Vec<String>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
