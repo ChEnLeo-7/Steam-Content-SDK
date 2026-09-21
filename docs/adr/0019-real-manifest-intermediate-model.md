@@ -45,6 +45,24 @@ as authentic on that basis. Changing this decision requires an owner decision re
 to this ADR, a reviewed algorithm and key policy with exact provenance, and conformance evidence; it is
 therefore a release gate and not a local implementation choice.
 
+## Amendment: compression is what separates this model from the download model
+
+The intermediate model records identity, checksum, offsets and sizes, and deliberately no compression: its
+own chunk type says compression semantics stay explicit until the live data-plane format is established. The
+download model (`sc_types::ManifestChunk`) requires a compression value, so a real manifest cannot be fed to
+the download engine or the stream path from this model alone - not because the field is hard to carry, but
+because nothing observed so far says what its values mean.
+
+That separation is now handled rather than papered over. The fetch-and-verify path takes
+`ExpectedChunk { id, compressed_size, checksum }` - the fields a CDN request and a checksum comparison
+actually use - so it never depends on metadata it does not consume, and the probe drives it directly from a
+parsed manifest. The engine path, whose decoding does need compression, stays on the download model, which
+SCMF manifests populate today.
+
+Unifying them needs one piece of evidence: a live manifest observed with its compression field set, together
+with what the reference does with each value. Until then, mapping a real manifest into the download model
+would be an assumption, and this ADR records that it is not made.
+
 ## Consequences
 
 - Real protobuf payloads cannot be silently treated as synthetic SCMF data.
