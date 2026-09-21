@@ -76,10 +76,24 @@
       "messages": [
         "CMsgClientLicenseList"
       ]
+    },
+    {
+      "schemaPath": "steam/steammessages_publishedfile.steamclient.proto",
+      "messages": [
+        "CPublishedFile_GetDetails_Request",
+        "CPublishedFile_GetDetails_Response",
+        "PublishedFileDetails",
+        "CPublishedFile_QueryFiles_Request",
+        "CPublishedFile_QueryFiles_Response",
+        "CPublishedFile_Subscribe_Request",
+        "CPublishedFile_CanSubscribe_Request",
+        "CPublishedFile_CanSubscribe_Response",
+        "CPublishedFile_Vote_Request"
+      ]
     }
   ],
   "output": {
     "path": "crates/sc-proto/src/generated/authentication.rs",
-    "sha256": "2f382b20eee79b20e23d85da6566dc6c2330998c45a4094a73cb6e23ffd0fe4e"
+    "sha256": "af49a385cf835c9b9b22bddec1793f24a62891985a1545368039e2d66d32bdaf"
   }
 }

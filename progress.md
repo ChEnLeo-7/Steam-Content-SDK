@@ -1567,3 +1567,45 @@ One synthetic fixture had to be corrected against this reading, which is exactly
 reading produced - App 431960, keys 431961 and 431966, `workshopdepot` 431960, and a public manifest on each
 depot - and deliberately does not invent the five further named keys the probe counts but no reading has named.
 The `depotfromapp` fallback keeps its own synthetic test, where it belongs.
+
+### Two tracks in one round: the Workshop schema decision and the idle-session fix
+
+**Track A - the published-file schema is locked, generated and dispatched.** The owner delegated the
+decision, and option A was applied: `steam/steammessages_publishedfile.steamclient.proto`
+(`2f7349b6...`) plus its one new import `steam/enums_productinfo.proto` (`cd2067a2...`), both already
+present in the same pinned upstream commit and both verified against the lock. The generated descriptor
+table now holds the published-file messages and `node tools/schema/generate.js check` regenerates it from
+the locked inputs byte for byte, so the check no longer only compares a committed hash - it re-derives the
+file. `sc-proto` gained bounded codecs for `GetDetails` whose field numbers are the generated constants
+rather than literals, and a loopback test shows the client sending `PublishedFile.GetDetails#1` with EMsg
+151, the request body decoding to `published_file_ids=[1513497429]` and `appid=431960`, and the synthetic
+response decoding to the consumed item fields with an unknown field number skipped rather than rejected.
+Options B (live comments) is deliberately not approved and `legalStatus` stays blocked.
+
+Readings:
+
+```text
+node tools/schema/fetch.js check-lock   -> schema lock valid; 14 schema paths approved
+node tools/schema/generate.js check     -> schema generator and committed output verified by regeneration
+sc-proto tests                          -> 33 passed (4 of them over the published-file codec)
+sc-protocol                             -> loopback PublishedFile.GetDetails#1 test passed
+```
+
+**Track B - the session client lock is released before the data plane.** The earlier live run lost its CM
+connection while the probe fetched several megabytes of chunks, and the reason was structural:
+`probe_manifest` held `self.client.lock().await` from its first CM call to its last counter read, so a
+host-scheduled heartbeat had nowhere to run, and heartbeats are only ever sent when a host drives the
+client (`poll_heartbeat`/`maintain`; there is no background task). The guard is now dropped once every
+candidate holds its token and before the manifest fetch, chunk download and range read, and taken again only
+to read counters. The harness now asks for a heartbeat policy (10s interval, 30s timeout) and runs a
+maintenance loop for the duration of a probe with `AutoReconnectPolicy::Enabled`, reporting what it did:
+
+```text
+SC_SESSION_MAINTENANCE steps=<n> heartbeats=<n> reconnects=<n>
+```
+
+That line is the measurement for the next live run: a manifest run that reads both depots with
+`last_failure_stage=None` and a non-zero `heartbeats` count shows the session stayed alive across the data
+plane rather than being closed by the peer. Probe-level reconnect-and-retry on a transport failure remains
+the next slice, since the maintenance loop now reconnects proactively but a request already in flight still
+fails.

@@ -1455,16 +1455,22 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         receipt.code_bits = u64::BITS - request_code.leading_zeros();
         if candidates.is_empty() {
             receipt.cause = Some(AccountContentProbeCause::Protocol);
-            receipt.counters = client.counters();
+            receipt.counters = self.client.lock().await.counters();
             return Ok(receipt);
         }
 
         let Ok(bundle) = std::fs::read(ca_bundle_path) else {
             receipt.cause = Some(AccountContentProbeCause::Protocol);
-            receipt.counters = client.counters();
+            receipt.counters = self.client.lock().await.counters();
             return Ok(receipt);
         };
         // Every candidate is attempted on its own so the receipt can report what each node answered.
+        // Every CM call this probe needs has now happened: each candidate holds the token and request code it
+        // was authorized with. The session client lock is released here, before the data plane runs, so a
+        // host-scheduled heartbeat or reconnect can drive the session while the manifest is fetched, the
+        // chunks are downloaded and a range is streamed. Holding it across that phase is what left the
+        // connection idle until the peer closed it. The guard is taken again only to read the counters.
+        drop(client);
         // A single call over all candidates reported only the final failure and hid which candidate
         // produced it, which is the reading this probe is run for. The loop stops at the first
         // candidate that answers with a manifest.
@@ -1684,7 +1690,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             }
         }
-        receipt.counters = client.counters();
+        receipt.counters = self.client.lock().await.counters();
         receipt.attempts = attempts;
         let Some(bytes) = fetched else {
             if let Some((word, status, failure)) = last {
@@ -2025,7 +2031,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             }
         }
-        receipt.counters = client.counters();
+        receipt.counters = self.client.lock().await.counters();
         Ok(receipt)
     }
 

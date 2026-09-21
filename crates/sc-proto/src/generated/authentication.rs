@@ -2185,3 +2185,1449 @@ pub mod c_msg_client_license_list_license {
         },
     ];
 }
+
+/// Fields generated from `CPublishedFile_GetDetails_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_get_details_request {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEIDS: u32 = 1;
+    pub const INCLUDETAGS: u32 = 2;
+    pub const INCLUDEADDITIONALPREVIEWS: u32 = 3;
+    pub const INCLUDECHILDREN: u32 = 4;
+    pub const INCLUDEKVTAGS: u32 = 5;
+    pub const INCLUDEVOTES: u32 = 6;
+    pub const SHORT_DESCRIPTION: u32 = 8;
+    pub const INCLUDEFORSALEDATA: u32 = 10;
+    pub const INCLUDEMETADATA: u32 = 11;
+    pub const LANGUAGE: u32 = 12;
+    pub const RETURN_PLAYTIME_STATS: u32 = 13;
+    pub const APPID: u32 = 14;
+    pub const STRIP_DESCRIPTION_BBCODE: u32 = 15;
+    pub const DESIRED_REVISION: u32 = 16;
+    pub const INCLUDEREACTIONS: u32 = 17;
+    pub const ADMIN_QUERY: u32 = 18;
+
+    pub const FIELDS: [FieldDescriptor; 16] = [
+        FieldDescriptor {
+            name: "publishedfileids",
+            number: 1,
+            proto_type: "fixed64",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "includetags",
+            number: 2,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includeadditionalpreviews",
+            number: 3,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includechildren",
+            number: 4,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includekvtags",
+            number: 5,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includevotes",
+            number: 6,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "short_description",
+            number: 8,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includeforsaledata",
+            number: 10,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includemetadata",
+            number: 11,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "language",
+            number: 12,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_playtime_stats",
+            number: 13,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "appid",
+            number: 14,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "strip_description_bbcode",
+            number: 15,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "desired_revision",
+            number: 16,
+            proto_type: ".EPublishedFileRevision",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "includereactions",
+            number: 17,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "admin_query",
+            number: 18,
+            proto_type: "bool",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_GetDetails_Response` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_get_details_response {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEDETAILS: u32 = 1;
+
+    pub const FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "publishedfiledetails",
+        number: 1,
+        proto_type: ".PublishedFileDetails",
+        label: "repeated",
+    }];
+}
+
+/// Fields generated from `PublishedFileDetails` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details {
+    use super::FieldDescriptor;
+
+    pub const RESULT: u32 = 1;
+    pub const PUBLISHEDFILEID: u32 = 2;
+    pub const CREATOR: u32 = 3;
+    pub const CREATOR_APPID: u32 = 4;
+    pub const CONSUMER_APPID: u32 = 5;
+    pub const CONSUMER_SHORTCUTID: u32 = 6;
+    pub const FILENAME: u32 = 7;
+    pub const FILE_SIZE: u32 = 8;
+    pub const PREVIEW_FILE_SIZE: u32 = 9;
+    pub const FILE_URL: u32 = 10;
+    pub const PREVIEW_URL: u32 = 11;
+    pub const YOUTUBEVIDEOID: u32 = 12;
+    pub const URL: u32 = 13;
+    pub const HCONTENT_FILE: u32 = 14;
+    pub const HCONTENT_PREVIEW: u32 = 15;
+    pub const TITLE: u32 = 16;
+    pub const FILE_DESCRIPTION: u32 = 17;
+    pub const SHORT_DESCRIPTION: u32 = 18;
+    pub const TIME_CREATED: u32 = 19;
+    pub const TIME_UPDATED: u32 = 20;
+    pub const VISIBILITY: u32 = 21;
+    pub const FLAGS: u32 = 22;
+    pub const WORKSHOP_FILE: u32 = 23;
+    pub const WORKSHOP_ACCEPTED: u32 = 24;
+    pub const SHOW_SUBSCRIBE_ALL: u32 = 25;
+    pub const NUM_COMMENTS_DEVELOPER: u32 = 26;
+    pub const NUM_COMMENTS_PUBLIC: u32 = 27;
+    pub const BANNED: u32 = 28;
+    pub const BAN_REASON: u32 = 29;
+    pub const BANNER: u32 = 30;
+    pub const CAN_BE_DELETED: u32 = 31;
+    pub const INCOMPATIBLE: u32 = 32;
+    pub const APP_NAME: u32 = 33;
+    pub const FILE_TYPE: u32 = 34;
+    pub const CAN_SUBSCRIBE: u32 = 35;
+    pub const SUBSCRIPTIONS: u32 = 36;
+    pub const FAVORITED: u32 = 37;
+    pub const FOLLOWERS: u32 = 38;
+    pub const LIFETIME_SUBSCRIPTIONS: u32 = 39;
+    pub const LIFETIME_FAVORITED: u32 = 40;
+    pub const LIFETIME_FOLLOWERS: u32 = 41;
+    pub const LIFETIME_PLAYTIME: u32 = 62;
+    pub const LIFETIME_PLAYTIME_SESSIONS: u32 = 63;
+    pub const VIEWS: u32 = 42;
+    pub const IMAGE_WIDTH: u32 = 43;
+    pub const IMAGE_HEIGHT: u32 = 44;
+    pub const IMAGE_URL: u32 = 45;
+    pub const SPOILER_TAG: u32 = 46;
+    pub const SHORTCUTID: u32 = 47;
+    pub const SHORTCUTNAME: u32 = 48;
+    pub const NUM_CHILDREN: u32 = 49;
+    pub const NUM_REPORTS: u32 = 50;
+    pub const PREVIEWS: u32 = 51;
+    pub const TAGS: u32 = 52;
+    pub const CHILDREN: u32 = 53;
+    pub const KVTAGS: u32 = 54;
+    pub const VOTE_DATA: u32 = 55;
+    pub const PLAYTIME_STATS: u32 = 64;
+    pub const TIME_SUBSCRIBED: u32 = 56;
+    pub const FOR_SALE_DATA: u32 = 57;
+    pub const METADATA: u32 = 58;
+    pub const LANGUAGE: u32 = 61;
+    pub const MAYBE_INAPPROPRIATE_SEX: u32 = 65;
+    pub const MAYBE_INAPPROPRIATE_VIOLENCE: u32 = 66;
+    pub const CONTENT_DESCRIPTORIDS: u32 = 72;
+    pub const REVISION_CHANGE_NUMBER: u32 = 67;
+    pub const REVISION: u32 = 68;
+    pub const AVAILABLE_REVISIONS: u32 = 69;
+    pub const REACTIONS: u32 = 70;
+    pub const BAN_TEXT_CHECK_RESULT: u32 = 71;
+    pub const SEARCH_SCORE: u32 = 73;
+    pub const EXTERNAL_ASSET_ID: u32 = 74;
+    pub const AUTHOR_SNAPSHOTS: u32 = 75;
+
+    pub const FIELDS: [FieldDescriptor; 73] = [
+        FieldDescriptor {
+            name: "result",
+            number: 1,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "publishedfileid",
+            number: 2,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "creator",
+            number: 3,
+            proto_type: "fixed64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "creator_appid",
+            number: 4,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "consumer_appid",
+            number: 5,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "consumer_shortcutid",
+            number: 6,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "filename",
+            number: 7,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "file_size",
+            number: 8,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "preview_file_size",
+            number: 9,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "file_url",
+            number: 10,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "preview_url",
+            number: 11,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "youtubevideoid",
+            number: 12,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "url",
+            number: 13,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "hcontent_file",
+            number: 14,
+            proto_type: "fixed64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "hcontent_preview",
+            number: 15,
+            proto_type: "fixed64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "title",
+            number: 16,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "file_description",
+            number: 17,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "short_description",
+            number: 18,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "time_created",
+            number: 19,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "time_updated",
+            number: 20,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "visibility",
+            number: 21,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "flags",
+            number: 22,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "workshop_file",
+            number: 23,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "workshop_accepted",
+            number: 24,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "show_subscribe_all",
+            number: 25,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "num_comments_developer",
+            number: 26,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "num_comments_public",
+            number: 27,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "banned",
+            number: 28,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "ban_reason",
+            number: 29,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "banner",
+            number: 30,
+            proto_type: "fixed64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "can_be_deleted",
+            number: 31,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "incompatible",
+            number: 32,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "app_name",
+            number: 33,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "file_type",
+            number: 34,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "can_subscribe",
+            number: 35,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "subscriptions",
+            number: 36,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "favorited",
+            number: 37,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "followers",
+            number: 38,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "lifetime_subscriptions",
+            number: 39,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "lifetime_favorited",
+            number: 40,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "lifetime_followers",
+            number: 41,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "lifetime_playtime",
+            number: 62,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "lifetime_playtime_sessions",
+            number: 63,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "views",
+            number: 42,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "image_width",
+            number: 43,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "image_height",
+            number: 44,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "image_url",
+            number: 45,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "spoiler_tag",
+            number: 46,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "shortcutid",
+            number: 47,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "shortcutname",
+            number: 48,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "num_children",
+            number: 49,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "num_reports",
+            number: 50,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "previews",
+            number: 51,
+            proto_type: ".PublishedFileDetails.Preview",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "tags",
+            number: 52,
+            proto_type: ".PublishedFileDetails.Tag",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "children",
+            number: 53,
+            proto_type: ".PublishedFileDetails.Child",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "kvtags",
+            number: 54,
+            proto_type: ".PublishedFileDetails.KVTag",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "vote_data",
+            number: 55,
+            proto_type: ".PublishedFileDetails.VoteData",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "playtime_stats",
+            number: 64,
+            proto_type: ".PublishedFileDetails.PlaytimeStats",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "time_subscribed",
+            number: 56,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "for_sale_data",
+            number: 57,
+            proto_type: ".PublishedFileDetails.ForSaleData",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "metadata",
+            number: 58,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "language",
+            number: 61,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "maybe_inappropriate_sex",
+            number: 65,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "maybe_inappropriate_violence",
+            number: 66,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "content_descriptorids",
+            number: 72,
+            proto_type: ".EContentDescriptorID",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "revision_change_number",
+            number: 67,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "revision",
+            number: 68,
+            proto_type: ".EPublishedFileRevision",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "available_revisions",
+            number: 69,
+            proto_type: ".EPublishedFileRevision",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "reactions",
+            number: 70,
+            proto_type: ".PublishedFileDetails.Reaction",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "ban_text_check_result",
+            number: 71,
+            proto_type: ".EBanContentCheckResult",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "search_score",
+            number: 73,
+            proto_type: "float",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "external_asset_id",
+            number: 74,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "author_snapshots",
+            number: 75,
+            proto_type: ".PublishedFileAuthorSnapshot",
+            label: "repeated",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.Tag` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_tag {
+    use super::FieldDescriptor;
+
+    pub const TAG: u32 = 1;
+    pub const ADMINONLY: u32 = 2;
+    pub const DISPLAY_NAME: u32 = 3;
+
+    pub const FIELDS: [FieldDescriptor; 3] = [
+        FieldDescriptor {
+            name: "tag",
+            number: 1,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "adminonly",
+            number: 2,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "display_name",
+            number: 3,
+            proto_type: "string",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.Preview` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_preview {
+    use super::FieldDescriptor;
+
+    pub const PREVIEWID: u32 = 1;
+    pub const SORTORDER: u32 = 2;
+    pub const URL: u32 = 3;
+    pub const SIZE: u32 = 4;
+    pub const FILENAME: u32 = 5;
+    pub const YOUTUBEVIDEOID: u32 = 6;
+    pub const PREVIEW_TYPE: u32 = 7;
+    pub const EXTERNAL_REFERENCE: u32 = 8;
+
+    pub const FIELDS: [FieldDescriptor; 8] = [
+        FieldDescriptor {
+            name: "previewid",
+            number: 1,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "sortorder",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "url",
+            number: 3,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "size",
+            number: 4,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "filename",
+            number: 5,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "youtubevideoid",
+            number: 6,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "preview_type",
+            number: 7,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "external_reference",
+            number: 8,
+            proto_type: "string",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.Child` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_child {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEID: u32 = 1;
+    pub const SORTORDER: u32 = 2;
+    pub const FILE_TYPE: u32 = 3;
+
+    pub const FIELDS: [FieldDescriptor; 3] = [
+        FieldDescriptor {
+            name: "publishedfileid",
+            number: 1,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "sortorder",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "file_type",
+            number: 3,
+            proto_type: "uint32",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.KVTag` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_kvtag {
+    use super::FieldDescriptor;
+
+    pub const KEY: u32 = 1;
+    pub const VALUE: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "key",
+            number: 1,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "value",
+            number: 2,
+            proto_type: "string",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.VoteData` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_vote_data {
+    use super::FieldDescriptor;
+
+    pub const SCORE: u32 = 1;
+    pub const VOTES_UP: u32 = 2;
+    pub const VOTES_DOWN: u32 = 3;
+    pub const TRUSTED_SCORE: u32 = 4;
+    pub const TRUSTED_VOTES_UP: u32 = 5;
+    pub const TRUSTED_VOTES_DOWN: u32 = 6;
+
+    pub const FIELDS: [FieldDescriptor; 6] = [
+        FieldDescriptor {
+            name: "score",
+            number: 1,
+            proto_type: "float",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "votes_up",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "votes_down",
+            number: 3,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "trusted_score",
+            number: 4,
+            proto_type: "float",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "trusted_votes_up",
+            number: 5,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "trusted_votes_down",
+            number: 6,
+            proto_type: "uint32",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.ForSaleData` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_for_sale_data {
+    use super::FieldDescriptor;
+
+    pub const IS_FOR_SALE: u32 = 1;
+    pub const PRICE_CATEGORY: u32 = 2;
+    pub const ESTATUS: u32 = 3;
+    pub const PRICE_CATEGORY_FLOOR: u32 = 4;
+    pub const PRICE_IS_PAY_WHAT_YOU_WANT: u32 = 5;
+    pub const DISCOUNT_PERCENTAGE: u32 = 6;
+
+    pub const FIELDS: [FieldDescriptor; 6] = [
+        FieldDescriptor {
+            name: "is_for_sale",
+            number: 1,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "price_category",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "estatus",
+            number: 3,
+            proto_type: ".EPublishedFileForSaleStatus",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "price_category_floor",
+            number: 4,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "price_is_pay_what_you_want",
+            number: 5,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "discount_percentage",
+            number: 6,
+            proto_type: "uint32",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.PlaytimeStats` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_playtime_stats {
+    use super::FieldDescriptor;
+
+    pub const PLAYTIME_SECONDS: u32 = 1;
+    pub const NUM_SESSIONS: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "playtime_seconds",
+            number: 1,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "num_sessions",
+            number: 2,
+            proto_type: "uint64",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `PublishedFileDetails.Reaction` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod published_file_details_reaction {
+    use super::FieldDescriptor;
+
+    pub const REACTIONID: u32 = 1;
+    pub const COUNT: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "reactionid",
+            number: 1,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "count",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_QueryFiles_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_query_files_request {
+    use super::FieldDescriptor;
+
+    pub const QUERY_TYPE: u32 = 1;
+    pub const PAGE: u32 = 2;
+    pub const CURSOR: u32 = 39;
+    pub const NUMPERPAGE: u32 = 3;
+    pub const CREATOR_APPID: u32 = 4;
+    pub const APPID: u32 = 5;
+    pub const REQUIREDTAGS: u32 = 6;
+    pub const EXCLUDEDTAGS: u32 = 7;
+    pub const MATCH_ALL_TAGS: u32 = 8;
+    pub const REQUIRED_FLAGS: u32 = 9;
+    pub const OMITTED_FLAGS: u32 = 10;
+    pub const SEARCH_TEXT: u32 = 11;
+    pub const FILETYPE: u32 = 12;
+    pub const CHILD_PUBLISHEDFILEID: u32 = 13;
+    pub const DAYS: u32 = 14;
+    pub const INCLUDE_RECENT_VOTES_ONLY: u32 = 15;
+    pub const CACHE_MAX_AGE_SECONDS: u32 = 31;
+    pub const LANGUAGE: u32 = 33;
+    pub const REQUIRED_KV_TAGS: u32 = 34;
+    pub const TAGGROUPS: u32 = 42;
+    pub const DATE_RANGE_CREATED: u32 = 44;
+    pub const DATE_RANGE_UPDATED: u32 = 45;
+    pub const EXCLUDED_CONTENT_DESCRIPTORS: u32 = 46;
+    pub const ADMIN_QUERY: u32 = 47;
+    pub const SPECIAL_FILTER: u32 = 48;
+    pub const APPIDS_REQUIRED_FOR_USE: u32 = 49;
+    pub const EXCLUDED_APPIDS_REQUIRED_FOR_USE: u32 = 51;
+    pub const SEARCH_TEXT_TARGET: u32 = 50;
+    pub const TOTALONLY: u32 = 16;
+    pub const IDS_ONLY: u32 = 35;
+    pub const RETURN_VOTE_DATA: u32 = 17;
+    pub const RETURN_TAGS: u32 = 18;
+    pub const RETURN_KV_TAGS: u32 = 19;
+    pub const RETURN_PREVIEWS: u32 = 20;
+    pub const RETURN_CHILDREN: u32 = 21;
+    pub const RETURN_SHORT_DESCRIPTION: u32 = 22;
+    pub const RETURN_FOR_SALE_DATA: u32 = 30;
+    pub const RETURN_METADATA: u32 = 32;
+    pub const RETURN_PLAYTIME_STATS: u32 = 36;
+    pub const RETURN_DETAILS: u32 = 37;
+    pub const STRIP_DESCRIPTION_BBCODE: u32 = 38;
+    pub const DESIRED_REVISION: u32 = 40;
+    pub const RETURN_REACTIONS: u32 = 43;
+
+    pub const FIELDS: [FieldDescriptor; 43] = [
+        FieldDescriptor {
+            name: "query_type",
+            number: 1,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "page",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "cursor",
+            number: 39,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "numperpage",
+            number: 3,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "creator_appid",
+            number: 4,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "appid",
+            number: 5,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "requiredtags",
+            number: 6,
+            proto_type: "string",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "excludedtags",
+            number: 7,
+            proto_type: "string",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "match_all_tags",
+            number: 8,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "required_flags",
+            number: 9,
+            proto_type: "string",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "omitted_flags",
+            number: 10,
+            proto_type: "string",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "search_text",
+            number: 11,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "filetype",
+            number: 12,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "child_publishedfileid",
+            number: 13,
+            proto_type: "fixed64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "days",
+            number: 14,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "include_recent_votes_only",
+            number: 15,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "cache_max_age_seconds",
+            number: 31,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "language",
+            number: 33,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "required_kv_tags",
+            number: 34,
+            proto_type: ".CPublishedFile_QueryFiles_Request.KVTag",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "taggroups",
+            number: 42,
+            proto_type: ".CPublishedFile_QueryFiles_Request.TagGroup",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "date_range_created",
+            number: 44,
+            proto_type: ".CPublishedFile_QueryFiles_Request.DateRange",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "date_range_updated",
+            number: 45,
+            proto_type: ".CPublishedFile_QueryFiles_Request.DateRange",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "excluded_content_descriptors",
+            number: 46,
+            proto_type: ".EContentDescriptorID",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "admin_query",
+            number: 47,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "special_filter",
+            number: 48,
+            proto_type: ".EQueryFilesSpecialFilter",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "appids_required_for_use",
+            number: 49,
+            proto_type: "uint32",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "excluded_appids_required_for_use",
+            number: 51,
+            proto_type: "uint32",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "search_text_target",
+            number: 50,
+            proto_type: ".EQueryFilesSearchTextTarget",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "totalonly",
+            number: 16,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "ids_only",
+            number: 35,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_vote_data",
+            number: 17,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_tags",
+            number: 18,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_kv_tags",
+            number: 19,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_previews",
+            number: 20,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_children",
+            number: 21,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_short_description",
+            number: 22,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_for_sale_data",
+            number: 30,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_metadata",
+            number: 32,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_playtime_stats",
+            number: 36,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_details",
+            number: 37,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "strip_description_bbcode",
+            number: 38,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "desired_revision",
+            number: 40,
+            proto_type: ".EPublishedFileRevision",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "return_reactions",
+            number: 43,
+            proto_type: "bool",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_QueryFiles_Request.KVTag` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_query_files_request_kvtag {
+    use super::FieldDescriptor;
+
+    pub const KEY: u32 = 1;
+    pub const VALUE: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "key",
+            number: 1,
+            proto_type: "string",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "value",
+            number: 2,
+            proto_type: "string",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_QueryFiles_Request.TagGroup` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_query_files_request_tag_group {
+    use super::FieldDescriptor;
+
+    pub const TAGS: u32 = 1;
+
+    pub const FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "tags",
+        number: 1,
+        proto_type: "string",
+        label: "repeated",
+    }];
+}
+
+/// Fields generated from `CPublishedFile_QueryFiles_Request.DateRange` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_query_files_request_date_range {
+    use super::FieldDescriptor;
+
+    pub const TIMESTAMP_START: u32 = 1;
+    pub const TIMESTAMP_END: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "timestamp_start",
+            number: 1,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "timestamp_end",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_QueryFiles_Response` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_query_files_response {
+    use super::FieldDescriptor;
+
+    pub const TOTAL: u32 = 1;
+    pub const PUBLISHEDFILEDETAILS: u32 = 2;
+    pub const NEXT_CURSOR: u32 = 3;
+
+    pub const FIELDS: [FieldDescriptor; 3] = [
+        FieldDescriptor {
+            name: "total",
+            number: 1,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "publishedfiledetails",
+            number: 2,
+            proto_type: ".PublishedFileDetails",
+            label: "repeated",
+        },
+        FieldDescriptor {
+            name: "next_cursor",
+            number: 3,
+            proto_type: "string",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_Subscribe_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_subscribe_request {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEID: u32 = 1;
+    pub const LIST_TYPE: u32 = 2;
+    pub const APPID: u32 = 3;
+    pub const NOTIFY_CLIENT: u32 = 4;
+    pub const INCLUDE_DEPENDENCIES: u32 = 5;
+
+    pub const FIELDS: [FieldDescriptor; 5] = [
+        FieldDescriptor {
+            name: "publishedfileid",
+            number: 1,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "list_type",
+            number: 2,
+            proto_type: "uint32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "appid",
+            number: 3,
+            proto_type: "int32",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "notify_client",
+            number: 4,
+            proto_type: "bool",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "include_dependencies",
+            number: 5,
+            proto_type: "bool",
+            label: "optional",
+        },
+    ];
+}
+
+/// Fields generated from `CPublishedFile_CanSubscribe_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_can_subscribe_request {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEID: u32 = 1;
+
+    pub const FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "publishedfileid",
+        number: 1,
+        proto_type: "uint64",
+        label: "optional",
+    }];
+}
+
+/// Fields generated from `CPublishedFile_CanSubscribe_Response` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_can_subscribe_response {
+    use super::FieldDescriptor;
+
+    pub const CAN_SUBSCRIBE: u32 = 1;
+
+    pub const FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "can_subscribe",
+        number: 1,
+        proto_type: "bool",
+        label: "optional",
+    }];
+}
+
+/// Fields generated from `CPublishedFile_Vote_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
+pub mod cpublished_file_vote_request {
+    use super::FieldDescriptor;
+
+    pub const PUBLISHEDFILEID: u32 = 1;
+    pub const VOTE_UP: u32 = 2;
+
+    pub const FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "publishedfileid",
+            number: 1,
+            proto_type: "uint64",
+            label: "optional",
+        },
+        FieldDescriptor {
+            name: "vote_up",
+            number: 2,
+            proto_type: "bool",
+            label: "optional",
+        },
+    ];
+}

@@ -12,6 +12,8 @@ use sha1::{Digest, Sha1};
 use std::fmt;
 use std::io::Read;
 
+mod published_file;
+
 pub mod generated {
     pub mod authentication;
 }
@@ -23,6 +25,10 @@ pub use authentication::*;
 ///
 /// The seed is host-owned and should be stable for one installation. The codec is independently
 /// authored: it emits the three current machine leaves and does not inspect host hardware.
+pub use published_file::{
+    PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
+};
+
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(160);
     output.push(0);

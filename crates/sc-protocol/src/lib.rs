@@ -50,8 +50,11 @@ pub use sc_proto::{
     PicsProductPackageInfo as ProtoPicsProductPackageInfo,
     PicsProductPackageInfoRequest as ProtoPicsProductPackageInfoRequest,
     PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoError, ProtoLimits,
-    ProtoMessage, SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64,
-    SessionPersistence, TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
+    ProtoMessage, PublishedFileDetails as ProtoPublishedFileDetails,
+    PublishedFileGetDetailsRequest as ProtoPublishedFileGetDetailsRequest,
+    PublishedFileGetDetailsResponse as ProtoPublishedFileGetDetailsResponse,
+    SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
+    TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
     UpdateAuthSessionWithSteamGuardCodeResponse,
 };
 

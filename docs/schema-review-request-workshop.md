@@ -1,7 +1,9 @@
 # Owner review request: Workshop schema paths
 
-Status: open decision. Nothing in this file is approved by being written down; it is the material a decision
-needs.
+Status: **decided - option A applied.** The project owner delegated this decision in session and the
+development route now locks the two files of option A. Option B (the community service, needed only for live
+comments) is **not** approved. `legalStatus` remains `blocked`: this is a development-route decision, not a
+legal or publication review. Removing either path is the same one-line change it took to add it.
 
 ## Why this decision exists
 
@@ -86,6 +88,22 @@ It adds no new import, so it costs one locked path and nothing else.
 Approval is a **development-route** decision. It does not change `legalStatus: blocked`, does not approve
 publication, and does not decide fixture or content provenance. Live readings stay redacted, and synthetic
 fixtures remain the default.
+
+## Decision recorded
+
+```text
+option A  steam/steammessages_publishedfile.steamclient.proto  2f7349b672a9bce94fd6015e9ab12fffa774e551379187212405bb2f283b9f85
+          steam/enums_productinfo.proto                        cd2067a2fc7842e589f264b13de27244f0d7396be7cb775ca711ed0c8903d9d6
+option B  not approved
+```
+
+`tools/schema/schema-lock.json` now lists fourteen approved paths, `node tools/schema/fetch.js check-lock`
+accepts the lock, and `node tools/schema/generate.js check` regenerates the committed descriptor table from
+the locked files byte for byte. The generator unit covers `CPublishedFile_GetDetails_Request`,
+`CPublishedFile_GetDetails_Response`, `PublishedFileDetails` and the query/subscribe/can-subscribe/vote
+request and response messages; the two messages that declare no fields
+(`CPublishedFile_Subscribe_Response`, `CPublishedFile_Vote_Response`) are deliberately absent, because a
+descriptor table cannot record a field number that does not exist.
 
 ## Options
 

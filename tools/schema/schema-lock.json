@@ -27,7 +27,9 @@
     "steam/steammessages_clientserver_login.proto",
     "steam/steammessages_clientserver_appinfo.proto",
     "steam/steammessages_contentsystem.steamclient.proto",
-    "steam/steammessages_unified_base.steamclient.proto"
+    "steam/steammessages_unified_base.steamclient.proto",
+    "steam/steammessages_publishedfile.steamclient.proto",
+    "steam/enums_productinfo.proto"
   ],
   "files": [
     {
@@ -68,7 +70,9 @@
       "path": "steam/steammessages_base.proto",
       "role": "schema",
       "sha256": "a3330e42ea841aa66a0fc6a8008325ac515dedb439ebe06c1f27f5d3ecf79adb",
-      "imports": ["google/protobuf/descriptor.proto"]
+      "imports": [
+        "google/protobuf/descriptor.proto"
+      ]
     },
     {
       "path": "steam/steammessages_auth.steamclient.proto",
@@ -84,7 +88,9 @@
       "path": "steam/steammessages_clientserver_2.proto",
       "role": "schema",
       "sha256": "29772a64601c8c3a1ce3427d4401e2483f0397f2e55ab0fdc861289a92833421",
-      "imports": ["steammessages_base.proto"]
+      "imports": [
+        "steammessages_base.proto"
+      ]
     },
     {
       "path": "steam/steammessages_clientserver.proto",
@@ -99,13 +105,17 @@
       "path": "steam/steammessages_clientserver_login.proto",
       "role": "schema",
       "sha256": "beedb1526f280ddc59133f4ca8987c1043837003d38fa50f3079c4bee24ced1b",
-      "imports": ["steammessages_base.proto"]
+      "imports": [
+        "steammessages_base.proto"
+      ]
     },
     {
       "path": "steam/steammessages_clientserver_appinfo.proto",
       "role": "schema",
       "sha256": "493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121",
-      "imports": ["steammessages_base.proto"]
+      "imports": [
+        "steammessages_base.proto"
+      ]
     },
     {
       "path": "steam/steammessages_contentsystem.steamclient.proto",
@@ -120,7 +130,25 @@
       "path": "steam/steammessages_unified_base.steamclient.proto",
       "role": "schema",
       "sha256": "b1e07001d591f1df08a8e1f486ef4e08cd3addb429b000756f032b58e0119a3a",
-      "imports": ["google/protobuf/descriptor.proto"]
+      "imports": [
+        "google/protobuf/descriptor.proto"
+      ]
+    },
+    {
+      "path": "steam/enums_productinfo.proto",
+      "role": "schema",
+      "sha256": "cd2067a2fc7842e589f264b13de27244f0d7396be7cb775ca711ed0c8903d9d6",
+      "imports": []
+    },
+    {
+      "path": "steam/steammessages_publishedfile.steamclient.proto",
+      "role": "schema",
+      "sha256": "2f7349b672a9bce94fd6015e9ab12fffa774e551379187212405bb2f283b9f85",
+      "imports": [
+        "steammessages_base.proto",
+        "steammessages_unified_base.steamclient.proto",
+        "enums_productinfo.proto"
+      ]
     }
   ]
 }

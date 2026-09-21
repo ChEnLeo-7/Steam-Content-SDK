@@ -11,9 +11,11 @@ use super::{
     ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
     ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
-    ProtoPicsProductPackageInfoRequest, ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError,
-    TypedCmMessage, TypedMessage, TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
-    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
+    ProtoPicsProductPackageInfoRequest, ProtoPublishedFileGetDetailsRequest,
+    ProtoPublishedFileGetDetailsResponse, ProtoSecretU64, RouteError, RouteOutcome,
+    TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
+    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
+    WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1823,6 +1825,31 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             single_response: None,
         });
         self.request_pics_product_info(&request).await
+    }
+
+    /// Reads Workshop item details through `PublishedFile.GetDetails#1`.
+    ///
+    /// The request and response are the bounded codecs in `sc-proto`; this function owns only the method
+    /// name, the framing family and the correlation, so a schema change is reviewed in one place.
+    pub async fn published_file_get_details(
+        &mut self,
+        request: &ProtoPublishedFileGetDetailsRequest,
+    ) -> Result<ProtoPublishedFileGetDetailsResponse, AsyncCmClientError> {
+        if request.published_file_ids.is_empty() {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.GetDetails#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileGetDetailsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
     }
 
     /// Requests one App's public PICS metadata without requiring a non-zero access token.
@@ -4492,6 +4519,99 @@ mod tests {
         assert_eq!(response.publickey_mod.as_deref(), Some("modulus"));
         assert_eq!(response.publickey_exp.as_deref(), Some("exponent"));
         assert_eq!(response.timestamp, Some(1234));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_reads_workshop_details_through_the_published_file_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected standard service protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::SERVICE_METHOD_CALL_FROM_CLIENT
+            );
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("PublishedFile.GetDetails#1")
+            );
+            let decoded = super::super::ProtoPublishedFileGetDetailsRequest::decode(
+                request.body,
+                limits.proto_limits,
+            )
+            .unwrap();
+            assert_eq!(decoded.published_file_ids, vec![1_513_497_429]);
+            assert_eq!(decoded.app_id, Some(431_960));
+
+            let body = super::super::ProtoPublishedFileGetDetailsResponse {
+                published_file_details: vec![super::super::ProtoPublishedFileDetails {
+                    result: 1,
+                    published_file_id: 1_513_497_429,
+                    title: Some("A synthetic wallpaper".to_owned()),
+                    file_size: 4_194_304,
+                    ..super::super::ProtoPublishedFileDetails::default()
+                }],
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("PublishedFile.GetDetails#1".to_owned()),
+                    result: Some(1),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .published_file_get_details(&super::super::ProtoPublishedFileGetDetailsRequest {
+                published_file_ids: vec![1_513_497_429],
+                include_tags: true,
+                include_votes: false,
+                app_id: Some(431_960),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.published_file_details.len(), 1);
+        assert_eq!(
+            response.published_file_details[0].title.as_deref(),
+            Some("A synthetic wallpaper")
+        );
+        assert_eq!(response.published_file_details[0].file_size, 4_194_304);
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
     }

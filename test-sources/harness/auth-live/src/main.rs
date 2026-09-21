@@ -2,9 +2,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 use sc_content::{
-    AccountSessionConfig, AccountSessionProvider, ChallengeResponse,
-    InMemoryAccountPasswordProvider, LoginRequest,
-    SessionEvent, SessionProvider,
+    AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
+    ChallengeResponse, InMemoryAccountPasswordProvider, LoginRequest, SessionEvent,
+    SessionMaintenance, SessionProvider,
 };
 use sc_protocol::{
     AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
@@ -18,6 +18,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -758,7 +759,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     let password = read_hidden_secret("Steam password: ")?;
     let discovery = discover_cm(&roots, transport).await?;
     let password_provider = Arc::new(InMemoryAccountPasswordProvider::new(password));
-    let provider = AccountSessionProvider::new(
+    let provider = Arc::new(AccountSessionProvider::new(
         channel,
         CmClientConfig {
             envelope_limits: TcpEnvelopeLimits::default(),
@@ -774,10 +775,16 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             event_capacity: 64,
             machine_id: Some(sc_protocol::synthetic_machine_id(b"sc-auth-live-machine")),
             cell_id: Some(211),
-            heartbeat_policy: None,
+            // Heartbeats are host-scheduled by design: nothing ticks inside the provider, so a host that
+            // never calls `maintain` leaves an idle connection to be closed by the peer. A ten-second
+            // interval with a thirty-second timeout is what this harness asks for while a probe runs.
+            heartbeat_policy: Some(sc_protocol::AsyncHeartbeatPolicy {
+                interval: Duration::from_secs(10),
+                timeout: Duration::from_secs(30),
+            }),
         },
         password_provider,
-    )?;
+    )?);
     let mut events = provider.events();
     let result = provider.login(LoginRequest::Account { account_name: account }).await;
     if let Err(error) = result {
@@ -792,6 +799,38 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         provider.respond_to_challenge(response).await?;
         let _ = drain_account_events(&mut events);
     }
+    // Keep the session alive while a probe works. The probes release the session client lock before their data
+    // plane runs, so this loop can send a due heartbeat or reconnect during a manifest fetch, a chunk
+    // download or a range read; that is the whole point of scheduling it here rather than after the probe.
+    let maintenance_steps = Arc::new(AtomicU64::new(0));
+    let heartbeats_sent = Arc::new(AtomicU64::new(0));
+    let reconnects = Arc::new(AtomicU64::new(0));
+    let maintenance = {
+        let provider = Arc::clone(&provider);
+        let steps = Arc::clone(&maintenance_steps);
+        let beats = Arc::clone(&heartbeats_sent);
+        let reconnections = Arc::clone(&reconnects);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                steps.fetch_add(1, Ordering::Relaxed);
+                match provider.maintain(AutoReconnectPolicy::Enabled).await {
+                    Ok(SessionMaintenance::HeartbeatSent) => {
+                        beats.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(SessionMaintenance::Reconnected { .. }) => {
+                        reconnections.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Steam ended the session, or the provider could not keep it: stop rather than spin.
+                    Ok(SessionMaintenance::SessionEnded { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+    };
+
     if probe == AccountProbe::Content {
         let probe = provider
             .probe_app_content(431_960)
@@ -1259,6 +1298,13 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             metrics.state, metrics.counters
         );
     }
+    maintenance.abort();
+    println!(
+        "SC_SESSION_MAINTENANCE steps={} heartbeats={} reconnects={}",
+        maintenance_steps.load(Ordering::Relaxed),
+        heartbeats_sent.load(Ordering::Relaxed),
+        reconnects.load(Ordering::Relaxed),
+    );
     let logout_result = provider.logout().await;
     logout_result.map_err(|_| "account logout failed")?;
     println!(
