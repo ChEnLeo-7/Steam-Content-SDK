@@ -1011,3 +1011,20 @@ builds its URL with `server.VHost` while requesting the token with `server.Host`
 probe now reports both lengths for every node and also sends the same URL through a plain .NET
 client, printing only the status and the `Server` header. A differing pair of lengths, or a
 `Server` header that is not Tengine, identifies the remaining difference.
+
+### W2 live manifest, round 79: the same URL succeeds and fails on the same machine
+
+`vhost_len` equals `host_len` on every node (19/19, 20/20, 16/16), so the name the reference builds
+its URL from is the same name this client uses. In that same run the reference downloaded the
+manifest (`REF_MANIFEST ok=True source_id=33 files=6301`) and, seconds later, a plain .NET client
+sending the same URL with the same user agent received `REF_RAW status=403 server=Tengine`. A local
+loopback capture with a token containing `+ / = - _ . ~ : ! $` showed the reference assigns the
+query verbatim, which is exactly what this client now does, so the URL both clients build is the
+same string.
+
+The 403 is therefore not produced by Valve's edge and not selected by the request's content: it is
+produced by an intermediate for some connections and not others, on a gateway whose fake-IP mode
+picks the outbound route per connection. Which path a connection takes is outside this SDK, so the
+next reading is environmental: replay the same request with the gateway's proxy bypassed or from a
+different egress. A success there proves the SDK's request is correct and places the fault in the
+route; a continued 403 leaves the SDK's own transport as the suspect.
