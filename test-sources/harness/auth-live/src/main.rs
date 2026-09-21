@@ -844,9 +844,28 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
+        // The same hand-off is available for the CDN token: the file holds the host on its first line and
+        // the token on its second, and both stay in this process. It is never printed or logged.
+        let reference_token = std::env::var("SC_MANIFEST_TOKEN_FILE")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| {
+                let mut lines = text.lines();
+                let host = lines.next()?.trim().to_owned();
+                let token = lines.next()?.trim().to_owned();
+                (!host.is_empty() && !token.is_empty()).then_some((host, token))
+            });
         for depot_id in [431_961_u32, 431_966_u32] {
             let receipt = provider
-                .probe_manifest(431_960, depot_id, &ca_bundle, reference_code)
+                .probe_manifest(
+                    431_960,
+                    depot_id,
+                    &ca_bundle,
+                    reference_code,
+                    reference_token
+                        .as_ref()
+                        .map(|(host, token)| (host.as_str(), token.as_str())),
+                )
                 .await
                 .map_err(|error| {
                     println!(
@@ -856,7 +875,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} token_source={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -876,6 +895,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.code_bits,
                 receipt.own_code_bits,
                 receipt.code_source,
+                receipt.token_source,
                 receipt.attempts.join(" | "),
                 receipt.server_records.join(" | "),
                 receipt.cause,

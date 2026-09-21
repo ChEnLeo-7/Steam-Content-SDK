@@ -1231,6 +1231,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         depot_id: u32,
         ca_bundle_path: &str,
         reference_request_code: Option<u64>,
+        reference_token: Option<(&str, &str)>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated {
@@ -1347,16 +1348,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 client.get_cdn_auth_token(app_id, depot_id, &host).await,
                 AccountContentProbeStage::PicsAccessToken
             );
-            token_lengths.push(token.expose_secret().len());
-            let secret = sc_cdn::Secret::new(token.expose_secret().to_owned()).map_err(|_| {
-                AccountContentProbeError {
-                    stage: AccountContentProbeStage::PicsAccessToken,
-                    cause: AccountContentProbeCause::Protocol,
-                    result: None,
-                    product_info_pages_received: None,
-                    product_info_response_pending: None,
-                    product_info_diagnostics: None,
+            // A cross-check may substitute a token the pinned reference obtained for this exact host, so a
+            // success separates this SDK's token procurement from its request construction. The token is
+            // never printed: only which one was used.
+            let token_text = match reference_token {
+                Some((reference_host, reference_text)) if reference_host == host => {
+                    receipt.token_source = "reference";
+                    reference_text.to_owned()
                 }
+                _ => {
+                    receipt.token_source = "steam";
+                    token.expose_secret().to_owned()
+                }
+            };
+            token_lengths.push(token_text.len());
+            let secret = sc_cdn::Secret::new(token_text).map_err(|_| AccountContentProbeError {
+                stage: AccountContentProbeStage::PicsAccessToken,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
             })?;
             for scheme in schemes {
                 let label = match scheme {
@@ -2788,6 +2800,8 @@ pub struct ManifestReceipt {
     pub own_code_bits: u32,
     /// Which request code the request used: `steam` or `reference`.
     pub code_source: &'static str,
+    /// Which CDN token the requests used: `steam` or `reference`.
+    pub token_source: &'static str,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
