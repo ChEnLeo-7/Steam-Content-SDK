@@ -1449,3 +1449,8 @@ passes while a sub-step inside it was skipped is reported as `PASS (with skip)`.
 pass, so an absent toolchain or an unverified Java consumer cannot be mistaken for evidence. Device
 conformance scripts stay out of the list because `AGENTS.md` requires them to run only with exactly one
 device attached.
+
+This sweep also supersedes two lines of the round-26 note above: `check-supply-chain` passed here with
+`106 packages, 0 findings` because the owner-reviewed duplicate-version allowlist landed in `936bf8b`, and
+`check-android` passed because the NDK tool wrappers are now exported as that note's fix describes. Both
+of those note lines describe what the suite said before those fixes, not the current state.
