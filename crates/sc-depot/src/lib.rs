@@ -5004,6 +5004,85 @@ mod tests {
             data
         );
     }
+    /// A one-file manifest whose single chunk states the CRC of the payload it stands for.
+    fn checksum_manifest(payload: &[u8]) -> Vec<u8> {
+        let size = u64::try_from(payload.len()).unwrap();
+        let (mut metadata, mut manifest) = real_manifest_fixture();
+        let chunk_size = u32::try_from(payload.len()).unwrap();
+        let file = &mut manifest.mappings[0];
+        file.size = Some(size);
+        file.chunks[0] = ContentManifestChunk {
+            sha: Some(vec![3; 20]),
+            crc: Some(crc32(payload)),
+            offset: Some(0),
+            size_original: Some(chunk_size),
+            size_compressed: Some(chunk_size),
+        };
+        metadata.disk_size_original = Some(size);
+        metadata.disk_size_compressed = Some(size);
+        let sections = [
+            (
+                CONTENT_MANIFEST_PAYLOAD_MARKER,
+                manifest.into_wire().encode(ProtoLimits::default()).unwrap(),
+            ),
+            (
+                CONTENT_MANIFEST_METADATA_MARKER,
+                metadata.into_wire().encode(ProtoLimits::default()).unwrap(),
+            ),
+            (
+                CONTENT_MANIFEST_SIGNATURE_MARKER,
+                real_manifest_signature()
+                    .into_wire()
+                    .encode(ProtoLimits::default())
+                    .unwrap(),
+            ),
+        ];
+        let mut envelope = Vec::new();
+        for (marker, section) in sections {
+            envelope.extend_from_slice(&marker.to_le_bytes());
+            envelope.extend_from_slice(&u32::try_from(section.len()).unwrap().to_le_bytes());
+            envelope.extend_from_slice(&section);
+        }
+        envelope.extend_from_slice(&CONTENT_MANIFEST_END_MARKER.to_le_bytes());
+        envelope
+    }
+
+    #[test]
+    fn counts_a_manifests_chunk_checksums_against_the_bytes_a_download_received() {
+        let identity = ContentManifestIdentity {
+            app_id: AppId::new(7),
+            depot_id: DepotId::new(8),
+            manifest_id: ManifestId::new(9),
+        };
+        let payload = b"chunk-bytes";
+        let validated = decode_content_manifest_envelope(
+            identity,
+            &checksum_manifest(payload),
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+        )
+        .unwrap();
+
+        let matched = verify_chunk_checksums(&validated, [Some(payload.as_slice())]);
+        assert_eq!(matched.matched, 1);
+        assert_eq!(matched.mismatched, 0);
+        assert_eq!(matched.absent, 0);
+        assert_eq!(matched.missing, 0);
+
+        // One flipped byte is a mismatch, not a missing checksum.
+        let mut corrupted = payload.to_vec();
+        corrupted[0] ^= 0xFF;
+        let corrupted = verify_chunk_checksums(&validated, [Some(corrupted.as_slice())]);
+        assert_eq!(corrupted.matched, 0);
+        assert_eq!(corrupted.mismatched, 1);
+
+        // Bytes that never arrived are missing, never silently equal.
+        let absent = verify_chunk_checksums(&validated, std::iter::empty());
+        assert_eq!(absent.matched, 0);
+        assert_eq!(absent.mismatched, 0);
+        assert_eq!(absent.missing, 1);
+    }
+
     #[test]
     fn counts_chunk_checksums_by_outcome() {
         let payload = b"checked bytes";

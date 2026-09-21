@@ -88,7 +88,7 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   Tests cover the happy path from a synthetic envelope wrapped in a synthetic container, plus both
   rejection kinds. Signature verification remains out by decision; the length is recorded.
 
-- [~] Verify each chunk CRC from the manifest against the bytes actually received. The manifest side is
+- [x] Verify each chunk CRC from the manifest against the bytes actually received. The manifest side is
   ready: `parse_downloaded_manifest` reports how many chunks carry a CRC and how many carry none, so the
   count can be checked against what the download path later verifies. `sc_depot::verify_chunk_checksums`
   now performs the comparison over a decoded manifest and any supplied bytes and returns
@@ -98,6 +98,12 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   synthetic manifest with no bytes. The manifest probe reports the four counts, and until the chunk
   download item lands a checksummed chunk is reported as missing and an unchecked one as absent, so the
   line already distinguishes coverage from verification.
+  `counts_a_manifests_chunk_checksums_against_the_bytes_a_download_received` closes the byte side
+  offline: a manifest fixture whose chunk states the checksum of the payload it stands for reports one
+  match for those bytes, one mismatch for a single flipped byte, and one missing when no bytes are
+  supplied - so the three outcomes are distinguished on the same manifest. The probe's four counts
+  become real numbers once the chunk download loop below supplies bytes; until then it reports a
+  checksummed chunk as missing and an unchecked one as absent, never as verified.
 
 - [x] Add the `manifest` live probe. It runs as `manifest --account <name>` and its `SC_MANIFEST` line
   reports exactly the approved set and nothing else: `received_bytes`, its `sha256`, `files`, `chunks`,
