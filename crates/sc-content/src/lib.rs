@@ -7,6 +7,7 @@
 mod account_session;
 mod anonymous_session;
 mod api_version;
+mod chunk_download;
 mod chunk_reader;
 mod device_identity;
 mod host_ports;
@@ -53,6 +54,7 @@ pub use account_session::{
 };
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
+pub use chunk_download::{download_chunks, ChunkDownloadLimits, ChunkDownloadReport};
 pub use chunk_reader::SourceChunkReader;
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use host_ports::{

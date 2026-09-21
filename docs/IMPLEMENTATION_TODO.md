@@ -329,8 +329,17 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   missing chunk is returned at once, and retries are counted. Five tests cover the reader on its own
   and, through `sc_stream::RangeStream`, a range that spans two chunks which is then served from the
   stream cache with the source asked exactly once per chunk. What remains is the live half: real chunk
-  bytes from a reachable CDN, the scheduler's concurrency budget applied to several chunks at once, and
-  the CRC counts item 3 reports from those bytes.
+  bytes from a reachable CDN, the probe wiring that drives the loop from a fetched manifest, and the
+  scheduler's concurrency budget applied to several chunks at once. The bounded loop itself is now in
+  place: `sc_content::download_chunks` fetches chunks in order through any `ChunkSource` - the production
+  source being `sc_cdn::CdnClient` - within an explicit `ChunkDownloadLimits { max_chunks,
+  max_attempts_per_chunk }`, retrying only a transport failure and only up to the ceiling, and returning
+  `ChunkDownloadReport { downloaded, retried, matched, mismatched, absent, not_fetched, bytes }` whose
+  checksum rule is the shared `sc_depot::chunk_crc32`. Six tests cover matches and mismatches with byte
+  totals, a chunk with no checksum counted as absent rather than matched, a transient failure retried
+  inside the ceiling, a source that keeps failing returning its error instead of looping, a chunk the
+  source does not hold not being retried, and the chunk ceiling bounding one call while `not_fetched`
+  accounts for the rest.
 - [x] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
   from committed state rather than from zero. The durable-only property was the gap: every existing
   resume test built the engine once, so its own in-memory state could have supplied the progress.

@@ -1336,6 +1336,14 @@ impl ChunkChecksumCounts {
     }
 }
 
+/// The checksum a manifest chunk states for its bytes.
+///
+/// This is the same function `verify_chunk_checksums` compares against, exposed so a caller that holds
+/// bytes and an expected checksum but no decoded manifest compares them with one rule instead of two.
+pub fn chunk_crc32(bytes: &[u8]) -> u32 {
+    crc32(bytes)
+}
+
 /// Compares checksum/byte pairs. A pair with no checksum, or a zero checksum, is counted as absent so a
 /// caller cannot mistake "nothing to check" for "checked and equal".
 fn count_chunk_checksums<'a, I>(chunks: I) -> ChunkChecksumCounts
