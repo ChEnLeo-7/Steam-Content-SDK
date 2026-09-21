@@ -372,9 +372,15 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   the message-id constant for the absent EMsg, the decode branch that only that request reached, the
   service-layer arm that mapped its error, and the two tests that exercised the fabricated request.
   `./scripts/check.sh` and `./scripts/check-schema.sh` both pass afterwards.
-- [ ] Decide the `App -> PackageId` route. The license list is never pushed to this session, so the
+- [x] Decide the `App -> PackageId` route. The license list is never pushed to this session, so the
   Package link needs a reviewed route outside the current schema closure, or an explicit decision that
-  the Depot key is the operative authorization evidence.
+  the Depot key is the operative authorization evidence. Decided the second way, recorded as an
+  amendment to ADR 0017: the per-depot granted Depot decryption key together with the host-bound CDN
+  token for that depot is the operative authorization evidence for the content data plane, a Package
+  link is not required to request or verify a manifest or its chunks, and the live depot-key grant for
+  depots 431961 and 431966 - granted only for an account that owns the App - is the evidence the
+  decision rests on. The Package gate still applies to a caller that supplies a package identity.
+  Reopening needs a route inside the reviewed schema closure or an owner decision.
 
 ## Product Goal Gates
 
