@@ -152,53 +152,100 @@ impl HttpClient for TlsHttpClient {
             connect_deadline,
             self.config.max_address_candidates,
         )?;
-        let server_name =
-            ServerName::try_from(target.host.clone()).map_err(|_| HttpError::Other)?;
-        let connection = ClientConnection::new(self.client_config.clone(), server_name)
-            .map_err(|_| HttpError::Other)?;
-        let mut stream = StreamOwned::new(connection, stream);
-        set_write_timeout(stream.get_mut(), total_deadline)?;
+        // A second handle to the same socket, so the readers keep applying their per-phase timeouts without
+        // the exchange having to give up the stream itself.
+        let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
+        set_write_timeout(&socket, total_deadline)?;
         set_read_timeout(
-            stream.get_mut(),
+            &socket,
             total_deadline,
             total_deadline,
             HttpError::TotalDeadlineExceeded,
         )?;
         let wire_request = build_request(&target, request)?;
-        stream
-            .write_all(wire_request.as_bytes())
-            .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
-        stream
-            .flush()
-            .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
-
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
-        let (head, initial_body) = read_headers(
-            &mut stream,
-            headers_deadline,
-            total_deadline,
-            self.config.max_wire_header_bytes,
-        )?;
-        let parsed = parse_head(&head, request.body_limits.max_headers)?;
-        let body = read_body(
-            &mut stream,
-            initial_body,
-            parsed.declared_length,
-            parsed.chunked,
-            started,
-            total_deadline,
-            request,
-            self.config.read_buffer_bytes,
-        )?;
-        Response::new(
-            parsed.status,
-            parsed.headers,
-            InMemoryByteSource::new(body),
-            parsed.declared_length,
-            request.body_limits,
-        )
-        .map_err(|_| HttpError::Other)
+        if target.tls {
+            let server_name =
+                ServerName::try_from(target.host.clone()).map_err(|_| HttpError::Other)?;
+            let connection = ClientConnection::new(self.client_config.clone(), server_name)
+                .map_err(|_| HttpError::Other)?;
+            let mut stream = StreamOwned::new(connection, stream);
+            exchange(
+                &mut stream,
+                &socket,
+                &wire_request,
+                request,
+                started,
+                total_deadline,
+                headers_deadline,
+                self.config.max_wire_header_bytes,
+                self.config.read_buffer_bytes,
+            )
+        } else {
+            // A node that advertises plain HTTP only is reached without TLS. The candidate scheme and the
+            // receipt's plain_http_candidates both make that explicit rather than implicit.
+            let mut stream = stream;
+            exchange(
+                &mut stream,
+                &socket,
+                &wire_request,
+                request,
+                started,
+                total_deadline,
+                headers_deadline,
+                self.config.max_wire_header_bytes,
+                self.config.read_buffer_bytes,
+            )
+        }
     }
+}
+
+/// Sends one prepared request and reads the bounded response over an established stream.
+#[allow(clippy::too_many_arguments)]
+fn exchange<S: Read + Write>(
+    stream: &mut S,
+    socket: &TcpStream,
+    wire_request: &str,
+    request: &HttpRequest,
+    started: Instant,
+    total_deadline: Instant,
+    headers_deadline: Instant,
+    max_wire_header_bytes: u64,
+    read_buffer_bytes: u32,
+) -> Result<HttpResponse<InMemoryByteSource>, HttpError> {
+    stream
+        .write_all(wire_request.as_bytes())
+        .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    stream
+        .flush()
+        .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    let (head, initial_body) = read_headers(
+        &mut *stream,
+        socket,
+        headers_deadline,
+        total_deadline,
+        max_wire_header_bytes,
+    )?;
+    let parsed = parse_head(&head, request.body_limits.max_headers)?;
+    let body = read_body(
+        &mut *stream,
+        socket,
+        initial_body,
+        parsed.declared_length,
+        parsed.chunked,
+        started,
+        total_deadline,
+        request,
+        read_buffer_bytes,
+    )?;
+    Response::new(
+        parsed.status,
+        parsed.headers,
+        InMemoryByteSource::new(body),
+        parsed.declared_length,
+        request.body_limits,
+    )
+    .map_err(|_| HttpError::Other)
 }
 
 #[derive(Debug)]
@@ -206,18 +253,28 @@ struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+    /// True for `https`, false for a plain HTTP URL. Some CDN nodes only answer over plain HTTP.
+    tls: bool,
 }
 
 impl ParsedUrl {
     fn parse(url: &str) -> Result<Self, HttpError> {
-        let remainder = url.strip_prefix("https://").ok_or(HttpError::Other)?;
+        // Both schemes are accepted: the server record decides which one a node offers, and some nodes
+        // answer the manifest only over plain HTTP.
+        let (remainder, tls, default_port) = if let Some(rest) = url.strip_prefix("https://") {
+            (rest, true, 443_u16)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (rest, false, 80_u16)
+        } else {
+            return Err(HttpError::Other);
+        };
         let slash = remainder.find('/').ok_or(HttpError::Other)?;
         let authority = &remainder[..slash];
         let (host, port) = if authority.contains(':') {
             let (host, port) = authority.rsplit_once(':').ok_or(HttpError::Other)?;
             (host, port.parse::<u16>().map_err(|_| HttpError::Other)?)
         } else {
-            (authority, 443)
+            (authority, default_port)
         };
         if host.is_empty()
             || host.contains(['/', '?', '#', '@', '[', ']'])
@@ -244,6 +301,7 @@ impl ParsedUrl {
         Ok(Self {
             host: host.to_owned(),
             port,
+            tls,
             path: path.to_owned(),
         })
     }
@@ -350,7 +408,8 @@ fn map_io_error(error: io::Error, timeout_error: HttpError) -> HttpError {
 }
 
 fn read_headers(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+    stream: &mut impl Read,
+    socket: &TcpStream,
     headers_deadline: Instant,
     total_deadline: Instant,
     limit: u64,
@@ -359,7 +418,7 @@ fn read_headers(
     let mut buffer = vec![0_u8; 1024];
     loop {
         set_read_timeout(
-            stream.get_mut(),
+            socket,
             headers_deadline,
             total_deadline,
             HttpError::HeadersTimeout,
@@ -470,7 +529,8 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
 
 #[allow(clippy::too_many_arguments)]
 fn read_body(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+    stream: &mut impl Read,
+    socket: &TcpStream,
     initial: Vec<u8>,
     declared_length: Option<u64>,
     chunked: bool,
@@ -482,6 +542,7 @@ fn read_body(
     if chunked {
         return read_chunked_body(
             stream,
+            socket,
             initial,
             started,
             total_deadline,
@@ -513,7 +574,7 @@ fn read_body(
             deadline(Instant::now(), request.deadlines.no_progress)?.min(total_deadline)
         };
         set_read_timeout(
-            stream.get_mut(),
+            socket,
             phase_deadline,
             total_deadline,
             if body.is_empty() {
@@ -554,7 +615,8 @@ fn read_body(
 }
 
 fn read_chunked_body(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+    stream: &mut impl Read,
+    socket: &TcpStream,
     mut wire: Vec<u8>,
     started: Instant,
     total_deadline: Instant,
@@ -578,7 +640,7 @@ fn read_chunked_body(
             deadline(Instant::now(), request.deadlines.no_progress)?.min(total_deadline)
         };
         set_read_timeout(
-            stream.get_mut(),
+            socket,
             phase_deadline,
             total_deadline,
             if wire.is_empty() {
@@ -824,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_http_client_rejects_empty_roots_and_non_https_urls() {
+    fn tls_http_client_rejects_empty_roots_and_unsupported_schemes() {
         assert_eq!(
             TlsHttpClient::from_root_certificates(RootCertStore::empty(), Default::default())
                 .unwrap_err(),
@@ -836,7 +898,8 @@ mod tests {
             .unwrap();
         let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
         let mut request = request("/chunk".to_owned(), None);
-        request.url = "http://localhost/chunk".to_owned();
+        // Plain HTTP is accepted now that a node may require it; an unsupported scheme is still refused.
+        request.url = "ftp://localhost/chunk".to_owned();
         assert!(matches!(client.get(&request), Err(HttpError::Other)));
     }
 
