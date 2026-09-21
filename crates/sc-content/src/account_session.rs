@@ -1310,6 +1310,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         );
 
         let mut candidates = Vec::new();
+        // Address-level failover needs one node's parts after the candidate loop consumes the lists, so the
+        // node most likely to answer is kept here: the one the reference used when a token was handed over,
+        // otherwise the first plain-HTTP node.
+        let mut failover_parts: Option<(sc_cdn::CdnCandidate, sc_cdn::CandidateAuthorization)> =
+            None;
         let mut authorizations = Vec::new();
         let mut plain_http = 0_u32;
         // Only the length of each granted token is reported. The value never leaves the process.
@@ -1428,6 +1433,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 else {
                     continue;
                 };
+                let matches_reference = matches!(
+                    (scheme, reference_token),
+                    (sc_cdn::CandidateScheme::Http, Some((source, _)))
+                        if server.source_id == Some(source)
+                );
+                if matches_reference
+                    || (failover_parts.is_none() && matches!(scheme, sc_cdn::CandidateScheme::Http))
+                {
+                    failover_parts = Some((candidate.clone(), authorization.clone()));
+                }
                 candidates.push(candidate);
                 authorizations.push(authorization);
             }
@@ -1562,9 +1577,82 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 break;
             }
         }
-        receipt.attempts = attempts;
         receipt.url_shapes = url_shapes;
+        if fetched.is_none() {
+            // One node answers for a dozen addresses and an edge among them can refuse, so the same request
+            // is tried against each address of one node until one of them returns a manifest.
+            if let Some((failover_candidate, failover_authorization)) = failover_parts {
+                let mut addresses: Vec<std::net::IpAddr> = Vec::new();
+                {
+                    use std::net::ToSocketAddrs;
+                    if let Ok(resolved) = (failover_candidate.host(), 80_u16).to_socket_addrs() {
+                        for address in resolved {
+                            addresses.push(address.ip());
+                        }
+                    }
+                }
+                addresses.sort();
+                addresses.dedup();
+                addresses.sort_by_key(|address| !address.is_ipv4());
+                addresses.truncate(8);
+                for (position, address) in addresses.into_iter().enumerate() {
+                    let label = format!("{}-addr{position}", failover_candidate.id());
+                    let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                        &bundle,
+                        sc_cdn::TlsHttpClientConfig::default(),
+                    ) else {
+                        attempts.push(format!("{label}:trust_bundle"));
+                        break;
+                    };
+                    let single = sc_cdn::DepotAccess {
+                        app_id: sc_types::AppId::new(u64::from(app_id)),
+                        depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                        manifest_id: sc_types::ManifestId::new(manifest_id),
+                        depot_key,
+                        manifest_request_code: request_code,
+                        candidates: vec![failover_candidate.clone()],
+                        candidate_authorizations: vec![failover_authorization.clone()],
+                    };
+                    let config = sc_cdn::CdnConfig {
+                        proxy: sc_cdn::ProxyPolicy::Direct,
+                        auth_placement: sc_cdn::AuthPlacement::Query,
+                        omit_connection_close: true,
+                        address_override: Some(address),
+                        prefer_ipv4: true,
+                        ..sc_cdn::CdnConfig::default()
+                    };
+                    let mut cdn = match sc_cdn::CdnClient::new(
+                        http,
+                        OperatorTrustProfile,
+                        sc_cdn::NoAuthorizationRefresh,
+                        single,
+                        config,
+                    ) {
+                        Ok(client) => client,
+                        Err(error) => {
+                            let (word, status, _) = describe_cdn_error(&error);
+                            attempts.push(format!("{label}:{}", note(word, status)));
+                            continue;
+                        }
+                    };
+                    match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+                        Ok(Ok(value)) => {
+                            attempts.push(format!("{label}:ok"));
+                            fetched = Some(value);
+                            break;
+                        }
+                        Ok(Err(error)) => {
+                            let (word, status, failure) = describe_cdn_error(&error);
+                            attempts.push(format!("{label}:{}", note(word, status)));
+                            last = Some((word, status, failure));
+                        }
+                        Err(_) => attempts.push(format!("{label}:join_failed")),
+                    }
+                }
+            }
+        }
         receipt.counters = client.counters();
+        receipt.attempts = attempts;
         let Some(bytes) = fetched else {
             if let Some((word, status, failure)) = last {
                 receipt.cdn_error = Some(word);

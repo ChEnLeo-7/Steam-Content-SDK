@@ -497,6 +497,8 @@ pub struct HttpRequest {
     pub user_agent_override: Option<String>,
     /// Tries IPv4 addresses of a resolved name before IPv6 ones.
     pub prefer_ipv4: bool,
+    /// Sends the request to this address instead of resolving the name. Diagnostics only.
+    pub address_override: Option<IpAddr>,
     /// Host proxy policy.
     pub proxy: ProxyPolicy,
     /// Sanitized trust profile identifier.
@@ -636,6 +638,8 @@ pub struct CdnConfig {
     pub user_agent_override: Option<String>,
     /// Tries a name's IPv4 addresses before its IPv6 ones.
     pub prefer_ipv4: bool,
+    /// Diagnostic only: pins the request to one address. Shipped defaults leave this unset.
+    pub address_override: Option<IpAddr>,
 }
 
 impl Default for CdnConfig {
@@ -650,6 +654,7 @@ impl Default for CdnConfig {
             omit_connection_close: false,
             user_agent_override: None,
             prefer_ipv4: false,
+            address_override: None,
         }
     }
 }
@@ -873,6 +878,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             omit_connection_close: self.config.omit_connection_close,
             user_agent_override: self.config.user_agent_override.clone(),
             prefer_ipv4: self.config.prefer_ipv4,
+            address_override: self.config.address_override,
             range: match resource {
                 CdnRequest::Chunk {
                     expected_length, ..
@@ -1494,6 +1500,7 @@ mod tests {
             omit_connection_close: false,
             user_agent_override: None,
             prefer_ipv4: false,
+            address_override: None,
         }
     }
 

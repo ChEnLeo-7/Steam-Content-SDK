@@ -5,7 +5,7 @@ use sc_transport::{Header, InMemoryByteSource, Response};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,7 @@ impl HttpClient for TlsHttpClient {
             connect_deadline,
             self.config.max_address_candidates,
             request.prefer_ipv4,
+            request.address_override,
         )?;
         // A second handle to the same socket, so the readers keep applying their per-phase timeouts without
         // the exchange having to give up the stream itself.
@@ -359,11 +360,16 @@ fn connect_tcp(
     deadline: Instant,
     max_candidates: u32,
     prefer_ipv4: bool,
+    address_override: Option<IpAddr>,
 ) -> Result<TcpStream, HttpError> {
-    let mut addresses: Vec<_> = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|_| HttpError::Other)?
-        .collect();
+    // A diagnostic can pin one address, which is how the caller walks a name's addresses one at a time.
+    let mut addresses: Vec<_> = match address_override {
+        Some(address) => vec![SocketAddr::new(address, target.port)],
+        None => (target.host.as_str(), target.port)
+            .to_socket_addrs()
+            .map_err(|_| HttpError::Other)?
+            .collect(),
+    };
     if prefer_ipv4 {
         // A name can resolve to both families, and an edge that refuses the request would otherwise decide
         // its fate before the other family is ever tried.
@@ -839,6 +845,7 @@ mod tests {
             omit_connection_close: false,
             user_agent_override: None,
             prefer_ipv4: false,
+            address_override: None,
             authorization: Some(Secret::new("Bearer local-test-token").unwrap()),
             proxy: ProxyPolicy::Direct,
             trust_profile: "loopback-test".to_owned(),

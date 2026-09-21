@@ -1047,3 +1047,13 @@ settles this and a resilience property this client should have on its own.
 
 Recorded for ADR 0020: this environment reaches Steam only through the gateway's proxy, and the
 CDN names are not covered by its fake-IP handling.
+
+### W2 live manifest, round 81: address-level failover inside one node
+
+Each CDN name resolves to about a dozen real addresses and this client always took the first that
+accepted a connection, which is how it kept reaching an edge that answers with an intermediary's
+403 while the reference's client, on the same machine and the same URL, received the manifest. The
+request now takes an optional pinned address, and the probe walks the addresses of one node - the
+node the reference used when a token was handed over, otherwise the first plain-HTTP node - trying
+the same request against each until one returns a manifest. This is both the reading that settles
+the difference and a resilience property the client should have regardless of this environment.
