@@ -1086,3 +1086,25 @@ the request a **connected** client makes. The capture taken so far used an uncon
 `new SteamClient()`, and the next reading logs on first and then captures that request against a
 loopback listener with a dummy token. Every value this SDK sends has already been matched to the
 reference, so if the connected request differs, that difference is the answer.
+
+### W2 live manifest, round 84: the request bytes are identical even when connected
+
+Logging on first and then capturing the request SteamKit sends (against a loopback listener, with a
+dummy code and token, so nothing secret is printed) produced exactly the request this client writes:
+
+```
+GET /depot/431961/manifest/3687007859740550172/5/123456789?CAPTURETOKEN HTTP/1.1
+Host: 127.0.0.1:34551
+User-Agent: SteamKit/3.4.0
+```
+
+The factory SteamKit's CDN client uses was then inspected: `HttpMessageInvoker._handler` is an
+`HttpClientHandler` with `UseProxy=True`, `AutomaticDecompression=None`, `AllowAutoRedirect=True`
+and no explicit proxy, and `REF_DNS total=8 fake=0` shows .NET resolves the same real addresses
+this SDK resolves. In the same run, over the same URL and the same addresses, SteamKit answered
+twice (`files=6301`) while a plain .NET client, an independent implementation and this client were
+all refused by an intermediary. The request text, the values, the name, the addresses and the
+resolver are therefore all identical, and what is left is the route a single connection takes.
+
+The address walk now tries each address twice, because a refusal can belong to the connection's
+route rather than to the address, and a later connection to the same address can take another one.

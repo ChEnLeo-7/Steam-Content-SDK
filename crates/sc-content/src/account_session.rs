@@ -1595,58 +1595,65 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 addresses.dedup();
                 addresses.sort_by_key(|address| !address.is_ipv4());
                 addresses.truncate(8);
-                for (position, address) in addresses.into_iter().enumerate() {
-                    let label = format!("{}-addr{position}", failover_candidate.id());
-                    let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
-                        &bundle,
-                        sc_cdn::TlsHttpClientConfig::default(),
-                    ) else {
-                        attempts.push(format!("{label}:trust_bundle"));
-                        break;
-                    };
-                    let single = sc_cdn::DepotAccess {
-                        app_id: sc_types::AppId::new(u64::from(app_id)),
-                        depot_id: sc_types::DepotId::new(u64::from(depot_id)),
-                        manifest_id: sc_types::ManifestId::new(manifest_id),
-                        depot_key,
-                        manifest_request_code: request_code,
-                        candidates: vec![failover_candidate.clone()],
-                        candidate_authorizations: vec![failover_authorization.clone()],
-                    };
-                    let config = sc_cdn::CdnConfig {
-                        proxy: sc_cdn::ProxyPolicy::Direct,
-                        auth_placement: sc_cdn::AuthPlacement::Query,
-                        omit_connection_close: true,
-                        address_override: Some(address),
-                        prefer_ipv4: true,
-                        ..sc_cdn::CdnConfig::default()
-                    };
-                    let mut cdn = match sc_cdn::CdnClient::new(
-                        http,
-                        OperatorTrustProfile,
-                        sc_cdn::NoAuthorizationRefresh,
-                        single,
-                        config,
-                    ) {
-                        Ok(client) => client,
-                        Err(error) => {
-                            let (word, status, _) = describe_cdn_error(&error);
-                            attempts.push(format!("{label}:{}", note(word, status)));
-                            continue;
-                        }
-                    };
-                    match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
-                        Ok(Ok(value)) => {
-                            attempts.push(format!("{label}:ok"));
-                            fetched = Some(value);
+                // A refusal can come from the route a single connection took, not from the address, so each
+                // address is tried twice before the walk gives up on it.
+                for round in 0..2_u32 {
+                    for (position, address) in addresses.iter().copied().enumerate() {
+                        let label = format!("{}-addr{position}r{round}", failover_candidate.id());
+                        let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+                            &bundle,
+                            sc_cdn::TlsHttpClientConfig::default(),
+                        ) else {
+                            attempts.push(format!("{label}:trust_bundle"));
                             break;
+                        };
+                        let single = sc_cdn::DepotAccess {
+                            app_id: sc_types::AppId::new(u64::from(app_id)),
+                            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                            manifest_id: sc_types::ManifestId::new(manifest_id),
+                            depot_key,
+                            manifest_request_code: request_code,
+                            candidates: vec![failover_candidate.clone()],
+                            candidate_authorizations: vec![failover_authorization.clone()],
+                        };
+                        let config = sc_cdn::CdnConfig {
+                            proxy: sc_cdn::ProxyPolicy::Direct,
+                            auth_placement: sc_cdn::AuthPlacement::Query,
+                            omit_connection_close: true,
+                            address_override: Some(address),
+                            prefer_ipv4: true,
+                            ..sc_cdn::CdnConfig::default()
+                        };
+                        let mut cdn = match sc_cdn::CdnClient::new(
+                            http,
+                            OperatorTrustProfile,
+                            sc_cdn::NoAuthorizationRefresh,
+                            single,
+                            config,
+                        ) {
+                            Ok(client) => client,
+                            Err(error) => {
+                                let (word, status, _) = describe_cdn_error(&error);
+                                attempts.push(format!("{label}:{}", note(word, status)));
+                                continue;
+                            }
+                        };
+                        match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+                            Ok(Ok(value)) => {
+                                attempts.push(format!("{label}:ok"));
+                                fetched = Some(value);
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                let (word, status, failure) = describe_cdn_error(&error);
+                                attempts.push(format!("{label}:{}", note(word, status)));
+                                last = Some((word, status, failure));
+                            }
+                            Err(_) => attempts.push(format!("{label}:join_failed")),
                         }
-                        Ok(Err(error)) => {
-                            let (word, status, failure) = describe_cdn_error(&error);
-                            attempts.push(format!("{label}:{}", note(word, status)));
-                            last = Some((word, status, failure));
-                        }
-                        Err(_) => attempts.push(format!("{label}:join_failed")),
+                    }
+                    if fetched.is_some() {
+                        break;
                     }
                 }
             }
