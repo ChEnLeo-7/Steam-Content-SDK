@@ -2118,3 +2118,35 @@ manifest loop                                a refused probe is reconnected and 
 If `without_app_id` succeeds where `with_app_id` times out, the field is the difference and the probe stops
 sending it; if both time out, the service is answering nothing and the counter delta says whether it answered
 something we failed to correlate.
+
+### The published-file service works; its first answer for an account is slow
+
+The diagnostic run settled the question the previous two runs could not. Both request shapes succeeded, so the
+App filter was never the problem:
+
+```text
+SC_WORKSHOP_DETAILS_VARIANT shape=with_app_id    outcome=ok items=1 first_result=1 emsgs_delta=4
+SC_WORKSHOP_DETAILS_VARIANT shape=without_app_id outcome=ok items=1 first_result=1 emsgs_delta=4
+SC_WORKSHOP_SEARCH_VARIANT  shape=without_app_id outcome=ok total=241556 items=8 emsgs_delta=4
+```
+
+and the two steps that had timed out did so on their **first** call, which spent the channel's thirty-second
+read deadline before failing, after which a reconnect and a re-issue also ran out of the step's budget. The
+calls that succeeded afterwards answered in well under a second. That is the shape of a service whose first
+answer for an account is slow - a warm-up - not of a request the service refuses.
+
+So the harness stops treating half a minute of silence as a failure and measures the latency instead:
+
+```text
+read timeout 30s -> 90s        a published-file call may legitimately take tens of seconds on first use
+step deadline 45s -> 180s      above the read deadline, so a slow answer is waited for rather than cut
+SC_WORKSHOP_DETAILS_LATENCY elapsed_ms=<n> emsgs_delta=<n>   the first call reports its own latency
+```
+
+The next run says whether that reading is right: a first-call latency in the tens of seconds with
+`cause=None` and `items=1` confirms it, while a latency near the deadline says the service is answering
+something this client is not correlating, which is the next thing to look at.
+
+The same session's manifest run also improved: depot 431961 read completely, the probe for depot 431966 was
+reconnected and re-issued once (`SC_PROBE_RECOVERY probe=manifest`), and both depots plus the Workshop
+resolution then read with `cause=None` and `pump_reads=3 messages_drained=11`.

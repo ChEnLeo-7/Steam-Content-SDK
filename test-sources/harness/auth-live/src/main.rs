@@ -510,7 +510,9 @@ fn parse_transport(
 fn tcp_config() -> AsyncTcpChannelConfig {
     AsyncTcpChannelConfig {
         connect_timeout: Duration::from_secs(10),
-        read_timeout: Duration::from_secs(30),
+        // A published-file service call can take tens of seconds on its first use for an account, which is not
+        // the same thing as a dead connection: ninety seconds of silence is.
+        read_timeout: Duration::from_secs(90),
         write_timeout: Duration::from_secs(30),
         max_address_candidates: 8,
     }
@@ -949,7 +951,7 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
 /// long-running probe needs to see which step is outstanding.
 async fn bounded_step<T>(name: &str, future: impl std::future::Future<Output = T>) -> Option<T> {
     println!("SC_WORKSHOP_STEP step={name} status=start");
-    match tokio::time::timeout(Duration::from_secs(45), future).await {
+    match tokio::time::timeout(Duration::from_secs(180), future).await {
         Ok(value) => Some(value),
         Err(_) => {
             println!("SC_WORKSHOP_STEP step={name} status=timeout");
@@ -1471,22 +1473,20 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         }
 
         if bounded_step("details", async {
-            let mut details = provider
+            // The first published-file call of an account is the one that can take tens of seconds, so its
+            // latency is measured and reported rather than inferred from whether it survived a deadline.
+            let before = provider.counters().await.decoded_emsgs;
+            let started = std::time::Instant::now();
+            let details = provider
                 .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
                 .await;
-            if let Ok(receipt) = &details {
-                if recover_connection(
-                    &provider,
-                    "published_file_details",
-                    is_transport_cause(receipt.cause),
-                )
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let delta = provider
+                .counters()
                 .await
-                {
-                    details = provider
-                        .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
-                        .await;
-                }
-            }
+                .decoded_emsgs
+                .saturating_sub(before);
+            println!("SC_WORKSHOP_DETAILS_LATENCY elapsed_ms={elapsed_ms} emsgs_delta={delta}");
             match details {
                 Ok(receipt) => print_published_file_details(&receipt),
                 Err(error) => println!(
