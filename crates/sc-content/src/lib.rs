@@ -35,10 +35,12 @@ pub use sc_workshop::{
     CapabilityDescriptor as WorkshopCapabilityDescriptor,
     CapabilityReport as WorkshopCapabilityReport, CommentId, CommentQuery, CommentSort, DataSource,
     Degradation, DegradationReason, Field, InteractionRequest, InteractionResult, PageRequest,
-    PersonalList, PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced,
-    VisibilityFilter, WorkshopCapability, WorkshopComment, WorkshopContentType, WorkshopDetail,
-    WorkshopError, WorkshopErrorCode, WorkshopFilter, WorkshopInteraction, WorkshopPage,
-    WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary, WorkshopTag,
+    PersonalList, PersonalQuery, RateLimitGate, RetryAdvice,
+    RetryDecision as WorkshopRetryDecision, SourceCapabilities, SourceReport, Sourced,
+    StopReason as WorkshopStopReason, VisibilityFilter, WorkshopCapability, WorkshopComment,
+    WorkshopContentType, WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopFilter,
+    WorkshopInteraction, WorkshopPage, WorkshopProvider, WorkshopQuery, WorkshopResult,
+    WorkshopRetryPolicy, WorkshopSort, WorkshopSummary, WorkshopTag,
 };
 use std::fmt;
 use std::future::Future;

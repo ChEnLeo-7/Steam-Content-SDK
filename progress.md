@@ -1218,3 +1218,46 @@ recognises the committed file before its chunks are reconsidered, so it misses n
 recovery and cache reporting emitted by the download plane itself, which is what the events item was
 still missing; the stream side reports its own cache through `StreamServed`. `./scripts/check.sh` passes
 with 90 `sc-content` tests.
+
+### Phase 9: rate-limit and retry semantics without a schema
+
+The unblocked half of the Phase 9 item is now a mechanism instead of advice a caller has to interpret:
+
+```text
+WorkshopRetryPolicy { max_attempts, max_delay_ms }
+  decide(attempts, error) -> Retry { delay_ms, attempt } | Stop { reason }
+    Never                  -> Stop { NotRetryable }
+    AfterAuthentication    -> Stop { RequiresInteraction }
+    Immediately            -> Retry { delay_ms: 0 }
+    AfterDelay { d }       -> Retry { delay_ms: d }        // d above the ceiling -> Stop
+    AfterRateLimit { r }   -> Retry { delay_ms: r }        // r above the ceiling -> Stop
+    attempts >= max_attempts -> Stop { AttemptsExhausted }
+
+RateLimitGate  // pure: the caller passes the monotonic millisecond it already has
+  record_rate_limit(now_ms, retry_after_ms) -> open_at = max(open_at, now + retry_after)
+  is_open(now_ms) / remaining_ms(now_ms) / clear()
+```
+
+Two decisions are deliberately refusals rather than silent adjustments. A server rate limit longer than
+the caller's ceiling stops the operation (`RateLimitExceedsCeiling`) instead of being shortened, because
+waiting less than the server asked ignores its instruction; the gate keeps the reopening time, so a later
+call still honours it. And a policy of zero attempts is invalid rather than a policy that always fails,
+with `WorkshopRetryPolicy::none()` as the supported single-attempt form. Neither type sleeps, spawns or
+reads a clock - that keeps the crate free of a timer dependency and the policy testable directly.
+
+Readings from the new tests (25 in `sc-workshop`, 90 in `sc-content`):
+
+```text
+decide(0, unavailable[AfterDelay 250ms])      -> Retry { delay_ms: 250, attempt: 1 }
+decide(2, rate_limited[0ms])                  -> Retry { delay_ms: 0,   attempt: 3 }
+decide(3, unavailable)                        -> Stop { AttemptsExhausted }
+decide(0, access_denied[Never])               -> Stop { NotRetryable }
+decide(0, authentication_required[AfterAuth]) -> Stop { RequiresInteraction }
+decide(0, rate_limited[1000ms]) with ceiling 1000 -> Retry { delay_ms: 1000 }
+decide(0, rate_limited[1001ms]) with ceiling 1000 -> Stop { RateLimitExceedsCeiling }
+gate: record(1000, 5000) -> closed at 5999 (1ms left), open at 6000; a later shorter answer at 6000
+      cannot reopen it before 6100; clear() opens it at once
+```
+
+Live typed dispatch, the real details/search operations and permitted live smoke tests remain blocked on
+the reviewed schema path recorded above, and nothing here guesses a field number to move them.

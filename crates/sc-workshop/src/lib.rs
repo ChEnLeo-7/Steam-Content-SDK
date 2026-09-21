@@ -10,6 +10,7 @@ mod client;
 mod error;
 mod model;
 mod pager;
+mod retry;
 
 pub use client::{BoxFuture, WorkshopClient, WorkshopProvider};
 pub use error::{
@@ -20,6 +21,7 @@ pub use pager::{
     collect_pages, collect_pages_by, WorkshopCollection, WorkshopItem, WorkshopPaginationCollector,
     WorkshopPaginationLimits,
 };
+pub use retry::{RateLimitGate, RetryDecision, StopReason, WorkshopRetryPolicy};
 
 #[cfg(test)]
 mod tests;

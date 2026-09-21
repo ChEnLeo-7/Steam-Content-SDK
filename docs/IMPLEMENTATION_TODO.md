@@ -952,7 +952,19 @@ Status: `[~]`
 - [ ] Implement live typed Workshop dispatch.
 - [ ] Implement details, search, comments, author, personal content, subscription, and favorite
   operations through the real account session.
-- [ ] Add source/field availability, authorization, rate-limit, and retry semantics.
+- [x] Add source/field availability, authorization, rate-limit, and retry semantics. Source and field
+  availability, degradation reporting and authorization requirements were already part of the provider
+  seam and are validated by the client. The rate-limit and retry semantics are now a real mechanism
+  rather than advice a caller had to interpret: `WorkshopRetryPolicy` bounds one operation to a caller-set
+  attempt ceiling and turns a typed `RetryAdvice` into a `RetryDecision`, refusing a retry outright when
+  the advice is `Never` (`NotRetryable`) or `AfterAuthentication` (`RequiresInteraction`), and refusing a
+  server rate limit longer than the caller's ceiling (`RateLimitExceedsCeiling`) instead of waiting less
+  than the server asked. `RateLimitGate` remembers the earliest instant a source may be asked again from
+  the caller's own monotonic milliseconds, keeps the later reopening time when answers disagree, and never
+  counts down by itself. A provider that keeps answering `rate_limited` therefore cannot make a caller
+  spin, and no timer or runtime dependency was added. Tests cover each advice kind, both stop paths, the
+  ceiling on both the caller's and the server's delay, the exact reopening boundary, and saturation.
+  Nothing consumes the policy yet because live dispatch is the schema-gated item below.
 - [ ] Add sanitized response fixtures and permitted live Workshop smoke tests.
 
 Exit gate: WallHub browse, detail, personal library, subscription, favorite, and download flows use
