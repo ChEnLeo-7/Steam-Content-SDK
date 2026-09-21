@@ -122,6 +122,12 @@ mod tests {
         (second << 16) | first
     }
 
+    fn chunk_with_checksum(id: u8, offset: u64, payload: &[u8], checksum: u32) -> ManifestChunk {
+        let mut chunk = chunk(id, offset, payload);
+        chunk.checksum = checksum;
+        chunk
+    }
+
     fn chunk(id: u8, offset: u64, payload: &[u8]) -> ManifestChunk {
         let size = u64::try_from(payload.len()).unwrap();
         ManifestChunk {
@@ -198,6 +204,32 @@ mod tests {
         ));
         assert_eq!(reader.retries(), 0);
         assert_eq!(count(&fetches), 1);
+    }
+
+    #[test]
+    fn the_stream_accepts_the_checksum_the_manifest_states() {
+        // sc-stream validates a chunk's payload with Steam's Adler-32 and sc-depot states the same checksum
+        // for a manifest chunk. If the two implementations ever diverged, every payload the manifest
+        // describes would be rejected by the reader, so this pins them to one another.
+        let first = ChunkId::from_bytes([21; 20]);
+        let second = ChunkId::from_bytes([22; 20]);
+        let (source, fetches) =
+            FakeSource::new([(first, b"wxyz".to_vec()), (second, b"0123".to_vec())]);
+        let manifest = ManifestFile {
+            path: RelativePath::new("shared/checked.bin").unwrap(),
+            size: 8,
+            flags: 0,
+            // The checksums come from sc-depot's implementation, not from this test's own copy.
+            chunks: vec![
+                chunk_with_checksum(21, 0, b"wxyz", sc_depot::chunk_checksum(b"wxyz")),
+                chunk_with_checksum(22, 4, b"0123", sc_depot::chunk_checksum(b"0123")),
+            ],
+        };
+        let mut stream = RangeStream::new(manifest, SourceChunkReader::new(source, 0), 64).unwrap();
+        let mut bytes = [0_u8; 8];
+        assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 8);
+        assert_eq!(&bytes, b"wxyz0123");
+        assert_eq!(count(&fetches), 2);
     }
 
     #[test]
