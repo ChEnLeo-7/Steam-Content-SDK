@@ -1122,3 +1122,18 @@ next reading is therefore a routing one: send these Valve CDN names through the 
 well and repeat the same probe. A manifest then proves this SDK's request is correct end to end and
 places the earlier refusals in the environment, which ADR 0020 records, and it unblocks the live
 evidence this queue still needs.
+
+### W2 live manifest, round 86: the route changes the answer, and the proxy route fails differently
+
+With the Valve CDN names routed through the gateway's proxy the failures changed character: the
+stable intermediary 403 of the direct path became a mix of `transport/ConnectionClosed` and 403,
+including on the walked addresses. No manifest arrived, but the answer changed with the route and
+not with the request, which is what the previous rounds predicted: the same URL, values, name,
+addresses and bytes are answered differently by different paths, and the reference's success comes
+from a path this host does not take on its own.
+
+Environment work here has reached the point where further live attempts cost operator time without
+changing what this SDK can do. The queue therefore continues with the items that do not depend on
+this route - the container bounds, the pipeline wiring, the CRC counting, the signature policy in
+ADR 0019 and the release gates - and returns to the live readings (items 4, 5 and 7) when the
+environment can carry a CDN request, with every reading so far retained above.
