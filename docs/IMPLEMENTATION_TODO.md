@@ -1108,3 +1108,17 @@ resolver are therefore all identical, and what is left is the route a single con
 
 The address walk now tries each address twice, because a refusal can belong to the connection's
 route rather than to the address, and a later connection to the same address can take another one.
+
+### W2 live manifest, round 85: the direct path is stably refused
+
+Sixteen requests - eight addresses of one node, each tried twice on fresh connections - every one
+answered with the same intermediary 403, on both depots. The refusal does not belong to one address
+or to one connection, so the direct path these names take is refused as a whole. The reference, in
+the same process and with the same name, addresses and request bytes, reached the manifest twice.
+
+The gateway routes these Valve names directly (`fake=0` on both sides) while it must route Steam
+itself through its proxy, since turning the proxy off makes even the Steam connection time out. The
+next reading is therefore a routing one: send these Valve CDN names through the gateway's proxy as
+well and repeat the same probe. A manifest then proves this SDK's request is correct end to end and
+places the earlier refusals in the environment, which ADR 0020 records, and it unblocks the live
+evidence this queue still needs.
