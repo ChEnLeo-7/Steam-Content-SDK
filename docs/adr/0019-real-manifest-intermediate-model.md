@@ -77,6 +77,11 @@ bytes - `VSZa` for Zstandard, `VZa` for LZMA, `PK\x03\x04` for PKZIP - and refus
 intermediate model needs no compression field: a chunk states its own compression, which is why the earlier
 amendment's "wait for compression semantics" is answered by the payload rather than by the manifest.
 
+The metadata's disk-size sums are **advisory, not invariants.** A live manifest that the reference
+downloads end to end disagrees with the per-chunk totals this model computes, and the reference itself only
+records those fields and never validates them, so a differing sum no longer rejects a manifest; the values
+remain in the metadata the validated model exposes.
+
 The manifest's chunk `crc` field is **not a CRC-32**: the reference hashes the *decompressed* payload with
 Steam's Adler-32 variant and compares that. Verifying a chunk therefore means decrypt, decompress, hash -
 three steps, and a comparison over the bytes as fetched is simply the wrong question. Until this SDK wires

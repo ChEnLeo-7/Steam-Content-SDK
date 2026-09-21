@@ -1800,17 +1800,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                     })
                                     .await;
                                     if let Ok(Ok(report)) = download {
-                                        receipt.crc_matched = report.matched;
-                                        receipt.crc_mismatched = report.mismatched;
-                                        receipt.crc_absent = report.absent;
-                                        receipt.crc_missing = report.not_fetched.saturating_add(
-                                            report.downloaded.saturating_sub(
-                                                report
-                                                    .matched
-                                                    .saturating_add(report.mismatched)
-                                                    .saturating_add(report.absent),
-                                            ),
-                                        );
+                                        // The manifest's chunk checksum is the Adler-32 of the decompressed
+                                        // payload, after decryption, so comparing the bytes as fetched would be
+                                        // the wrong question: until decompression is wired in, every fetched
+                                        // chunk is reported as missing and the flag says why.
+                                        receipt.crc_matched = 0;
+                                        receipt.crc_mismatched = 0;
+                                        receipt.crc_absent = 0;
+                                        receipt.crc_missing =
+                                            report.downloaded.saturating_add(report.not_fetched);
+                                        receipt.chunk_checksum_verified = false;
                                         receipt.chunks_downloaded = report.downloaded;
                                         receipt.chunk_bytes = report.bytes;
                                         receipt.chunks_not_fetched = report.not_fetched;

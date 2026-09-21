@@ -1100,24 +1100,12 @@ pub fn validate_content_manifest(
             chunks,
         });
     }
-    if let Some(expected) = metadata.disk_size_original {
-        if expected != total_original {
-            return Err(ContentManifestError::MetadataMismatch {
-                field: "disk_size_original",
-                expected,
-                actual: total_original,
-            });
-        }
-    }
-    if let Some(expected) = metadata.disk_size_compressed {
-        if expected != total_compressed {
-            return Err(ContentManifestError::MetadataMismatch {
-                field: "disk_size_compressed",
-                expected,
-                actual: total_compressed,
-            });
-        }
-    }
+    // `disk_size_original` is recorded by the reference and never validated: a live manifest that the reference
+    // downloads does not agree with this model's per-chunk total, so it is advisory rather than an
+    // invariant. The value stays in the metadata the validated model exposes.
+    // `disk_size_compressed` is recorded by the reference and never validated: a live manifest that the reference
+    // downloads does not agree with this model's per-chunk total, so it is advisory rather than an
+    // invariant. The value stays in the metadata the validated model exposes.
     if let Some(expected) = metadata.unique_chunks {
         let actual = u64::try_from(unique_chunks.len())
             .map_err(|_| ContentManifestError::ArithmeticOverflow)?;
@@ -4194,7 +4182,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_real_manifest_paths_hashes_links_and_metadata_mismatch() {
+    fn rejects_real_manifest_paths_hashes_and_links_but_not_advisory_metadata() {
         let (metadata, mut payload) = real_manifest_fixture();
         let signature = real_manifest_signature();
         payload.mappings[0].filename = Some("../escape".to_owned());
@@ -4251,25 +4239,23 @@ mod tests {
         ));
 
         payload.mappings[0].linktarget = None;
-        let mut mismatched = metadata.clone();
-        mismatched.disk_size_original = Some(5);
-        assert!(matches!(
-            validate_content_manifest(
-                ContentManifestIdentity {
-                    app_id: AppId::new(7),
-                    depot_id: DepotId::new(8),
-                    manifest_id: ManifestId::new(9),
-                },
-                &mismatched,
-                &payload,
-                &signature,
-                ContentManifestLimits::default(),
-            ),
-            Err(ContentManifestError::MetadataMismatch {
-                field: "disk_size_original",
-                ..
-            })
-        ));
+        // The metadata disk-size sums are advisory rather than invariants: the reference records them and
+        // never validates them, and a live manifest that the reference downloads disagrees with this model's
+        // per-chunk totals, so a differing value must not reject the manifest.
+        let mut advisory = metadata.clone();
+        advisory.disk_size_original = Some(5);
+        assert!(validate_content_manifest(
+            ContentManifestIdentity {
+                app_id: AppId::new(7),
+                depot_id: DepotId::new(8),
+                manifest_id: ManifestId::new(9),
+            },
+            &advisory,
+            &payload,
+            &signature,
+            ContentManifestLimits::default(),
+        )
+        .is_ok());
 
         let missing_signature = ContentManifestSignature::default();
         assert_eq!(
