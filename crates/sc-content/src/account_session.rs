@@ -1305,11 +1305,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             };
             let id = format!("cdn-{index}");
             receipt.server_records.push(format!(
-                "{id} source_id={:?} cell_id={:?} load={:?} vhost_present={} china_only={:?} https_support={:?}",
+                "{id} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
                 server.source_id,
                 server.cell_id,
                 server.load,
                 server.vhost.as_deref().is_some_and(|value| !value.is_empty()),
+                // Valve's records carry both a host and a vhost; the request's Host header has to be the one
+                // the CDN routes on. The two values are compared here but neither is printed.
+                server
+                    .vhost
+                    .as_deref()
+                    .is_some_and(|value| Some(value) != server.host.as_deref()),
                 server.use_as_proxy,
                 server.https_support,
             ));
