@@ -1299,6 +1299,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
         let mut plain_http = 0_u32;
+        // Only the length of each granted token is reported. The value never leaves the process.
+        let mut token_lengths: Vec<usize> = Vec::new();
         for (index, server) in servers.iter().enumerate() {
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
@@ -1335,6 +1337,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 client.get_cdn_auth_token(app_id, depot_id, &host).await,
                 AccountContentProbeStage::PicsAccessToken
             );
+            token_lengths.push(token.expose_secret().len());
             let secret = sc_cdn::Secret::new(token.expose_secret().to_owned()).map_err(|_| {
                 AccountContentProbeError {
                     stage: AccountContentProbeStage::PicsAccessToken,
@@ -1372,6 +1375,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
         receipt.plain_http_candidates = plain_http;
+        receipt.token_lengths = token_lengths;
+        // The request code's bit length, not its value, so the shape can be compared with the reference.
+        receipt.code_bits = u64::BITS - request_code.leading_zeros();
         if candidates.is_empty() {
             receipt.cause = Some(AccountContentProbeCause::Protocol);
             receipt.counters = client.counters();
@@ -2764,6 +2770,10 @@ pub struct ManifestReceipt {
     pub plain_http_candidates: u32,
     /// One record per attempted candidate, in order, as `label:outcome`.
     pub attempts: Vec<String>,
+    /// Length in bytes of each granted CDN token, in discovery order.
+    pub token_lengths: Vec<usize>,
+    /// Bit length of the resolved manifest request code.
+    pub code_bits: u32,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
