@@ -1057,3 +1057,19 @@ request now takes an optional pinned address, and the probe walks the addresses 
 node the reference used when a token was handed over, otherwise the first plain-HTTP node - trying
 the same request against each until one returns a manifest. This is both the reading that settles
 the difference and a resilience property the client should have regardless of this environment.
+
+### W2 live manifest, round 82: the address walk refuses everywhere, and SteamKit still answers
+
+The address walk tried eight different addresses of one node with the reference's own request code
+and token and every one of them answered with a 403, on both depots. In the same run the reference
+downloaded the manifest twice (`REF_MANIFEST ok=True source_id=29 files=6301` and
+`REF_AFTER_LOGOFF ok=True files=6301`), while a plain .NET client sending the same URL in that same
+process received `REF_RAW status=403 server=nginx` - this time from nginx where the previous round
+saw Tengine, so even the refusing intermediary varies.
+
+The reference uses a default `SteamClient` with no proxy and no custom HTTP client factory, so the
+difference is not a configuration the reference sets. That leaves the connection itself, and the
+one property never compared between the two clients is the address family each one connects over:
+about a dozen real addresses exist per name in both families. The reference now sends the same URL
+through .NET twice, once pinned to IPv6 and once pinned to IPv4, reporting only the status, the
+`Server` header and how many addresses that family resolved to.
