@@ -1424,6 +1424,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             None => word.to_owned(),
         };
         let mut attempts: Vec<String> = Vec::new();
+        // The shape of the URL each attempt actually sends, without any value from it: the number of path
+        // segments, the length of the last segment and the query's length. A missing token or request code
+        // shows up here.
+        let mut url_shapes: Vec<String> = Vec::new();
         let mut fetched: Option<Vec<u8>> = None;
         let mut last: Option<(&'static str, Option<u16>, Option<String>)> = None;
         let mut authorizations = authorizations.into_iter();
@@ -1483,6 +1487,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         continue;
                     }
                 };
+                if let Ok(url) = cdn.preview_manifest_url(0) {
+                    let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
+                    let authority_end = rest.find('/').unwrap_or(rest.len());
+                    let target = &rest[authority_end..];
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    url_shapes.push(format!(
+                        "{attempt_label} scheme={scheme} segments={} last_len={} query_len={}",
+                        path.split('/').filter(|part| !part.is_empty()).count(),
+                        path.rsplit('/').next().map_or(0, str::len),
+                        query.len()
+                    ));
+                }
                 match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
                     Ok(Ok(value)) => {
                         attempts.push(format!("{attempt_label}:ok"));
@@ -1505,6 +1521,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
         receipt.attempts = attempts;
+        receipt.url_shapes = url_shapes;
         receipt.counters = client.counters();
         let Some(bytes) = fetched else {
             if let Some((word, status, failure)) = last {
@@ -2818,6 +2835,8 @@ pub struct ManifestReceipt {
     pub plain_http_candidates: u32,
     /// One record per attempted candidate, in order, as `label:outcome`.
     pub attempts: Vec<String>,
+    /// One redacted URL shape per attempt: path segments, last segment length and query length.
+    pub url_shapes: Vec<String>,
     /// Length in bytes of each granted CDN token, in discovery order.
     pub token_lengths: Vec<usize>,
     /// Bit length of the resolved manifest request code.

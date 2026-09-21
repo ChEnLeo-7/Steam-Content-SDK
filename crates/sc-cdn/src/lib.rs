@@ -803,6 +803,37 @@ impl<H, T, A> CdnClient<H, T, A> {
             })
     }
 
+    /// Builds the URL this client would send for a manifest on one candidate, with the token placed
+    /// exactly as a request places it, and returns it without sending anything.
+    ///
+    /// Diagnostics only: the returned string embeds the token and the request code, so a caller has to
+    /// keep it out of logs and reports.
+    pub fn preview_manifest_url(&self, index: usize) -> Result<String, CdnError> {
+        let state = self
+            .candidates
+            .get(index)
+            .ok_or(CdnError::InvalidCandidate(
+                "candidate index is out of range",
+            ))?;
+        let mut url = build_url(&state.candidate, &self.access, CdnRequest::Manifest)?;
+        if self.config.auth_placement == AuthPlacement::Query {
+            if let Some(authorization) = self
+                .access
+                .authorization_for(&state.candidate.id)
+                .and_then(|authorization| authorization.authorization())
+            {
+                let raw = authorization.expose();
+                let value = if raw.bytes().all(is_literal_query_byte) {
+                    raw.to_owned()
+                } else {
+                    encode_query_value(raw)
+                };
+                url = format!("{url}?{value}");
+            }
+        }
+        Ok(url)
+    }
+
     fn attempt(&mut self, index: usize, resource: CdnRequest) -> Result<Vec<u8>, CdnError>
     where
         H: HttpClient,
