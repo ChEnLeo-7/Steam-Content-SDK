@@ -963,7 +963,9 @@ existing seam. The `depots=0` reconciliation point recorded in `progress.md` is 
 offline: the depot set had been read by a walker that only understood the binary encoding while
 `workshopdepot` dispatched on the document's shape, so one of the two facts came from a document that was
 never read; `probe_workshop_resolution` now reads through the dispatching reader and reports
-`structure_error`/`facts_error` instead of silently reporting an App with no depots.
+`structure_error`/`facts_error` instead of silently reporting an App with no depots. A live reading on a fresh
+session confirms it: `depots=2 numeric_depot_keys=2 structure_error=None facts_error=None
+workshop_depot=Some(431960) published_file_is_depot=false sources=[431961:own | 431966:own]`.
 
 Status: `[~]`
 

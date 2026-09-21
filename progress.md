@@ -1534,3 +1534,36 @@ For the reading itself the harness gained a single-purpose mode, `workshop-resol
 logs in and reads the AppInfo for App 431960 and item 1513497429 as the first and only CM operation. It shares
 the one receipt printer with the manifest mode, so both print the same `SC_WORKSHOP` line, and it needs no
 data-plane phase to survive.
+
+### The live reading that closes the `depots=0` point
+
+The fresh-session mode answered it in one CM read:
+
+```text
+SC_WORKSHOP app_id=431960 published_file_id=1513497429 depots=2 buffer_bytes=12821 has_depots=true
+  depot_section_keys=7 numeric_depot_keys=2 structure_error=None facts_error=None
+  workshop_depot=Some(431960) published_file_is_depot=false
+  sources=[431961:own | 431966:own] cause=None emsgs=30 envelopes=8
+SC_SESSION_METRICS ... last_failure_stage=None ... envelopes=8
+```
+
+Every part of the explanation is now measured rather than argued:
+
+- `depots=2 numeric_depot_keys=2 structure_error=None` - the shape-dispatching reader reads the identities the
+  binary-only walker could not, on the same App, and the reader reports no failure. The AppInfo is a text
+  document of 12821 bytes whose `depots` section holds seven keys, two of them identity-carrying.
+- `workshop_depot=Some(431960)` - the App really does name its own id in `depots/workshopdepot`; that value was
+  never a fallback, which is why the two facts could differ while both were correct.
+- `published_file_is_depot=false` - item 1513497429 is still not itself a depot, so the published-file to depot
+  step needs the App's own depots, which is why `depots=0` blocked the resolution at all.
+- `sources=[431961:own | 431966:own]` - both depots declare their own manifest for the branch. The previous run
+  for 431966 had ended in a transport failure, so this is also a resolution reading for that depot.
+- `last_failure_stage=None` with 8 envelopes - the session stayed healthy for a single CM operation, which is
+  consistent with the earlier failure being the idle connection and not the App, the account or the reader.
+
+One synthetic fixture had to be corrected against this reading, which is exactly why readings outrank fixtures:
+`live_shaped_consumer_app_info` had pasted a `sharedinstall`/`depotfromapp` block into 431966 and asserted the
+`FromApp(111710)` fallback. The live document resolves 431966 as `own`, so the fixture now uses only values a
+reading produced - App 431960, keys 431961 and 431966, `workshopdepot` 431960, and a public manifest on each
+depot - and deliberately does not invent the five further named keys the probe counts but no reading has named.
+The `depotfromapp` fallback keeps its own synthetic test, where it belongs.

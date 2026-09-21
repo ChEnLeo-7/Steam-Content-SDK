@@ -1473,8 +1473,15 @@ mod tests {
         assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
     }
 
-    /// The Consumer App shape one live read produced: text KeyValues, one trailing NUL, `depots` whose child
-    /// keys are the depot identities themselves, and a `workshopdepot` naming the App's own id.
+    /// The Consumer App shape the live reads confirmed: text KeyValues, one trailing NUL, `depots` whose child
+    /// keys are the depot identities themselves, each depot declaring its own public manifest, and a
+    /// `workshopdepot` naming the App's own id.
+    ///
+    /// Only values a live reading produced are used: App 431960, the identity-carrying keys 431961 and 431966,
+    /// `workshopdepot` 431960, and the fact that both depots resolve as their own source
+    /// (`sources=[431961:own | 431966:own]`). The live document holds five further named keys in that section,
+    /// which no reading has named, so this fixture deliberately does not invent them. The `depotfromapp`
+    /// fallback is exercised by its own synthetic test instead of being pasted in here.
     fn live_shaped_consumer_app_info() -> Vec<u8> {
         let mut document = br#"
 "appinfo"
@@ -1499,8 +1506,13 @@ mod tests {
 		}
 		"431966"
 		{
-			"sharedinstall"		"2"
-			"depotfromapp"		"111710"
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"5369633619945201395"
+				}
+			}
 		}
 	}
 }
@@ -1532,13 +1544,14 @@ mod tests {
         assert_eq!(structure.depot_section_keys, 3);
         assert_eq!(structure.depot_section_numeric_keys, 2);
         assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
+        // Both depots state their own public manifest, which is what the live resolution reported.
         assert_eq!(
             depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
             DepotManifestSource::Own(3_687_007_859_740_550_172)
         );
         assert_eq!(
             depot_manifest_source(&document, 431_966, "public", 431_960).unwrap(),
-            DepotManifestSource::FromApp(111_710)
+            DepotManifestSource::Own(5_369_633_619_945_201_395)
         );
     }
 
@@ -1552,11 +1565,9 @@ mod tests {
             depot_manifest_source(&document, 431_961, "public", 431_960).unwrap(),
             DepotManifestSource::Own(3_687_007_859_740_550_172)
         );
-        // The shared depot states no manifests, so the provider it names is followed; `sharedinstall` is
-        // present in the document and deliberately not consulted.
         assert_eq!(
             depot_manifest_source(&document, 431_966, "public", 431_960).unwrap(),
-            DepotManifestSource::FromApp(111_710)
+            DepotManifestSource::Own(5_369_633_619_945_201_395)
         );
     }
 
