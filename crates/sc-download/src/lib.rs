@@ -12,7 +12,7 @@ pub use registry::{
 };
 pub use scheduler::{DownloadSchedule, SchedulePolicy};
 
-use sc_depot::{decode_chunk, DecodeLimits, DepotError};
+use sc_depot::{decode_chunk_auto, DecodeLimits, DepotError};
 use sc_storage::{
     CheckpointIdentity, CheckpointJournal, CheckpointRecord, RandomAccessSink, RandomAccessSource,
     StagingCleanupPolicy, StagingCleanupReport, StagingPreflight, StorageError, StorageProvider,
@@ -801,7 +801,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             add_progress(&mut telemetry.network_bytes, total_network_length)?;
             add_progress(&mut task.progress.network_bytes, total_network_length)?;
             let decoded = telemetry.decode.observe(&self.clock, || {
-                decode_chunk(
+                decode_chunk_auto(
                     &payload,
                     chunk,
                     request.decode_key.as_ref(),

@@ -2319,6 +2319,78 @@ impl From<ManifestError> for DepotError {
     }
 }
 
+/// Decodes and verifies a chunk payload, taking the method from the payload when the model states none.
+///
+/// A real depot manifest carries no compression at all - the payload declares it in its first four decrypted
+/// bytes - while this model always has a value, so a caller that fills it from a real manifest states
+/// `Stored` as a placeholder. This reads the payload in exactly that case and honours the model otherwise,
+/// which keeps an SCMF manifest's stated method authoritative and lets a real manifest drive the same path.
+pub fn decode_chunk_auto(
+    payload: &[u8],
+    metadata: &ManifestChunk,
+    key: Option<&[u8; 32]>,
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, DepotError> {
+    if metadata.compression != ChunkCompression::Stored {
+        return decode_chunk(payload, metadata, key, limits);
+    }
+    let actual_compressed =
+        u64::try_from(payload.len()).map_err(|_| DepotError::ArithmeticOverflow)?;
+    if actual_compressed != metadata.compressed_size {
+        return Err(DepotError::CompressedSizeMismatch {
+            expected: metadata.compressed_size,
+            actual: actual_compressed,
+        });
+    }
+    if actual_compressed > limits.max_compressed_bytes {
+        return Err(DepotError::CompressedLimitExceeded {
+            requested: actual_compressed,
+            limit: limits.max_compressed_bytes,
+        });
+    }
+    if metadata.uncompressed_size > limits.max_decompressed_bytes {
+        return Err(DepotError::DecompressedLimitExceeded {
+            requested: metadata.uncompressed_size,
+            limit: limits.max_decompressed_bytes,
+        });
+    }
+    let decoded = match key {
+        Some(key) => {
+            let decrypted = decrypt_chunk(payload, key)?;
+            match decrypted.as_slice() {
+                [b'V', b'S', b'Z', b'a', ..] => {
+                    decode_vzstd(&decrypted, metadata.uncompressed_size, limits)?
+                }
+                [b'V', b'Z', b'a', ..] => {
+                    decode_vzip(&decrypted, metadata.uncompressed_size, limits)?
+                }
+                [b'P', b'K', 0x03, 0x04, ..] => {
+                    decode_zip_stored(&decrypted, metadata.uncompressed_size, limits)?
+                }
+                _ => decode_stored(&decrypted, metadata.uncompressed_size, limits)?,
+            }
+        }
+        None => match payload {
+            [b'V', b'S', b'Z', b'a', ..] => {
+                decode_vzstd(payload, metadata.uncompressed_size, limits)?
+            }
+            [b'V', b'Z', b'a', ..] => decode_vzip(payload, metadata.uncompressed_size, limits)?,
+            [b'P', b'K', 0x03, 0x04, ..] => {
+                decode_zip_stored(payload, metadata.uncompressed_size, limits)?
+            }
+            _ => decode_stored(payload, metadata.uncompressed_size, limits)?,
+        },
+    };
+    let checksum = adler32_checksum(&decoded);
+    if checksum != metadata.checksum {
+        return Err(DepotError::ChecksumMismatch {
+            expected: metadata.checksum,
+            actual: checksum,
+        });
+    }
+    Ok(decoded)
+}
+
 /// Decodes and verifies a chunk payload.
 pub fn decode_chunk(
     payload: &[u8],
