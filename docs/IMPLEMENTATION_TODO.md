@@ -287,8 +287,12 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   retries exactly as ADR 0020 requires.
 - [ ] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
   from committed state rather than from zero.
-- [ ] Write the owner-approved signature policy (record, do not verify) into ADR 0019 and the release
-  gate list, so the choice is explicit rather than implied by its absence.
+- [x] Write the owner-approved signature policy (record, do not verify) into ADR 0019 and the release
+  gate list, so the choice is explicit rather than implied by its absence. ADR 0019's amendment states
+  what is recorded (presence and byte length, reported as `signature_bytes`, bytes retained unchanged)
+  and what is never read from the section (algorithm, key, trust anchor, validity). The release-gate
+  list below carries the matching entry, so a verification claim is a release gate rather than a local
+  choice.
 
 ## Cleanups And Open Decisions
 
@@ -809,6 +813,11 @@ The following are release gates or optional local inputs, not a blanket prohibit
 - approved offline WSS and protobuf-generator dependencies under the repository policy (technical
   prerequisites for those local slices);
 - formal vulnerability and dependency/license audit evidence (release-only);
+- manifest signature verification is deliberately absent: a manifest's signature section is recorded by
+  presence and length only and is never verified, so any authenticity or integrity claim that depends on
+  it is a release gate. Lifting it needs an owner decision recorded as an ADR 0019 amendment, a reviewed
+  algorithm and key policy with exact provenance, and conformance evidence (ADR 0019, "Signatures are
+  recorded, not verified");
 - WallHub repositories and migration test environments.
 
 Until optional local inputs are supplied, unattended development continues on deterministic local

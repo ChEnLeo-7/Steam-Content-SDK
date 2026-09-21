@@ -38,6 +38,13 @@ parsed and its length recorded, but never treated as a trust decision. This matc
 parses the section and contains no verification path at all. Verification is not silently skipped: it is
 recorded here and in the release-gate list as a known limitation, so the choice is explicit.
 
+Exactly what the model records is the section's presence and its byte length, reported as
+`signature_bytes` on a parsed manifest, and its bytes are retained unchanged; no algorithm identifier,
+key, trust anchor or validity decision is read from it. Nothing in the workspace may present a manifest
+as authentic on that basis. Changing this decision requires an owner decision recorded as an amendment
+to this ADR, a reviewed algorithm and key policy with exact provenance, and conformance evidence; it is
+therefore a release gate and not a local implementation choice.
+
 ## Consequences
 
 - Real protobuf payloads cannot be silently treated as synthetic SCMF data.
