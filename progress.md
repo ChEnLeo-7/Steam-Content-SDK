@@ -1495,3 +1495,42 @@ this round pins the whole thing offline:
 
 `sc-content` is at 104 tests and `./scripts/check.sh` passes. The live re-run of the `manifest` mode is the
 remaining confirmation of this reading, not a prerequisite for the explanation.
+
+### The live re-run: depot 431961 read end to end, then the CM connection closed
+
+One real run produced this:
+
+```text
+SC_MANIFEST depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
+  sha256=54c125cf45952613063be84d3c6c552908ea9337b45d5326365003eb2444b0a6 files=6301 chunks=5153
+  crc_matched=64 crc_mismatched=0 chunk_checksum_verified=true stream_bytes_read=310
+  content_events=2 signature_bytes=128 parse_error=None filenames_encrypted=false
+  attempts=[cdn-0-https-ownua:transport | cdn-0-https-refua:transport | cdn-0-http-ownua:transport |
+            cdn-0-http-refua:transport | cdn-1-https-ownua:ok]
+SC_MANIFEST depot_id=431966 manifest_id=0 received_bytes=0 ... cause=Some(RemoteClosed)
+SC_WORKSHOP app_id=431960 published_file_id=1513497429 depots=0 buffer_bytes=0 has_depots=false
+  depot_section_keys=0 numeric_depot_keys=0 structure_error=None facts_error=None
+  workshop_depot=None published_file_is_depot=false sources=[] cause=Some(TransportOther)
+SC_SESSION_METRICS ... last_failure_stage=Some("transport_receive") ... envelopes=38
+```
+
+The first depot is a complete reading, and `content_events=2` shows the data-plane events on real content.
+The second depot and the Workshop resolution did **not** produce a reading: the session's own counters say
+the failure stage was `transport_receive`, the first depot failed on every CDN form of node `cdn-0` and only
+`cdn-1` accepted it, and the connection was closed by the peer during that phase. `buffer_bytes=0` with
+`structure_error=None` is exactly right for that: no AppInfo document ever arrived, so no reader ran and this
+run neither confirms nor refutes the `numeric_depot_keys=2` expectation.
+
+The cause is visible in the harness configuration rather than inferred: `heartbeat_policy: None` and no
+maintenance loop, while `probe_manifest` holds the session client lock across the whole CDN phase, so nothing
+can send a heartbeat or reconnect while the chunks are fetched. A CM connection that sits idle through
+several megabytes of CDN work is closed by the peer, and the next CM read reports `RemoteClosed`. That is a
+product-relevant gap, not a harness quirk: `AccountSessionProvider::maintain(AutoReconnectPolicy::Enabled)`
+exists and would reconnect, but a host has to run it, and the probe path gives it no opportunity. Fixing it
+means either narrowing the probe's lock scope or letting a probe reconnect once and retry its own request;
+both are recorded here as the next product slice rather than smuggled into this reading.
+
+For the reading itself the harness gained a single-purpose mode, `workshop-resolution --account <name>`, which
+logs in and reads the AppInfo for App 431960 and item 1513497429 as the first and only CM operation. It shares
+the one receipt printer with the manifest mode, so both print the same `SC_WORKSHOP` line, and it needs no
+data-plane phase to survive.

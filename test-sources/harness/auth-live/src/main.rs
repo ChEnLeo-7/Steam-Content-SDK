@@ -59,6 +59,7 @@ enum AccountProbe {
     Packages,
     DepotKey,
     Manifest,
+    WorkshopResolution,
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -72,6 +73,7 @@ impl AccountProbe {
             Self::Packages => "packages",
             Self::DepotKey => "depot_key",
             Self::Manifest => "manifest",
+            Self::WorkshopResolution => "workshop_resolution",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -201,6 +203,24 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::Manifest,
             }
         }
+        Some("workshop-resolution") => {
+            // The same App and published file the manifest mode resolves, read on a fresh session so the
+            // reading does not depend on a long data-plane phase leaving the CM connection idle.
+            let flag = arguments.next().ok_or("workshop-resolution mode requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-resolution mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::WorkshopResolution,
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -316,7 +336,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
         _ => return Err(
             "usage: auth-live (anonymous [--transport tcp|wss] | account --account <name> \
              [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | manifest \
-             --account <name> [--transport tcp|wss] | depot-key --account <name> \
+             --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
+             [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
@@ -705,6 +726,28 @@ fn parse_decimal_size(number: &str, unit: &str) -> Option<u64> {
         .checked_add(multiplier.checked_mul(fraction_value)? / denominator)
 }
 
+/// Prints the one Workshop resolution receipt, with no URL, token or request code.
+fn print_workshop_resolution(receipt: &sc_content::WorkshopResolutionProbe) {
+    println!(
+        "SC_WORKSHOP app_id={} published_file_id={} depots={} buffer_bytes={} has_depots={} depot_section_keys={} numeric_depot_keys={} structure_error={:?} facts_error={:?} workshop_depot={:?} published_file_is_depot={} sources=[{}] cause={:?} emsgs={} envelopes={}",
+        receipt.app_id,
+        receipt.published_file_id,
+        receipt.depots,
+        receipt.buffer_bytes,
+        receipt.has_depots,
+        receipt.depot_section_keys,
+        receipt.numeric_depot_keys,
+        receipt.structure_error,
+        receipt.facts_error,
+        receipt.workshop_depot,
+        receipt.published_file_is_depot,
+        receipt.depot_sources.join(" | "),
+        receipt.cause,
+        receipt.counters.decoded_emsgs,
+        receipt.counters.completed_envelopes,
+    );
+}
+
 async fn run_account<C: AsyncCmChannel + 'static>(
     channel: C,
     account: String,
@@ -967,24 +1010,20 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         // published file's identity is itself a depot, and where each depot's manifest comes from.
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
         match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
-            Ok(receipt) => println!(
-                "SC_WORKSHOP app_id={} published_file_id={} depots={} buffer_bytes={} has_depots={} depot_section_keys={} numeric_depot_keys={} structure_error={:?} facts_error={:?} workshop_depot={:?} published_file_is_depot={} sources=[{}] cause={:?} emsgs={} envelopes={}",
-                receipt.app_id,
-                receipt.published_file_id,
-                receipt.depots,
-                receipt.buffer_bytes,
-                receipt.has_depots,
-                receipt.depot_section_keys,
-                receipt.numeric_depot_keys,
-                receipt.structure_error,
-                receipt.facts_error,
-                receipt.workshop_depot,
-                receipt.published_file_is_depot,
-                receipt.depot_sources.join(" | "),
-                receipt.cause,
-                receipt.counters.decoded_emsgs,
-                receipt.counters.completed_envelopes,
+            Ok(receipt) => print_workshop_resolution(&receipt),
+            Err(error) => println!(
+                "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
             ),
+        }
+    }
+
+    if probe == AccountProbe::WorkshopResolution {
+        // One CM read on a session that has done nothing else, which is what makes this reading independent
+        // of the data plane: the App's AppInfo and the depot it names for its UGC.
+        const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
+        match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
+            Ok(receipt) => print_workshop_resolution(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result
