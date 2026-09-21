@@ -994,8 +994,11 @@ Status: `[~]`
   seam's model in `sc-content::published_file_model`: a present field becomes `Field::Value` with its source,
   an absent one becomes `Field::Unknown` rather than a default, a tag list with an unusable entry becomes
   unavailable rather than a partial list, and the file-type and visibility numbers stop at the codec because
-  the enum that names them is outside the approved closure. Details and search have typed calls and harness
-  modes:
+  the enum that names them is outside the approved closure. The session also exposes typed reads -
+  `read_published_file_details`, `search_published_files` and `read_published_file_can_subscribe` - behind
+  the `PublishedFileSource` trait, so a Workshop provider can hold the seam instead of the concrete session
+  type; the receipt-returning probes wrap those same reads rather than duplicating the call path. Details and
+  search have typed calls and harness modes:
   `workshop-details` reads one item through `PublishedFile.GetDetails#1`, `workshop-search` runs a bounded
   text search through `PublishedFile.QueryFiles#1` (page and page size validated before any request, ranking
   taken from the generated `EPublishedFileQueryType` member), and `CanSubscribe` has its codec and client

@@ -1768,3 +1768,28 @@ passes.
 The provider that consumes these mappings - a `WorkshopProvider` over the real session, with `details` and
 `search` implemented and the rest reporting `Unsupported` - is the next slice, and it is what turns the typed
 calls into the single high-level interface Phase 9's exit gate names.
+
+### The session grows a typed published-file seam
+
+The Workshop provider needs typed reads, not receipts, and it should not have to hold the concrete session
+type. Both are now true:
+
+```text
+AccountSessionProvider::read_published_file_details(app_id, ids) -> Vec<ProtoPublishedFileDetails>
+AccountSessionProvider::search_published_files(request)        -> ProtoPublishedFileQueryFilesResponse
+AccountSessionProvider::read_published_file_can_subscribe(id)  -> bool
+
+pub trait PublishedFileSource { published_file_details | published_file_search | published_file_can_subscribe }
+impl PublishedFileSource for AccountSessionProvider<C, P>
+```
+
+Every read refuses before touching the wire when the session is not authenticated, when an identity list is
+empty or longer than sixteen entries, or when a page is outside the accepted bounds, and each maps one client
+failure into the same typed probe error. The two receipt-returning probes now wrap these reads instead of
+repeating the request construction, so there is one call path for the details read and one for the search -
+which is also why the details read now asks for tags, since the seam's model maps them.
+
+`sc-content` is at 111 tests, including a guard test that drives all five refusals through the typed API.
+`check.sh` passes. The provider that consumes this seam - `WorkshopProvider` over `Arc<dyn
+PublishedFileSource>`, with `details` and `search` implemented and the rest reporting `Unsupported` - is the
+next slice.

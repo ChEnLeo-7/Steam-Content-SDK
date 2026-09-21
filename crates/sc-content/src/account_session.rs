@@ -9,10 +9,11 @@ use sc_protocol::{
     AsyncHeartbeatDecision, AuthSessionGuardType, AuthTokenPlatformType,
     AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest, CmClientConfig,
     CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
-    PollAuthSessionStatusRequest,
+    PollAuthSessionStatusRequest, ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
-    ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest, ProtoSecretString,
-    SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest,
+    ProtoPublishedFileQueryFilesResponse, ProtoSecretString, SessionPersistence,
+    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -2089,6 +2090,72 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// The published file's own identity, the `workshopdepot` the App names for its UGC, and each depot's
     /// manifest source are reported as identities and reason words. No document text, key, token or content
     /// reaches the receipt.
+    /// Reads one or more Workshop items and returns the service's own item model.
+    ///
+    /// This is the typed read the Workshop seam is built on. The receipt-returning probe below wraps it, so
+    /// there is one call path rather than two.
+    pub async fn read_published_file_details(
+        &self,
+        app_id: Option<u32>,
+        published_file_ids: &[u64],
+    ) -> Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated
+            || published_file_ids.is_empty()
+            || published_file_ids.len() > MAX_PUBLISHED_FILE_IDS
+        {
+            return Err(published_file_guard_error());
+        }
+        let request = PublishedFileGetDetailsRequest {
+            published_file_ids: published_file_ids.to_vec(),
+            // Tags and the caller's own vote state are the two optional parts the seam's model uses.
+            include_tags: true,
+            include_votes: true,
+            app_id,
+        };
+        let mut client = self.client.lock().await;
+        client
+            .published_file_get_details(&request)
+            .await
+            .map(|response| response.published_file_details)
+            .map_err(published_file_call_error)
+    }
+
+    /// Searches one App's Workshop and returns the service's own page model.
+    pub async fn search_published_files(
+        &self,
+        request: PublishedFileQueryFilesRequest,
+    ) -> Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated
+            || !search_bounds_are_valid(request.page, request.num_per_page)
+        {
+            return Err(published_file_guard_error());
+        }
+        let mut client = self.client.lock().await;
+        client
+            .published_file_query_files(&request)
+            .await
+            .map_err(published_file_call_error)
+    }
+
+    /// Asks whether the account could subscribe to one item.
+    pub async fn read_published_file_can_subscribe(
+        &self,
+        published_file_id: u64,
+    ) -> Result<bool, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
+            return Err(published_file_guard_error());
+        }
+        let mut client = self.client.lock().await;
+        client
+            .published_file_can_subscribe(published_file_id)
+            .await
+            .map(|response| response.can_subscribe)
+            .map_err(published_file_call_error)
+    }
+
     /// Searches one App's Workshop through `PublishedFile.QueryFiles#1` and reports a redacted receipt.
     ///
     /// The ranking comes from the generated `EPublishedFileQueryType` members and the page bounds are checked
@@ -2128,8 +2195,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             num_per_page,
             ..PublishedFileSearchProbe::default()
         };
-        let mut client = self.client.lock().await;
-        match client.published_file_query_files(&request).await {
+        match self.search_published_files(request).await {
             Ok(response) => {
                 probe.total = response.total;
                 probe.items =
@@ -2148,13 +2214,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     .iter()
                     .any(|item| item.banned);
             }
-            Err(error) => {
-                let mapped =
-                    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error);
-                probe.cause = Some(mapped.cause);
-            }
+            Err(error) => probe.cause = Some(error.cause),
         }
-        probe.counters = client.counters();
+        probe.counters = self.client.lock().await.counters();
         Ok(probe)
     }
 
@@ -2180,24 +2242,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 product_info_diagnostics: None,
             });
         }
-        let request = PublishedFileGetDetailsRequest {
-            published_file_ids: vec![published_file_id],
-            include_tags: false,
-            // The caller's own vote state is one of the facts a details read can answer, so it is asked for.
-            include_votes: true,
-            app_id: Some(app_id),
-        };
         let mut probe = PublishedFileDetailsProbe {
             app_id,
             published_file_id,
             ..PublishedFileDetailsProbe::default()
         };
-        let mut client = self.client.lock().await;
-        match client.published_file_get_details(&request).await {
-            Ok(response) => {
-                probe.items =
-                    u32::try_from(response.published_file_details.len()).unwrap_or(u32::MAX);
-                if let Some(item) = response.published_file_details.first() {
+        match self
+            .read_published_file_details(Some(app_id), &[published_file_id])
+            .await
+        {
+            Ok(items) => {
+                probe.items = u32::try_from(items.len()).unwrap_or(u32::MAX);
+                if let Some(item) = items.first() {
                     probe.result = item.result;
                     probe.title_present = item.title.is_some();
                     probe.file_name_present = item.file_name.is_some();
@@ -2212,13 +2268,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     probe.time_created = item.time_created;
                 }
             }
-            Err(error) => {
-                let mapped =
-                    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error);
-                probe.cause = Some(mapped.cause);
-            }
+            Err(error) => probe.cause = Some(error.cause),
         }
-        probe.counters = client.counters();
+        probe.counters = self.client.lock().await.counters();
         Ok(probe)
     }
 
@@ -3613,6 +3665,83 @@ pub struct PublishedFileSearchProbe {
     pub counters: CmClientCounters,
 }
 
+/// Greatest number of item identities one details read may ask for.
+const MAX_PUBLISHED_FILE_IDS: usize = 16;
+
+/// The typed rejection a published-file call makes before it touches the wire.
+fn published_file_guard_error() -> AccountContentProbeError {
+    AccountContentProbeError {
+        stage: AccountContentProbeStage::PublishedFileDetails,
+        cause: AccountContentProbeCause::Protocol,
+        result: None,
+        product_info_pages_received: None,
+        product_info_response_pending: None,
+        product_info_diagnostics: None,
+    }
+}
+
+/// Maps one typed client failure into the probe error the seam reads.
+fn published_file_call_error(error: AsyncCmClientError) -> AccountContentProbeError {
+    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error)
+}
+
+/// The published-file reads a Workshop provider needs from a session.
+///
+/// A seam implementation holds this rather than the concrete session type, so a test can drive it with a
+/// synthetic source and the composition root can inject the real one.
+pub trait PublishedFileSource: Send + Sync {
+    /// Reads item details.
+    fn published_file_details<'a>(
+        &'a self,
+        app_id: Option<u32>,
+        published_file_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>;
+
+    /// Searches one App's Workshop.
+    fn published_file_search<'a>(
+        &'a self,
+        request: PublishedFileQueryFilesRequest,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>>;
+
+    /// Asks whether the account could subscribe to one item.
+    fn published_file_can_subscribe<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<bool, AccountContentProbeError>>;
+}
+
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> PublishedFileSource
+    for AccountSessionProvider<C, P>
+{
+    fn published_file_details<'a>(
+        &'a self,
+        app_id: Option<u32>,
+        published_file_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>> {
+        Box::pin(async move {
+            self.read_published_file_details(app_id, published_file_ids)
+                .await
+        })
+    }
+
+    fn published_file_search<'a>(
+        &'a self,
+        request: PublishedFileQueryFilesRequest,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>> {
+        Box::pin(async move { self.search_published_files(request).await })
+    }
+
+    fn published_file_can_subscribe<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<bool, AccountContentProbeError>> {
+        Box::pin(async move {
+            self.read_published_file_can_subscribe(published_file_id)
+                .await
+        })
+    }
+}
+
 /// Whether a search request's page and page size are inside the bounds this SDK accepts.
 ///
 /// A zero-sized page cannot make progress and an unbounded one would let a caller ask for everything at
@@ -3857,6 +3986,69 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_typed_published_file_reads_refuse_an_unauthenticated_session() {
+        // The reads the Workshop seam depends on refuse before touching the wire: no session, an empty
+        // identity list and an oversized one all fail with the same typed rejection.
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        let provider = AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+                heartbeat_policy: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider");
+        fn refusal<T>(result: Result<T, AccountContentProbeError>) -> bool {
+            matches!(
+                result,
+                Err(AccountContentProbeError {
+                    stage: AccountContentProbeStage::PublishedFileDetails,
+                    cause: AccountContentProbeCause::Protocol,
+                    ..
+                })
+            )
+        }
+        assert!(refusal(futures_block_on(
+            provider.read_published_file_details(Some(431_960), &[1_513_497_429])
+        )));
+        assert!(refusal(futures_block_on(
+            provider.read_published_file_details(Some(431_960), &[])
+        )));
+        assert!(refusal(futures_block_on(
+            provider
+                .read_published_file_details(Some(431_960), &[0_u64; MAX_PUBLISHED_FILE_IDS + 1])
+        )));
+        assert!(refusal(futures_block_on(provider.search_published_files(
+            PublishedFileQueryFilesRequest {
+                query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                page: 1,
+                num_per_page: 8,
+                app_id: 431_960,
+                search_text: Some("synthetic".to_owned()),
+            }
+        ))));
+        assert!(refusal(futures_block_on(
+            provider.read_published_file_can_subscribe(1_513_497_429)
+        )));
     }
 
     #[test]
