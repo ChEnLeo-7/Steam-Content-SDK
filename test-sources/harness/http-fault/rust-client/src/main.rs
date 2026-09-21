@@ -438,6 +438,12 @@ fn request_with_range(
     HttpRequest {
         url: url.to_owned(),
         authorization: None,
+        // This harness is the ordinary client: no diagnostic override, the address is the loopback name it
+        // was given, and the one-shot request closes its connection.
+        omit_connection_close: false,
+        user_agent_override: None,
+        prefer_ipv4: false,
+        address_override: None,
         proxy: ProxyPolicy::Direct,
         trust_profile: "http-fault-loopback".to_owned(),
         deadlines,

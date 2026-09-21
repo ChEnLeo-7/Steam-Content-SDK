@@ -499,6 +499,7 @@ dependencies = [
 name = "sc-cdn"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "rustls",
  "sc-download",
  "sc-transport",
@@ -510,7 +511,10 @@ name = "sc-depot"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64",
+ "flate2",
  "lzma-rs",
+ "ring",
  "ruzstd",
  "sc-proto",
  "sc-types",

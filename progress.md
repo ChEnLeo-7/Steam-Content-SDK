@@ -1388,3 +1388,64 @@ an environment gap, not a code result: the isolated AAR project pins Android Gra
 requires Gradle 8.x at a fixed path, and this machine caches only Gradle 9.3.1 (JDK 17 and the Android NDK
 are present). AGP 8.7.3 does not accept Gradle 9, so the AAR step stays skipped and no Java claim is made -
 `SC_BINDINGS_PREVIEW_ONLY` and `SC_BINDINGS_JAVA_SKIPPED` say exactly that instead of reporting a pass.
+
+### Two harnesses had silently stopped building
+
+Sweeping every specialized check found two reds that no gate had run, and both were caused by real changes
+that landed without their harnesses being updated:
+
+```text
+check-http-fault.sh     EXIT=101  error[E0063]: missing fields `address_override`, `omit_connection_close`,
+                                 `prefer_ipv4` and 1 other field in initializer of `HttpRequest`
+check-process-resume.sh EXIT=101  cannot update the lock file ... because --locked was passed to prevent this
+```
+
+The fault client's `HttpRequest` literal predated three diagnostics fields and the optional
+`Connection: close` header; `127e3bb` added them to `sc-cdn` and left the harness behind. The two lock files
+went stale because `sc-content` gained its `sc-storage` dependency in `a884004` and the standalone
+manifests resolve their own lock: `auth-live` and `android/rust-conformance` were stale for the same reason
+and are regenerated here too, so a `--locked` live run still works. Every lock change is additive or a
+Cargo disambiguation between the two already-present `getrandom` versions; no dependency version moved.
+
+Both harnesses now pass, with their own readings:
+
+```text
+Rust HTTP fault client passed all loopback scenarios
+process-resume: child SIGKILL recovery passed; first chunk fetches on resume: 0
+```
+
+`check-android.sh` also passes now: the earlier record that it "cannot run" because the NDK was absent is
+out of date, since NDK 27.0.12077973 is installed and the `aarch64-linux-android` build completes. That is
+still cross-compilation evidence, not device runtime evidence.
+
+### A full-suite runner, so a check cannot rot unnoticed again
+
+The root cause of both findings was process, not code: nothing ran the specialized checks, so nothing
+noticed when their inputs changed. `./scripts/check-all.sh` now runs all sixteen of them and reports one
+line each:
+
+```text
+check-secrets.sh         PASS             0s
+check.sh                 PASS             9s
+check-protocol.sh        PASS             1s
+check-services.sh        PASS             1s
+check-schema.sh          PASS             0s
+check-supply-chain.sh    PASS             1s
+check-c.sh               PASS             3s
+check-cpp.sh             PASS             2s
+check-dotnet.sh          PASS             3s
+check-node.sh            PASS             1s
+check-node-range.sh      PASS             1s
+check-http-fault.sh      PASS             1s
+check-process-resume.sh  PASS             1s
+check-android.sh         PASS             0s
+check-android-aar.sh     SKIP (env)       0s
+check-bindings.sh        PASS (with skip) 12s
+full sweep: 14 pass, 1 pass with an environment skip inside, 1 skipped for the environment, 0 failed
+```
+
+A check whose toolchain is missing prints its own `SC_*` marker and is reported as SKIP; a check that
+passes while a sub-step inside it was skipped is reported as `PASS (with skip)`. Neither reads as a plain
+pass, so an absent toolchain or an unverified Java consumer cannot be mistaken for evidence. Device
+conformance scripts stay out of the list because `AGENTS.md` requires them to run only with exactly one
+device attached.
