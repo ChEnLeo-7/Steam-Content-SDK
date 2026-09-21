@@ -96,6 +96,8 @@ pub struct PublishedFileDetails {
     pub result: u32,
     /// The item's identity.
     pub published_file_id: u64,
+    /// The account that created the item, when the service reports it.
+    pub creator: Option<u64>,
     /// The App that created the item, when the service reports it.
     pub creator_app_id: Option<u32>,
     /// The App the item is consumed by, when the service reports it.
@@ -104,12 +106,23 @@ pub struct PublishedFileDetails {
     pub title: Option<String>,
     /// The item's file name inside its content, when the service reports it.
     pub file_name: Option<String>,
+    /// The item's description, when the service reports it.
+    pub file_description: Option<String>,
     /// The item's content size in bytes.
     pub file_size: u64,
     /// The item's preview image URL, when the service reports it.
     pub preview_url: Option<String>,
     /// When the item was created, in Unix seconds.
     pub time_created: u32,
+    /// When the item was last updated, in Unix seconds.
+    pub time_updated: u32,
+    /// The service's own file-type number for the item.
+    ///
+    /// The enum that names these values is outside the approved schema closure, so this codec carries the
+    /// number and no caller may translate it into a meaning by guessing.
+    pub file_type: u32,
+    /// The item's tags, when the service reports them.
+    pub tags: Vec<String>,
     /// The item's visibility.
     pub visibility: u32,
     /// Whether the item is banned.
@@ -133,6 +146,9 @@ impl ProtoMessage for PublishedFileDetails {
             self.published_file_id,
             limits,
         )?;
+        if let Some(creator) = self.creator {
+            push_fixed64(&mut output, details::CREATOR, creator, limits)?;
+        }
         if let Some(app_id) = self.creator_app_id {
             push_u32(&mut output, details::CREATOR_APPID, app_id, limits)?;
         }
@@ -144,6 +160,9 @@ impl ProtoMessage for PublishedFileDetails {
         }
         if let Some(file_name) = &self.file_name {
             push_string(&mut output, details::FILENAME, file_name, limits)?;
+        }
+        if let Some(description) = &self.file_description {
+            push_string(&mut output, details::FILE_DESCRIPTION, description, limits)?;
         }
         if self.file_size != 0 {
             push_u64(&mut output, details::FILE_SIZE, self.file_size, limits)?;
@@ -161,6 +180,21 @@ impl ProtoMessage for PublishedFileDetails {
         }
         if self.visibility != 0 {
             push_u32(&mut output, details::VISIBILITY, self.visibility, limits)?;
+        }
+        if self.time_updated != 0 {
+            push_u32(
+                &mut output,
+                details::TIME_UPDATED,
+                self.time_updated,
+                limits,
+            )?;
+        }
+        if self.file_type != 0 {
+            push_u32(&mut output, details::FILE_TYPE, self.file_type, limits)?;
+        }
+        repeated_count(self.tags.len(), limits)?;
+        for tag in &self.tags {
+            push_string(&mut output, details::TAGS, tag, limits)?;
         }
         if self.banned {
             push_bool(&mut output, details::BANNED, true, limits)?;
@@ -186,10 +220,14 @@ impl ProtoMessage for PublishedFileDetails {
             match field.number {
                 details::RESULT => item.result = read_u32(field)?,
                 details::PUBLISHEDFILEID => item.published_file_id = read_u64(field)?,
+                details::CREATOR => item.creator = Some(read_fixed64(field)?),
                 details::CREATOR_APPID => item.creator_app_id = Some(read_u32(field)?),
                 details::CONSUMER_APPID => item.consumer_app_id = Some(read_u32(field)?),
                 details::TITLE => item.title = Some(read_string(field)?),
                 details::FILENAME => item.file_name = Some(read_string(field)?),
+                details::FILE_DESCRIPTION => {
+                    item.file_description = Some(read_string(field)?);
+                }
                 details::FILE_SIZE => item.file_size = read_u64(field)?,
                 details::PREVIEW_URL => item.preview_url = Some(read_string(field)?),
                 details::TIME_CREATED => item.time_created = read_u32(field)?,
@@ -197,6 +235,12 @@ impl ProtoMessage for PublishedFileDetails {
                 details::BANNED => item.banned = read_bool(field)?,
                 details::SUBSCRIPTIONS => item.subscriptions = read_u32(field)?,
                 details::FAVORITED => item.favorited = read_u32(field)?,
+                details::TIME_UPDATED => item.time_updated = read_u32(field)?,
+                details::FILE_TYPE => item.file_type = read_u32(field)?,
+                details::TAGS => {
+                    reserve_repeated(&mut item.tags, limits)?;
+                    item.tags.push(read_string(field)?);
+                }
                 // A field this SDK does not consume, or one the service added after the schema was locked.
                 _ => {}
             }
@@ -498,13 +542,18 @@ mod tests {
         let item = PublishedFileDetails {
             result: 1,
             published_file_id: 1_513_497_429,
+            creator: Some(76_561_197_999_999_999),
             creator_app_id: Some(431_960),
             consumer_app_id: Some(431_960),
             title: Some("A synthetic wallpaper".to_owned()),
             file_name: Some("scene.pkg".to_owned()),
+            file_description: Some("A synthetic description".to_owned()),
             file_size: 4_194_304,
             preview_url: Some("https://example.invalid/preview.jpg".to_owned()),
             time_created: 1_700_000_000,
+            time_updated: 1_700_000_100,
+            file_type: 9,
+            tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
             visibility: 0,
             banned: false,
             subscriptions: 12,

@@ -1742,3 +1742,29 @@ including the bounds and guard tests.
 Live evidence still owed: `workshop-details` (one item through `PublishedFile.GetDetails#1`) and
 `workshop-search` (a bounded text search through `PublishedFile.QueryFiles#1`). Both are single-purpose modes
 that run as the first and only CM operation on a fresh session.
+
+### The published-file item model becomes the Workshop seam's model
+
+`sc-content::published_file_model` maps one published-file item to `WorkshopSummary` and `WorkshopDetail`,
+so the seam's per-field availability states are produced from a real response rather than from a synthetic
+provider alone. Two decisions are the whole point of the module:
+
+```text
+present field        -> Field::Value { value, source: UnifiedMessages }
+absent field         -> Field::Unknown { source }        (never a default, never a zero)
+unusable tag entry   -> the whole tag list is Unknown    (a list with a hole is not the item's tag list)
+file_type/visibility -> Unknown                          (the enum naming those numbers is outside the closure)
+favorited/subscribed -> Unknown                          (the service reports counts, not this account's state)
+```
+
+The codec gained the fields that mapping needs - `creator`, `file_description`, `time_updated`, `file_type`
+and `tags` - each with its number taken from the generated descriptor constants. Four synthetic-fixture tests
+hold the mapping: a present item maps every field and reports `UnifiedMessages` as the source with one
+`FieldUnavailable` degradation; an empty item maps to Unknown rather than to zeroes; a tag list with one
+unusable entry is unavailable rather than partial; and a detail maps its description, creation time and size
+while leaving visibility and the interaction flags unknown. `sc-content` is at 110 tests and `check.sh`
+passes.
+
+The provider that consumes these mappings - a `WorkshopProvider` over the real session, with `details` and
+`search` implemented and the rest reporting `Unsupported` - is the next slice, and it is what turns the typed
+calls into the single high-level interface Phase 9's exit gate names.

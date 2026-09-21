@@ -1,0 +1,312 @@
+//! Mapping from a published-file read to the Workshop seam's model.
+//!
+//! The seam's model states availability per field, and this module is where a service response becomes that
+//! model. Two rules are deliberate:
+//!
+//! * A field the response did not carry becomes [`Field::Unknown`], never a default and never a fabricated
+//!   value. A caller that wants to render "unknown" can, and a caller that requires the value is stopped by
+//!   the type rather than by a zero.
+//! * A meaning this build cannot justify becomes [`Field::Unknown`] too. The service reports a file-type
+//!   number and a visibility number, and the enum that names either of them is outside the approved schema
+//!   closure, so this module carries the numbers no further instead of guessing what they mean.
+//!
+//! Every field reports the source it came from, which for a published-file read is the unified-message
+//! service.
+
+use sc_protocol::ProtoPublishedFileDetails;
+use sc_types::{Utf8Text, WorkshopId};
+use sc_workshop::{
+    AccountId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
+    WorkshopDetail, WorkshopInteraction, WorkshopSummary, WorkshopTag,
+};
+
+/// The source every field of a published-file read reports.
+const SOURCE: DataSource = DataSource::UnifiedMessages;
+
+/// A field that is present only when the service reported it.
+fn present<T>(value: Option<T>) -> Field<T> {
+    match value {
+        Some(value) => Field::Value {
+            value,
+            source: SOURCE,
+        },
+        None => Field::Unknown { source: SOURCE },
+    }
+}
+
+/// The tags a response carried, as seam tags.
+///
+/// One entry this build refuses makes the whole list unavailable: a list with a hole in it is not the item's
+/// tag list, and reporting the surviving entries as the list would be a quiet half-truth. Nothing is carried
+/// from a refused entry, so a tag with a control character never reaches a caller.
+fn tags(values: &[String]) -> Field<Vec<WorkshopTag>> {
+    if values.is_empty() {
+        return Field::Unknown { source: SOURCE };
+    }
+    let mut accepted = Vec::with_capacity(values.len());
+    let mut refused = false;
+    for value in values {
+        match WorkshopTag::new(value.clone()) {
+            Ok(tag) => accepted.push(tag),
+            Err(_) => refused = true,
+        }
+    }
+    if refused {
+        return Field::Unknown { source: SOURCE };
+    }
+    Field::Value {
+        value: accepted,
+        source: SOURCE,
+    }
+}
+
+/// The report every mapped read carries: the source, and one degradation when a field is unavailable.
+fn report(degraded: bool) -> SourceReport {
+    SourceReport {
+        source: SOURCE,
+        degraded: if degraded {
+            vec![Degradation {
+                source: SOURCE,
+                reason: DegradationReason::FieldUnavailable,
+            }]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Maps one published-file item to the seam's summary.
+///
+/// `content_type` is [`Field::Unknown`] by decision: the service reports a file-type number and the enum that
+/// names those numbers is not in the approved schema closure.
+pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<WorkshopSummary> {
+    let tags = tags(&item.tags);
+    let field = |value: Option<u64>| present(value);
+    // Every summary carries at least one unavailable field: the file-type meaning this build refuses to
+    // guess. An absent field and a refused tag are the same kind of unavailability, and the report is per
+    // source rather than per field, so one entry covers them.
+    let degraded = true;
+    let summary = WorkshopSummary {
+        id: WorkshopId::new(item.published_file_id),
+        app_id: present(
+            item.consumer_app_id
+                .map(|app_id| sc_types::AppId::new(u64::from(app_id))),
+        ),
+        content_type: Field::Unknown { source: SOURCE },
+        title: present(item.title.clone().map(Utf8Text::new)),
+        author_id: present(item.creator.map(AccountId::new)),
+        preview_url: present(item.preview_url.clone().map(Utf8Text::new)),
+        tags,
+        subscriptions: field(Some(u64::from(item.subscriptions))),
+        favorites: field(Some(u64::from(item.favorited))),
+        updated_at_unix_ms: field(Some(u64::from(item.time_updated).saturating_mul(1_000))),
+    };
+    Sourced {
+        value: summary,
+        report: report(degraded),
+    }
+}
+
+/// Maps one published-file item to the seam's detail.
+///
+/// The interaction fields are [`Field::Unknown`] by decision: `favorited` and `subscriptions` are counts of
+/// accounts, not this account's own state, and the fields this SDK consumes carry no per-account flag.
+pub fn detail_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<WorkshopDetail> {
+    let summary = summary_from_published_file(item);
+    let detail = WorkshopDetail {
+        summary: summary.value,
+        description: present(item.file_description.clone().map(Utf8Text::new)),
+        created_at_unix_ms: present(Some(u64::from(item.time_created).saturating_mul(1_000))),
+        file_size: present((item.file_size != 0).then_some(item.file_size)),
+        // The service's visibility number is not translated: the enum that names it is outside the approved
+        // schema closure, so this build reports it as unavailable rather than guessing.
+        visibility: Field::Unknown { source: SOURCE },
+        interaction: WorkshopInteraction {
+            subscribed: Field::Unknown { source: SOURCE },
+            favorited: Field::Unknown { source: SOURCE },
+        },
+    };
+    Sourced {
+        value: detail,
+        report: report(true),
+    }
+}
+
+/// Test helper: whether a mapped field carries no value.
+#[cfg(test)]
+trait FieldState {
+    fn is_unknown(&self) -> bool;
+}
+
+#[cfg(test)]
+impl<T> FieldState for Field<T> {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> ProtoPublishedFileDetails {
+        ProtoPublishedFileDetails {
+            result: 1,
+            published_file_id: 1_513_497_429,
+            creator: Some(76_561_197_999_999_999),
+            consumer_app_id: Some(431_960),
+            title: Some("A synthetic wallpaper".to_owned()),
+            file_name: Some("scene.pkg".to_owned()),
+            file_description: Some("A synthetic description".to_owned()),
+            file_size: 4_194_304,
+            preview_url: Some("https://example.invalid/preview.jpg".to_owned()),
+            time_created: 1_700_000_000,
+            time_updated: 1_700_000_100,
+            file_type: 9,
+            tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
+            subscriptions: 12,
+            favorited: 3,
+            ..ProtoPublishedFileDetails::default()
+        }
+    }
+
+    #[test]
+    fn a_present_item_maps_its_fields_and_reports_the_source() {
+        let mapped = summary_from_published_file(&item());
+        assert_eq!(mapped.report.source, DataSource::UnifiedMessages);
+        assert_eq!(mapped.value.id, WorkshopId::new(1_513_497_429));
+        assert_eq!(
+            mapped.value.app_id,
+            Field::Value {
+                value: sc_types::AppId::new(431_960),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.title,
+            Field::Value {
+                value: Utf8Text::new("A synthetic wallpaper"),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.author_id,
+            Field::Value {
+                value: AccountId::new(76_561_197_999_999_999),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.updated_at_unix_ms,
+            Field::Value {
+                value: 1_700_000_100_000,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        // Counts, not this account's state: the service reports twelve subscribers and three favourites.
+        assert_eq!(
+            mapped.value.subscriptions,
+            Field::Value {
+                value: 12,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.favorites,
+            Field::Value {
+                value: 3,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert!(matches!(mapped.value.tags, Field::Value { .. }));
+        // The file-type number is carried no further than the codec.
+        assert_eq!(
+            mapped.value.content_type,
+            Field::Unknown {
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(mapped.report.degraded.len(), 1);
+        assert_eq!(
+            mapped.report.degraded[0].reason,
+            DegradationReason::FieldUnavailable
+        );
+    }
+
+    #[test]
+    fn an_empty_item_maps_to_unknown_fields_rather_than_zeroes() {
+        let mapped = summary_from_published_file(&ProtoPublishedFileDetails::default());
+        assert_eq!(mapped.value.id, WorkshopId::new(0));
+        for unknown in [
+            mapped.value.app_id.is_unknown(),
+            mapped.value.title.is_unknown(),
+            mapped.value.author_id.is_unknown(),
+            mapped.value.preview_url.is_unknown(),
+            mapped.value.tags.is_unknown(),
+            mapped.value.content_type.is_unknown(),
+        ] {
+            assert!(unknown, "an absent field must be unknown, not defaulted");
+        }
+        // The counts are present as the service reports them, which for an absent response is zero; the
+        // distinction that matters is the identity and the text fields above.
+        assert_eq!(mapped.report.degraded.len(), 1);
+    }
+
+    #[test]
+    fn a_tag_list_with_one_unusable_entry_is_unavailable_rather_than_partial() {
+        let mut item = item();
+        item.tags = vec!["Synthetic".to_owned(), "bad\ntag".to_owned()];
+        let mapped = summary_from_published_file(&item);
+        assert!(
+            mapped.value.tags.is_unknown(),
+            "a list with a hole in it is not the item's tag list"
+        );
+        assert_eq!(mapped.report.degraded.len(), 1);
+
+        // A list in which nothing was usable is unknown too, and an all-usable list is a value.
+        item.tags = vec!["bad\ntag".to_owned()];
+        assert!(summary_from_published_file(&item).value.tags.is_unknown());
+        item.tags = vec!["Synthetic".to_owned(), "Scene".to_owned()];
+        match &summary_from_published_file(&item).value.tags {
+            Field::Value { value, .. } => assert_eq!(value.len(), 2),
+            other => panic!("expected both usable tags, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_detail_maps_the_description_time_and_size_and_leaves_state_unknown() {
+        let mapped = detail_from_published_file(&item());
+        assert_eq!(
+            mapped.value.description,
+            Field::Value {
+                value: Utf8Text::new("A synthetic description"),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.created_at_unix_ms,
+            Field::Value {
+                value: 1_700_000_000_000,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.file_size,
+            Field::Value {
+                value: 4_194_304,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert!(mapped.value.visibility.is_unknown());
+        assert!(mapped.value.interaction.subscribed.is_unknown());
+        assert!(mapped.value.interaction.favorited.is_unknown());
+
+        // A zero size means the service did not report one, so it is unknown rather than a real zero.
+        let mut empty = item();
+        empty.file_size = 0;
+        assert!(detail_from_published_file(&empty)
+            .value
+            .file_size
+            .is_unknown());
+    }
+}

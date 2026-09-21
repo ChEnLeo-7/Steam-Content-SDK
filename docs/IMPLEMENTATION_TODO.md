@@ -990,7 +990,12 @@ Status: `[~]`
   which is the live evidence this item still needs. Search, subscribe, vote and comments are not started;
   live comments are additionally gated on an unapproved schema path (option B).
 - [ ] Implement details, search, comments, author, personal content, subscription, and favorite
-  operations through the real account session. Details and search now have typed calls and harness modes:
+  operations through the real account session. The published-file item model now maps onto the Workshop
+  seam's model in `sc-content::published_file_model`: a present field becomes `Field::Value` with its source,
+  an absent one becomes `Field::Unknown` rather than a default, a tag list with an unusable entry becomes
+  unavailable rather than a partial list, and the file-type and visibility numbers stop at the codec because
+  the enum that names them is outside the approved closure. Details and search have typed calls and harness
+  modes:
   `workshop-details` reads one item through `PublishedFile.GetDetails#1`, `workshop-search` runs a bounded
   text search through `PublishedFile.QueryFiles#1` (page and page size validated before any request, ranking
   taken from the generated `EPublishedFileQueryType` member), and `CanSubscribe` has its codec and client

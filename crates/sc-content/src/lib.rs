@@ -15,6 +15,7 @@ mod device_identity;
 mod events;
 mod host_ports;
 mod product_info;
+mod published_file_model;
 mod wire;
 
 pub use sc_runtime::{
@@ -78,6 +79,7 @@ pub use product_info::{
     partial_text_names, workshop_depot, DepotManifestSource, KeyValuesWalker, NodeValue,
     ProductInfoError, ProductInfoFingerprint, ProductInfoStructure,
 };
+pub use published_file_model::{detail_from_published_file, summary_from_published_file};
 /// The download engine's own vocabulary, re-exported so an application composes through this crate alone.
 pub use sc_download::{
     ChunkSource, DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource, TaskControl,
