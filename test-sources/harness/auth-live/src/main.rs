@@ -877,7 +877,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     "manifest probe failed"
                 })?;
             println!(
-                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} token_source={} token_override_loaded={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
+                "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} signature_bytes={} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} attempts=[{}] servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
                 receipt.depot_id,
                 receipt.manifest_id,
@@ -897,7 +897,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 receipt.code_bits,
                 receipt.own_code_bits,
                 receipt.code_source,
-                receipt.token_source,
+                receipt.token_reference_matches,
                 receipt.token_override_loaded,
                 receipt.attempts.join(" | "),
                 receipt.server_records.join(" | "),

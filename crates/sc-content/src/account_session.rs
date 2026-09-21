@@ -1313,6 +1313,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut plain_http = 0_u32;
         // Only the length of each granted token is reported. The value never leaves the process.
         let mut token_lengths: Vec<usize> = Vec::new();
+        // Counted, not overwritten per candidate: a node that does not match must not hide the nodes that do.
+        let mut reference_token_matches = 0_u32;
         for (index, server) in servers.iter().enumerate() {
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
@@ -1356,13 +1358,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 Some((reference_source, reference_text))
                     if server.source_id == Some(reference_source) =>
                 {
-                    receipt.token_source = "reference";
+                    reference_token_matches = reference_token_matches.saturating_add(1);
                     reference_text.to_owned()
                 }
-                _ => {
-                    receipt.token_source = "steam";
-                    token.expose_secret().to_owned()
-                }
+                _ => token.expose_secret().to_owned(),
             };
             token_lengths.push(token_text.len());
             let secret = sc_cdn::Secret::new(token_text).map_err(|_| AccountContentProbeError {
@@ -1401,6 +1400,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         receipt.plain_http_candidates = plain_http;
         receipt.token_lengths = token_lengths;
+        receipt.token_reference_matches = reference_token_matches;
         // The request code's bit length, not its value, so the shape can be compared with the reference.
         receipt.code_bits = u64::BITS - request_code.leading_zeros();
         if candidates.is_empty() {
@@ -2803,8 +2803,8 @@ pub struct ManifestReceipt {
     pub own_code_bits: u32,
     /// Which request code the request used: `steam` or `reference`.
     pub code_source: &'static str,
-    /// Which CDN token the requests used: `steam` or `reference`.
-    pub token_source: &'static str,
+    /// How many candidates sent a token the pinned reference obtained.
+    pub token_reference_matches: u32,
     /// Whether a reference-obtained token was available for this run.
     pub token_override_loaded: bool,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
