@@ -465,6 +465,28 @@ mod tests {
             })
         }
 
+        fn published_file_user_files<'a>(
+            &'a self,
+            _steam_id: u64,
+            _app_id: u32,
+            _page: u32,
+            _num_per_page: u32,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(sc_protocol::ProtoPublishedFileGetUserFilesResponse {
+                        total: u32::try_from(self.details.len()).unwrap_or(u32::MAX),
+                        start_index: 0,
+                        published_file_details: self.details.clone(),
+                    }),
+                }
+            })
+        }
+
         fn published_file_can_subscribe<'a>(
             &'a self,
             _published_file_id: u64,

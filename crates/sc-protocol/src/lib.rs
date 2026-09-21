@@ -55,6 +55,8 @@ pub use sc_proto::{
     PublishedFileDetails as ProtoPublishedFileDetails,
     PublishedFileGetDetailsRequest as ProtoPublishedFileGetDetailsRequest,
     PublishedFileGetDetailsResponse as ProtoPublishedFileGetDetailsResponse,
+    PublishedFileGetUserFilesRequest as ProtoPublishedFileGetUserFilesRequest,
+    PublishedFileGetUserFilesResponse as ProtoPublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest as ProtoPublishedFileQueryFilesRequest,
     PublishedFileQueryFilesResponse as ProtoPublishedFileQueryFilesResponse,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,

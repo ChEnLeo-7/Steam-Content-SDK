@@ -13,6 +13,8 @@ use crate::generated::authentication::{
     cpublished_file_can_subscribe_response as can_subscribe_response,
     cpublished_file_get_details_request as get_details_request,
     cpublished_file_get_details_response as get_details_response,
+    cpublished_file_get_user_files_request as get_user_files_request,
+    cpublished_file_get_user_files_response as get_user_files_response,
     cpublished_file_query_files_request as query_files_request,
     cpublished_file_query_files_response as query_files_response,
     epublished_file_query_type as query_type, published_file_details as details,
@@ -457,6 +459,139 @@ impl ProtoMessage for PublishedFileQueryFilesResponse {
     }
 }
 
+/// `PublishedFile.GetUserFiles#1`'s request, bounded to the fields this SDK sets.
+///
+/// `type` and `sortmethod` are strings whose accepted vocabulary is not in the locked schema, so this codec
+/// omits both and the service applies its own documented defaults (`myfiles` and `lastupdated`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileGetUserFilesRequest {
+    /// The account whose files are requested.
+    pub steam_id: u64,
+    /// The App whose Workshop is queried.
+    pub app_id: u32,
+    /// One-based page of results.
+    pub page: u32,
+    /// How many items one page may hold.
+    pub num_per_page: u32,
+}
+
+impl ProtoMessage for PublishedFileGetUserFilesRequest {
+    const FULL_NAME: &'static str = "CPublishedFile_GetUserFiles_Request";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.steam_id != 0 {
+            push_fixed64(
+                &mut output,
+                get_user_files_request::STEAMID,
+                self.steam_id,
+                limits,
+            )?;
+        }
+        if self.app_id != 0 {
+            push_u32(
+                &mut output,
+                get_user_files_request::APPID,
+                self.app_id,
+                limits,
+            )?;
+        }
+        if self.page != 0 {
+            push_u32(&mut output, get_user_files_request::PAGE, self.page, limits)?;
+        }
+        if self.num_per_page != 0 {
+            push_u32(
+                &mut output,
+                get_user_files_request::NUMPERPAGE,
+                self.num_per_page,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut request = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                get_user_files_request::STEAMID => request.steam_id = read_fixed64(field)?,
+                get_user_files_request::APPID => request.app_id = read_u32(field)?,
+                get_user_files_request::PAGE => request.page = read_u32(field)?,
+                get_user_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// `PublishedFile.GetUserFiles#1`'s response: how many files the account has and the page that came back.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileGetUserFilesResponse {
+    /// How many files the query matched in total.
+    pub total: u32,
+    /// The index the service started this page at.
+    pub start_index: u32,
+    /// The page the service returned.
+    pub published_file_details: Vec<PublishedFileDetails>,
+}
+
+impl ProtoMessage for PublishedFileGetUserFilesResponse {
+    const FULL_NAME: &'static str = "CPublishedFile_GetUserFiles_Response";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        repeated_count(self.published_file_details.len(), limits)?;
+        let mut output = Vec::new();
+        if self.total != 0 {
+            push_u32(
+                &mut output,
+                get_user_files_response::TOTAL,
+                self.total,
+                limits,
+            )?;
+        }
+        if self.start_index != 0 {
+            push_u32(
+                &mut output,
+                get_user_files_response::STARTINDEX,
+                self.start_index,
+                limits,
+            )?;
+        }
+        for item in &self.published_file_details {
+            push_message(
+                &mut output,
+                get_user_files_response::PUBLISHEDFILEDETAILS,
+                item,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut response = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                get_user_files_response::TOTAL => response.total = read_u32(field)?,
+                get_user_files_response::STARTINDEX => response.start_index = read_u32(field)?,
+                get_user_files_response::PUBLISHEDFILEDETAILS => {
+                    reserve_repeated(&mut response.published_file_details, limits)?;
+                    response
+                        .published_file_details
+                        .push(read_nested(field, limits)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(response)
+    }
+}
+
 /// `PublishedFile.CanSubscribe#1`'s request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileCanSubscribeRequest {
@@ -697,6 +832,44 @@ mod tests {
         )
         .unwrap();
         assert!(PublishedFileQueryFilesResponse::decode(&body, tight).is_err());
+    }
+
+    #[test]
+    fn the_user_files_pair_round_trips_and_omits_the_unlocked_strings() {
+        let request = PublishedFileGetUserFilesRequest {
+            steam_id: 76_561_197_999_999_999,
+            app_id: 431_960,
+            page: 1,
+            num_per_page: 8,
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileGetUserFilesRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+        // `type` and `sortmethod` are not written: the service's documented defaults apply instead of a
+        // string vocabulary this build cannot justify.
+        assert_eq!(get_user_files_request::TYPE, 6);
+        assert_eq!(get_user_files_request::SORTMETHOD, 7);
+        assert!(!encoded
+            .iter()
+            .any(|byte| (*byte as u32) == 6 || (*byte as u32) == 7));
+
+        let response = PublishedFileGetUserFilesResponse {
+            total: 3,
+            start_index: 8,
+            published_file_details: vec![PublishedFileDetails {
+                result: 1,
+                published_file_id: 1_513_497_429,
+                title: Some("A synthetic wallpaper".to_owned()),
+                ..PublishedFileDetails::default()
+            }],
+        };
+        let encoded = response.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileGetUserFilesResponse::decode(&encoded, limits()).expect("decodes"),
+            response
+        );
     }
 
     #[test]

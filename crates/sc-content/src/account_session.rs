@@ -11,6 +11,8 @@ use sc_protocol::{
     CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, PicsProductInfoDiagnostics,
     PollAuthSessionStatusRequest, ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
+    ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
+    ProtoPublishedFileGetUserFilesResponse,
     ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest,
     ProtoPublishedFileQueryFilesResponse, ProtoSecretString, SessionPersistence,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
@@ -2139,6 +2141,39 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .map_err(published_file_call_error)
     }
 
+    /// Lists one account's Workshop files for one App.
+    ///
+    /// `type` and `sortmethod` are deliberately not sent: the accepted vocabulary for both is a string set
+    /// that the locked schema does not name, so the service's own documented defaults apply instead of a
+    /// guessed value.
+    pub async fn read_published_file_user_files(
+        &self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+    ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated
+            || steam_id == 0
+            || app_id == 0
+            || !search_bounds_are_valid(page, num_per_page)
+        {
+            return Err(published_file_guard_error());
+        }
+        let request = PublishedFileGetUserFilesRequest {
+            steam_id,
+            app_id,
+            page,
+            num_per_page,
+        };
+        let mut client = self.client.lock().await;
+        client
+            .published_file_get_user_files(&request)
+            .await
+            .map_err(published_file_call_error)
+    }
+
     /// Asks whether the account could subscribe to one item.
     pub async fn read_published_file_can_subscribe(
         &self,
@@ -3706,6 +3741,15 @@ pub trait PublishedFileSource: Send + Sync {
         request: PublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>>;
 
+    /// Lists one account's Workshop files for one App.
+    fn published_file_user_files<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>;
+
     /// Asks whether the account could subscribe to one item.
     fn published_file_can_subscribe<'a>(
         &'a self,
@@ -3732,6 +3776,20 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         request: PublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>> {
         Box::pin(async move { self.search_published_files(request).await })
+    }
+
+    fn published_file_user_files<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>
+    {
+        Box::pin(async move {
+            self.read_published_file_user_files(steam_id, app_id, page, num_per_page)
+                .await
+        })
     }
 
     fn published_file_can_subscribe<'a>(
@@ -4053,6 +4111,12 @@ mod tests {
         ))));
         assert!(refusal(futures_block_on(
             provider.read_published_file_can_subscribe(1_513_497_429)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.read_published_file_user_files(76_561_197_999_999_999, 431_960, 1, 8)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.read_published_file_user_files(0, 431_960, 1, 8)
         )));
     }
 

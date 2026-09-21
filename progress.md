@@ -1823,3 +1823,27 @@ against this file's expectations. `sc-content` is at 118 tests; `check.sh` and t
 remains for Phase 9: author and personal content (`GetUserFiles`), subscribe and vote (which mutate account
 state and will be implemented without running them against a real account), comments (option B is not
 approved), and the live readings for details and search.
+
+### Author and personal content: typed, and honestly not yet advertised
+
+`PublishedFile.GetUserFiles#1` is now reachable end to end, with one deliberate omission:
+
+```text
+sc-proto     PublishedFileGetUserFilesRequest/Response (steamid, appid, page, numperpage)
+             `type` and `sortmethod` are NOT written: their accepted values are strings the locked schema
+             does not name, so the service's own documented defaults (`myfiles`, `lastupdated`) apply
+sc-protocol  published_file_get_user_files -> "PublishedFile.GetUserFiles#1"
+sc-content   read_published_file_user_files(steam_id, app_id, page, num_per_page)
+harness      workshop-user-files --account <name> --steam-id <id>
+```
+
+The codec test asserts both the round trip and that neither string field appears in the encoded bytes, so a
+later change that starts guessing those values has to fail a test first. The guard test covers the new read
+alongside the others: an unauthenticated session, a zero identity, a zero App and an out-of-bounds page are
+all refused before the wire.
+
+`SessionWorkshopProvider` still reports `AuthorItems` and `PersonalItems` as unsupported, and that is
+deliberate: the call sends no file-selection string, so what the service returns for another account - or for
+this account's own files - is a live question. Advertising the capability before a reading shows what it
+returns would be claiming behavior nothing observed. The harness mode answers that question, and the provider
+gains the two operations once it does.

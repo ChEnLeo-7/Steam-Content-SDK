@@ -28,6 +28,7 @@ pub use authentication::*;
 pub use published_file::{
     PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileDetails,
     PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
+    PublishedFileGetUserFilesRequest, PublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,

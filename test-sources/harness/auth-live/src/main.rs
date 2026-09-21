@@ -63,6 +63,7 @@ enum AccountProbe {
     WorkshopResolution,
     PublishedFileDetails,
     PublishedFileSearch,
+    PublishedFileUserFiles { steam_id: u64 },
     PicsDiagnosis,
     SessionLiveness,
     PicsEmesgProbe,
@@ -79,6 +80,7 @@ impl AccountProbe {
             Self::WorkshopResolution => "workshop_resolution",
             Self::PublishedFileDetails => "published_file_details",
             Self::PublishedFileSearch => "published_file_search",
+            Self::PublishedFileUserFiles { .. } => "published_file_user_files",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
@@ -260,6 +262,37 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::PublishedFileSearch,
             }
         }
+        Some("workshop-user-files") => {
+            // Lists one account's own Workshop files. The identity is a public SteamID64 the operator names,
+            // never a credential, and `type`/`sortmethod` are left to the service's documented defaults.
+            let flag = arguments.next().ok_or("workshop-user-files mode requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-user-files mode requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let id_flag = arguments
+                .next()
+                .ok_or("workshop-user-files mode requires --steam-id <id>")?;
+            if id_flag != "--steam-id" {
+                return Err("workshop-user-files mode requires --steam-id <id>".into());
+            }
+            let steam_id = arguments
+                .next()
+                .ok_or("steam id is required")?
+                .parse::<u64>()?;
+            if steam_id == 0 {
+                return Err("steam id must be non-zero".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::PublishedFileUserFiles { steam_id },
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -377,7 +410,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | content --account <name> [--transport tcp|wss] | manifest \
              --account <name> [--transport tcp|wss] | workshop-resolution --account <name> \
              [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
-             workshop-search --account <name> [--transport tcp|wss] | depot-key --account <name> \
+             workshop-search --account <name> [--transport tcp|wss] | workshop-user-files \
+             --account <name> --steam-id <id> [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
@@ -1256,6 +1290,41 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             Ok(receipt) => print_published_file_search(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_SEARCH_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+    }
+
+    if let AccountProbe::PublishedFileUserFiles { steam_id } = probe {
+        // One read on a session that has done nothing else, so a failure reports on this call rather than on a
+        // connection that sat idle; the typed read has no receipt to inspect for a transport cause.
+        match provider
+            .read_published_file_user_files(steam_id, 431_960, 1, 8)
+            .await
+        {
+            Ok(response) => println!(
+                "SC_WORKSHOP_USER_FILES steam_id={} app_id=431960 page=1 num_per_page=8 total={} start_index={} items={} first_item_id={:?} first_result={} any_preview={} any_banned={}",
+                steam_id,
+                response.total,
+                response.start_index,
+                response.published_file_details.len(),
+                response
+                    .published_file_details
+                    .first()
+                    .map(|item| item.published_file_id),
+                response
+                    .published_file_details
+                    .first()
+                    .map(|item| item.result)
+                    .unwrap_or(0),
+                response
+                    .published_file_details
+                    .iter()
+                    .any(|item| item.preview_url.is_some()),
+                response.published_file_details.iter().any(|item| item.banned),
+            ),
+            Err(error) => println!(
+                "SC_WORKSHOP_USER_FILES_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result
             ),
         }

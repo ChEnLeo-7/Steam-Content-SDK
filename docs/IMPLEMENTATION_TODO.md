@@ -1004,7 +1004,12 @@ Status: `[~]`
   operations, with a capability matrix that advertises exactly that. A query filter or sort this build cannot
   express is refused rather than dropped, so a caller is told instead of silently getting something else.
   Driving the provider through the seam's own `WorkshopClient` is what its tests assert, so the mapping
-  satisfies the seam's field-source, degradation and page-window contracts. Details and search also have
+  satisfies the seam's field-source, degradation and page-window contracts. Author and personal content now
+  has its typed read too (`read_published_file_user_files` over `PublishedFile.GetUserFiles#1`, with the
+  unlocked `type`/`sortmethod` strings deliberately omitted so the service's documented defaults apply), and
+  a harness mode `workshop-user-files --account <name> --steam-id <id>` reads one account's own files. The
+  provider does not advertise `AuthorItems` or `PersonalItems` yet: that waits on the live reading that shows
+  what the service's default file selection returns. Details and search also have
   typed calls and harness modes:
   `workshop-details` reads one item through `PublishedFile.GetDetails#1`, `workshop-search` runs a bounded
   text search through `PublishedFile.QueryFiles#1` (page and page size validated before any request, ranking

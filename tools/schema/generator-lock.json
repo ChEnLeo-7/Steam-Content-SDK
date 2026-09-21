@@ -88,7 +88,9 @@
         "CPublishedFile_Subscribe_Request",
         "CPublishedFile_CanSubscribe_Request",
         "CPublishedFile_CanSubscribe_Response",
-        "CPublishedFile_Vote_Request"
+        "CPublishedFile_Vote_Request",
+        "CPublishedFile_GetUserFiles_Request",
+        "CPublishedFile_GetUserFiles_Response"
       ]
     },
     {
@@ -100,6 +102,6 @@
   ],
   "output": {
     "path": "crates/sc-proto/src/generated/authentication.rs",
-    "sha256": "6551b0ba5ef7d854612df9816d11968d7429b6bce3f745bd399ffc80dafd1ab5"
+    "sha256": "2945e7fecf1c5130337693b17c71fdc74e6ce460304f13c066507d89b78e8569"
   }
 }

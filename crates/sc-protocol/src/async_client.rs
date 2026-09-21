@@ -13,7 +13,8 @@ use super::{
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
     ProtoPicsProductPackageInfoRequest, ProtoPublishedFileCanSubscribeRequest,
     ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
-    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
+    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
     ProtoPublishedFileQueryFilesResponse, ProtoSecretU64, RouteError, RouteOutcome,
     TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
     UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
@@ -1874,6 +1875,28 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             )
             .await?;
         Ok(ProtoPublishedFileQueryFilesResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Lists one account's Workshop files through `PublishedFile.GetUserFiles#1`.
+    pub async fn published_file_get_user_files(
+        &mut self,
+        request: &ProtoPublishedFileGetUserFilesRequest,
+    ) -> Result<ProtoPublishedFileGetUserFilesResponse, AsyncCmClientError> {
+        if request.steam_id == 0 || request.app_id == 0 || request.num_per_page == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.GetUserFiles#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileGetUserFilesResponse::decode(
             &response.body,
             self.config.proto_limits,
         )?)
