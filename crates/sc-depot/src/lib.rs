@@ -1388,6 +1388,54 @@ where
     count_chunk_checksums(chunks)
 }
 
+/// A short, redaction-safe descriptor of why a downloaded manifest was rejected.
+///
+/// It names the stage and a reason word only: no path, byte, size or field value from the document appears
+/// in it, which is what lets a live probe report why a real container was refused.
+pub fn downloaded_manifest_rejection(error: &DownloadedManifestError) -> &'static str {
+    match error {
+        DownloadedManifestError::Container(inner) => match inner {
+            ManifestContainerError::InvalidZip(reason) => reason,
+            ManifestContainerError::UnexpectedEntryCount { .. } => "container_entry_count",
+            ManifestContainerError::EntryLimitExceeded { .. } => "container_entry_limit",
+            ManifestContainerError::ContainerLimitExceeded { .. } => "container_size_limit",
+            ManifestContainerError::ZipCrcMismatch { .. } => "container_crc",
+            ManifestContainerError::ArithmeticOverflow => "container_overflow",
+            ManifestContainerError::UnsupportedMethod(_) => "container_method",
+        },
+        DownloadedManifestError::Manifest(inner) => match inner {
+            ContentManifestError::InvalidLimits => "manifest_limits",
+            ContentManifestError::InvalidDecodeLimits => "manifest_decode_limits",
+            ContentManifestError::DecodeFailed => "manifest_decode",
+            ContentManifestError::AllocationFailed => "manifest_allocation",
+            ContentManifestError::DecodedMemoryEstimateExceeded { .. } => "manifest_memory",
+            ContentManifestError::MissingMetadata(reason) => reason,
+            ContentManifestError::MissingSignature => "manifest_signature_missing",
+            ContentManifestError::FilenameDecryption(_) => "manifest_filename_decryption",
+            ContentManifestError::IdentityMismatch(reason) => reason,
+            ContentManifestError::FilenamesEncrypted => "manifest_filenames_encrypted",
+            ContentManifestError::TooManyFiles { .. } => "manifest_too_many_files",
+            ContentManifestError::TooManyChunks { .. } => "manifest_too_many_chunks",
+            ContentManifestError::TooManyTotalChunks { .. } => "manifest_too_many_total_chunks",
+            ContentManifestError::MissingFilename { .. } => "manifest_missing_filename",
+            ContentManifestError::MissingFileSize { .. } => "manifest_missing_file_size",
+            ContentManifestError::InvalidPath { .. } => "manifest_invalid_path",
+            ContentManifestError::PathCollision { .. } => "manifest_path_collision",
+            ContentManifestError::InvalidHash { .. } => "manifest_invalid_hash",
+            ContentManifestError::NonPortablePath { .. } => "manifest_non_portable_path",
+            ContentManifestError::UnsupportedLinkTarget { .. } => "manifest_link_target",
+            ContentManifestError::MissingChunkField { .. } => "manifest_missing_chunk_field",
+            ContentManifestError::InvalidChunkId { .. } => "manifest_invalid_chunk_id",
+            ContentManifestError::InvalidChunkLayout { .. } => "manifest_invalid_chunk_layout",
+            ContentManifestError::SizeLimitExceeded { .. } => "manifest_size_limit",
+            ContentManifestError::MetadataMismatch { .. } => "manifest_metadata_mismatch",
+            ContentManifestError::UniqueChunkCountMismatch { .. } => "manifest_unique_chunk_count",
+            // The remaining variants are structural rejections the descriptor already covers by stage.
+            _ => "manifest_rejected",
+        },
+    }
+}
+
 /// A downloaded manifest that could not be read.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DownloadedManifestError {

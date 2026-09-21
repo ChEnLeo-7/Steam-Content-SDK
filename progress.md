@@ -793,6 +793,27 @@ IPv6 ones, in the same run in which the reference's own client reported
 refused set, so no choice of address explains the difference, and the plain .NET client and curl were
 already shown to fail on the very same URL.
 
+**The defect was one character, and the capture found it.** A `tcpdump` of the reference's successful
+request and of this client's request showed the whole difference:
+
+```text
+reference (200): GET .../5/17677837847235535380?auth_key=1789996029-6661351062125975434-0-b0a915bf...
+this client:     GET .../5/17677837847235535380??expiration_time=1790006841&token=b2cb5061...
+```
+
+Steam grants the CDN token as a query fragment that already begins with `?` (`?auth_key=...`,
+`?t=...&k=...`, `?expiration_time=...&token=...`). The reference assigns it through `UriBuilder.Query`,
+which drops exactly one leading `?`; this client appended it verbatim and sent `??auth_key=...`, a
+malformed query every node answered with 403. The fragment now loses one leading `?` and is otherwise
+untouched, and the offline capture that had justified "verbatim" could not show this because its dummy
+token had no leading `?`. With the fix, a live run fetches real manifests:
+`received_bytes=919493 sha256=54c125cf...` for depot 431961 and `received_bytes=9643
+sha256=e1297b2c...` for depot 431966, each through `attempts=[... :ok]`.
+
+**What that run then showed is a parse rejection, not a fetch failure.** Both manifests arrived and both
+were refused by the local chain with `cause=Some(Protocol)`, so the probe now reports which stage refused
+them as a redaction-safe reason word in `parse_error`, and the next run names it.
+
 So the data-plane code path, its bounds and its counters are in place and tested offline, and the
 missing artifact is an environment that can carry one CDN request to the manifest. That is an
 ADR 0020 evidence-driven stop for this item, not a protocol question, and every reading above is

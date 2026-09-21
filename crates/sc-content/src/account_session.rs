@@ -1823,8 +1823,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 receipt.signature_bytes = summary.signature_bytes;
                 receipt.filenames_encrypted = summary.filenames_encrypted;
             }
-            Err(_) => {
+            Err(error) => {
                 receipt.cause = Some(AccountContentProbeCause::Protocol);
+                // Which stage refused the bytes, as a reason word with nothing from the document in it.
+                receipt.parse_error = Some(sc_depot::downloaded_manifest_rejection(&error));
             }
         }
         receipt.counters = client.counters();
@@ -3179,6 +3181,8 @@ pub struct ManifestReceipt {
     pub chunks_not_fetched: u32,
     /// The CDN node addresses this run tried, in the order it tried them.
     pub addresses_tried: Vec<String>,
+    /// Why the fetched bytes were refused, as a redaction-safe reason word.
+    pub parse_error: Option<&'static str>,
     /// One redacted line per server record the probe received, so node selection can be compared field by field
     /// with the reference. Hosts, tokens and paths never appear here.
     pub server_records: Vec<String>,
