@@ -530,6 +530,8 @@ pub enum HttpError {
     Cancelled,
     /// Other sanitized transport failure.
     Other,
+    /// A response this client refused to read, with a short word naming the check.
+    MalformedResponse(&'static str),
 }
 
 /// HTTP response body type returned by an injected client.
@@ -926,6 +928,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                 candidate,
                 failure: RetryFailure::InvalidResponse,
             },
+            HttpError::MalformedResponse(reason) => CdnError::Malformed { candidate, reason },
             HttpError::ConnectTimeout => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::ConnectTimeout,
@@ -1137,6 +1140,11 @@ pub enum CdnError {
     NoCandidateAvailable,
     /// Authorization was rejected after at most one refresh.
     Unauthorized { candidate: String, status: u16 },
+    /// A response this client refused to read, with a short word naming the check.
+    Malformed {
+        candidate: String,
+        reason: &'static str,
+    },
     /// A non-success status was returned.
     HttpStatus {
         candidate: String,
@@ -1172,6 +1180,7 @@ impl CdnError {
                 Some(failure.class())
             }
             Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
+            Self::Malformed { .. } => Some(RetryClass::FailoverCandidate),
             Self::Unauthorized { .. } => Some(RetryClass::FailoverCandidate),
             Self::InvalidResponse { .. } => Some(RetryClass::FailoverCandidate),
             Self::InvalidRangeResponse { .. } => Some(RetryClass::Permanent),
@@ -1190,6 +1199,12 @@ impl CdnError {
 impl fmt::Display for CdnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Malformed { candidate, reason } => {
+                write!(
+                    formatter,
+                    "CDN candidate {candidate} returned a response this client refused: {reason}"
+                )
+            }
             Self::InvalidAccessMaterial(reason) => {
                 write!(formatter, "invalid depot access: {reason}")
             }

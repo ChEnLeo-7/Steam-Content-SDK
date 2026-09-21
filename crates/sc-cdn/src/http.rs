@@ -409,7 +409,7 @@ struct ParsedHead {
 }
 
 fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| HttpError::Other)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| HttpError::MalformedResponse("head_utf8"))?;
     let mut lines = text.split("\r\n");
     let status_line = lines.next().ok_or(HttpError::Other)?;
     let mut status_parts = status_line.split_whitespace();
@@ -423,9 +423,9 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
         .next()
         .ok_or(HttpError::Other)?
         .parse::<u16>()
-        .map_err(|_| HttpError::Other)?;
+        .map_err(|_| HttpError::MalformedResponse("status_code"))?;
     if !(100..=599).contains(&status) {
-        return Err(HttpError::Other);
+        return Err(HttpError::MalformedResponse("status_range"));
     }
     let mut headers = Vec::new();
     let mut declared_length = None;
@@ -436,7 +436,9 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
         if line.is_empty() {
             break;
         }
-        let (name, value) = line.split_once(':').ok_or(HttpError::Other)?;
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(HttpError::MalformedResponse("header_separator"))?;
         let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("content-length") {
             if declared_length.is_some() {
@@ -446,7 +448,7 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
         }
         if name.eq_ignore_ascii_case("transfer-encoding") {
             if !value.eq_ignore_ascii_case("chunked") {
-                return Err(HttpError::Other);
+                return Err(HttpError::MalformedResponse("transfer_encoding"));
             }
             chunked = true;
         }

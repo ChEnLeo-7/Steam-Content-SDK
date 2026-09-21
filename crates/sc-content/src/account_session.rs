@@ -1783,6 +1783,9 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
         } => ("http_status", Some(*status), Some(format!("{failure:?}"))),
         CdnError::Transport { failure, .. } => ("transport", None, Some(format!("{failure:?}"))),
         CdnError::Unauthorized { status, .. } => ("unauthorized", Some(*status), None),
+        CdnError::Malformed { reason, .. } => {
+            ("malformed_response", None, Some((*reason).to_owned()))
+        }
         CdnError::Proxy { .. } => ("proxy", None, None),
         CdnError::InvalidResponse { error, .. } => {
             ("invalid_response", None, Some(format!("{error:?}")))
