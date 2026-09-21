@@ -195,6 +195,15 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 RetryAdvice::Never,
             )
         })?;
+        // The service counts whole pages, so a window that starts inside one cannot be asked for. Refusing it
+        // is the only honest answer: rounding down would return different entries than the caller requested.
+        if page.limit == 0 || page.offset % page.limit != 0 {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the page window must start on a page boundary",
+                RetryAdvice::Never,
+            ));
+        }
         let num_per_page = u32::try_from(page.limit).map_err(|_| {
             WorkshopError::new(
                 WorkshopErrorCode::InvalidInput,
@@ -234,12 +243,27 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
         response: sc_protocol::ProtoPublishedFileQueryFilesResponse,
         request: PageRequest,
     ) -> Sourced<WorkshopPage<WorkshopSummary>> {
+        // The service's own item count decides where the next window starts, so an entry this provider drops
+        // still advances pagination; the page the caller sees holds only items the service answered about.
+        let returned = u64::try_from(response.published_file_details.len()).unwrap_or(u64::MAX);
+        let mut dropped = false;
+        let mut banned = false;
         let items: Vec<WorkshopSummary> = response
             .published_file_details
             .iter()
+            .filter(|item| {
+                if item.result == 1 {
+                    banned |= item.banned;
+                    true
+                } else {
+                    // An entry the service refused is not an item: reporting it would present a refusal as
+                    // content, so it is dropped and the page says a field was unavailable.
+                    dropped = true;
+                    false
+                }
+            })
             .map(|item| summary_from_published_file(item).value)
             .collect();
-        let returned = u64::try_from(items.len()).unwrap_or(u64::MAX);
         let total = u64::from(response.total);
         let more = request
             .offset
@@ -253,10 +277,12 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
             .filter(|next| next.end().is_ok());
         // One degradation covers every field the mapping left unknown: the report is per source, not per
         // field, and a page whose first item carried an unavailable field says so once.
-        let degraded = response
-            .published_file_details
-            .first()
-            .is_some_and(|item| !summary_from_published_file(item).report.degraded.is_empty());
+        let degraded = dropped
+            || banned
+            || response
+                .published_file_details
+                .first()
+                .is_some_and(|item| !summary_from_published_file(item).report.degraded.is_empty());
         Sourced {
             value: WorkshopPage {
                 items,
@@ -667,6 +693,104 @@ mod tests {
                 limit: 2
             }
         );
+    }
+
+    #[test]
+    fn a_search_carries_the_tag_match_mode_and_the_tags_through_to_the_request() {
+        // The request log is the evidence: "any tag" must not reach the service as "all tags".
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let query = |tag_match| WorkshopQuery {
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                tags: vec![sc_workshop::WorkshopTag::new("Synthetic").expect("tag")],
+                tag_match,
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 4).expect("page"),
+            ..WorkshopQuery::default()
+        };
+        block_on(provider.search(query(TagMatch::All))).expect("search");
+        block_on(provider.search(query(TagMatch::Any))).expect("search");
+        let requests = source.requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].required_tags, vec!["Synthetic".to_owned()]);
+        assert!(requests[0].match_all_tags);
+        assert!(!requests[1].match_all_tags);
+        // The service numbers pages from one while the seam counts entries from zero.
+        assert_eq!(requests[0].page, 1);
+        assert_eq!(requests[0].num_per_page, 4);
+    }
+
+    #[test]
+    fn a_page_window_that_starts_inside_a_page_is_refused() {
+        // The service counts whole pages, so a window starting at entry three of a four-entry page cannot be
+        // asked for; rounding it down would return different entries than the caller requested.
+        let provider = provider(SyntheticSource::new(vec![item(1)], 1));
+        let refused = block_on(provider.search(WorkshopQuery {
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(3, 4).expect("page"),
+            ..WorkshopQuery::default()
+        }))
+        .expect_err("must refuse a partial window");
+        assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn an_entry_the_service_refused_is_dropped_and_pagination_still_advances() {
+        // One entry answered with a non-success result, two answered normally: the page holds the two, the
+        // report says a field was unavailable, and the next window still starts after all three entries.
+        let mut refused = item(2);
+        refused.result = 9;
+        let provider = provider(SyntheticSource::new(vec![item(1), refused, item(3)], 5));
+        let result = block_on(provider.search(WorkshopQuery {
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 4).expect("page"),
+            ..WorkshopQuery::default()
+        }))
+        .expect("search");
+        assert_eq!(result.value.items.len(), 2);
+        assert_eq!(result.value.items[0].id, WorkshopId::new(1));
+        assert_eq!(result.value.items[1].id, WorkshopId::new(3));
+        assert_eq!(
+            result.value.next,
+            Some(PageRequest {
+                offset: 3,
+                limit: 4
+            }),
+            "the next window follows the service's own count, not the filtered page"
+        );
+        assert_eq!(result.report.degraded.len(), 1);
+    }
+
+    #[test]
+    fn a_page_with_no_items_offers_no_next_window() {
+        let provider = provider(SyntheticSource::new(Vec::new(), 0));
+        let result = block_on(provider.search(WorkshopQuery {
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(431_960)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 4).expect("page"),
+            ..WorkshopQuery::default()
+        }))
+        .expect("search");
+        assert!(result.value.items.is_empty());
+        assert_eq!(result.value.next, None);
+        assert_eq!(
+            result.value.total,
+            Field::Value {
+                value: 0,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert!(result.report.degraded.is_empty());
     }
 
     #[test]

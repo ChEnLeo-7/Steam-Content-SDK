@@ -84,7 +84,8 @@ pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<
     let field = |value: Option<u64>| present(value);
     // Every summary carries at least one unavailable field: the file-type meaning this build refuses to
     // guess. An absent field and a refused tag are the same kind of unavailability, and the report is per
-    // source rather than per field, so one entry covers them.
+    // source rather than per field, so one entry covers them. A banned item is degraded too, because this
+    // model has no field that says a service marked the item as banned.
     let degraded = true;
     let summary = WorkshopSummary {
         id: WorkshopId::new(item.published_file_id),

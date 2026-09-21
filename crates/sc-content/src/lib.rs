@@ -3251,9 +3251,12 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let engine =
-                ContentEngine::new(ContentEngineOptions::default().with_session_provider(provider))
-                    .unwrap();
+            // The provider is kept so the test can call the trait's own pump after the engine takes a handle.
+            let engine_provider: Arc<dyn SessionProvider> = provider.clone();
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(engine_provider),
+            )
+            .unwrap();
             engine.start().unwrap();
             let session = engine.session();
 
@@ -3268,6 +3271,12 @@ mod tests {
             // reports `Some(0)` rather than `None`.
             assert_eq!(counters.channel_bytes_received, Some(0));
             assert_eq!(counters.last_failure_stage, None);
+            // A provider with no data plane to keep alive uses the trait's own pump, which reports an idle
+            // link rather than an unsupported operation: a host that drains every session needs no special
+            // case for this one. The engine still gates maintenance by the capability the provider
+            // advertises, so through the engine an anonymous session reports it as unsupported.
+            assert!(matches!(provider.pump().await, Ok(SessionPump::Idle)));
+            assert!(session.pump().await.is_err());
             assert!(metrics.has_counters());
 
             let rendered = format!("{metrics:?}");

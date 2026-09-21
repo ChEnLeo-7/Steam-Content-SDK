@@ -1909,3 +1909,38 @@ SC_SESSION_MAINTENANCE steps=<n> heartbeats=<n> reconnects=<n> pump_reads=<n> me
 The live expectation is now precise: a `manifest` run should read both depots with `cause=None` **without** an
 `SC_PROBE_RECOVERY` line, and `pump_reads` should be non-zero because the loop drained the socket while the
 chunks were fetched. The recovery helper stays as the field safety net for a peer that closes anyway.
+
+### Fixtures that pin the awkward cases, and two silent wrongs they found
+
+Writing the synthetic cases for the search path found two places where the provider would have been quietly
+wrong rather than refusing:
+
+```text
+a window starting inside a page   -> was rounded down to the page start, returning different entries than
+                                     the caller asked for; now InvalidInput
+an entry the service refused      -> was mapped like any other item, presenting a refusal as content; now
+                                     dropped, the page reports FieldUnavailable, and the next window still
+                                     starts after the service's own count so nothing is skipped
+```
+
+The new cases all run against the synthetic source, and the tag one reads the request log rather than the
+response, because the point is what the provider sent:
+
+```text
+a_search_carries_the_tag_match_mode_and_the_tags_through_to_the_request
+  requests[0].required_tags == ["Synthetic"], match_all_tags == true   (TagMatch::All)
+  requests[1].match_all_tags == false                                  (TagMatch::Any)
+  page == 1, num_per_page == 4                                         (service counts from one)
+a_page_window_that_starts_inside_a_page_is_refused                     -> InvalidInput
+an_entry_the_service_refused_is_dropped_and_pagination_still_advances   -> 2 items, next offset 3, degraded
+a_page_with_no_items_offers_no_next_window                              -> no next, total 0, not degraded
+```
+
+One more fixture pins the trait's default so a host that drains every session needs no special case:
+
+```text
+AnonymousSessionProvider::pump()  -> Ok(SessionPump::Idle)   (the trait's own default)
+engine.session().pump()           -> Err                     (the engine gates maintenance by capability)
+```
+
+`sc-content` is at 123 tests; `check.sh` passes.

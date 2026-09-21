@@ -1008,6 +1008,9 @@ Status: `[~]`
   has its typed read too (`read_published_file_user_files` over `PublishedFile.GetUserFiles#1`, with the
   unlocked `type`/`sortmethod` strings deliberately omitted so the service's documented defaults apply), and
   a harness mode `workshop-user-files --account <name> --steam-id <id>` reads one account's own files. The
+  search path refuses a window that does not start on a page boundary rather than rounding it, drops entries
+  the service answered with a non-success result and reports the page as degraded, and keeps pagination on
+  the service's own count so a dropped entry cannot skip an item. The
   provider does not advertise `AuthorItems` or `PersonalItems` yet: that waits on the live reading that shows
   what the service's default file selection returns. Subscription is implemented as the one operation that
   changes account state: `Subscribe#1` and `Unsubscribe#1` share a request body, so the direction is which
