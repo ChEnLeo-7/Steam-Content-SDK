@@ -1325,7 +1325,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let id = format!("cdn-{index}");
             // A name that resolves to both families can be decided by the family the client picks, which no
             // other reading in this receipt shows.
-            let (mut ipv4, mut ipv6) = (0_u32, 0_u32);
+            let (mut ipv4, mut ipv6, mut fake_addresses) = (0_u32, 0_u32, 0_u32);
             {
                 use std::net::ToSocketAddrs;
                 if let Ok(addresses) = (host.as_str(), 80_u16).to_socket_addrs() {
@@ -1335,14 +1335,26 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         } else {
                             ipv6 = ipv6.saturating_add(1);
                         }
+                        // A fake-IP router answers with addresses from the benchmark range; a connection to
+                        // one of those is taken over by the router, while any other address goes out directly.
+                        let fake = match address.ip() {
+                            std::net::IpAddr::V4(value) => {
+                                value.octets()[0] == 198 && matches!(value.octets()[1], 18 | 19)
+                            }
+                            std::net::IpAddr::V6(value) => (value.segments()[0] & 0xfe00) == 0xfc00,
+                        };
+                        if fake {
+                            fake_addresses = fake_addresses.saturating_add(1);
+                        }
                     }
                 }
             }
             receipt.server_records.push(format!(
-                "{id} host_len={} ipv4={} ipv6={} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
+                "{id} host_len={} ipv4={} ipv6={} fake={} source_id={:?} cell_id={:?} load={:?} vhost_present={} vhost_differs={} china_only={:?} https_support={:?}",
                 host.len(),
                 ipv4,
                 ipv6,
+                fake_addresses,
                 server.source_id,
                 server.cell_id,
                 server.load,
