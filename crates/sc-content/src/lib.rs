@@ -93,7 +93,7 @@ pub use wire::{
     is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,
     CONTENT_EVENT_RECORDS, DOWNLOAD_OUTCOMES, WIRE_VERSION,
 };
-pub use workshop_session::SessionWorkshopProvider;
+pub use workshop_session::{SessionPublishedFileSource, SessionWorkshopProvider};
 
 /// A boxed asynchronous operation used by injected providers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -254,6 +254,9 @@ pub struct ContentEngineOptions {
     pub account_password_provider: Option<Arc<dyn AccountPasswordProvider>>,
     /// Optional Workshop implementation supplied by the host application.
     pub workshop_provider: Option<Arc<dyn WorkshopProvider>>,
+    /// Whether the Workshop facade should be built over the injected session instead of over a separately
+    /// supplied Workshop provider. Set by [`ContentEngineOptions::with_session_workshop_provider`].
+    pub workshop_from_session: bool,
     /// Optional hook used to cancel or close provider-owned background activity.
     pub provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
     /// Platform ports configured by the host. This is descriptive until a live provider requires a
@@ -311,6 +314,19 @@ impl ContentEngineOptions {
     /// Installs an injected Workshop provider.
     pub fn with_workshop_provider(mut self, provider: Arc<dyn WorkshopProvider>) -> Self {
         self.workshop_provider = Some(provider);
+        self.workshop_from_session = false;
+        self
+    }
+
+    /// Builds the Workshop facade over the injected session, so a host that already supplies a session
+    /// does not have to assemble a Workshop provider from it.
+    ///
+    /// This is the composition Phase 9's exit gate asks for: one session, one Workshop interface. The
+    /// published-file reads the facade needs are part of the session contract; a session that implements
+    /// none of them reports them as unsupported rather than inventing results. A separately supplied
+    /// Workshop provider still wins, because a host that named one meant it.
+    pub fn with_session_workshop_provider(mut self) -> Self {
+        self.workshop_from_session = true;
         self
     }
 
@@ -1053,6 +1069,56 @@ pub trait SessionProvider: Send + Sync {
         })
     }
 
+    /// Reads Workshop item details through the published-file service.
+    ///
+    /// The default reports an unsupported operation, so a session that predates this read keeps compiling and
+    /// a Workshop facade built over it reports the operation as missing instead of inventing an answer.
+    fn published_file_details<'a>(
+        &'a self,
+        _app_id: Option<u32>,
+        _published_file_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<sc_protocol::ProtoPublishedFileDetails>, SessionError>> {
+        Box::pin(async { Err(unsupported_read("published_file_details")) })
+    }
+
+    /// Searches one App's Workshop through the published-file service.
+    fn published_file_search<'a>(
+        &'a self,
+        _request: sc_protocol::ProtoPublishedFileQueryFilesRequest,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoPublishedFileQueryFilesResponse, SessionError>>
+    {
+        Box::pin(async { Err(unsupported_read("published_file_search")) })
+    }
+
+    /// Lists one account's Workshop files through the published-file service.
+    fn published_file_user_files<'a>(
+        &'a self,
+        _steam_id: u64,
+        _app_id: u32,
+        _page: u32,
+        _num_per_page: u32,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, SessionError>>
+    {
+        Box::pin(async { Err(unsupported_read("published_file_user_files")) })
+    }
+
+    /// Subscribes to or unsubscribes from one item.
+    fn published_file_set_subscribed<'a>(
+        &'a self,
+        _published_file_id: u64,
+        _subscribed: bool,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(unsupported_read("published_file_set_subscribed")) })
+    }
+
+    /// Asks whether the account could subscribe to one item.
+    fn published_file_can_subscribe<'a>(
+        &'a self,
+        _published_file_id: u64,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        Box::pin(async { Err(unsupported_read("published_file_can_subscribe")) })
+    }
+
     /// Reads whatever the peer has already sent, without sending anything.
     ///
     /// A heartbeat is a write, and a peer closes a connection whose socket is never drained, so a host that
@@ -1114,6 +1180,13 @@ pub enum SessionMaintenance {
     ///
     /// A session that Steam has already ended must not keep reporting `Authenticated`.
     SessionEnded { result: Option<i32> },
+}
+
+/// The typed rejection a session that does not implement a published-file read produces.
+fn unsupported_read(operation: &'static str) -> SessionError {
+    SessionError::UnsupportedSchema {
+        capability: ServiceCapability(operation.to_owned()),
+    }
 }
 
 /// What one session pump observed.
@@ -1516,8 +1589,18 @@ impl ContentEngine {
             .session_provider
             .as_ref()
             .map(|provider| provider.capabilities());
-        let workshop_capabilities = options
-            .workshop_provider
+        // A host that asked for the session-backed Workshop facade gets one here, after the session provider
+        // is known, so the two builder calls do not have to be written in a particular order.
+        let workshop_provider = match (options.workshop_provider, options.workshop_from_session) {
+            (Some(provider), _) => Some(provider),
+            (None, true) => options.session_provider.as_ref().map(|session| {
+                Arc::new(SessionWorkshopProvider::new(Arc::new(
+                    SessionPublishedFileSource::new(Arc::clone(session)),
+                ))) as Arc<dyn WorkshopProvider>
+            }),
+            (None, false) => None,
+        };
+        let workshop_capabilities = workshop_provider
             .as_ref()
             .map(|provider| provider.capabilities());
         Ok(Self {
@@ -1525,7 +1608,7 @@ impl ContentEngine {
             download_provider: options.download_provider,
             stream_provider: options.stream_provider,
             session_provider: options.session_provider,
-            workshop_provider: options.workshop_provider,
+            workshop_provider,
             session_capabilities,
             workshop_capabilities,
             lifecycle: Arc::new(ControlPlaneLifecycle {
@@ -3225,6 +3308,83 @@ mod tests {
             assert_eq!(session.state().unwrap(), SessionState::Authenticated);
 
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn the_engine_builds_the_workshop_facade_over_an_injected_session() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                AsyncTcpChannel, AsyncTcpChannelConfig, CmClientConfig, CmDiscovery, CmEndpoint,
+                CmTransport, DiscoveryCandidate, DiscoveryConnectPolicy,
+            };
+
+            let endpoint = CmEndpoint::new("127.0.0.1", 1, CmTransport::Tcp).unwrap();
+            let discovery =
+                CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint, 0)], 3).unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider: Arc<dyn SessionProvider> = Arc::new(
+                AnonymousSessionProvider::new(
+                    channel,
+                    CmClientConfig::default(),
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    1,
+                    16,
+                )
+                .unwrap(),
+            );
+
+            // Without the session-backed option the facade has no provider, which is what a host that
+            // supplied only a session used to get.
+            let without = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(Arc::clone(&provider)),
+            )
+            .unwrap();
+            assert!(without.workshop().capabilities().is_err());
+
+            // With it, the facade is built over that session and advertises exactly what the session-backed
+            // provider implements.
+            let explicit_session = Arc::clone(&provider);
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(provider)
+                    .with_session_workshop_provider(),
+            )
+            .unwrap();
+            let capabilities = engine
+                .workshop()
+                .capabilities()
+                .expect("a session-backed facade reports capabilities");
+            assert!(capabilities.supports(WorkshopCapability::Details));
+            assert!(capabilities.supports(WorkshopCapability::Search));
+            assert!(capabilities.supports(WorkshopCapability::Subscribe));
+            assert!(!capabilities.supports(WorkshopCapability::Comments));
+
+            // The read reaches the session, which does not implement it, so the facade reports the failure
+            // instead of fabricating an item.
+            let refused = engine
+                .workshop()
+                .details(WorkshopId::new(1))
+                .await
+                .expect_err("this session does not implement the read");
+            match refused {
+                ContentError::Workshop(error) => {
+                    assert_eq!(error.code, sc_workshop::WorkshopErrorCode::InvalidInput);
+                }
+                other => panic!("expected a Workshop error, got {other:?}"),
+            }
+
+            // A separately supplied provider still wins over the session-backed one.
+            let explicit = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_workshop_provider()
+                    .with_workshop_provider(Arc::new(SessionWorkshopProvider::new(Arc::new(
+                        SessionPublishedFileSource::new(explicit_session),
+                    )))),
+            )
+            .unwrap();
+            assert!(explicit.workshop().capabilities().is_ok());
         });
     }
 

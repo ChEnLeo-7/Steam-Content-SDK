@@ -864,7 +864,11 @@ Range APIs independent of transport.
 Status: `[~]`
 
 - [x] Establish `sc-runtime` and `sc-content` lifecycle/provider seams.
-- [~] Add Rust-owned composition of real session, control plane, CDN, download, storage, and stream.
+- [~] Add Rust-owned composition of real session, control plane, CDN, download, storage, and stream. The
+  Workshop plane now composes too: `ContentEngineOptions::with_session_workshop_provider` builds the Workshop
+  facade over the injected session, so a host that supplies one session gets one Workshop interface instead of
+  assembling a provider by hand. The published-file reads are part of the session contract with unsupported
+  defaults, and `SessionPublishedFileSource` adapts any injected session to what the facade needs.
   The versioned application command/event vocabulary, platform-port report, and an anonymous CM
   session provider now compose discovery, CM logon, typed state events, heartbeat configuration, and
   logout through the high-level `ContentEngine`. `ContentEngineOptions` can construct this provider
@@ -981,7 +985,8 @@ Status: `[~]`
 
 - [x] Establish provider-backed details/search/comments/author/personal/subscribe/favorite seams,
   pagination validation, degradation reporting, and redacted errors.
-- [ ] Implement live typed Workshop dispatch. Started: the published-file schema path is locked
+- [ ] Implement live typed Workshop dispatch. The engine now exposes the facade over the session, so
+  `engine.workshop()` works with no host-side assembly. Started: the published-file schema path is locked
   (`docs/schema-review-request-workshop.md`, option A), `sc-proto` carries bounded codecs for
   `PublishedFile.GetDetails#1` whose field numbers are the generated descriptor constants, `sc-protocol`
   sends the method, and `sc-content` exposes `probe_published_file_details`, a redacted receipt that reports

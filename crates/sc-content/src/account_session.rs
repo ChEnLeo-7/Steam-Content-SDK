@@ -3215,6 +3215,66 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         Box::pin(async move { AccountSessionProvider::pump(self).await })
     }
 
+    fn published_file_details<'a>(
+        &'a self,
+        app_id: Option<u32>,
+        published_file_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_details(app_id, published_file_ids)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_search<'a>(
+        &'a self,
+        request: PublishedFileQueryFilesRequest,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, SessionError>> {
+        Box::pin(async move {
+            self.search_published_files(request)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_user_files<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_user_files(steam_id, app_id, page, num_per_page)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_set_subscribed<'a>(
+        &'a self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            self.set_published_file_subscribed(published_file_id, subscribed)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_can_subscribe<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_can_subscribe(published_file_id)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn restore_session<'a>(
         &'a self,
         account_name: &'a str,
@@ -3761,6 +3821,22 @@ fn published_file_guard_error() -> AccountContentProbeError {
         product_info_pages_received: None,
         product_info_response_pending: None,
         product_info_diagnostics: None,
+    }
+}
+
+/// The session-level error that stands for one probe cause.
+///
+/// A transport cause stays transport-shaped so a Workshop caller still sees a retryable failure; everything
+/// else is reported as an unsupported or refused read rather than a connection problem.
+fn session_error_for(cause: AccountContentProbeCause) -> SessionError {
+    match cause {
+        AccountContentProbeCause::RemoteClosed
+        | AccountContentProbeCause::ReadTimeout
+        | AccountContentProbeCause::TransportIo
+        | AccountContentProbeCause::TransportOther => SessionError::AdapterFailure,
+        _ => SessionError::UnsupportedSchema {
+            capability: ServiceCapability("published_file_read".to_owned()),
+        },
     }
 }
 

@@ -1944,3 +1944,26 @@ engine.session().pump()           -> Err                     (the engine gates m
 ```
 
 `sc-content` is at 123 tests; `check.sh` passes.
+
+### The engine builds the Workshop facade over the session
+
+Phase 9's exit gate asks for one high-level interface, and the facade existed but only when a host assembled a
+Workshop provider itself. Now the composition root does it:
+
+```text
+ContentEngineOptions::default()
+    .with_session_provider(session)
+    .with_session_workshop_provider()   -> engine.workshop() reports capabilities and serves reads
+```
+
+Three pieces make that work. The published-file reads are part of the session contract, with defaults that
+report them as unsupported, so a session that predates them keeps compiling and a facade built over it reports
+the operation as missing rather than inventing an answer. `SessionPublishedFileSource` adapts any injected
+session to what the facade needs, mapping a session-level failure back into the seam's typed error. And the
+engine builds the provider in its constructor, after the session provider is known, so the two builder calls
+do not have to be written in a particular order; a separately supplied Workshop provider still wins.
+
+The test drives the whole path with the anonymous session provider: without the option the facade reports
+unsupported, with it the facade advertises exactly Details, Search and Subscribe, a read reaches the session
+and reports its refusal as a Workshop error rather than as an item, and an explicitly supplied provider still
+takes precedence. `sc-content` is at 124 tests; `check.sh` passes.

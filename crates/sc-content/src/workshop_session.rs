@@ -97,6 +97,114 @@ fn unsupported() -> WorkshopError {
     )
 }
 
+/// Adapts an injected session to the published-file reads a Workshop facade needs.
+///
+/// The composition root uses this so a host that supplies one session gets one Workshop interface: the reads
+/// are part of the session contract, and a session that does not implement one reports it as unsupported
+/// rather than inventing an answer.
+pub struct SessionPublishedFileSource {
+    session: Arc<dyn crate::SessionProvider>,
+}
+
+impl SessionPublishedFileSource {
+    /// Wraps an injected session.
+    pub fn new(session: Arc<dyn crate::SessionProvider>) -> Self {
+        Self { session }
+    }
+}
+
+/// The typed rejection one session-level failure becomes for the seam.
+fn probe_error(error: crate::SessionError) -> AccountContentProbeError {
+    let cause = match error {
+        crate::SessionError::NotConnected { .. } | crate::SessionError::Closed => {
+            AccountContentProbeCause::TransportOther
+        }
+        _ => AccountContentProbeCause::Protocol,
+    };
+    AccountContentProbeError {
+        stage: crate::AccountContentProbeStage::PublishedFileDetails,
+        cause,
+        result: None,
+        product_info_pages_received: None,
+        product_info_response_pending: None,
+        product_info_diagnostics: None,
+    }
+}
+
+impl PublishedFileSource for SessionPublishedFileSource {
+    fn published_file_details<'a>(
+        &'a self,
+        app_id: Option<u32>,
+        published_file_ids: &'a [u64],
+    ) -> crate::BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>
+    {
+        Box::pin(async move {
+            self.session
+                .published_file_details(app_id, published_file_ids)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_search<'a>(
+        &'a self,
+        request: QueryFilesRequest,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<sc_protocol::ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_search(request)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_set_subscribed<'a>(
+        &'a self,
+        published_file_id: u64,
+        subscribed: bool,
+    ) -> crate::BoxFuture<'a, Result<(), AccountContentProbeError>> {
+        Box::pin(async move {
+            self.session
+                .published_file_set_subscribed(published_file_id, subscribed)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_user_files<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_user_files(steam_id, app_id, page, num_per_page)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_can_subscribe<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> crate::BoxFuture<'a, Result<bool, AccountContentProbeError>> {
+        Box::pin(async move {
+            self.session
+                .published_file_can_subscribe(published_file_id)
+                .await
+                .map_err(probe_error)
+        })
+    }
+}
+
 /// A Workshop provider whose reads come from the real session.
 pub struct SessionWorkshopProvider<S: PublishedFileSource + ?Sized> {
     source: Arc<S>,
