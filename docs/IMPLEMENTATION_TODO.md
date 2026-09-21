@@ -403,6 +403,16 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   `progress.md` as an open reconciliation point about which section each read receives rather than
   explained away.
 
+  **The reconciliation point is resolved, and it was this probe's own defect.** A test written to pin the
+  fingerprint of a partial section showed the real cause instead: `collect_depot_ids` walks only the
+  **binary** KeyValues shape and returns `UnknownType` on a **text** document, which live AppInfo buffers
+  are, so that probe silently reported zero depots while `workshop_depot`, whose reader dispatches on the
+  document's shape, read the same buffer correctly. The probe now reads through the dispatching
+  `read_product_info`, and the receipt reports the section's own counts - `buffer_bytes`, `has_depots`,
+  `depot_section_keys`, `numeric_depot_keys` - so a genuinely absent or partial document can never again be
+  mistaken for an App that declares no depots. A test pins the partial-section fingerprint (a `depots`
+  object whose only child is `workshopdepot` yields no depot identities while keeping its named key).
+
   **An explicit outbound proxy is now supported, because this environment needs one.** The transport
   rejected every non-direct policy; it now reaches a target through a caller-named endpoint:
   `ProxyPolicy::Http { host, port }` sends a plain request with an absolute request target

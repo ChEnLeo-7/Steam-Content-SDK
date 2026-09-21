@@ -2095,9 +2095,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .find(|entry| entry.app_id == Some(app_id))
             .and_then(|entry| entry.buffer.as_deref())
             .unwrap_or_default();
-        let depot_ids = crate::collect_depot_ids(buffer)
-            .map(|structure| structure.depot_ids)
-            .unwrap_or_default();
+        // The structural facts of the document this call actually received, so a partial or delta
+        // response cannot be mistaken for an App that declares no depots.
+        probe.buffer_bytes = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
+        // The reader that dispatches on the document's shape, not the binary-only walker: live AppInfo
+        // buffers are text KeyValues, and the binary walker rejects them outright, which silently left this
+        // probe reporting no depots while `workshop_depot`, which does dispatch, read the same buffer fine.
+        let (structure, _names) = read_product_info(buffer, 64).unwrap_or_default();
+        probe.has_depots = structure.has_depots;
+        probe.depot_section_keys = structure.depot_section_keys;
+        probe.numeric_depot_keys = structure.depot_section_numeric_keys;
+        let depot_ids = structure.depot_ids;
         probe.depots = u32::try_from(depot_ids.len()).unwrap_or(u32::MAX);
         probe.workshop_depot = crate::workshop_depot(buffer).ok().flatten();
         probe.published_file_is_depot = u32::try_from(published_file_id)
@@ -3334,6 +3342,14 @@ pub struct WorkshopResolutionProbe {
     pub depot_sources: Vec<String>,
     /// How many depots the document declared.
     pub depots: u32,
+    /// How many bytes the document this call received held.
+    pub buffer_bytes: u64,
+    /// Whether that document declared a `depots` section at all.
+    pub has_depots: bool,
+    /// Direct child keys that section held.
+    pub depot_section_keys: u32,
+    /// How many of those keys were numeric, the shape that carries a depot identity.
+    pub numeric_depot_keys: u32,
     /// What stopped the reading, when something did.
     pub cause: Option<AccountContentProbeCause>,
     /// Counters observed while reading.

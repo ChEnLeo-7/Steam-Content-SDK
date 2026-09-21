@@ -1449,6 +1449,31 @@ mod tests {
     }
 
     #[test]
+    fn a_depots_section_with_no_numeric_keys_yields_no_depot_but_keeps_its_own_keys() {
+        // The fingerprint a partial or delta AppInfo response would leave: the section is present and carries
+        // its named key, while no numeric child key - the shape that carries a depot identity - appears. A
+        // live reading with `depots=0` and a named `workshopdepot` is exactly this shape, which is why the
+        // probe now reports the section's own counts instead of only the identities it collected.
+        let mut document = br#"
+"appinfo"
+{
+	"depots"
+	{
+		"workshopdepot"		"431960"
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        let (structure, _names) = read_product_info(&document, 64).unwrap();
+        assert!(structure.depot_ids.is_empty());
+        assert!(structure.has_depots);
+        assert_eq!(structure.depot_section_keys, 1);
+        assert_eq!(structure.depot_section_numeric_keys, 0);
+        assert_eq!(workshop_depot(&document).unwrap(), Some(431_960));
+    }
+
+    #[test]
     fn resolves_a_text_appinfo_document_the_way_live_buffers_arrive() {
         // Text KeyValues terminated by one NUL byte is the shape live AppInfo buffers have.
         let mut document = br#"
