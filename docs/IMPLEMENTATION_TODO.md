@@ -1073,3 +1073,16 @@ one property never compared between the two clients is the address family each o
 about a dozen real addresses exist per name in both families. The reference now sends the same URL
 through .NET twice, once pinned to IPv6 and once pinned to IPv4, reporting only the status, the
 `Server` header and how many addresses that family resolved to.
+
+### W2 live manifest, round 83: neither family explains it, so the request is still not the same
+
+The per-family reading: `REF_FAMILY family=InterNetworkV6 ok=False addresses=9 type=HttpRequestException`
+and `REF_FAMILY family=InterNetwork status=403 server=Tengine addresses=10`, while in the same
+process and the same run SteamKit's own client answered twice
+(`REF_MANIFEST ok=True source_id=33 files=6301`, `REF_AFTER_LOGOFF ok=True files=6301`). Neither
+family reaches the manifest through a plain .NET client, yet SteamKit's client does, so the bytes
+SteamKit sends cannot be the bytes the reconstruction sends - the remaining unmeasured difference is
+the request a **connected** client makes. The capture taken so far used an unconnected
+`new SteamClient()`, and the next reading logs on first and then captures that request against a
+loopback listener with a dummy token. Every value this SDK sends has already been matched to the
+reference, so if the connected request differs, that difference is the answer.
