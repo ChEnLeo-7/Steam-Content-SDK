@@ -913,6 +913,16 @@ details.
 
 ## Phase 9: Workshop Services
 
+**Prerequisite found before this phase can go live: a reviewed schema path.** The Workshop services above
+need Steam's published-file service methods, and neither `tools/schema/schema-lock.json` nor
+`generator-lock.json` contains any `workshop` or `publishedfile` path, while `sc-protocol` exposes no such
+method. The repository policy requires exact, individually reviewed schema paths with commit and SHA-256
+locks for external protocol inputs, so this is a governance step rather than a coding one: the exact path
+must be named, reviewed and locked before any typed dispatch is written, and guessing field numbers is
+prohibited by ADR 0020. What can proceed without that decision is everything that does not speak to Steam -
+the provider seam (done), synthetic fixtures, and availability, rate-limit and retry policy over the
+existing seam.
+
 Status: `[~]`
 
 - [x] Establish provider-backed details/search/comments/author/personal/subscribe/favorite seams,
