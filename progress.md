@@ -1609,3 +1609,41 @@ That line is the measurement for the next live run: a manifest run that reads bo
 plane rather than being closed by the peer. Probe-level reconnect-and-retry on a transport failure remains
 the next slice, since the maintenance loop now reconnects proactively but a request already in flight still
 fails.
+
+### The lock-scope fix worked; the connection still closed, and now we know why
+
+Depot 431961 read end to end again, and the new maintenance line shows the fix doing its job:
+
+```text
+SC_MANIFEST depot_id=431961 ... crc_matched=64 crc_mismatched=0 chunk_checksum_verified=true
+  content_events=2 ... attempts=[cdn-0 https/refua/http all transport | cdn-1 https both transport |
+            cdn-1-http-ownua:ok] servers=[3 nodes, https_support=unavailable on all three]
+SC_MANIFEST depot_id=431966 ... cause=Some(RemoteClosed)
+SC_WORKSHOP ... depots=0 buffer_bytes=0 cause=Some(TransportOther)
+SC_SESSION_MAINTENANCE steps=4 heartbeats=1 reconnects=0
+```
+
+`heartbeats=1` is the evidence that the session client lock is genuinely free during the data plane: before
+the change no host step could reach the client at all, so no heartbeat could be sent. Two further readings
+from the same run: the node that answered was reached over **plain HTTP** after both HTTPS forms failed,
+while all three records said `https_support=unavailable`, which is why the probe tries both forms; and
+depot 431966 was again lost to a transport failure, so idleness alone was not the whole story.
+
+The rest of the story is in the heartbeat implementation rather than inferred: `send_heartbeat` only writes
+(and `poll_heartbeat` only writes and returns), so a maintenance step during a synchronous data plane that
+lasts tens of seconds sends a packet but **never reads the socket**. The peer closes a connection whose
+client does not drain it, which is what the next read discovers as `RemoteClosed`. Sending more heartbeats
+cannot fix a client that never reads.
+
+So the harness now recovers the way the engine's contract says a host should:
+
+```text
+SC_PROBE_RECOVERY probe=manifest|workshop reconnected=true replayable=<n> abandoned=<n>
+```
+
+A probe whose cause is a transport failure (`RemoteClosed`, `ReadTimeout`, `TransportIo`, `TransportOther`)
+is reconnected once and re-issued; an authorization, entitlement or parse answer is never retried, because
+re-issuing it would only repeat the answer. `reconnect` never re-sends an operation, so the re-issue is
+deliberately the host's own decision. The product-side follow-up - a maintenance step that also drains the
+socket, so a long data plane does not need a recovery at all - is the next slice, and it needs a bounded
+read path plus tests rather than a line change.

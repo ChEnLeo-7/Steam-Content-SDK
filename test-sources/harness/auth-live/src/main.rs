@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 use sc_content::{
-    AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
+    AccountContentProbeCause, AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
     ChallengeResponse, InMemoryAccountPasswordProvider, LoginRequest, SessionEvent,
     SessionMaintenance, SessionProvider,
 };
@@ -727,6 +727,53 @@ fn parse_decimal_size(number: &str, unit: &str) -> Option<u64> {
         .checked_add(multiplier.checked_mul(fraction_value)? / denominator)
 }
 
+/// Whether a probe's cause names the connection itself rather than the content.
+///
+/// Only these are retried: an authorization answer, a missing entitlement or a parse failure says something
+/// about the request, and re-issuing it would only repeat the answer.
+const fn is_transport_cause(cause: Option<AccountContentProbeCause>) -> bool {
+    matches!(
+        cause,
+        Some(
+            AccountContentProbeCause::RemoteClosed
+                | AccountContentProbeCause::ReadTimeout
+                | AccountContentProbeCause::TransportIo
+                | AccountContentProbeCause::TransportOther
+        )
+    )
+}
+
+/// Reconnects once after a transport failure and lets the caller re-issue its own request.
+///
+/// `reconnect` never re-sends an operation, so re-issuing is the caller's decision; this helper is what the
+/// engine's contract expects a host to do. It reports the recovery on its own line and returns whether the
+/// retry should happen.
+async fn recover_connection<
+    C: AsyncCmChannel + 'static,
+    P: sc_content::AccountPasswordProvider + ?Sized + 'static,
+>(
+    provider: &AccountSessionProvider<C, P>,
+    probe: &str,
+    transport_failure: bool,
+) -> bool {
+    if !transport_failure {
+        return false;
+    }
+    match provider.reconnect().await {
+        Ok(outcome) => {
+            println!(
+                "SC_PROBE_RECOVERY probe={} reconnected=true replayable={} abandoned={}",
+                probe, outcome.replayable_requests, outcome.abandoned_requests
+            );
+            true
+        }
+        Err(_) => {
+            println!("SC_PROBE_RECOVERY probe={probe} reconnected=false");
+            false
+        }
+    }
+}
+
 /// Prints the one Workshop resolution receipt, with no URL, token or request code.
 fn print_workshop_resolution(receipt: &sc_content::WorkshopResolutionProbe) {
     println!(
@@ -969,24 +1016,20 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 let token = lines.next()?.trim().to_owned();
                 (!token.is_empty()).then_some((source, token))
             });
+        let overrides = sc_content::ManifestProbeOverrides {
+            reference_request_code: reference_code,
+            reference_token: reference_token
+                .as_ref()
+                .map(|(source, token)| (*source, token.as_str())),
+            url_out: url_out.as_deref(),
+            proxy: proxy
+                .as_ref()
+                .map(|(host, port)| (host.as_str(), *port)),
+            single_attempt,
+        };
         for depot_id in [431_961_u32, 431_966_u32] {
-            let receipt = provider
-                .probe_manifest(
-                    431_960,
-                    depot_id,
-                    &ca_bundle,
-                    sc_content::ManifestProbeOverrides {
-                        reference_request_code: reference_code,
-                        reference_token: reference_token
-                            .as_ref()
-                            .map(|(source, token)| (*source, token.as_str())),
-                        url_out: url_out.as_deref(),
-                        proxy: proxy
-                            .as_ref()
-                            .map(|(host, port)| (host.as_str(), *port)),
-                        single_attempt,
-                    },
-                )
+            let mut receipt = provider
+                .probe_manifest(431_960, depot_id, &ca_bundle, overrides)
                 .await
                 .map_err(|error| {
                     println!(
@@ -995,6 +1038,20 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                     );
                     "manifest probe failed"
                 })?;
+            // A transport failure says nothing about this depot's content, so the host reconnects once and
+            // re-issues the probe instead of reporting a content reading it never obtained.
+            if recover_connection(&provider, "manifest", is_transport_cause(receipt.cause)).await {
+                receipt = provider
+                    .probe_manifest(431_960, depot_id, &ca_bundle, overrides)
+                    .await
+                    .map_err(|error| {
+                        println!(
+                            "SC_MANIFEST_FAILED stage={:?} cause={:?} result={:?}",
+                            error.stage, error.cause, error.result
+                        );
+                        "manifest probe failed"
+                    })?;
+            }
             println!(
                 "SC_MANIFEST app_id={} depot_id={} manifest_id={} received_bytes={} sha256={} files={} chunks={} chunks_with_crc={} chunks_without_crc={} crc_matched={} crc_mismatched={} crc_absent={} crc_missing={} chunks_downloaded={} chunk_bytes={} chunks_not_fetched={} chunk_checksum_verified={} chunk_phase_error={:?} stream_bytes_read={} stream_cache_hits={} stream_cache_misses={} content_events={} signature_bytes={} parse_error={:?} parse_error_shape={:?} plain_http_candidates={} filenames_encrypted={} cdn_error={:?} cdn_status={:?} cdn_failure={:?} token_lengths={:?} token_classes={:?} code_bits={} own_code_bits={} code_source={} token_reference_matches={} token_override_loaded={} proxy_configured={} single_attempt={} attempts=[{}] url_shapes=[{}] addresses_tried={:?} servers=[{}] cause={:?} result={:?} emsgs={} envelopes={}",
                 receipt.app_id,
@@ -1051,7 +1108,17 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         // The Workshop reading reuses this session: which depot the App names for its UGC, whether the
         // published file's identity is itself a depot, and where each depot's manifest comes from.
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
-        match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
+        let mut resolution = provider
+            .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+            .await;
+        if let Ok(receipt) = &resolution {
+            if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
+                resolution = provider
+                    .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+                    .await;
+            }
+        }
+        match resolution {
             Ok(receipt) => print_workshop_resolution(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
@@ -1064,7 +1131,17 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         // One CM read on a session that has done nothing else, which is what makes this reading independent
         // of the data plane: the App's AppInfo and the depot it names for its UGC.
         const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
-        match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
+        let mut resolution = provider
+            .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+            .await;
+        if let Ok(receipt) = &resolution {
+            if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
+                resolution = provider
+                    .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
+                    .await;
+            }
+        }
+        match resolution {
             Ok(receipt) => print_workshop_resolution(&receipt),
             Err(error) => println!(
                 "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
