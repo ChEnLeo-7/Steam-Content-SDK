@@ -913,3 +913,24 @@ with 403 over HTTP and HTTPS. Host names, request code, token, node set and requ
 all match, and after the `User-Agent` change the only header this client sends that the captured
 reference head does not is `Connection: close`. A config knob now omits that header, and the probe
 tries both forms on every candidate in one run so the reading decides instead of a hunch.
+
+### W2 live manifest, round 74: the whole request head is exonerated
+
+The probe tried both header forms on every candidate in one run, against the reference's own code
+and the token of the node the reference had just answered on (`REF_MANIFEST ok=True source_id=33`,
+hand-off applied: `code_source=reference`, `token_reference_matches=1`, `host_len=20` on both
+sides). Every variant was refused: `cdn-1-http-close:unauthorized/403` beside
+`cdn-1-http-keepalive:unauthorized/403`, and the same on the other nodes over both schemes. With
+the request line, path shape, `Host`, `User-Agent` and now `Connection` all matching the captured
+reference head, and with the reference's own request code and token, the request head is not the
+difference.
+
+What remains is the environment and the transport, not the request text: the next step replays the
+exact URL this client would send through an independent HTTP implementation (a local file holds it,
+so no token, request code or URL is printed) and reads back only the status and the response
+headers. A success there localises the fault in this client's HTTP layer; a refusal localises it
+in the URL values, which the reference's own success then has to be re-explained against.
+
+Also repeated in this round: depot 431966 again ended with `manifest_id=0`, `cause=RemoteClosed`
+and `last_failure_stage=transport_receive`, so Steam's CM closed the session during the second
+depot's product-info step. That is a session-stability item of its own and is not a CDN reading.
