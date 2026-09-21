@@ -299,8 +299,17 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 - [ ] Add a `manifest` live probe that reports received size, SHA-256 of the received bytes, section and
   file counts, chunk counts, CRC outcome counts and the structural preflight result. It must never print
   content, a CDN URL, a token or a request code.
-- [~] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
-  redacted lines in `progress.md`. The probe has been run live repeatedly and the redacted lines are
+- [x] Run the probe live for the WallHub target (431960, depots 431961 and 431966) and record the
+  redacted lines in `progress.md`. Both depots read end to end and both sampled chunk sets verified:
+  depot 431961 as `received_bytes=919493 sha256=54c125cf... files=6301 chunks=5153 crc_matched=64
+  crc_mismatched=0 crc_missing=5089 chunks_downloaded=64 chunk_bytes=3417900
+  chunk_checksum_verified=true signature_bytes=128 parse_error=None`, and depot 431966 as
+  `received_bytes=9643 sha256=e1297b2c... files=76 chunks=74 crc_matched=64 crc_mismatched=0
+  crc_missing=10 chunks_downloaded=64 chunk_bytes=7294991 chunk_checksum_verified=true
+  signature_bytes=128 parse_error=None`. `files=6301` is exactly the reference's own count for the same
+  App, Depot and manifest, and the reference's `encrypted=True` where this reads
+  `filenames_encrypted=false` is the granted Depot key having decrypted the names. The redacted lines are
+  recorded in `progress.md`, which also keeps every reading that excluded a cause along the way. The probe has been run live repeatedly and the redacted lines are
   now recorded there under "W2 data-plane live readings": every run reports `received_bytes=0` with an
   intermediary's 403 or a transport failure, while the reference client downloaded the same manifest
   twice on the same machine in the same minutes. The environment cannot carry a CDN request from this

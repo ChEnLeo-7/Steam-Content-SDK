@@ -810,8 +810,28 @@ token had no leading `?`. With the fix, a live run fetches real manifests:
 `received_bytes=919493 sha256=54c125cf...` for depot 431961 and `received_bytes=9643
 sha256=e1297b2c...` for depot 431966, each through `attempts=[... :ok]`.
 
-**Both depots now read end to end.** The final live run for the WallHub target reported, for depot
-431961:
+**Both depots read end to end and their chunks verify.** The final live run for the WallHub target
+reported, for depots 431961 and 431966:
+
+```text
+SC_MANIFEST app_id=431960 depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
+  sha256=54c125cf45952613063be84d3c6c552908ea9337b45d5326365003eb2444b0a6 files=6301 chunks=5153
+  chunks_with_crc=5151 chunks_without_crc=2 crc_matched=64 crc_mismatched=0 crc_missing=5089
+  chunks_downloaded=64 chunk_bytes=3417900 chunk_checksum_verified=true signature_bytes=128
+  parse_error=None attempts=[... :ok]
+SC_MANIFEST app_id=431960 depot_id=431966 manifest_id=5369633619945201395 received_bytes=9643
+  sha256=e1297b2ceac06d15bf1706b47ebec39762e06de362e9fb1368e06fd8c3ba953b files=76 chunks=74
+  chunks_with_crc=74 chunks_without_crc=0 crc_matched=64 crc_mismatched=0 crc_missing=10
+  chunks_downloaded=64 chunk_bytes=7294991 chunk_checksum_verified=true signature_bytes=128
+  parse_error=None attempts=[cdn-0-https-ownua:ok]
+```
+
+Both sampled chunk sets verified completely - 64 of 64 in each depot, decrypted, decompressed by the
+payload's own magic and hashed with Steam's Adler-32 - so the checksum path, the container, the envelope,
+the encrypted filenames and the structural preflight are all exercised on real content. The signature is
+recorded by presence and length only, as the approved policy requires.
+
+**An earlier run's line for depot 431961:**
 
 ```text
 SC_MANIFEST app_id=431960 depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
