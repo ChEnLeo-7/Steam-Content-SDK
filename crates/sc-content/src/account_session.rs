@@ -1787,13 +1787,29 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                     let download = tokio::task::spawn_blocking(move || {
                                         crate::download_expected_chunks(
                                             &mut |chunk: &ExpectedChunk| {
-                                                client
+                                                let payload = client
                                                     .fetch_chunk(chunk.id, chunk.compressed_size)
                                                     .map_err(|error| {
                                                         sc_download::DownloadError::Source(
                                                             error.to_string(),
                                                         )
-                                                    })
+                                                    })?;
+                                                // The manifest states no compression and its checksum covers the
+                                                // decompressed payload, so this decrypts, decompresses by the
+                                                // payload's own magic and verifies that checksum, in the order
+                                                // the reference uses.
+                                                sc_depot::decode_self_describing_chunk(
+                                                    &payload,
+                                                    chunk.uncompressed_size,
+                                                    chunk.checksum,
+                                                    &depot_key,
+                                                    sc_depot::DecodeLimits::default(),
+                                                )
+                                                .map_err(|error| {
+                                                    sc_download::DownloadError::Source(
+                                                        error.to_string(),
+                                                    )
+                                                })
                                             },
                                             &chunks,
                                             limits,
