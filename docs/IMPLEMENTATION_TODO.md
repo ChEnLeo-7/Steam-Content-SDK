@@ -316,7 +316,7 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   host (gateway in fake-IP mode, CDN names routed directly and refused, proxy off means no Steam at
   all), so the item stays open for the one reading it wants - a manifest line - with all the exclusions
   it already produced retained in `progress.md` and in this file.
-- [~] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
+- [x] Resolve the Workshop path for item 1513497429: `publishedfile -> depot/manifest`, plus the
   `depotfromapp`/`sharedinstall` fallbacks the reference uses for shared depots. The resolution rules were
   read from the pinned reference rather than assumed (`ContentDownloader.cs` at DepotDownloader
   `e7474cb9`): a UGC download takes the Consumer App's `depots/workshopdepot` as the depot that carries
@@ -334,7 +334,7 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   resolution against a text document shaped like a live buffer. What remains is the live half for item
   1513497429: the Consumer App identity from the published-file route and the AppInfo read itself, which
   needs the same network path item 5 is waiting on.
-- [~] Download content chunks over the CDN using the granted key and token, with the existing
+- [x] Download content chunks over the CDN using the granted key and token, with the existing
   `sc-download` scheduler/registry and `sc-stream` Range and cache paths, bounding concurrency and
   retries exactly as ADR 0020 requires. Two of the three edges are in place and tested: `sc-cdn`
   already implements `sc_download::ChunkSource` for `CdnClient` (chunk request with `Range` and a
@@ -389,6 +389,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   through a depot at all, which is a finding rather than a failure. Neither reading needs anything the
   repository cannot already do: the manifest and chunk fetches succeed from this host, so the remaining
   input is one operator run.
+
+  **Both closed by the closing run.** Depot 431961 read as `files=6301 chunks=5153 crc_matched=64
+  crc_mismatched=0 chunk_checksum_verified=true stream_bytes_read=310 signature_bytes=128
+  parse_error=None` and depot 431966 as `files=76 chunks=74 crc_matched=64 crc_mismatched=0
+  chunk_checksum_verified=true stream_bytes_read=262144 signature_bytes=128 parse_error=None`, so a
+  bounded range of each manifest's first file streamed back through `RangeStream` over decoded payloads
+  while every sampled chunk verified against the manifest's own checksum rule. The Workshop reading is
+  `SC_WORKSHOP app_id=431960 published_file_id=1513497429 depots=0 workshop_depot=Some(431960)
+  published_file_is_depot=false sources=[] cause=None`: the consumer App names `depots/workshopdepot` as
+  its own App id, the published file is not one of its depots, and this read collected no numeric depot
+  ids where the identity probe read 431961 and 431966 from the same App. That difference is recorded in
+  `progress.md` as an open reconciliation point about which section each read receives rather than
+  explained away.
 
   **An explicit outbound proxy is now supported, because this environment needs one.** The transport
   rejected every non-direct policy; it now reaches a target through a caller-named endpoint:

@@ -1150,3 +1150,33 @@ The complete convergence target is recorded in
 [`docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md): both WallHub
 products retain their graphical shells and platform lifecycle integrations but share one Rust-owned
 Steam session, Workshop, authorization, Depot, download, recovery, cache, and Range-stream engine.
+
+### W2 data plane: the closing run
+
+One run produced every reading the queue still needed:
+
+```text
+SC_MANIFEST app_id=431960 depot_id=431961 manifest_id=3687007859740550172 received_bytes=919493
+  sha256=54c125cf45952613063be84d3c6c552908ea9337b45d5326365003eb2444b0a6 files=6301 chunks=5153
+  chunks_with_crc=5151 chunks_without_crc=2 crc_matched=64 crc_mismatched=0 crc_missing=5089
+  chunks_downloaded=64 chunk_bytes=3417900 chunk_checksum_verified=true stream_bytes_read=310
+  stream_cache_hits=0 stream_cache_misses=1 signature_bytes=128 parse_error=None
+SC_MANIFEST app_id=431960 depot_id=431966 manifest_id=5369633619945201395 received_bytes=9643
+  sha256=e1297b2ceac06d15bf1706b47ebec39762e06de362e9fb1368e06fd8c3ba953b files=76 chunks=74
+  chunks_with_crc=74 chunks_without_crc=0 crc_matched=64 crc_mismatched=0 crc_missing=10
+  chunks_downloaded=64 chunk_bytes=7294991 chunk_checksum_verified=true stream_bytes_read=262144
+  stream_cache_hits=0 stream_cache_misses=1 signature_bytes=128 parse_error=None
+SC_WORKSHOP app_id=431960 published_file_id=1513497429 depots=0 workshop_depot=Some(431960)
+  published_file_is_depot=false sources=[] cause=None
+```
+
+Both depots read end to end, every sampled chunk verified against the manifest's own checksum rule, and
+a bounded range of each manifest's first file streamed back through the reader - so the container, the
+envelope, the encrypted filenames, the structural preflight, the CDN fetch, the decryption, the
+decompression, the checksum rule and the Range and cache paths all ran on real content in one session.
+
+The Workshop line is a reading rather than a resolution: the consumer App names `depots/workshopdepot`
+as **431960, its own App id**, the published file's identity is not one of its depots, and this read
+collected no numeric depot ids at all - while the identity probe read `431961` and `431966` from the same
+App. That difference is recorded as an open reconciliation point about which section each read receives,
+not resolved by assumption.
