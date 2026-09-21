@@ -1705,6 +1705,10 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             app_id: Some(app_id),
             depot_id: Some(depot_id),
             manifest_id: Some(manifest_id),
+            // The branch names which manifest the code is issued for. The pinned reference passes it
+            // explicitly, defaulting to public - the branch this SDK resolves its manifest identity from -
+            // and a code issued without it need not be accepted for the manifest it names.
+            app_branch: Some("public".to_owned()),
             ..ProtoGetManifestRequestCodeRequest::default()
         }
         .encode(self.config.proto_limits)?;
@@ -4336,6 +4340,7 @@ mod tests {
                         app_id: Some(10),
                         depot_id: Some(20),
                         manifest_id: Some(30),
+                        app_branch: Some("public".to_owned()),
                         ..ProtoGetManifestRequestCodeRequest::default()
                     }
                     .encode(limits.proto_limits)
