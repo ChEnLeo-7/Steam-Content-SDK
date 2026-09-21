@@ -1313,6 +1313,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut plain_http = 0_u32;
         // Only the length of each granted token is reported. The value never leaves the process.
         let mut token_lengths: Vec<usize> = Vec::new();
+        // Character-class counts per granted token: enough to explain a placement question without the value.
+        let mut token_classes: Vec<String> = Vec::new();
         // Counted, not overwritten per candidate: a node that does not match must not hide the nodes that do.
         let mut reference_token_matches = 0_u32;
         for (index, server) in servers.iter().enumerate() {
@@ -1365,6 +1367,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 _ => token.expose_secret().to_owned(),
             };
             token_lengths.push(token_text.len());
+            token_classes.push(classify_secret(&token_text));
             let secret = sc_cdn::Secret::new(token_text).map_err(|_| AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsAccessToken,
                 cause: AccountContentProbeCause::Protocol,
@@ -1401,6 +1404,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         receipt.plain_http_candidates = plain_http;
         receipt.token_lengths = token_lengths;
+        receipt.token_classes = token_classes;
         receipt.token_reference_matches = reference_token_matches;
         // The request code's bit length, not its value, so the shape can be compared with the reference.
         receipt.code_bits = u64::BITS - request_code.leading_zeros();
@@ -2812,6 +2816,23 @@ impl From<EventBusError> for AccountSessionProviderError {
 ///
 /// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
 /// manifest request code never leave this call.
+/// Counts the character classes of a token so a placement question can be answered without its value.
+fn classify_secret(value: &str) -> String {
+    let mut alnum = 0_u32;
+    let mut punctuation = 0_u32;
+    let mut percent = 0_u32;
+    let mut other = 0_u32;
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => alnum += 1,
+            b'-' | b'_' | b'.' | b'+' | b'/' | b'=' => punctuation += 1,
+            b'%' => percent += 1,
+            _ => other += 1,
+        }
+    }
+    format!("alnum={alnum} punct={punctuation} percent={percent} other={other}")
+}
+
 /// The user agent the pinned reference sends. It is used only by a diagnostic probe to decide
 /// whether the CDN's answer depends on this value; this client ships its own product token.
 const REFERENCE_USER_AGENT: &str = "SteamKit/3.4.0";
@@ -2839,6 +2860,8 @@ pub struct ManifestReceipt {
     pub url_shapes: Vec<String>,
     /// Length in bytes of each granted CDN token, in discovery order.
     pub token_lengths: Vec<usize>,
+    /// Character-class counts for each granted token, in discovery order.
+    pub token_classes: Vec<String>,
     /// Bit length of the resolved manifest request code.
     pub code_bits: u32,
     /// Bit length of the request code this SDK resolved itself.

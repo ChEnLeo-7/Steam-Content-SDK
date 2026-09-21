@@ -957,3 +957,18 @@ The probe therefore tries both user agents on each candidate in one run: this cl
 token first, then the exact value the reference sends, which exists only as a probe constant and is
 never a shipped default. If only the second is accepted, the CDN's answer depends on that value and
 the shipping choice becomes an owner decision recorded in ADR 0019 rather than a code change.
+
+### W2 live manifest, round 76: the query was longer than the token
+
+The probe reported the shape of the URL it actually sends - scheme, six path segments, a 20-byte
+last segment and the query length - with no value from it. The path is exactly
+`depot/<depot>/manifest/<manifest>/5/<request-code>`, and the query lengths were 79, 82 and 56 for
+nodes whose granted tokens are 75, 74 and 48 bytes long. A query longer than the token means this
+client escaped bytes the service had already URL-encoded, so the CDN received a different value
+than the reference assigns to the same query. `Secret` stores its value unchanged, so the escaping
+was the only possible cause.
+
+The query now carries every graphic byte verbatim, escaping only a byte such as `#` that would end
+the request target, which is what the reference's assignment does. Both sides also report the
+character-class counts of their token (letters/digits, punctuation, `%`, other) so the next live
+reading explains the difference without exposing a value.

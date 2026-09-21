@@ -440,9 +440,14 @@ fn encode_query_value(value: &str) -> String {
     out
 }
 
-/// Whether a byte may appear unescaped in a query string this client builds.
+/// Whether a byte may appear unescaped in the query this client builds.
+///
+/// The reference assigns the granted token to the query verbatim, and a live run showed this client's
+/// escaped form made the query longer than the token, so the CDN received a different value. Only the
+/// bytes that would end the request target or break its parsing are escaped; a token the service already
+/// URL-encoded keeps its own escapes.
 fn is_literal_query_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+    byte.is_ascii_graphic() && byte != b'#'
 }
 
 /// The transport a CDN candidate must be reached over, as its server record reports it.
