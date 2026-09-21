@@ -90,8 +90,14 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
 
 - [~] Verify each chunk CRC from the manifest against the bytes actually received. The manifest side is
   ready: `parse_downloaded_manifest` reports how many chunks carry a CRC and how many carry none, so the
-  count can be checked against what the download path later verifies. The byte side waits for the
-  chunk download item below.
+  count can be checked against what the download path later verifies. `sc_depot::verify_chunk_checksums`
+  now performs the comparison over a decoded manifest and any supplied bytes and returns
+  `ChunkChecksumCounts` (`matched`, `mismatched`, `absent`, `missing`), so "nothing to check" can never be
+  read as "checked and equal"; `count_chunk_checksums_by_outcome` covers all four outcomes on one input
+  set and `a_manifest_without_supplied_bytes_reports_every_checksummed_chunk_as_missing` covers the
+  synthetic manifest with no bytes. The manifest probe reports the four counts, and until the chunk
+  download item lands a checksummed chunk is reported as missing and an unchecked one as absent, so the
+  line already distinguishes coverage from verification.
 
 - [ ] Add the `manifest` live probe. The wiring is scoped: build `sc_cdn::DepotAccess` from the
   identities the provider already resolves (App, Depot, manifest, the granted Depot key, the request

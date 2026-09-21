@@ -1311,6 +1311,75 @@ pub struct DownloadedManifestSummary {
     pub chunks_without_crc: u32,
 }
 
+/// How a manifest's per-chunk checksums compare with the bytes a caller supplies for those chunks.
+///
+/// Only counts are produced: no chunk byte, checksum or path leaves a verification call.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkChecksumCounts {
+    /// Chunks whose supplied bytes matched the checksum the manifest states.
+    pub matched: u32,
+    /// Chunks whose supplied bytes did not match it.
+    pub mismatched: u32,
+    /// Chunks whose checksum is absent or zero, so no comparison is possible.
+    pub absent: u32,
+    /// Chunks that state a checksum but whose bytes the caller did not supply.
+    pub missing: u32,
+}
+
+impl ChunkChecksumCounts {
+    /// Every chunk this report covers.
+    pub const fn total(&self) -> u32 {
+        self.matched
+            .saturating_add(self.mismatched)
+            .saturating_add(self.absent)
+            .saturating_add(self.missing)
+    }
+}
+
+/// Compares checksum/byte pairs. A pair with no checksum, or a zero checksum, is counted as absent so a
+/// caller cannot mistake "nothing to check" for "checked and equal".
+fn count_chunk_checksums<'a, I>(chunks: I) -> ChunkChecksumCounts
+where
+    I: IntoIterator<Item = (Option<u32>, Option<&'a [u8]>)>,
+{
+    let mut counts = ChunkChecksumCounts::default();
+    for (expected, bytes) in chunks {
+        match (expected.filter(|value| *value != 0), bytes) {
+            (None, _) => counts.absent = counts.absent.saturating_add(1),
+            (Some(_), None) => counts.missing = counts.missing.saturating_add(1),
+            (Some(expected), Some(bytes)) => {
+                if crc32(bytes) == expected {
+                    counts.matched = counts.matched.saturating_add(1);
+                } else {
+                    counts.mismatched = counts.mismatched.saturating_add(1);
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Verifies the chunk checksums a decoded manifest states against the bytes supplied for those chunks.
+///
+/// `chunk_bytes` yields one entry per manifest chunk, in manifest order, and `None` means those bytes are
+/// not available yet: such a chunk is reported as missing rather than as a mismatch, and a chunk whose
+/// checksum is absent or zero is reported as absent. The result is counts only.
+pub fn verify_chunk_checksums<'a, I>(
+    manifest: &StructurallyValidatedContentManifest,
+    chunk_bytes: I,
+) -> ChunkChecksumCounts
+where
+    I: IntoIterator<Item = Option<&'a [u8]>>,
+{
+    let mut supplied = chunk_bytes.into_iter();
+    let chunks = manifest
+        .files()
+        .iter()
+        .flat_map(|file| file.chunks().iter())
+        .map(|chunk| (Some(chunk.crc()), supplied.next().flatten()));
+    count_chunk_checksums(chunks)
+}
+
 /// A downloaded manifest that could not be read.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DownloadedManifestError {
@@ -4934,5 +5003,43 @@ mod tests {
             decode_chunk(&zip, &metadata, None, DecodeLimits::default()).unwrap(),
             data
         );
+    }
+    #[test]
+    fn counts_chunk_checksums_by_outcome() {
+        let payload = b"checked bytes";
+        let counts = count_chunk_checksums(vec![
+            (Some(crc32(payload)), Some(payload.as_slice())),
+            (Some(crc32(payload) ^ 0xFFFF_FFFF), Some(payload.as_slice())),
+            (Some(0), Some(payload.as_slice())),
+            (None, Some(payload.as_slice())),
+            (Some(crc32(payload)), None),
+        ]);
+        assert_eq!(counts.matched, 1);
+        assert_eq!(counts.mismatched, 1);
+        assert_eq!(counts.absent, 2);
+        assert_eq!(counts.missing, 1);
+        assert_eq!(counts.total(), 5);
+    }
+
+    #[test]
+    fn a_manifest_without_supplied_bytes_reports_every_checksummed_chunk_as_missing() {
+        let manifest = real_manifest_envelope();
+        let validated = decode_content_manifest_envelope(
+            ContentManifestIdentity {
+                app_id: AppId::new(7),
+                depot_id: DepotId::new(8),
+                manifest_id: ManifestId::new(9),
+            },
+            &manifest,
+            ContentManifestDecodeLimits::default(),
+            ContentManifestLimits::default(),
+        )
+        .unwrap();
+        let counts = verify_chunk_checksums(&validated, std::iter::empty());
+        assert_eq!(counts.matched, 0);
+        assert_eq!(counts.mismatched, 0);
+        assert_eq!(counts.absent, 0);
+        assert_eq!(counts.missing, 1);
+        assert_eq!(counts.total(), 1);
     }
 }

@@ -1690,6 +1690,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 receipt.chunks = summary.chunks;
                 receipt.chunks_with_crc = summary.chunks_with_crc;
                 receipt.chunks_without_crc = summary.chunks_without_crc;
+                // No chunk bytes are downloaded yet, so a chunk that states a checksum is reported as missing
+                // rather than as verified, and one without a checksum as absent. The download item replaces
+                // these with the counts `sc_depot::verify_chunk_checksums` produces from real bytes.
+                receipt.crc_absent = summary.chunks_without_crc;
+                receipt.crc_missing = summary.chunks_with_crc;
                 receipt.signature_bytes = summary.signature_bytes;
                 receipt.filenames_encrypted = summary.filenames_encrypted;
             }
@@ -2983,6 +2988,14 @@ pub struct ManifestReceipt {
     pub chunks: u32,
     pub chunks_with_crc: u32,
     pub chunks_without_crc: u32,
+    /// Chunks whose supplied bytes matched the manifest's checksum.
+    pub crc_matched: u32,
+    /// Chunks whose supplied bytes did not match it.
+    pub crc_mismatched: u32,
+    /// Chunks whose checksum is absent or zero, so no comparison is possible.
+    pub crc_absent: u32,
+    /// Chunks that state a checksum whose bytes have not been supplied.
+    pub crc_missing: u32,
     /// Length of the signature section. Recorded, never verified.
     pub signature_bytes: u64,
     /// Candidates whose server record only advertises plain HTTP, so the request had to use it.
