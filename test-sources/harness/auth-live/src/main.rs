@@ -949,6 +949,30 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             );
         }
     }
+    if probe == AccountProbe::Manifest {
+        // The Workshop reading reuses this session: which depot the App names for its UGC, whether the
+        // published file's identity is itself a depot, and where each depot's manifest comes from.
+        const WALLPAPER_ENGINE_ITEM: u64 = 1_513_497_429;
+        match provider.probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM).await {
+            Ok(receipt) => println!(
+                "SC_WORKSHOP app_id={} published_file_id={} depots={} workshop_depot={:?} published_file_is_depot={} sources=[{}] cause={:?} emsgs={} envelopes={}",
+                receipt.app_id,
+                receipt.published_file_id,
+                receipt.depots,
+                receipt.workshop_depot,
+                receipt.published_file_is_depot,
+                receipt.depot_sources.join(" | "),
+                receipt.cause,
+                receipt.counters.decoded_emsgs,
+                receipt.counters.completed_envelopes,
+            ),
+            Err(error) => println!(
+                "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
+                error.stage, error.cause, error.result
+            ),
+        }
+    }
+
     if probe == AccountProbe::DepotKey {
         // The WallHub target App and the two depots its product-info document declared.
         for depot_id in [431_961_u32, 431_966_u32] {

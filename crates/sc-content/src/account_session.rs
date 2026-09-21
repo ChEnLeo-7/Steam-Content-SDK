@@ -1949,6 +1949,96 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         Ok(probe)
     }
 
+    /// Reads one App's AppInfo and reports how a Workshop item resolves to a Depot.
+    ///
+    /// The published file's own identity, the `workshopdepot` the App names for its UGC, and each depot's
+    /// manifest source are reported as identities and reason words. No document text, key, token or content
+    /// reaches the receipt.
+    pub async fn probe_workshop_resolution(
+        &self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> Result<WorkshopResolutionProbe, AccountContentProbeError> {
+        let _operation = self.operation.lock().await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(AccountContentProbeError {
+                stage: AccountContentProbeStage::Licenses,
+                cause: AccountContentProbeCause::Protocol,
+                result: None,
+                product_info_pages_received: None,
+                product_info_response_pending: None,
+                product_info_diagnostics: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let mut probe = WorkshopResolutionProbe {
+            app_id,
+            published_file_id,
+            ..WorkshopResolutionProbe::default()
+        };
+        let tokens = match client
+            .get_pics_access_tokens_unvalidated(&[], &[app_id])
+            .await
+        {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                probe.cause = Some(mapped.cause);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+        };
+        let app_token = tokens
+            .app_access_tokens
+            .iter()
+            .find(|token| token.app_id == app_id)
+            .map(|token| token.access_token.expose_secret())
+            .filter(|value| *value != 0);
+        let product = match app_token {
+            Some(token) => {
+                client
+                    .get_pics_product_info(&[app_id], &[], &[token], &[])
+                    .await
+            }
+            None => client.get_pics_public_product_info(app_id).await,
+        };
+        let product = match product {
+            Ok(product) => product,
+            Err(error) => {
+                let mapped =
+                    map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+                probe.cause = Some(mapped.cause);
+                probe.counters = client.counters();
+                return Ok(probe);
+            }
+        };
+        let buffer = product
+            .apps
+            .iter()
+            .find(|entry| entry.app_id == Some(app_id))
+            .and_then(|entry| entry.buffer.as_deref())
+            .unwrap_or_default();
+        let depot_ids = crate::collect_depot_ids(buffer)
+            .map(|structure| structure.depot_ids)
+            .unwrap_or_default();
+        probe.depots = u32::try_from(depot_ids.len()).unwrap_or(u32::MAX);
+        probe.workshop_depot = crate::workshop_depot(buffer).ok().flatten();
+        probe.published_file_is_depot = u32::try_from(published_file_id)
+            .ok()
+            .is_some_and(|id| depot_ids.contains(&id));
+        for depot in depot_ids.iter().take(16) {
+            let source = match crate::depot_manifest_source(buffer, *depot, "public", app_id) {
+                Ok(crate::DepotManifestSource::Own(_)) => "own",
+                Ok(crate::DepotManifestSource::FromApp(_)) => "fromapp",
+                _ => "absent",
+            };
+            probe.depot_sources.push(format!("{depot}:{source}"));
+        }
+        probe.counters = client.counters();
+        Ok(probe)
+    }
+
     /// Resolves the account's license packages to the depot identities those packages declare.
     ///
     /// This is the Package half of the App-to-Package-to-Depot chain: the license list names packages,
@@ -3153,6 +3243,27 @@ impl From<EventBusError> for AccountSessionProviderError {
 ///
 /// It carries counts, identities, lengths and one digest. The bytes, the CDN URL, the CDN token and the
 /// manifest request code never leave this call.
+/// What a Workshop resolution reading reports: identities, counts and reason words only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkshopResolutionProbe {
+    /// The App whose AppInfo was read.
+    pub app_id: u32,
+    /// The published file being resolved.
+    pub published_file_id: u64,
+    /// The depot the App names for its UGC, when it names one.
+    pub workshop_depot: Option<u32>,
+    /// Whether the published file's own identity appears as a depot of this App.
+    pub published_file_is_depot: bool,
+    /// One `depot:own|fromapp|absent` word per depot, capped at sixteen.
+    pub depot_sources: Vec<String>,
+    /// How many depots the document declared.
+    pub depots: u32,
+    /// What stopped the reading, when something did.
+    pub cause: Option<AccountContentProbeCause>,
+    /// Counters observed while reading.
+    pub counters: CmClientCounters,
+}
+
 /// Operator-supplied diagnostic overrides for the manifest probe.
 ///
 /// Every field is optional and a normal run leaves all of them unset. They exist so an operator can replay
