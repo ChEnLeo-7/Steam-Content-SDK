@@ -325,8 +325,19 @@ AppInfo gid resolution and Workshop handling); no code is copied and every fixtu
   stream cache with the source asked exactly once per chunk. What remains is the live half: real chunk
   bytes from a reachable CDN, the scheduler's concurrency budget applied to several chunks at once, and
   the CRC counts item 3 reports from those bytes.
-- [ ] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
-  from committed state rather than from zero.
+- [x] Record resume behaviour against durable storage only, and prove an interrupted transfer resumes
+  from committed state rather than from zero. The durable-only property was the gap: every existing
+  resume test built the engine once, so its own in-memory state could have supplied the progress.
+  `a_rebuilt_engine_resumes_from_committed_state_in_storage_alone` drops both the engine and its storage
+  handle between runs, rebuilds them over the same root, and asserts the second run reuses exactly the
+  committed prefix (`cache_hits` equals the interrupted boundary, `cache_misses` the rest) while every
+  chunk is fetched from the source exactly once - a restart from zero would fetch them twice. It joins
+  the six tests already covering the surrounding behaviour: `pause_and_resume_skip_durable_chunks`,
+  `cancellation_preserves_committed_resume_state`,
+  `retryable_cdn_source_failure_resumes_after_the_durable_prefix`,
+  `torn_checkpoint_tail_is_recovered_and_committed_chunks_are_reused`,
+  `restart_after_every_durable_chunk_boundary_skips_committed_chunks` (which sweeps every chunk
+  boundary) and `corrupt_checkpoint_is_rejected_before_restart_and_cleanup_allows_a_fresh_run`.
 - [x] Write the owner-approved signature policy (record, do not verify) into ADR 0019 and the release
   gate list, so the choice is explicit rather than implied by its absence. ADR 0019's amendment states
   what is recorded (presence and byte length, reported as `signature_bytes`, bytes retained unchanged)

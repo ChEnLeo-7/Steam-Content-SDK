@@ -2894,6 +2894,60 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuilt_engine_resumes_from_committed_state_in_storage_alone() {
+        // The engine and its storage handle are dropped between the two runs, so nothing but the journal can
+        // tell the second engine what was committed. Every chunk is still fetched exactly once, which is what
+        // rules out a restart from zero.
+        let (manifest, source) = fixture();
+        let plan = DownloadPlan::new(manifest.clone()).unwrap();
+        let root = root();
+        let boundary = 2_usize;
+        let document = request(&root, manifest);
+        let control = TaskControl::default();
+        let mut source = ProcessLikeInterruptSource {
+            source,
+            control: control.clone(),
+            boundary,
+            fetches: 0,
+            interrupted: false,
+        };
+
+        let interrupted = {
+            let storage = FileStorage::new(&root).unwrap();
+            let engine = DownloadEngine::new(storage, DownloadConfig::default());
+            engine.run(&document, &mut source, &control).unwrap()
+        };
+        assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+        assert_eq!(
+            interrupted.telemetry.checkpoint_count,
+            u64::try_from(boundary).unwrap()
+        );
+
+        control.resume();
+        let completed = {
+            // A fresh handle over the same root stands in for a restarted process.
+            let storage = FileStorage::new(&root).unwrap();
+            let engine = DownloadEngine::new(storage, DownloadConfig::default());
+            engine.run(&document, &mut source, &control).unwrap()
+        };
+        assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            completed.telemetry.cache_hits,
+            u64::try_from(boundary).unwrap()
+        );
+        assert_eq!(
+            completed.telemetry.cache_misses,
+            u64::try_from(plan.order().len() - boundary).unwrap()
+        );
+        for key in plan.order() {
+            let chunk = &document.plan.manifest.files[key.file_index as usize].chunks
+                [key.chunk_index as usize];
+            assert_eq!(source.source.fetch_count(chunk.id), 1);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn corrupt_checkpoint_is_rejected_before_restart_and_cleanup_allows_a_fresh_run() {
         let root = root();
         let storage = FileStorage::new(&root).unwrap();
