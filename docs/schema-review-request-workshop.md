@@ -151,3 +151,33 @@ descriptor table cannot record a field number that does not exist.
 
 A decision is recorded by the commit that edits the two lock files. Removing a path later is the same
 one-line change, so the decision is reversible.
+
+## Revision 2026-09-22: the player path is approved (supersedes "deferred")
+
+Decision 3 above deferred profile, persona, playtime, and owned-games because they were outside ADR 0020's
+capability list and the Android product degrades to placeholder author labels without them. The operator then
+set the final objective to **complete replacement of the old backend** (ADR 0023), and under that objective the
+deferral does not hold: two shipped, user-visible Android surfaces are served only by kSteam and would block its
+deletion.
+
+```text
+steam/steammessages_player.steamclient.proto
+  bytes   35145
+  sha256  ec0674856820ffbd5929062dfc1f60c61e03714147262b5ee6d18cb23df2a96c
+  imports steammessages_base.proto                      (already locked)
+          steammessages_unified_base.steamclient.proto  (already locked)
+          enums.proto                                   (already locked)
+  used by Player.GetPlayerLinkDetails#1   author display names and avatars
+          Player.GetOwnedGames#1          per-App playtime on the profile
+```
+
+Evidence for the demand, in the Android repository:
+
+- `KSteamSessionRepository.kt:1186` calls `Player.GetPlayerLinkDetails` inside `resolveSteamProfiles`, whose
+  `persona_name` result labels author taps on the home, library, and discover cards.
+- `KSteamSessionRepository.kt:1886` calls `Player.GetOwnedGames` for `playtime_forever`, `playtime_2weeks`, and
+  `rtime_last_played`; the profile screen renders the recorded playtime.
+
+The revision adds exactly one locked path with no new import, so the import closure and the "no wildcard"
+policy are unchanged. `legalStatus` stays `blocked`, and the same one-line reversal applies. The surface stays
+deprioritized behind the download families; only its schema availability changed.

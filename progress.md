@@ -2416,3 +2416,40 @@ travel together in one artifact.
   contract, with `wallhub-rust` still the default and still present as the rollback. What is not yet proven is
   the paired A/B comparison (same item through both engines with compared output trees) and every capability
   outside the depot seam - session, resolution, Range streaming, and Workshop still run through Kotlin kSteam.
+
+## 2026-09-22: Final Objective Set - Full Replacement And Multi-Platform Unification
+
+The operator set the completion objective: the Rust core must **completely replace** both WallHub products'
+old Steam/content backends so Android and Webview share one backend behind thin adapters and the old
+implementations are deleted. Windows runtime evidence is deferred. Sequencing and the remaining schema
+decisions were delegated to this agent, and ADR 0023 records the strategy:
+
+- **Frame the host-facing ABI once** - handle kinds, event envelope, cancellation, buffer ownership,
+  error/redaction contract, capability reporting, minor-version negotiation - before any capability family
+  lands, because ADR 0008 makes a reshaped symbol a major release.
+- **Families in dependency order**: session -> resolution and manifest -> download control -> Range streaming
+  -> Workshop, with diagnostics and redaction in the frame.
+- **Android is the first consumer of every family** (real product, real device, existing interfaces to compare
+  against); Webview's product adapter follows once a family set is stable, while its Node binding stays
+  mechanically in lockstep with the ABI.
+- **Workshop scope is everything the old backend serves today**, because deletion is the test: details, search,
+  collections, comments, author, personal, subscribe, favorite, friend filters, persona names, and playtime.
+- **Deletion happens per family** behind its own parity record, ending with no kSteam, no patched-kSteam build
+  flow, no application-local `wallhub-rust`, and no Webview SteamKit2/DepotDownloader processes.
+
+The objective reversed one earlier deferral, with evidence: two shipped Android surfaces are served only by
+kSteam - author display names (`Player.GetPlayerLinkDetails`, `KSteamSessionRepository.kt:1186`) and per-App
+playtime (`Player.GetOwnedGames`, `KSteamSessionRepository.kt:1886`) - so
+`steam/steammessages_player.steamclient.proto` is now locked (`ec0674856820ffbd5929062dfc1f60c61e03714147262b5ee6d18cb23df2a96c`,
+no new import). `docs/schema-review-request-workshop.md` keeps the revision as a dated record rather than
+rewriting the earlier decision.
+
+Measured starting point for planning, so progress is comparable later: the TODO board holds **49 done /
+28 partial / 45 open**; the Android old backend is about **17.4 kLOC Kotlin across 52 files**
+(`data/steam` 3.5k, `data/downloads` 10.2k, `data/workshop` 1.4k, `data/steamaccess` 2.3k) plus the
+1080-line `wallhub-rust` crate; the core is about **69 kLOC Rust** including tests. Milestones CD0-CD7 are
+recorded in `docs/IMPLEMENTATION_TODO.md` Phase 11, with CD0 (the Android chunk slice) already met.
+
+Schema evidence for this step: `node tools/schema/fetch.js fetch` verified 18 locked files at the pinned
+commit, and `./scripts/check-schema.sh` reports "schema lock valid; 16 schema paths approved" with 15/15
+self-tests passing and the generator output verified by regeneration.

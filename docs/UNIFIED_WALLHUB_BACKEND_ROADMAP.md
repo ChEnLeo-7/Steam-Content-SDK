@@ -229,3 +229,26 @@ credentials. Completing authentication and content authorization requires extend
 schema closure through individual review. Completing live gates additionally requires an authorized
 account, interactive Guard or QR confirmation where requested, and content the developer is entitled
 to access. These are evidence inputs, not reasons to fabricate success or weaken TLS/authorization.
+
+## Decided Sequence (2026-09-22, ADR 0023)
+
+The operator set complete replacement of the old backends as the final objective and delegated sequencing.
+The stages above stay the dependency order; what changed is how they are cut:
+
+- The host-facing ABI is **framed once** - handle kinds, event envelope, cancellation, buffer ownership, error
+  and redaction contract, capability reporting, minor-version negotiation - before any capability family lands.
+  ADR 0008 turns a reshaped symbol into a major release, so the frame precedes Stage 6's family work.
+- Capability families land in order: **session -> resolution and manifest -> download control -> Range
+  streaming -> Workshop**, with diagnostics and redaction in the frame. This is Stage 6 executed in slices
+  rather than in one release.
+- **Android is the first consumer of every family**; Webview's product adapter (Stage 8) follows once a family
+  set is stable, while its Node binding stays mechanically in lockstep with the ABI.
+- **Workshop scope is everything the old backend serves today**, because deletion is the test: details, search,
+  collections, comments, author, personal, subscribe, favorite, friend filters, persona names, and playtime.
+  The player schema path is locked for that reason; the signed-in user's own uploads stay out because no
+  Android surface requests them.
+- **Windows runtime evidence is deferred** and does not gate this objective (ADR 0011's Windows claim stays
+  open until that evidence exists).
+- Old implementations are deleted family by family, each behind its own A/B parity record, ending with no
+  kSteam, no patched-kSteam build flow, no application-local `wallhub-rust`, and no Webview
+  SteamKit2/DepotDownloader processes.

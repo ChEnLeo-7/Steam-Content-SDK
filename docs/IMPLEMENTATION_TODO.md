@@ -982,10 +982,14 @@ all**: reading the already-approved published-file file showed favorite is
 `AreFilesInSubscriptionList` plus `Subscribe`/`Unsubscribe`/`CanSubscribe`, and author/personal lists are
 `GetUserFiles` with `steamid` and the `type`/`sortmethod` selectors the file documents at fields 6 and 7
 (`myfiles`, `myfavorites`, `mysubscriptions`, `myvotes`). **Profile, persona, playtime and personal uploaded
-files are deferred**: they sit outside the approved closure and outside ADR 0020's binding capability list,
-and the Android product degrades to placeholder author labels without them.
-`docs/schema-review-request-workshop.md` records all four decisions and
-`./scripts/check-schema.sh` reports fifteen approved schema paths with seventeen verified locked files.
+files were first deferred** because they sit outside ADR 0020's binding capability list and the Android product
+degrades to placeholder author labels without them. **That deferral was revised on 2026-09-22** when complete
+replacement of the old backend became the objective (ADR 0023): author display names
+(`Player.GetPlayerLinkDetails`) and per-App playtime (`Player.GetOwnedGames`) are shipped Android surfaces
+served only by kSteam, so leaving them out would block deletion. The player schema path is now locked. Only the
+signed-in user's own uploaded files stay out of scope, because no Android surface requests them.
+`docs/schema-review-request-workshop.md` records all decisions and
+`./scripts/check-schema.sh` reports sixteen approved schema paths with eighteen verified locked files.
 
 What can proceed without that decision is everything that does not speak to Steam -
 the provider seam (done), synthetic fixtures, and availability, rate-limit and retry policy over the
@@ -1152,7 +1156,10 @@ being pushed.
 - [ ] Compare final file trees/hashes, state transitions, errors, speed, memory, first byte/frame,
   seek, cancellation, process restart, network change, and resume behavior.
 - [ ] Migrate both products in dependency order: download data plane, Range stream, session/auth,
-  Workshop, then account services.
+  Workshop, then account services. ADR 0023 fixes the executed order: frame the host-facing ABI once, then
+  land the families **session -> resolution and manifest -> download control -> Range streaming -> Workshop**,
+  with Android as the first consumer of every family and the Webview product adapter following once a family
+  set is stable. Deletion happens per family behind its own parity record.
 - [ ] Keep rollback adapters until production evidence is stable.
 - [ ] Delete Android kSteam, patched-kSteam build flow, and duplicated Kotlin/`wallhub-rust` Steam
   content code after parity; retain only non-Steam product adapters such as ETC2 when still needed.
@@ -1168,6 +1175,25 @@ being pushed.
 
 Exit gate: WallHub runs on every claimed platform and the public support matrix exactly matches runtime
 evidence. Android and Webview retain their GUIs and thin adapters but share one Rust Steam backend.
+
+### Convergence Milestones (ADR 0023)
+
+Each milestone ends with observable evidence, not with code that merely compiles. Android is the consumer for
+every capability family; Webview's product adapter follows the stable family set.
+
+| # | Milestone | Exit evidence |
+| --- | --- | --- |
+| CD0 | Android chunk slice (done) | LAN build with the SDK engine selected, real item downloaded, 887 chunks decoded on device, no failures, `wallhub-rust` still the default and still the rollback |
+| CD1 | Host-facing ABI frame | ADR plus a landed frame: handle kinds, event envelope, cancellation, buffer ownership, error/redaction contract, capability reporting, minor-version negotiation; C and binding conformance green on the unchanged chunk slice |
+| CD2 | Session family live on Android | typed logon and Guard challenge driven from a local echo-disabled prompt, restore/logout/reconnect; Android session state compared against kSteam for the same account; credential and token material never in chat, logs, or fixtures |
+| CD3 | Resolution, manifest, and download control live on Android | one permitted item resolved and downloaded entirely by the core (PICS, Depot Key, Manifest Request Code, CDN authorization, Manifest decode, chunk pipeline, publication), byte-identical file tree against the old backend, resume across process death; then delete the Android transfer path |
+| CD4 | Range streaming live on Android | playback start, seek, rebuffer, cancel, and cache reuse over the same store, compared against the current stream path; then delete the per-platform stream/cache code |
+| CD5 | Workshop family live on Android | details, search, collections, comments (read and post), author, personal, subscribe, favorite, friend filters, persona names, playtime all served by the core; then delete kSteam, the patched-kSteam build flow, and `wallhub-rust` |
+| CD6 | Webview parity and deletion | the `SteamContentCore` Node adapter preserves every `/api/*` contract, A/B comparison covers trees, hashes, state sequences, errors, cancellation, recovery, Range behaviour, latency and memory, then SteamKit2/DepotDownloader processes, patches, and workers are deleted |
+| CD7 | Single-backend verification | both products build against one SDK revision, neither owns a second Steam/content backend, and the deleted implementations appear only in history |
+
+Windows runtime evidence stays outside these milestones (ADR 0023) and is required only before a published
+Windows support claim.
 
 ## Release Gates And Local Inputs
 
