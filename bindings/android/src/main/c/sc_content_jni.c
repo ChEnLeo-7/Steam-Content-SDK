@@ -676,3 +676,126 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   }
   return (jlong)engine;
 }
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_downloadStart(JNIEnv* env, jobject instance, jlong engine,
+                                                       jlong app_id, jlong depot_id,
+                                                       jlong manifest_id) {
+  (void)instance;
+  if (engine <= 0 || app_id <= 0 || depot_id <= 0) {
+    throw_argument(env, "download start needs a positive engine, app, and depot");
+    return 0;
+  }
+  sc_download_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.app_id = (uint64_t)app_id;
+  request.depot_id = (uint64_t)depot_id;
+  request.manifest_id = (uint64_t)manifest_id;
+  sc_task_handle task = 0;
+  sc_status status = sc_download_start((sc_engine_handle)engine, &request, &task);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)task;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskGetStatus(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  if (task <= 0) {
+    throw_argument(env, "task handle must be positive");
+    return NULL;
+  }
+  sc_task_status status_snapshot = {0};
+  status_snapshot.struct_size = (uint32_t)sizeof(status_snapshot);
+  sc_status status = sc_task_get_status((sc_task_handle)task, &status_snapshot);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[9] = {
+      (jlong)status_snapshot.state,          (jlong)status_snapshot.network_bytes,
+      (jlong)status_snapshot.decoded_bytes,  (jlong)status_snapshot.written_bytes,
+      (jlong)status_snapshot.committed_bytes, (jlong)status_snapshot.cache_bytes,
+      (jlong)status_snapshot.duplicate_bytes, (jlong)status_snapshot.total_decoded_bytes,
+      (jlong)status_snapshot.error_ordinal};
+  jlongArray result = (*env)->NewLongArray(env, 9);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 9, values);
+  return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskPollEvent(JNIEnv* env, jobject instance, jlong task,
+                                                       jint timeout_ms) {
+  (void)instance;
+  if (task <= 0 || timeout_ms < 0 || timeout_ms > 60000) {
+    throw_argument(env, "invalid task handle or poll timeout");
+    return NULL;
+  }
+  sc_event event = {0};
+  sc_status status = sc_task_poll_event((sc_task_handle)task, &event, (uint32_t)timeout_ms);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[2] = {(jlong)event.kind, (jlong)event.value};
+  jlongArray result = (*env)->NewLongArray(env, 2);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  return result;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskLastError(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  if (task <= 0) {
+    throw_argument(env, "task handle must be positive");
+    return NULL;
+  }
+  size_t length = 0;
+  sc_status status = sc_task_last_error((sc_task_handle)task, NULL, 0, &length);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK && status != SC_STATUS_BUFFER_TOO_SMALL) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  if (length == 0) return result;
+  jbyte* data = (*env)->GetByteArrayElements(env, result, NULL);
+  if (data == NULL) return NULL;
+  size_t written = 0;
+  status = sc_task_last_error((sc_task_handle)task, (uint8_t*)data, length, &written);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, data, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  (*env)->ReleaseByteArrayElements(env, result, data, 0);
+  return result;
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskCancel(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  if (task <= 0) {
+    throw_argument(env, "task handle must be positive");
+    return;
+  }
+  sc_status status = sc_task_cancel((sc_task_handle)task);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskRelease(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  if (task <= 0) {
+    throw_argument(env, "task handle must be positive");
+    return;
+  }
+  sc_status status = sc_task_release((sc_task_handle)task);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}

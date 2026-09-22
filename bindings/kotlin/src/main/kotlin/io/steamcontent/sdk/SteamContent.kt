@@ -168,6 +168,18 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         return PreviewStream.fromNativeHandle(NativeBindings.streamCreate(bytes))
     }
 
+    /**
+     * Starts a provider-backed download and returns its task handle.
+     *
+     * Throws [IllegalStateException] when the engine has no data plane, so a caller checks the
+     * [EngineCapability.DOWNLOAD_CONTROL] bit instead of assuming one exists.
+     */
+    @Synchronized
+    fun startDownload(appId: Long, depotId: Long, manifestId: Long = 0L): SteamDownloadTask {
+        require(appId > 0 && depotId > 0) { "a download needs a positive app and depot" }
+        return SteamDownloadTask(NativeBindings.downloadStart(requireOpen(), appId, depotId, manifestId))
+    }
+
     /** Opens a session handle, or returns null when this engine has no session provider. */
     @Synchronized
     fun openSession(): SteamSession? {
@@ -221,6 +233,73 @@ class PreviewStream private constructor(private var nativeHandle: Long) : Closea
 
     private fun requireOpen(): Long = nativeHandle.takeIf { it != 0L }
         ?: throw IllegalStateException("stream is closed")
+}
+
+/**
+ * A provider-backed download task (ADR 0026).
+ *
+ * Status and events are pulled from the handle; nothing here carries a Depot Key, a CDN token, or a path
+ * outside the host's own layout.
+ */
+class SteamDownloadTask internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    data class Status(
+        val state: Int,
+        val networkBytes: Long,
+        val decodedBytes: Long,
+        val writtenBytes: Long,
+        val committedBytes: Long,
+        val cacheBytes: Long,
+        val duplicateBytes: Long,
+        val totalDecodedBytes: Long,
+        val errorOrdinal: Long,
+    )
+
+    data class Event(val kind: Int, val value: Long)
+
+    /** Reads one status snapshot, draining the events published so far. */
+    fun status(): Status {
+        val raw = NativeBindings.taskGetStatus(requireOpen())
+        return Status(
+            state = raw[0].toInt(),
+            networkBytes = raw[1],
+            decodedBytes = raw[2],
+            writtenBytes = raw[3],
+            committedBytes = raw[4],
+            cacheBytes = raw[5],
+            duplicateBytes = raw[6],
+            totalDecodedBytes = raw[7],
+            errorOrdinal = raw[8],
+        )
+    }
+
+    /** Polls the oldest unpolled task event; null means the queue was empty. */
+    @JvmOverloads
+    fun pollEvent(timeoutMs: Int = 0): Event? {
+        require(timeoutMs in 0..SteamContentEngine.MAX_POLL_TIMEOUT_MS) {
+            "timeoutMs must be between 0 and ${SteamContentEngine.MAX_POLL_TIMEOUT_MS}"
+        }
+        val raw = NativeBindings.taskPollEvent(requireOpen(), timeoutMs) ?: return null
+        return Event(raw[0].toInt(), raw[1])
+    }
+
+    /** Returns the last redacted task diagnostic, or null when there is none. */
+    fun lastError(): String? =
+        NativeBindings.taskLastError(requireOpen())?.toString(Charsets.UTF_8)
+
+    fun cancel() {
+        NativeBindings.taskCancel(requireOpen())
+    }
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.taskRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long = nativeHandle.takeIf { it != 0L }
+        ?: throw IllegalStateException("download task is closed")
 }
 
 /**
@@ -398,6 +477,47 @@ object ChallengeField {
     const val QR_URI: Int = 1
 }
 
+/** Download task states, mirroring the C constants. */
+object TaskState {
+    const val QUEUED: Int = 0
+    const val RESOLVING: Int = 1
+    const val AUTHENTICATING: Int = 2
+    const val DOWNLOADING: Int = 3
+    const val PAUSED: Int = 4
+    const val VERIFYING: Int = 5
+    const val COMMITTING: Int = 6
+    const val COMPLETED: Int = 7
+    const val FAILED: Int = 8
+    const val CANCELLED: Int = 9
+}
+
+/** Download task event kinds, mirroring the C constants. */
+object TaskEventKind {
+    const val PHASE_CHANGED: Int = 8
+    const val MANIFEST_RESOLVED: Int = 9
+    const val CHUNK_PROGRESS: Int = 10
+    const val CHECKPOINT_COMMITTED: Int = 11
+    const val RETRY_SCHEDULED: Int = 12
+    const val THROUGHPUT_UPDATED: Int = 13
+    const val COMPLETED: Int = 14
+    const val FAILED: Int = 15
+    const val CANCELLED: Int = 16
+    const val PAUSED: Int = 17
+    const val RESUMED: Int = 18
+}
+
+/** Stable task failure ordinals carried by [TaskEventKind.FAILED]. */
+object TaskFailure {
+    const val NONE: Long = 0
+    const val CANCELLED: Long = 1
+    const val NETWORK: Long = 2
+    const val STORAGE: Long = 3
+    const val CONTENT_CORRUPTED: Long = 4
+    const val AUTHORIZATION: Long = 5
+    const val INVALID_INPUT: Long = 6
+    const val INTERNAL: Long = 7
+}
+
 /** Stable failure ordinals carried by [SessionEventKind.COMMAND_FAILED]. */
 object SessionFailure {
     const val NONE: Long = 0
@@ -491,6 +611,12 @@ internal object NativeBindings {
         handshakeTimeoutMs: Int,
         cmCandidates: ByteArray?,
     ): Long
+    @JvmSynthetic external fun downloadStart(engine: Long, appId: Long, depotId: Long, manifestId: Long): Long
+    @JvmSynthetic external fun taskGetStatus(task: Long): LongArray
+    @JvmSynthetic external fun taskPollEvent(task: Long, timeoutMs: Int): LongArray?
+    @JvmSynthetic external fun taskLastError(task: Long): ByteArray?
+    @JvmSynthetic external fun taskCancel(task: Long)
+    @JvmSynthetic external fun taskRelease(task: Long)
     @JvmSynthetic external fun sessionCreate(handle: Long): Long
     @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray
     @JvmSynthetic external fun sessionState(session: Long): Int

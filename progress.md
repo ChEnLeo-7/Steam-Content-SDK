@@ -2757,3 +2757,24 @@ state and the durable-boundary guarantee, which is its own slice.
 
 Next: the Kotlin/JNI binding for the family, then the Android adapter that switches the download path to the SDK
 and the A/B run that compares file trees, hashes, and event sequences against the current backend.
+
+## CD3d: The Download Family Reaches Kotlin/Android
+
+The AAR now carries the download family: `SteamContentEngine.startDownload(appId, depotId, manifestId)` returns a
+`SteamDownloadTask` whose `status()` reads one snapshot (state, byte counters, decoded total, failure ordinal),
+whose `pollEvent` returns the oldest unpolled typed event, whose `lastError()` copies the redacted diagnostic, and
+whose `close()` releases the handle. `TaskState`, `TaskEventKind`, and `TaskFailure` mirror the C constants, and a
+JVM test pins them.
+
+The device programme asserts the honest failure: a settings-created engine with no data plane throws
+`IllegalStateException` from `startDownload` instead of handing out a task that can never run - the same rule the
+session family follows for a provider-less engine.
+
+Evidence: the AAR builds and the isolated device conformance run passes (`SC_ANDROID_AAR_BUILD_OK`,
+`SC_ANDROID_AAR_DEVICE_RUNTIME_OK abi=0`) with the new assertion; the staged AAR version is now `0.1.3` so the
+next publication to the Android repository cannot be served from Gradle's cache.
+
+Still open before the Android adapter can switch the download path: the **CDN route**. The CM route is solved with
+host-supplied candidates, but a device that cannot reach the CM directory generally cannot reach the CDN edges
+either, and `sc_cdn::CdnConfig` already has a `ProxyPolicy` that no settings field exposes yet. That is the next
+environment-related decision, and it belongs in the same host-input surface as the CM candidates.

@@ -45,6 +45,15 @@ class ApiValidationTest {
     }
 
     @Test
+    fun downloadConstantsMatchTheCAbi() {
+        assertEquals(3, TaskState.DOWNLOADING)
+        assertEquals(7, TaskState.COMPLETED)
+        assertEquals(14, TaskEventKind.COMPLETED)
+        assertEquals(18, TaskEventKind.RESUMED)
+        assertEquals(5L, TaskFailure.AUTHORIZATION)
+    }
+
+    @Test
     fun frameConstantsMatchTheCAbi() {
         assertEquals(1L shl 0, AbiFeature.CHUNK_PRIMITIVES)
         assertEquals(1L shl 1, AbiFeature.STRUCT_SIZE_VALIDATION)

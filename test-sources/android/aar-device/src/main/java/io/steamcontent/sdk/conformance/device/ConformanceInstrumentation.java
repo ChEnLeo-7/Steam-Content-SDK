@@ -134,6 +134,15 @@ public final class ConformanceInstrumentation extends Instrumentation {
                 rejectedSessionMode = true;
             }
             require(rejectedSessionMode, "a session mode without trust roots must be rejected");
+
+            // A download needs a data plane: a provider-less engine must refuse with a typed failure.
+            boolean rejectedDownload = false;
+            try {
+                engine.startDownload(7L, 8L, 9L);
+            } catch (IllegalStateException expected) {
+                rejectedDownload = true;
+            }
+            require(rejectedDownload, "a provider-less engine handed out a download task");
             require(
                 SessionCapabilityBits.MAINTENANCE == (1L << 8),
                 "session capability constants drifted from the C ABI"
