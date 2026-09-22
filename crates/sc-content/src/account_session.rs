@@ -2131,6 +2131,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: Option<u32>,
         published_file_ids: &[u64],
     ) -> Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated
             || published_file_ids.is_empty()
@@ -2145,6 +2146,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             include_votes: true,
             app_id,
         };
+        self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
         match client.published_file_get_details(&request).await {
             Ok(response) => Ok(response.published_file_details),
@@ -2157,12 +2159,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &self,
         request: PublishedFileQueryFilesRequest,
     ) -> Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated
             || !search_bounds_are_valid(request.page, request.num_per_page)
         {
             return Err(published_file_guard_error());
         }
+        self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
         match client.published_file_query_files(&request).await {
             Ok(response) => Ok(response),
@@ -2231,10 +2235,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &self,
         published_file_id: u64,
     ) -> Result<bool, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
         let _operation = self.operation.lock().await;
         if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
             return Err(published_file_guard_error());
         }
+        self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
         match client.published_file_can_subscribe(published_file_id).await {
             Ok(response) => Ok(response.can_subscribe),
@@ -3058,6 +3064,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // state changes when an operation fails, and a passive drain that flipped it to `Disconnected`
             // made the next probe refuse before it sent anything.
             Err(error) => Err(Self::map_client_error(error)),
+        }
+    }
+
+    /// Marks which lock a published-file read is waiting for, so a stuck call says where it stopped.
+    fn note_service_stage(&self, stage: &str) {
+        if let Ok(mut progress) = self.service_wait.lock() {
+            progress.stage = Some(stage.to_owned());
         }
     }
 

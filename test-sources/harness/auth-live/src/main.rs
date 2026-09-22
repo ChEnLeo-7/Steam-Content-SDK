@@ -954,8 +954,9 @@ fn service_wait_line<C: AsyncCmChannel + 'static>(
 ) -> String {
     match provider.service_wait_progress().lock() {
         Ok(progress) => format!(
-            "method={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
+            "method={:?} stage={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
             progress.method,
+            progress.stage,
             progress.sent,
             progress.waited_ms,
             progress.messages,

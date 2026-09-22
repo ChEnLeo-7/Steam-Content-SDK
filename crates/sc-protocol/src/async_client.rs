@@ -567,6 +567,8 @@ pub struct PicsProductInfoDiagnostics {
 pub struct ServiceWaitProgress {
     /// The method the request was sent for.
     pub method: Option<String>,
+    /// The stage the request has reached: which lock it is waiting for, or that it is awaiting an answer.
+    pub stage: Option<String>,
     /// Whether the request left this process.
     pub sent: bool,
     /// How long the request had waited when this record was last updated.
@@ -1486,6 +1488,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             if let Ok(mut progress) = service_wait.lock() {
                 *progress = ServiceWaitProgress {
                     method: Some(method_name.to_owned()),
+                    stage: Some("awaiting_answer".to_owned()),
                     sent,
                     waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     messages: seen,
