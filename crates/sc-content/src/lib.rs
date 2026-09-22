@@ -16,6 +16,7 @@ mod events;
 mod host_ports;
 mod product_info;
 mod published_file_model;
+mod session_bootstrap;
 mod wire;
 mod workshop_session;
 
@@ -62,6 +63,7 @@ pub use account_session::{
     PublishedFileSource, ServiceWaitRecord, SessionLivenessReport, SessionLivenessRound,
     WorkshopResolutionProbe,
 };
+
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
 pub use cdn_chunk_source::DecodingCdnSource;
@@ -89,6 +91,10 @@ pub use sc_download::{
 pub use sc_protocol::CmClientCounters;
 /// The streaming plane's own vocabulary, re-exported for the same reason.
 pub use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
+pub use session_bootstrap::{
+    PreparedSession, SessionBootstrap, SessionBootstrapFailure, SessionTransport,
+    DEFAULT_PROTOCOL_VERSION,
+};
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,
     is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,

@@ -186,6 +186,45 @@ pub trait AsyncCmChannel: Send {
     fn is_connected(&self) -> bool;
 }
 
+/// Forwards the channel boundary through a boxed adapter.
+///
+/// A composition root that chooses the concrete transport at runtime (TLS over TCP today, WebSocket or a
+/// future variant tomorrow) cannot stay generic over the channel type, so it keeps a boxed adapter instead.
+/// Forwarding here keeps that choice non-generic without weakening the boundary.
+impl<C: AsyncCmChannel + ?Sized> AsyncCmChannel for Box<C> {
+    fn connect<'a>(&'a mut self, endpoint: &'a CmEndpoint) -> AsyncCmChannelFuture<'a, ()> {
+        (**self).connect(endpoint)
+    }
+
+    fn send<'a>(&'a mut self, bytes: &'a [u8]) -> AsyncCmChannelFuture<'a, ()> {
+        (**self).send(bytes)
+    }
+
+    fn receive<'a>(&'a mut self, buffer: &'a mut [u8]) -> AsyncCmChannelFuture<'a, usize> {
+        (**self).receive(buffer)
+    }
+
+    fn byte_counters(&self) -> Option<AsyncCmChannelByteCounters> {
+        (**self).byte_counters()
+    }
+
+    fn read_timeout(&self) -> Option<std::time::Duration> {
+        (**self).read_timeout()
+    }
+
+    fn shutdown<'a>(&'a mut self) -> AsyncCmChannelFuture<'a, ()> {
+        (**self).shutdown()
+    }
+
+    fn close(&mut self) {
+        (**self).close();
+    }
+
+    fn is_connected(&self) -> bool {
+        (**self).is_connected()
+    }
+}
+
 impl fmt::Display for AsyncTcpChannelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

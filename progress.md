@@ -2491,3 +2491,40 @@ wrapper gains `abi_features()` and `engine::info()`, and the Kotlin binding gain
 
 Next is CD2: the session family, which is the first consumer that exercises challenge exchange, interactive
 input, and the secret-handling rules this frame fixes.
+
+## CD2a: The SDK Owns Session Bootstrap (live-verified)
+
+ADR 0025 records the session family. Its first half is landed: the SDK, not the host, now builds the session.
+
+- `SessionBootstrap` carries only host-owned inputs - a PEM trust bundle, a transport preference, the client
+  protocol version, the connect attempt count, and bounded connect/handshake/read/write timeouts.
+  `prepare()` fetches the CM directory over HTTPS with those roots, builds the discovery plan for the chosen
+  transport, and constructs the channel.
+  `ContentEngineOptions::with_anonymous_session_from_bootstrap` and `with_account_session_from_bootstrap`
+  install the provider, so a host no longer names a candidate, host name, port, or channel type.
+- `sc-protocol` gained a forwarding `AsyncCmChannel` implementation for `Box<C>`, which is what lets the
+  composition root choose its transport at runtime instead of staying generic.
+
+**The live reading corrected a wrong assumption, which is why it exists.** The first run failed with
+`Session(AdapterFailure)` because the TCP transport had been built as TLS-over-TCP. Steam's TCP transport is
+plaintext framing whose payload the Steam3 exchange encrypts; TLS belongs to the directory fetch and to the
+WebSocket transport. After the fix, the credential-free harness mode reports:
+
+```text
+SC_BOOTSTRAP_CAPABILITIES anonymous=true events=true account=false restore=false
+SC_BOOTSTRAP_ANONYMOUS_OK state=Authenticated bytes_sent=53 bytes_received=218 elapsed_ms=2024
+```
+
+That is the SDK performing CM directory fetch, discovery, channel construction, provider wiring, and anonymous
+logon from host inputs alone - in two seconds, with no credentials and nothing to redact.
+
+Evidence: `cargo test -p sc-content session_bootstrap` passes both new tests (an empty trust bundle is rejected
+as `EmptyTrustRoots` before any request, and an unusable bundle is rejected without echoing the host bytes);
+`./scripts/check.sh` passes; `./scripts/check-supply-chain.sh` reports 107 packages and 0 findings with
+`sc-content` now enabling `sc-protocol`'s `tls` feature; `./scripts/check-c.sh` still reports ABI conformance
+passed.
+
+Next in this family: the session ABI commands on ADR 0024's frame - a `session` handle with a per-operation
+capability report, typed state, session events with the challenge payload read from the handle, logon entry
+points, challenge response, restore, logout, and release - followed by a real account logon with a Guard
+challenge (operator-entered locally) and then the Android adapter.

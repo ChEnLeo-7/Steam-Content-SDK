@@ -3,9 +3,11 @@ use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 use sc_content::{
     AccountContentProbeCause, AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
-    ChallengeResponse, InMemoryAccountPasswordProvider, LoginRequest, SessionEvent,
-    SessionMaintenance, SessionProvider, SessionPump,
+    ChallengeResponse, ContentEngine, ContentEngineOptions, InMemoryAccountPasswordProvider,
+    LoginRequest, SessionBootstrap, SessionCapability, SessionEvent, SessionMaintenance,
+    SessionProvider, SessionPump, SessionTransport,
 };
+use sc_runtime::EngineOptions;
 use sc_protocol::{
     AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
     AsyncWssChannel, AsyncWssChannelConfig, CmClientConfig, CmDiscovery, CmDirectoryLimits,
@@ -50,6 +52,8 @@ enum Mode {
         item_id: u64,
         roots: RootCertStore,
     },
+    /// Exercises the SDK-owned session bootstrap: the harness supplies only trust roots and a transport.
+    Bootstrap { transport: Transport },
 }
 
 /// Which bounded content probe, if any, follows a successful account login.
@@ -125,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Transport::WebSocket => run_anonymous(wss_channel(roots.clone())?, transport, roots).await,
         },
+        Mode::Bootstrap { transport } => run_bootstrap_anonymous(transport, &roots_path).await,
         Mode::Account {
             account,
             transport,
@@ -165,6 +170,10 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
         Some("anonymous") => {
             let transport = parse_transport(&mut arguments)?;
             Mode::Anonymous { transport }
+        }
+        Some("bootstrap-anonymous") => {
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Bootstrap { transport }
         }
         Some("account") => {
             let flag = arguments.next().ok_or("account mode requires --account")?;
@@ -2217,6 +2226,68 @@ impl Drop for TerminalEchoGuard {
     fn drop(&mut self) {
         let _ = Command::new("stty").arg("echo").status();
     }
+}
+
+/// Proves the SDK can build its own session from host-owned inputs.
+///
+/// The harness supplies a trust bundle and a transport preference only; discovery, the TLS channel, and the
+/// session provider all come from `ContentEngineOptions::with_anonymous_session_from_bootstrap`. The reading
+/// is credential-free, so it is safe to record.
+async fn run_bootstrap_anonymous(
+    transport: Transport,
+    roots_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let bootstrap = SessionBootstrap {
+        transport: match transport {
+            Transport::Tcp => SessionTransport::Steam3,
+            Transport::WebSocket => SessionTransport::WebSocket,
+        },
+        trust_roots_pem,
+        ..SessionBootstrap::default()
+    };
+    let started = std::time::Instant::now();
+    let options = ContentEngineOptions {
+        runtime: EngineOptions {
+            event_capacity: 64,
+            ..EngineOptions::default()
+        },
+        ..ContentEngineOptions::default()
+    }
+    .with_anonymous_session_from_bootstrap(bootstrap)
+    .await?;
+    let engine = ContentEngine::new(options)?;
+    engine.start()?;
+
+    let session = engine.session();
+    let capabilities = session.capabilities()?;
+    println!(
+        "SC_BOOTSTRAP_CAPABILITIES anonymous={} events={} account={} restore={}",
+        capabilities.supports(SessionCapability::AnonymousLogin),
+        capabilities.supports(SessionCapability::Events),
+        capabilities.supports(SessionCapability::AccountLogin),
+        capabilities.supports(SessionCapability::SessionRestore),
+    );
+    session.login(LoginRequest::Anonymous).await?;
+    let state = session.state()?;
+    let metrics = session.metrics().ok();
+    println!(
+        "SC_BOOTSTRAP_ANONYMOUS_OK state={state:?} bytes_sent={} bytes_received={} elapsed_ms={}",
+        metrics
+            .as_ref()
+            .and_then(|metrics| metrics.counters.as_ref())
+            .map(|counters| counters.sent_payload_bytes)
+            .unwrap_or(0),
+        metrics
+            .as_ref()
+            .and_then(|metrics| metrics.counters.as_ref())
+            .map(|counters| counters.received_bytes)
+            .unwrap_or(0),
+        started.elapsed().as_millis(),
+    );
+    let _ = session.logout().await;
+    drop(engine);
+    Ok(())
 }
 
 fn load_roots(path: &str) -> Result<RootCertStore, Box<dyn std::error::Error>> {

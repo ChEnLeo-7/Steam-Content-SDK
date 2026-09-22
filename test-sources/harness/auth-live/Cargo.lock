@@ -546,6 +546,7 @@ dependencies = [
 name = "sc-content"
 version = "0.1.0"
 dependencies = [
+ "rustls",
  "sc-cdn",
  "sc-depot",
  "sc-download",

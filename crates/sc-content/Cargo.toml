@@ -8,10 +8,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+rustls.workspace = true
 sc-cdn.workspace = true
 sc-depot.workspace = true
 sc-download.workspace = true
-sc-protocol.workspace = true
+sc-protocol = { workspace = true, features = ["tls"] }
 sc-runtime.workspace = true
 sc-session.workspace = true
 sc-storage.workspace = true
