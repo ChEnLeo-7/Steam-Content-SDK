@@ -168,5 +168,19 @@ int main(void) {
   sc_event task_event = {0};
   if (sc_task_poll_event(UINT64_C(0xfeed), &task_event, 0) != SC_STATUS_INVALID_HANDLE) return 61;
   if (sc_engine_release(data_engine) != SC_STATUS_OK) return 62;
+
+  /* A CM proxy is a host route input: an authorization without an endpoint is a caller error rather than a
+     silently ignored credential, and a proxy endpoint with no session still builds an engine. */
+  sc_engine_settings proxy_settings = {0};
+  proxy_settings.struct_size = (uint32_t)sizeof(proxy_settings);
+  proxy_settings.cm_proxy_authorization = (const uint8_t*)"Basic dXNlcjpwYXNz";
+  proxy_settings.cm_proxy_authorization_length = 18;
+  sc_engine_handle proxy_engine = 0;
+  if (sc_engine_create_with_settings(&proxy_settings, &proxy_engine) != SC_STATUS_INVALID_ARGUMENT)
+    return 63;
+  proxy_settings.cm_proxy = (const uint8_t*)"127.0.0.1:8080";
+  proxy_settings.cm_proxy_length = 14;
+  if (sc_engine_create_with_settings(&proxy_settings, &proxy_engine) != SC_STATUS_OK) return 64;
+  if (sc_engine_release(proxy_engine) != SC_STATUS_OK) return 65;
   return 0;
 }

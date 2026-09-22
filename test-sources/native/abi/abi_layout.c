@@ -54,7 +54,7 @@ _Static_assert(offsetof(sc_session_challenge, id_length) == 8,
 _Static_assert(offsetof(sc_session_challenge, uri_length) == 16,
                "sc_session_challenge.uri_length offset changed");
 
-_Static_assert(sizeof(sc_engine_settings) == 112, "sc_engine_settings layout changed");
+_Static_assert(sizeof(sc_engine_settings) == 144, "sc_engine_settings layout changed");
 _Static_assert(offsetof(sc_engine_settings, event_capacity) == 4,
                "sc_engine_settings.event_capacity offset changed");
 _Static_assert(offsetof(sc_engine_settings, trust_roots_pem) == 8,
@@ -79,6 +79,14 @@ _Static_assert(offsetof(sc_engine_settings, cdn_proxy) == 96,
                "sc_engine_settings.cdn_proxy offset changed");
 _Static_assert(offsetof(sc_engine_settings, cdn_proxy_length) == 104,
                "sc_engine_settings.cdn_proxy_length offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_proxy) == 112,
+               "sc_engine_settings.cm_proxy offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_proxy_length) == 120,
+               "sc_engine_settings.cm_proxy_length offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization) == 128,
+               "sc_engine_settings.cm_proxy_authorization offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization_length) == 136,
+               "sc_engine_settings.cm_proxy_authorization_length offset changed");
 
 _Static_assert(sizeof(sc_download_request) == 32, "sc_download_request layout changed");
 _Static_assert(offsetof(sc_download_request, app_id) == 8, "sc_download_request.app_id offset changed");

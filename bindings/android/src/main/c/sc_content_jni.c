@@ -620,68 +620,39 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     JNIEnv* env, jobject instance, jint event_capacity, jbyteArray trust_roots_pem, jint session_mode,
     jint transport, jint protocol_version, jint connect_attempts, jint connect_timeout_ms,
     jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms,
-    jbyteArray cm_candidates, jbyteArray storage_root, jbyteArray cdn_proxy) {
+    jbyteArray cm_candidates, jbyteArray storage_root, jbyteArray cdn_proxy, jbyteArray cm_proxy,
+    jbyteArray cm_proxy_authorization) {
   (void)instance;
   if (event_capacity <= 0) {
     throw_argument(env, "eventCapacity must be positive");
     return 0;
   }
-  jbyte* roots = NULL;
-  jsize roots_length = 0;
-  if (trust_roots_pem != NULL) {
-    roots_length = (*env)->GetArrayLength(env, trust_roots_pem);
-    if (roots_length > 0) {
-      roots = (*env)->GetByteArrayElements(env, trust_roots_pem, NULL);
-      if (roots == NULL) return 0;
-    }
-  }
-  jbyte* candidates = NULL;
-  jsize candidates_length = 0;
-  if (cm_candidates != NULL) {
-    candidates_length = (*env)->GetArrayLength(env, cm_candidates);
-    if (candidates_length > 0) {
-      candidates = (*env)->GetByteArrayElements(env, cm_candidates, NULL);
-      if (candidates == NULL) {
-        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
-        return 0;
+  /* Every optional input is a byte array the SDK copies out of, so each is pinned once, released with
+     JNI_ABORT, and never observed by the caller after this call returns. The proxy authorization is pinned
+     like any other route input: it crosses into native memory and stops there. */
+  jbyteArray buffers[6] = {trust_roots_pem, cm_candidates, storage_root, cdn_proxy, cm_proxy,
+                           cm_proxy_authorization};
+  jbyte* pinned[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  jsize lengths[6] = {0, 0, 0, 0, 0, 0};
+  for (int index = 0; index < 6; index++) {
+    if (buffers[index] == NULL) continue;
+    lengths[index] = (*env)->GetArrayLength(env, buffers[index]);
+    if (lengths[index] == 0) continue;
+    pinned[index] = (*env)->GetByteArrayElements(env, buffers[index], NULL);
+    if (pinned[index] == NULL) {
+      for (int release = 0; release < index; release++) {
+        if (pinned[release] != NULL) {
+          (*env)->ReleaseByteArrayElements(env, buffers[release], pinned[release], JNI_ABORT);
+        }
       }
-    }
-  }
-  jbyte* storage = NULL;
-  jsize storage_length = 0;
-  if (storage_root != NULL) {
-    storage_length = (*env)->GetArrayLength(env, storage_root);
-    if (storage_length > 0) {
-      storage = (*env)->GetByteArrayElements(env, storage_root, NULL);
-      if (storage == NULL) {
-        if (candidates != NULL)
-          (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
-        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
-        return 0;
-      }
-    }
-  }
-  jbyte* proxy = NULL;
-  jsize proxy_length = 0;
-  if (cdn_proxy != NULL) {
-    proxy_length = (*env)->GetArrayLength(env, cdn_proxy);
-    if (proxy_length > 0) {
-      proxy = (*env)->GetByteArrayElements(env, cdn_proxy, NULL);
-      if (proxy == NULL) {
-        if (storage != NULL)
-          (*env)->ReleaseByteArrayElements(env, storage_root, storage, JNI_ABORT);
-        if (candidates != NULL)
-          (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
-        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
-        return 0;
-      }
+      return 0;
     }
   }
   sc_engine_settings settings = {0};
   settings.struct_size = (uint32_t)sizeof(settings);
   settings.event_capacity = (uint32_t)event_capacity;
-  settings.trust_roots_pem = (const uint8_t*)roots;
-  settings.trust_roots_length = (size_t)roots_length;
+  settings.trust_roots_pem = (const uint8_t*)pinned[0];
+  settings.trust_roots_length = (size_t)lengths[0];
   settings.session_mode = (uint32_t)session_mode;
   settings.transport = (uint32_t)transport;
   settings.protocol_version = (uint32_t)protocol_version;
@@ -690,25 +661,22 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   settings.read_timeout_ms = (uint32_t)read_timeout_ms;
   settings.write_timeout_ms = (uint32_t)write_timeout_ms;
   settings.handshake_timeout_ms = (uint32_t)handshake_timeout_ms;
-  settings.cm_candidates = (const uint8_t*)candidates;
-  settings.cm_candidates_length = (size_t)candidates_length;
-  settings.storage_root = (const uint8_t*)storage;
-  settings.storage_root_length = (size_t)storage_length;
-  settings.cdn_proxy = (const uint8_t*)proxy;
-  settings.cdn_proxy_length = (size_t)proxy_length;
+  settings.cm_candidates = (const uint8_t*)pinned[1];
+  settings.cm_candidates_length = (size_t)lengths[1];
+  settings.storage_root = (const uint8_t*)pinned[2];
+  settings.storage_root_length = (size_t)lengths[2];
+  settings.cdn_proxy = (const uint8_t*)pinned[3];
+  settings.cdn_proxy_length = (size_t)lengths[3];
+  settings.cm_proxy = (const uint8_t*)pinned[4];
+  settings.cm_proxy_length = (size_t)lengths[4];
+  settings.cm_proxy_authorization = (const uint8_t*)pinned[5];
+  settings.cm_proxy_authorization_length = (size_t)lengths[5];
   sc_engine_handle engine = 0;
   sc_status status = sc_engine_create_with_settings(&settings, &engine);
-  if (proxy != NULL) {
-    (*env)->ReleaseByteArrayElements(env, cdn_proxy, proxy, JNI_ABORT);
-  }
-  if (storage != NULL) {
-    (*env)->ReleaseByteArrayElements(env, storage_root, storage, JNI_ABORT);
-  }
-  if (candidates != NULL) {
-    (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
-  }
-  if (roots != NULL) {
-    (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
+  for (int index = 0; index < 6; index++) {
+    if (pinned[index] != NULL) {
+      (*env)->ReleaseByteArrayElements(env, buffers[index], pinned[index], JNI_ABORT);
+    }
   }
   if (status != SC_STATUS_OK) {
     throw_status(env, status);

@@ -33,9 +33,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 3;
+const ABI_MINOR: u16 = 4;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
+const DEFAULT_EVENT_CAPACITY: u32 = 64;
 
 /// Stable status values returned by every C ABI function.
 #[repr(i32)]
@@ -188,6 +190,18 @@ pub struct ScEngineSettings {
     /// Optional `host:port` HTTP proxy for CDN requests, as UTF-8.
     pub cdn_proxy: *const u8,
     pub cdn_proxy_length: usize,
+    /// Optional `host:port` HTTP proxy for the CM transport, as UTF-8.
+    ///
+    /// Appended after the CDN proxy pair, so a caller built against that layout still gets its candidates,
+    /// storage root, and CDN proxy: each appended group is read only when the declared size covers it.
+    pub cm_proxy: *const u8,
+    pub cm_proxy_length: usize,
+    /// Optional `Proxy-Authorization` value for the CM proxy, as UTF-8.
+    ///
+    /// A host-supplied route credential. It is written to exactly one header and never echoed in a status,
+    /// diagnostic, or error message; it is not a Steam credential and never leaves the engine.
+    pub cm_proxy_authorization: *const u8,
+    pub cm_proxy_authorization_length: usize,
 }
 
 /// The first release of the settings struct, kept so its prefix can be read for every accepted size.
@@ -212,7 +226,7 @@ struct ScEngineSettingsPrefix {
 
 /// Smallest accepted settings struct: the first release, without the appended candidate list.
 const MIN_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettingsPrefix>() as u32;
-/// The current settings struct, including the appended candidate list.
+/// The current settings struct, including every appended group.
 const FULL_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() as u32;
 /// Offset of `cm_candidates` inside the current struct.
 const CM_CANDIDATES_OFFSET: usize = MIN_ENGINE_SETTINGS_SIZE as usize;
@@ -226,6 +240,18 @@ const STORAGE_ROOT_LENGTH_OFFSET: usize = STORAGE_ROOT_OFFSET + std::mem::size_o
 const CDN_PROXY_OFFSET: usize = STORAGE_ROOT_LENGTH_OFFSET + std::mem::size_of::<usize>();
 /// Offset of `cdn_proxy_length` inside the current struct.
 const CDN_PROXY_LENGTH_OFFSET: usize = CDN_PROXY_OFFSET + std::mem::size_of::<*const u8>();
+/// Offset of `cm_proxy` inside the current struct.
+const CM_PROXY_OFFSET: usize = CDN_PROXY_LENGTH_OFFSET + std::mem::size_of::<usize>();
+/// Offset of `cm_proxy_length` inside the current struct.
+const CM_PROXY_LENGTH_OFFSET: usize = CM_PROXY_OFFSET + std::mem::size_of::<*const u8>();
+/// Offset of `cm_proxy_authorization` inside the current struct.
+const CM_PROXY_AUTHORIZATION_OFFSET: usize = CM_PROXY_LENGTH_OFFSET + std::mem::size_of::<usize>();
+/// Offset of `cm_proxy_authorization_length` inside the current struct.
+const CM_PROXY_AUTHORIZATION_LENGTH_OFFSET: usize =
+    CM_PROXY_AUTHORIZATION_OFFSET + std::mem::size_of::<*const u8>();
+/// Size of the settings struct through the CDN proxy pair: the point where the first appended group ends.
+const SETTINGS_SIZE_THROUGH_CDN_PROXY: u32 =
+    (CDN_PROXY_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
 
 /// Reads one UTF-8 text field from caller memory.
 fn read_text(pointer: *const u8, length: usize, label: &str) -> Result<String, ScStatus> {
@@ -319,11 +345,45 @@ fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String,
     Ok(entries)
 }
 
+/// Parses an optional CM proxy and its optional authorization.
+///
+/// An empty endpoint means "no proxy"; an authorization without an endpoint is a caller error rather than a
+/// silently ignored credential.
+fn parse_proxy(
+    endpoint: &str,
+    authorization: &str,
+) -> Result<Option<sc_content::ProxyEndpoint>, ScStatus> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        if !authorization.is_empty() {
+            set_error("a CM proxy authorization needs a CM proxy endpoint");
+            return Err(ScStatus::InvalidArgument);
+        }
+        return Ok(None);
+    }
+    let (host, port) = parse_host_port(endpoint, "CM proxy")?;
+    let mut proxy = sc_content::ProxyEndpoint::new(host, port).map_err(|_| {
+        set_error("the CM proxy endpoint is not usable");
+        ScStatus::InvalidArgument
+    })?;
+    if !authorization.is_empty() {
+        proxy = proxy
+            .with_authorization(authorization.to_owned())
+            .map_err(|_| {
+                // The value is never echoed: the caller supplied it and knows what it sent.
+                set_error("the CM proxy authorization value is not usable");
+                ScStatus::InvalidArgument
+            })?;
+    }
+    Ok(Some(proxy))
+}
+
 /// A bootstrap parsed from caller settings, or `None` when the engine should own no session.
 fn bootstrap_from_settings(
     settings: &ScEngineSettingsPrefix,
     candidates: Vec<(String, u16)>,
     trust_roots_pem: Vec<u8>,
+    cm_proxy: Option<sc_content::ProxyEndpoint>,
 ) -> Result<Option<SessionBootstrap>, ScStatus> {
     match settings.session_mode {
         sc_session_mode::NONE => Ok(None),
@@ -366,6 +426,7 @@ fn bootstrap_from_settings(
                 write_timeout: millis(settings.write_timeout_ms, defaults.write_timeout),
                 heartbeat: None,
                 candidates,
+                cm_proxy,
             }))
         }
         _ => {
@@ -784,8 +845,8 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
         // The first release's prefix is always present; the appended candidate list only when the caller's
         // struct covers it, which is exactly what keeps an older caller working unchanged.
         let prefix = unsafe { std::ptr::read_unaligned(settings.cast::<ScEngineSettingsPrefix>()) };
-        let (candidates, storage_root, cdn_proxy) = if declared >= FULL_ENGINE_SETTINGS_SIZE {
-            let base = settings.cast::<u8>();
+        let base = settings.cast::<u8>();
+        let (candidates, storage_root, cdn_proxy) = if declared >= SETTINGS_SIZE_THROUGH_CDN_PROXY {
             let candidate_pointer: *const u8 = unsafe {
                 std::ptr::read_unaligned(base.add(CM_CANDIDATES_OFFSET).cast::<*const u8>())
             };
@@ -827,6 +888,44 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
         } else {
             (Vec::new(), String::new(), None)
         };
+        // The CM proxy pair is its own appended group: a caller from the layout before it keeps every field it
+        // knew about, which is the whole point of versioning the struct by size rather than by a flag.
+        let cm_proxy = if declared >= FULL_ENGINE_SETTINGS_SIZE {
+            let proxy_pointer: *const u8 =
+                unsafe { std::ptr::read_unaligned(base.add(CM_PROXY_OFFSET).cast::<*const u8>()) };
+            let proxy_length: usize = unsafe {
+                std::ptr::read_unaligned(base.add(CM_PROXY_LENGTH_OFFSET).cast::<usize>())
+            };
+            let proxy_text = match read_text(proxy_pointer, proxy_length, "CM proxy") {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+            let authorization_pointer: *const u8 = unsafe {
+                std::ptr::read_unaligned(
+                    base.add(CM_PROXY_AUTHORIZATION_OFFSET).cast::<*const u8>(),
+                )
+            };
+            let authorization_length: usize = unsafe {
+                std::ptr::read_unaligned(
+                    base.add(CM_PROXY_AUTHORIZATION_LENGTH_OFFSET)
+                        .cast::<usize>(),
+                )
+            };
+            let authorization_text = match read_text(
+                authorization_pointer,
+                authorization_length,
+                "CM proxy authorization",
+            ) {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+            match parse_proxy(&proxy_text, &authorization_text) {
+                Ok(value) => value,
+                Err(status) => return status,
+            }
+        } else {
+            None
+        };
         // The trust bundle is read once and serves the session route, the CDN route, and the chunk fetches.
         let trust_roots_pem = if prefix.trust_roots_length == 0 {
             Vec::new()
@@ -837,8 +936,10 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             unsafe { std::slice::from_raw_parts(prefix.trust_roots_pem, prefix.trust_roots_length) }
                 .to_vec()
         };
+        // Zero means "the library default", and the default is the same one every binding publishes; the
+        // previous expression read a derived zero and then rejected its own default.
         let event_capacity = if prefix.event_capacity == 0 {
-            ScEngineOptions::default().event_capacity
+            DEFAULT_EVENT_CAPACITY
         } else {
             prefix.event_capacity
         };
@@ -846,11 +947,11 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             set_error("event capacity must be positive");
             return ScStatus::InvalidArgument;
         }
-        let bootstrap = match bootstrap_from_settings(&prefix, candidates, trust_roots_pem.clone())
-        {
-            Ok(value) => value,
-            Err(status) => return status,
-        };
+        let bootstrap =
+            match bootstrap_from_settings(&prefix, candidates, trust_roots_pem.clone(), cm_proxy) {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
         let data_plane = if storage_root.is_empty() && cdn_proxy.is_none() {
             None
         } else {
@@ -2233,7 +2334,75 @@ mod tests {
             storage_root_length: 0,
             cdn_proxy: std::ptr::null(),
             cdn_proxy_length: 0,
+            cm_proxy: std::ptr::null(),
+            cm_proxy_length: 0,
+            cm_proxy_authorization: std::ptr::null(),
+            cm_proxy_authorization_length: 0,
         }
+    }
+
+    /// A CM proxy group is read only when the declared size covers it, and its authorization cannot travel
+    /// alone: a host that sends a credential without an endpoint is told so instead of being ignored.
+    #[test]
+    fn engine_settings_read_the_cm_proxy_group_by_declared_size() {
+        let endpoint = "127.0.0.1:8080";
+        let authorization = "Basic dXNlcjpwYXNz";
+
+        let mut authorization_only = ScEngineSettings {
+            cm_proxy: std::ptr::null(),
+            cm_proxy_length: 0,
+            cm_proxy_authorization: authorization.as_ptr(),
+            cm_proxy_authorization_length: authorization.len(),
+            ..zeroed_settings()
+        };
+        authorization_only.struct_size = FULL_ENGINE_SETTINGS_SIZE;
+        let mut engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&authorization_only, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(engine, 0);
+        // The rejected value is never echoed back to the caller that supplied it.
+        let diagnostic = last_error_message();
+        assert!(!diagnostic.contains(authorization));
+        assert!(!diagnostic.is_empty());
+
+        let mut usable = ScEngineSettings {
+            cm_proxy: endpoint.as_ptr(),
+            cm_proxy_length: endpoint.len(),
+            cm_proxy_authorization: authorization.as_ptr(),
+            cm_proxy_authorization_length: authorization.len(),
+            ..zeroed_settings()
+        };
+        usable.struct_size = FULL_ENGINE_SETTINGS_SIZE;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&usable, &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A caller from the layout before this group keeps working and simply has no proxy.
+        let older = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_CDN_PROXY,
+            ..usable
+        };
+        let mut older_engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&older, &mut older_engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(older_engine) }, ScStatus::Ok);
+    }
+
+    /// Reads the redacted diagnostic the ABI keeps for the calling thread.
+    fn last_error_message() -> String {
+        let mut buffer = vec![0_u8; 512];
+        let mut length = 0_usize;
+        let status =
+            unsafe { sc_last_error_message(buffer.as_mut_ptr(), buffer.len(), &mut length) };
+        assert_eq!(status, ScStatus::Ok);
+        buffer.truncate(length);
+        String::from_utf8_lossy(&buffer).into_owned()
     }
 
     #[test]

@@ -47,6 +47,19 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val storageRoot: String? = null,
         /** Optional `host:port` HTTP proxy for CDN requests, for a network that blocks the CDN edges. */
         val cdnProxy: String? = null,
+        /**
+         * Optional `host:port` HTTP proxy for the CM transport, for a network that passes no Steam CM traffic
+         * directly. The proxy receives one CONNECT naming the CM authority; TLS still runs end to end to the
+         * origin, so certificate verification is unchanged.
+         */
+        val cmProxy: String? = null,
+        /**
+         * Optional `Proxy-Authorization` value for [cmProxy], taken from the platform's own secure store.
+         *
+         * It is written to exactly one header: the SDK never logs it, echoes it in a status or diagnostic, or
+         * keeps it in a durable artifact. A value without [cmProxy] is rejected as an argument error.
+         */
+        val cmProxyAuthorization: String? = null,
     )
 
     /** What the library and this engine negotiated (ADR 0024). */
@@ -104,6 +117,8 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     cmCandidates = options.cmCandidates?.toByteArray(Charsets.UTF_8),
                     storageRoot = options.storageRoot?.toByteArray(Charsets.UTF_8),
                     cdnProxy = options.cdnProxy?.toByteArray(Charsets.UTF_8),
+                    cmProxy = options.cmProxy?.toByteArray(Charsets.UTF_8),
+                    cmProxyAuthorization = options.cmProxyAuthorization?.toByteArray(Charsets.UTF_8),
                 )
             return SteamContentEngine(token)
         }
@@ -621,6 +636,8 @@ internal object NativeBindings {
         cmCandidates: ByteArray?,
         storageRoot: ByteArray?,
         cdnProxy: ByteArray?,
+        cmProxy: ByteArray?,
+        cmProxyAuthorization: ByteArray?,
     ): Long
     @JvmSynthetic external fun downloadStart(engine: Long, appId: Long, depotId: Long, manifestId: Long): Long
     @JvmSynthetic external fun taskGetStatus(task: Long): LongArray

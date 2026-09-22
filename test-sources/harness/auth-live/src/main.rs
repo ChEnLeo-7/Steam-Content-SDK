@@ -72,6 +72,8 @@ enum Mode {
         out_dir: String,
         candidate: Option<String>,
         cdn_proxy: Option<String>,
+        cm_proxy: Option<String>,
+        cm_proxy_authorization: bool,
     },
 }
 
@@ -161,6 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_dir,
             candidate,
             cdn_proxy,
+            cm_proxy,
+            cm_proxy_authorization,
         } => {
             run_session_abi_download(
                 &account,
@@ -169,6 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &out_dir,
                 candidate.as_deref(),
                 cdn_proxy.as_deref(),
+                cm_proxy.as_deref(),
+                cm_proxy_authorization,
             )
             .await
         }
@@ -229,7 +235,13 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             let mut out_dir = None;
             let mut candidate = None;
             let mut cdn_proxy = None;
+            let mut cm_proxy = None;
+            let mut cm_proxy_authorization = false;
             while let Some(flag) = arguments.next() {
+                if flag == "--cm-proxy-auth" {
+                    cm_proxy_authorization = true;
+                    continue;
+                }
                 let value = arguments.next().ok_or("a flag needs a value")?;
                 match flag.as_str() {
                     "--app" => app_id = Some(value.parse::<u32>().map_err(|_| "app id must be a number")?),
@@ -239,6 +251,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                     "--out" => out_dir = Some(value),
                     "--candidate" => candidate = Some(value),
                     "--cdn-proxy" => cdn_proxy = Some(value),
+                    "--cm-proxy" => cm_proxy = Some(value),
                     other => return Err(format!("unexpected argument: {other}").into()),
                 }
             }
@@ -249,6 +262,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 out_dir: out_dir.ok_or("session-abi-download requires --out")?,
                 candidate,
                 cdn_proxy,
+                cm_proxy,
+                cm_proxy_authorization,
             }
         }
         Some("session-abi-route") => {
@@ -584,7 +599,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
              --app <id> --item <id> | session-abi-download --account <name> --app <id> \
-             --depot <id> --out <dir> [--candidate host:port] [--cdn-proxy host:port])"
+             --depot <id> --out <dir> [--candidate host:port] [--cdn-proxy host:port] \
+             [--cm-proxy host:port [--cm-proxy-auth]])"
                 .into(),
         ),
     };
@@ -2409,6 +2425,10 @@ fn abi_settings(
         storage_root_length: 0,
         cdn_proxy: std::ptr::null(),
         cdn_proxy_length: 0,
+        cm_proxy: std::ptr::null(),
+        cm_proxy_length: 0,
+        cm_proxy_authorization: std::ptr::null(),
+        cm_proxy_authorization_length: 0,
     }
 }
 
@@ -2675,6 +2695,7 @@ fn abi_login(session: u64, account: &str) -> Result<(), Box<dyn std::error::Erro
 ///
 /// This is the new backend's side of an A/B comparison: the same item through the current platform backend must
 /// produce the same tree and the same hashes. The route inputs let a blocked network supply its own bridge.
+#[allow(clippy::too_many_arguments)]
 async fn run_session_abi_download(
     account: &str,
     app_id: u32,
@@ -2682,12 +2703,25 @@ async fn run_session_abi_download(
     out_dir: &str,
     candidate: Option<&str>,
     cdn_proxy: Option<&str>,
+    cm_proxy: Option<&str>,
+    prompt_for_authorization: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
     let trust_roots_pem = fs::read(&roots_path)?;
     fs::create_dir_all(out_dir)?;
     let candidate_text = candidate.unwrap_or_default();
     let proxy_text = cdn_proxy.unwrap_or_default();
+    let cm_proxy_text = cm_proxy.unwrap_or_default();
+    // A route credential is read locally with echo disabled and passed straight into settings, exactly like a
+    // password: it is never an argument, never printed, and never written into the evidence.
+    let cm_proxy_authorization = if cm_proxy_text.is_empty() {
+        String::new()
+    } else if prompt_for_authorization {
+        read_hidden_secret("Proxy-Authorization value (local only): ")
+            .map(|secret| secret.expose_secret().to_owned())?
+    } else {
+        String::new()
+    };
     let mut settings = abi_settings(&trust_roots_pem, 2, 64);
     settings.cm_candidates = candidate_text.as_ptr();
     settings.cm_candidates_length = candidate_text.len();
@@ -2695,6 +2729,17 @@ async fn run_session_abi_download(
     settings.storage_root_length = out_dir.len();
     settings.cdn_proxy = proxy_text.as_ptr();
     settings.cdn_proxy_length = proxy_text.len();
+    settings.cm_proxy = cm_proxy_text.as_ptr();
+    settings.cm_proxy_length = cm_proxy_text.len();
+    settings.cm_proxy_authorization = cm_proxy_authorization.as_ptr();
+    settings.cm_proxy_authorization_length = cm_proxy_authorization.len();
+    println!(
+        "SC_ROUTE_INPUTS candidate={} cdn_proxy={} cm_proxy={} cm_proxy_authorization={}",
+        !candidate_text.is_empty(),
+        !proxy_text.is_empty(),
+        !cm_proxy_text.is_empty(),
+        !cm_proxy_authorization.is_empty()
+    );
 
     let mut engine = 0_u64;
     let status = unsafe { sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine) };

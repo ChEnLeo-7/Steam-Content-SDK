@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 3,
+  SC_ABI_MINOR = 4,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -209,6 +209,15 @@ typedef struct sc_engine_settings {
   size_t storage_root_length;
   const uint8_t* cdn_proxy;
   size_t cdn_proxy_length;
+  /* Appended next: an optional HTTP proxy for the CM transport and its optional Proxy-Authorization value.
+     A host that owns the only working path to Steam supplies both; the proxy receives one CONNECT naming
+     the CM authority and TLS still runs end to end to the origin, so certificate verification is unchanged.
+     The authorization is a route credential from the host's own store: it is never logged, echoed in a
+     status or diagnostic, or retained in a durable artifact. */
+  const uint8_t* cm_proxy;
+  size_t cm_proxy_length;
+  const uint8_t* cm_proxy_authorization;
+  size_t cm_proxy_authorization_length;
 } sc_engine_settings;
 
 /* Versioned download structs: the caller sets struct_size to its own sizeof. */
