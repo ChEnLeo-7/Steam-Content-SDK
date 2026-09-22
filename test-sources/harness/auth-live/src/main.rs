@@ -2341,6 +2341,10 @@ fn abi_settings(
         reserved1: 0,
         cm_candidates: std::ptr::null(),
         cm_candidates_length: 0,
+        storage_root: std::ptr::null(),
+        storage_root_length: 0,
+        cdn_proxy: std::ptr::null(),
+        cdn_proxy_length: 0,
     }
 }
 
