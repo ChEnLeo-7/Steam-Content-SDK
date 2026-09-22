@@ -40,6 +40,13 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          * a host supplies its own route (for example a local transport bridge).
          */
         val cmCandidates: String? = null,
+        /**
+         * Storage root for the SDK-owned data plane. A non-empty root installs it, which is what makes
+         * [EngineCapability.DOWNLOAD_CONTROL] available and lets downloads run without a platform backend.
+         */
+        val storageRoot: String? = null,
+        /** Optional `host:port` HTTP proxy for CDN requests, for a network that blocks the CDN edges. */
+        val cdnProxy: String? = null,
     )
 
     /** What the library and this engine negotiated (ADR 0024). */
@@ -95,6 +102,8 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     writeTimeoutMs = options.writeTimeoutMs,
                     handshakeTimeoutMs = options.handshakeTimeoutMs,
                     cmCandidates = options.cmCandidates?.toByteArray(Charsets.UTF_8),
+                    storageRoot = options.storageRoot?.toByteArray(Charsets.UTF_8),
+                    cdnProxy = options.cdnProxy?.toByteArray(Charsets.UTF_8),
                 )
             return SteamContentEngine(token)
         }
@@ -610,6 +619,8 @@ internal object NativeBindings {
         writeTimeoutMs: Int,
         handshakeTimeoutMs: Int,
         cmCandidates: ByteArray?,
+        storageRoot: ByteArray?,
+        cdnProxy: ByteArray?,
     ): Long
     @JvmSynthetic external fun downloadStart(engine: Long, appId: Long, depotId: Long, manifestId: Long): Long
     @JvmSynthetic external fun taskGetStatus(task: Long): LongArray

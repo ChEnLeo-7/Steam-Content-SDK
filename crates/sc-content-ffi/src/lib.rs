@@ -177,6 +177,12 @@ pub struct ScEngineSettings {
     /// working: its smaller `struct_size` means these fields are absent and discovery is used instead.
     pub cm_candidates: *const u8,
     pub cm_candidates_length: usize,
+    /// Storage root for the Rust-owned data plane, as UTF-8. Empty leaves the engine without a data plane.
+    pub storage_root: *const u8,
+    pub storage_root_length: usize,
+    /// Optional `host:port` HTTP proxy for CDN requests, as UTF-8.
+    pub cdn_proxy: *const u8,
+    pub cdn_proxy_length: usize,
 }
 
 /// The first release of the settings struct, kept so its prefix can be read for every accepted size.
@@ -207,6 +213,58 @@ const FULL_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() a
 const CM_CANDIDATES_OFFSET: usize = MIN_ENGINE_SETTINGS_SIZE as usize;
 /// Offset of `cm_candidates_length` inside the current struct.
 const CM_CANDIDATES_LENGTH_OFFSET: usize = CM_CANDIDATES_OFFSET + std::mem::size_of::<*const u8>();
+/// Offset of `storage_root` inside the current struct.
+const STORAGE_ROOT_OFFSET: usize = CM_CANDIDATES_LENGTH_OFFSET + std::mem::size_of::<usize>();
+/// Offset of `storage_root_length` inside the current struct.
+const STORAGE_ROOT_LENGTH_OFFSET: usize = STORAGE_ROOT_OFFSET + std::mem::size_of::<*const u8>();
+/// Offset of `cdn_proxy` inside the current struct.
+const CDN_PROXY_OFFSET: usize = STORAGE_ROOT_LENGTH_OFFSET + std::mem::size_of::<usize>();
+/// Offset of `cdn_proxy_length` inside the current struct.
+const CDN_PROXY_LENGTH_OFFSET: usize = CDN_PROXY_OFFSET + std::mem::size_of::<*const u8>();
+
+/// Reads one UTF-8 text field from caller memory.
+fn read_text(pointer: *const u8, length: usize, label: &str) -> Result<String, ScStatus> {
+    if length == 0 {
+        return Ok(String::new());
+    }
+    if pointer.is_null() {
+        set_error(format!("{label} is null for a non-zero length"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => {
+            set_error(format!("{label} is not valid UTF-8"));
+            Err(ScStatus::InvalidArgument)
+        }
+    }
+}
+
+/// Parses one `host:port` endpoint. A bracketed IPv6 literal is accepted.
+fn parse_host_port(text: &str, label: &str) -> Result<(String, u16), ScStatus> {
+    let Some((host, port)) = text.trim().rsplit_once(':') else {
+        set_error(format!("{label} must be written as host:port"));
+        return Err(ScStatus::InvalidArgument);
+    };
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        set_error(format!("{label} has an empty host"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    let port: u16 = match port.trim().parse() {
+        Ok(value) => value,
+        Err(_) => {
+            set_error(format!("{label} port is not a number"));
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    if port == 0 {
+        set_error(format!("{label} port must not be zero"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    Ok((host.to_owned(), port))
+}
 
 /// Parses a newline-separated `host:port` candidate list. Blank lines and `#` comments are skipped.
 fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String, u16)>, ScStatus> {
@@ -260,25 +318,11 @@ fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String,
 fn bootstrap_from_settings(
     settings: &ScEngineSettingsPrefix,
     candidates: Vec<(String, u16)>,
+    trust_roots_pem: Vec<u8>,
 ) -> Result<Option<SessionBootstrap>, ScStatus> {
     match settings.session_mode {
         sc_session_mode::NONE => Ok(None),
         sc_session_mode::ANONYMOUS | sc_session_mode::ACCOUNT => {
-            // Read the trust bundle before the session is built; the memory is the caller's and is copied.
-            let trust_roots_pem = if settings.trust_roots_length == 0 {
-                Vec::new()
-            } else if settings.trust_roots_pem.is_null() {
-                set_error("trust roots are null for a non-zero length");
-                return Err(ScStatus::InvalidArgument);
-            } else {
-                unsafe {
-                    std::slice::from_raw_parts(
-                        settings.trust_roots_pem,
-                        settings.trust_roots_length,
-                    )
-                }
-                .to_vec()
-            };
             let transport = match settings.transport {
                 sc_session_transport::STEAM3 => SessionTransport::Steam3,
                 sc_session_transport::WEBSOCKET => SessionTransport::WebSocket,
@@ -327,11 +371,19 @@ fn bootstrap_from_settings(
 }
 
 /// Builds the options an engine is created from, including a bootstrapped session when asked for.
+/// The host inputs a Rust-owned data plane needs, when the host asked for one.
+struct DataPlaneWiring {
+    storage_root: String,
+    cdn_proxy: Option<(String, u16)>,
+    trust_roots_pem: Vec<u8>,
+}
+
 fn engine_options_with_session(
     event_capacity: u32,
     session_mode: u32,
     bootstrap: Option<SessionBootstrap>,
     password_slot: &Arc<session::SlotPasswordProvider>,
+    data_plane: Option<DataPlaneWiring>,
 ) -> Result<ContentEngineOptions, ScStatus> {
     let options = ContentEngineOptions {
         runtime: EngineOptions {
@@ -343,6 +395,12 @@ fn engine_options_with_session(
         ..ContentEngineOptions::default()
     };
     let Some(bootstrap) = bootstrap else {
+        // A host that asks for a data plane without a session that can authorize content would otherwise get an
+        // engine that silently lacks one.
+        if data_plane.is_some_and(|wiring| !wiring.storage_root.is_empty()) {
+            set_error("a download storage root needs an account session");
+            return Err(ScStatus::Unsupported);
+        }
         return Ok(options);
     };
     let runtime = session::runtime()?;
@@ -373,7 +431,30 @@ fn engine_options_with_session(
         let _ = sender.send(built);
     });
     match receiver.recv() {
-        Ok(Ok(options)) => Ok(options),
+        Ok(Ok(options)) => match data_plane {
+            // The session that was just built is the resolver, so the data plane is composed over the very
+            // provider the engine holds; a host never keeps a second reference to reach it.
+            Some(wiring) if !wiring.storage_root.is_empty() => {
+                let Some(resolver) = options.content_resolver.clone() else {
+                    set_error("this session cannot authorize content");
+                    return Err(ScStatus::Unsupported);
+                };
+                let mut sources =
+                    sc_content::CdnContentSourceFactory::from_pem(wiring.trust_roots_pem.clone());
+                if let Some((host, port)) = wiring.cdn_proxy {
+                    sources = sources.with_proxy(host, port);
+                }
+                let provider = sc_content::SessionDownloadProvider::new(
+                    resolver,
+                    Arc::new(sources),
+                    Arc::new(sc_content::DepotDirectoryLayout::new(wiring.storage_root)),
+                    wiring.trust_roots_pem,
+                );
+                Ok(options.with_download_provider(Arc::new(provider)))
+            }
+            Some(_) => Ok(options),
+            None => Ok(options),
+        },
         // A host input problem (missing or unusable trust roots) is an argument error; a discovery or channel
         // failure is internal. Both carry only the SDK's own redacted reason text.
         Ok(Err(error)) => {
@@ -623,6 +704,7 @@ fn create_engine(
     event_capacity: u32,
     session_mode: u32,
     bootstrap: Option<SessionBootstrap>,
+    data_plane: Option<DataPlaneWiring>,
     out_engine: *mut u64,
 ) -> ScStatus {
     let password_slot = Arc::new(session::SlotPasswordProvider::new());
@@ -631,6 +713,7 @@ fn create_engine(
         session_mode,
         bootstrap,
         &password_slot,
+        data_plane,
     ) {
         Ok(value) => value,
         Err(status) => return status,
@@ -694,20 +777,58 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
         // The first release's prefix is always present; the appended candidate list only when the caller's
         // struct covers it, which is exactly what keeps an older caller working unchanged.
         let prefix = unsafe { std::ptr::read_unaligned(settings.cast::<ScEngineSettingsPrefix>()) };
-        let candidates = if declared >= FULL_ENGINE_SETTINGS_SIZE {
+        let (candidates, storage_root, cdn_proxy) = if declared >= FULL_ENGINE_SETTINGS_SIZE {
             let base = settings.cast::<u8>();
-            let pointer = unsafe {
+            let candidate_pointer: *const u8 = unsafe {
                 std::ptr::read_unaligned(base.add(CM_CANDIDATES_OFFSET).cast::<*const u8>())
             };
-            let length = unsafe {
+            let candidate_length: usize = unsafe {
                 std::ptr::read_unaligned(base.add(CM_CANDIDATES_LENGTH_OFFSET).cast::<usize>())
             };
-            match parse_cm_candidates(pointer, length) {
+            let candidates = match parse_cm_candidates(candidate_pointer, candidate_length) {
                 Ok(value) => value,
                 Err(status) => return status,
-            }
+            };
+            let storage_pointer: *const u8 = unsafe {
+                std::ptr::read_unaligned(base.add(STORAGE_ROOT_OFFSET).cast::<*const u8>())
+            };
+            let storage_length: usize = unsafe {
+                std::ptr::read_unaligned(base.add(STORAGE_ROOT_LENGTH_OFFSET).cast::<usize>())
+            };
+            let storage_root = match read_text(storage_pointer, storage_length, "storage root") {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+            let proxy_pointer: *const u8 =
+                unsafe { std::ptr::read_unaligned(base.add(CDN_PROXY_OFFSET).cast::<*const u8>()) };
+            let proxy_length: usize = unsafe {
+                std::ptr::read_unaligned(base.add(CDN_PROXY_LENGTH_OFFSET).cast::<usize>())
+            };
+            let proxy_text = match read_text(proxy_pointer, proxy_length, "CDN proxy") {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+            let cdn_proxy = if proxy_text.trim().is_empty() {
+                None
+            } else {
+                match parse_host_port(&proxy_text, "CDN proxy") {
+                    Ok(value) => Some(value),
+                    Err(status) => return status,
+                }
+            };
+            (candidates, storage_root, cdn_proxy)
         } else {
+            (Vec::new(), String::new(), None)
+        };
+        // The trust bundle is read once and serves the session route, the CDN route, and the chunk fetches.
+        let trust_roots_pem = if prefix.trust_roots_length == 0 {
             Vec::new()
+        } else if prefix.trust_roots_pem.is_null() {
+            set_error("trust roots are null for a non-zero length");
+            return ScStatus::InvalidArgument;
+        } else {
+            unsafe { std::slice::from_raw_parts(prefix.trust_roots_pem, prefix.trust_roots_length) }
+                .to_vec()
         };
         let event_capacity = if prefix.event_capacity == 0 {
             ScEngineOptions::default().event_capacity
@@ -718,11 +839,27 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             set_error("event capacity must be positive");
             return ScStatus::InvalidArgument;
         }
-        let bootstrap = match bootstrap_from_settings(&prefix, candidates) {
+        let bootstrap = match bootstrap_from_settings(&prefix, candidates, trust_roots_pem.clone())
+        {
             Ok(value) => value,
             Err(status) => return status,
         };
-        create_engine(event_capacity, prefix.session_mode, bootstrap, out_engine)
+        let data_plane = if storage_root.is_empty() && cdn_proxy.is_none() {
+            None
+        } else {
+            Some(DataPlaneWiring {
+                storage_root,
+                cdn_proxy,
+                trust_roots_pem,
+            })
+        };
+        create_engine(
+            event_capacity,
+            prefix.session_mode,
+            bootstrap,
+            data_plane,
+            out_engine,
+        )
     })
 }
 
@@ -745,7 +882,13 @@ pub unsafe extern "C" fn sc_engine_create(
             Ok(value) => u32::try_from(value.event_capacity).unwrap_or(0),
             Err(status) => return status,
         };
-        create_engine(event_capacity, sc_session_mode::NONE, None, out_engine)
+        create_engine(
+            event_capacity,
+            sc_session_mode::NONE,
+            None,
+            None,
+            out_engine,
+        )
     })
 }
 
@@ -2079,6 +2222,10 @@ mod tests {
             reserved1: 0,
             cm_candidates: std::ptr::null(),
             cm_candidates_length: 0,
+            storage_root: std::ptr::null(),
+            storage_root_length: 0,
+            cdn_proxy: std::ptr::null(),
+            cdn_proxy_length: 0,
         }
     }
 
@@ -2133,6 +2280,61 @@ mod tests {
         assert!(parse_cm_candidates(std::ptr::null(), 0)
             .expect("empty")
             .is_empty());
+    }
+
+    #[test]
+    fn a_cdn_proxy_and_storage_root_are_validated_before_any_network_work() {
+        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let token =
+            register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
+                .expect("registered");
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+
+        // A malformed proxy is a caller error even when the session mode is NONE, because the host asked for a
+        // data plane it cannot use.
+        let proxy = "not-a-proxy";
+        let settings = ScEngineSettings {
+            struct_size: FULL_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            session_mode: sc_session_mode::ANONYMOUS,
+            trust_roots_pem: b"x".as_ptr(),
+            trust_roots_length: 1,
+            cdn_proxy: proxy.as_ptr(),
+            cdn_proxy_length: proxy.len(),
+            ..zeroed_settings()
+        };
+        let mut engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            parse_host_port("cdn.invalid:443", "CDN proxy")
+                .expect("parsed")
+                .1,
+            443
+        );
+        assert_eq!(
+            parse_host_port("[::1]:8080", "CDN proxy").expect("parsed"),
+            ("::1".to_owned(), 8080)
+        );
+        assert!(parse_host_port("cdn.invalid:0", "CDN proxy").is_err());
+        assert!(parse_host_port("cdn.invalid", "CDN proxy").is_err());
+
+        // A storage root without an account session is refused rather than silently ignored.
+        let root = "/tmp/sc-no-session";
+        let settings = ScEngineSettings {
+            struct_size: FULL_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            session_mode: sc_session_mode::NONE,
+            storage_root: root.as_ptr(),
+            storage_root_length: root.len(),
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::Unsupported
+        );
     }
 
     #[test]

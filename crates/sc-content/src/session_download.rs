@@ -34,7 +34,7 @@ pub trait ContentResolver: Send + Sync {
     fn resolve<'a>(
         &'a self,
         content: ContentId,
-        ca_bundle_path: &'a str,
+        trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>>;
 }
 
@@ -42,18 +42,18 @@ pub trait ContentResolver: Send + Sync {
 impl<C, P> ContentResolver for crate::AccountSessionProvider<C, P>
 where
     C: sc_protocol::AsyncCmChannel + 'static,
-    P: crate::AccountPasswordProvider + Send + Sync + 'static,
+    P: crate::AccountPasswordProvider + ?Sized + Send + Sync + 'static,
 {
     fn resolve<'a>(
         &'a self,
         content: ContentId,
-        ca_bundle_path: &'a str,
+        trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
         Box::pin(async move {
-            self.resolve_content_target(
+            self.resolve_content_target_with_roots(
                 u32::try_from(u64::from(content.app_id)).unwrap_or(0),
                 u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
-                ca_bundle_path,
+                trust_roots_pem,
             )
             .await
         })
@@ -143,7 +143,7 @@ pub struct SessionDownloadProvider {
     resolver: Arc<dyn ContentResolver>,
     sources: Arc<dyn ContentChunkSourceFactory>,
     layout: Arc<dyn DownloadLayout>,
-    ca_bundle_path: String,
+    trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
     next_task: AtomicU64,
 }
@@ -154,13 +154,13 @@ impl SessionDownloadProvider {
         resolver: Arc<dyn ContentResolver>,
         sources: Arc<dyn ContentChunkSourceFactory>,
         layout: Arc<dyn DownloadLayout>,
-        ca_bundle_path: impl Into<String>,
+        trust_roots_pem: impl Into<Vec<u8>>,
     ) -> Self {
         Self {
             resolver,
             sources,
             layout,
-            ca_bundle_path: ca_bundle_path.into(),
+            trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
             next_task: AtomicU64::new(1),
         }
@@ -204,7 +204,7 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let target = match self
                 .resolver
-                .resolve(request.content, self.ca_bundle_path.as_str())
+                .resolve(request.content, self.trust_roots_pem.as_slice())
                 .await
             {
                 Ok(target) => target,
@@ -313,18 +313,43 @@ impl DownloadProvider for SessionDownloadProvider {
 }
 
 /// The CDN-backed source factory: authorized candidates plus the granted Depot Key.
+///
+/// Trust arrives as PEM bytes rather than a path, because a platform store is not always a file: Android keeps
+/// one PEM file per certificate and an application assembles the bundle itself.
 pub struct CdnContentSourceFactory {
-    ca_bundle_path: String,
+    trust_roots_pem: Arc<Vec<u8>>,
+    proxy: Option<(String, u16)>,
     retry_limit: u32,
 }
 
 impl CdnContentSourceFactory {
-    /// Creates a factory that trusts exactly the named bundle.
-    pub fn new(ca_bundle_path: impl Into<String>) -> Self {
+    /// Creates a factory that trusts exactly the supplied bundle.
+    pub fn from_pem(trust_roots_pem: impl Into<Vec<u8>>) -> Self {
         Self {
-            ca_bundle_path: ca_bundle_path.into(),
+            trust_roots_pem: Arc::new(trust_roots_pem.into()),
+            proxy: None,
             retry_limit: 2,
         }
+    }
+
+    /// Reads the bundle from a file, which is what a desktop or test host usually has.
+    pub fn from_pem_file(path: impl AsRef<Path>) -> Result<Self, SdkError> {
+        let bundle = std::fs::read(path).map_err(|_| {
+            SdkError::new(
+                ErrorCode::InvalidInput,
+                "the trust bundle could not be read",
+            )
+        })?;
+        Ok(Self::from_pem(bundle))
+    }
+
+    /// Routes CDN requests through an HTTP proxy.
+    ///
+    /// A network that blocks the CDN edges directly - the same network that blocks the CM directory - reaches
+    /// them through a host-run bridge, so this input belongs beside the CM candidate list.
+    pub fn with_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.proxy = Some((host.into(), port));
+        self
     }
 
     /// Replaces the transport-only retry ceiling.
@@ -332,22 +357,23 @@ impl CdnContentSourceFactory {
         self.retry_limit = retry_limit;
         self
     }
+
+    /// Returns the configured proxy, so a caller can assert what was applied.
+    pub fn proxy(&self) -> Option<(&str, u16)> {
+        self.proxy
+            .as_ref()
+            .map(|(host, port)| (host.as_str(), *port))
+    }
 }
 
 impl ContentChunkSourceFactory for CdnContentSourceFactory {
     fn open(&self, target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
-        let bundle = std::fs::read(Path::new(&self.ca_bundle_path)).map_err(|_| {
-            SdkError::new(
-                ErrorCode::InvalidInput,
-                "the trust bundle could not be read",
-            )
-        })?;
         let (identity, _manifest, depot_key, candidates, authorizations) = target.parts_ref();
-        let http =
-            sc_cdn::TlsHttpClient::from_pem_bundle(&bundle, sc_cdn::TlsHttpClientConfig::default())
-                .map_err(|_| {
-                    SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable")
-                })?;
+        let http = sc_cdn::TlsHttpClient::from_pem_bundle(
+            self.trust_roots_pem.as_slice(),
+            sc_cdn::TlsHttpClientConfig::default(),
+        )
+        .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?;
         let access = sc_cdn::DepotAccess {
             app_id: identity.app_id,
             depot_id: identity.depot_id,
@@ -358,6 +384,13 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             candidate_authorizations: authorizations,
         };
         let config = sc_cdn::CdnConfig {
+            proxy: match &self.proxy {
+                Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                    host: host.clone(),
+                    port: *port,
+                },
+                None => sc_cdn::ProxyPolicy::Direct,
+            },
             auth_placement: sc_cdn::AuthPlacement::Query,
             omit_connection_close: true,
             prefer_ipv4: true,
@@ -462,7 +495,7 @@ mod tests {
         fn resolve<'a>(
             &'a self,
             _content: ContentId,
-            _ca_bundle_path: &'a str,
+            _trust_roots_pem: &'a [u8],
         ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
             let manifest = self.target.manifest().clone();
             let identity = self.target.identity();
@@ -519,7 +552,7 @@ mod tests {
                     .collect(),
             }),
             Arc::new(DepotDirectoryLayout::new(&root)),
-            "/nonexistent/ca.pem",
+            b"not-a-bundle".to_vec(),
         );
         let bus = EventBus::new(32).expect("bus");
         let mut receiver = bus.subscribe();

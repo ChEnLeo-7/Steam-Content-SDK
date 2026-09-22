@@ -143,6 +143,31 @@ public final class ConformanceInstrumentation extends Instrumentation {
                 rejectedDownload = true;
             }
             require(rejectedDownload, "a provider-less engine handed out a download task");
+
+            // A storage root without an authorizing session is refused instead of silently ignored.
+            boolean rejectedDataPlane = false;
+            try {
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        8,
+                        null,
+                        SessionMode.NONE,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null,
+                        "/tmp/sc-device-root",
+                        null
+                    )
+                );
+            } catch (IllegalStateException expected) {
+                rejectedDataPlane = true;
+            }
+            require(rejectedDataPlane, "a storage root without an account session was accepted");
             require(
                 SessionCapabilityBits.MAINTENANCE == (1L << 8),
                 "session capability constants drifted from the C ABI"

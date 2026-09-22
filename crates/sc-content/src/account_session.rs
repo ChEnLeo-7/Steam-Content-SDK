@@ -2120,6 +2120,33 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         depot_id: u32,
         ca_bundle_path: &str,
     ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
+        // The cheap guard comes first: a host with no session should not need a readable bundle to learn that.
+        if self.state() != ConnectionState::Authenticated {
+            return Err(crate::ContentResolutionError {
+                stage: crate::ContentResolutionStage::NotAuthenticated,
+                result: None,
+            });
+        }
+        let Ok(bundle) = std::fs::read(ca_bundle_path) else {
+            return Err(crate::ContentResolutionError {
+                stage: crate::ContentResolutionStage::ManifestFetch,
+                result: None,
+            });
+        };
+        self.resolve_content_target_with_roots(app_id, depot_id, &bundle)
+            .await
+    }
+
+    /// Resolves one App/Depot pair with trust roots supplied as PEM bytes.
+    ///
+    /// A platform whose trust store is not a file - Android keeps one PEM file per certificate - passes the
+    /// bundle it assembled, so the same bytes serve the CM route, the CDN route, and the chunk fetches.
+    pub async fn resolve_content_target_with_roots(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        trust_roots_pem: &[u8],
+    ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
         use crate::content_target::{
             ContentResolutionError as Failure, ContentResolutionStage as Stage,
         };
@@ -2252,15 +2279,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             });
         }
 
-        let Ok(bundle) = std::fs::read(ca_bundle_path) else {
-            return Err(Failure {
-                stage: Stage::ManifestFetch,
-                result: None,
-            });
-        };
-        let Ok(http) =
-            sc_cdn::TlsHttpClient::from_pem_bundle(&bundle, sc_cdn::TlsHttpClientConfig::default())
-        else {
+        let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
+            trust_roots_pem,
+            sc_cdn::TlsHttpClientConfig::default(),
+        ) else {
             return Err(Failure {
                 stage: Stage::ManifestFetch,
                 result: None,

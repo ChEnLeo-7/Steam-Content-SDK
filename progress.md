@@ -2778,3 +2778,32 @@ Still open before the Android adapter can switch the download path: the **CDN ro
 host-supplied candidates, but a device that cannot reach the CM directory generally cannot reach the CDN edges
 either, and `sc_cdn::CdnConfig` already has a `ProxyPolicy` that no settings field exposes yet. That is the next
 environment-related decision, and it belongs in the same host-input surface as the CM candidates.
+
+## CD3e: One Trust Input, A CDN Route, And A Data Plane The Host Can Reach
+
+Three gaps stood between the download family and an Android adapter, and all three are closed:
+
+- **Trust is one input.** The CDN factory and the resolver now take **PEM bytes** rather than a bundle path, because
+  a platform store is not always a file: Android keeps one PEM file per certificate and the application
+  assembles the bundle itself. The same bytes serve the CM route, the CDN route, and the chunk fetches.
+  `resolve_content_target_with_roots` is the byte-based core; the path form is a thin wrapper for a desktop or
+  test host.
+- **The CDN has a route.** `CdnContentSourceFactory::with_proxy(host, port)` sets `CdnConfig::proxy`, which was
+  already in `sc_cdn` and had no host input. A network that blocks the CM directory generally blocks the CDN edges
+  too, so the proxy belongs beside the CM candidate list.
+- **The engine can actually own a data plane.** `ContentEngineOptions` now carries the operational
+  `content_resolver` that the session bootstrap builds, and the FFI settings gained `storage_root` and
+  `cdn_proxy` (two more appended fields, struct 80 -> 112, first-release size still accepted). With an account
+  session and a storage root, `sc_engine_create_with_settings` composes `SessionDownloadProvider` over that very
+  resolver, so `DOWNLOAD_CONTROL` becomes real and `sc_download_start` stops reporting `UNSUPPORTED`. A storage
+  root without an authorizing session is refused with a typed error instead of being silently ignored.
+
+Evidence: `cargo test -p sc-content` passes **133 tests** and `cargo test -p sc-content-ffi` passes **26** (the new
+one rejects a malformed proxy, parses bracketed IPv6, and refuses a storage root with no session);
+`./scripts/check-c.sh` reports ABI conformance passed with the new 112-byte settings layout and its prefix
+compatibility; `./scripts/check.sh` passes; and the AAR builds with the isolated device programme passing,
+including the new assertion that a storage root without a session is rejected. The staged AAR is `0.1.4`.
+
+Next: the Android adapter itself - system trust bundle, the app's bridge endpoint as the CM candidate and CDN
+proxy, a storage root under the app's files directory, and the A/B run comparing file trees, hashes, and event
+sequences against the current backend.

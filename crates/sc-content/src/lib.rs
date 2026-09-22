@@ -265,6 +265,11 @@ pub struct ContentEngineOptions {
     pub stream_provider: Option<Arc<dyn StreamProvider>>,
     /// Optional session implementation supplied by the host application.
     pub session_provider: Option<Arc<dyn SessionProvider>>,
+    /// The operational content resolver, when the session built here can authorize content.
+    ///
+    /// The session bootstrap sets this so a data plane can be composed over the very provider the engine already
+    /// holds, without a host keeping a second reference to it.
+    pub content_resolver: Option<Arc<dyn crate::ContentResolver>>,
     /// Optional host-owned source for an account password. Passwords are requested only when an
     /// account login starts and remain inside the provider's bounded authentication operation.
     pub account_password_provider: Option<Arc<dyn AccountPasswordProvider>>,
@@ -288,6 +293,7 @@ impl fmt::Debug for ContentEngineOptions {
             .field("download_provider", &self.download_provider.is_some())
             .field("stream_provider", &self.stream_provider.is_some())
             .field("session_provider", &self.session_provider.is_some())
+            .field("content_resolver", &self.content_resolver.is_some())
             .field(
                 "account_password_provider",
                 &self.account_password_provider.is_some(),
@@ -413,7 +419,9 @@ impl ContentEngineOptions {
         .map_err(|error| {
             ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
         })?;
-        self.session_provider = Some(Arc::new(provider));
+        let provider = Arc::new(provider);
+        self.session_provider = Some(Arc::clone(&provider) as Arc<dyn SessionProvider>);
+        self.content_resolver = Some(provider as Arc<dyn crate::ContentResolver>);
         Ok(self)
     }
 }

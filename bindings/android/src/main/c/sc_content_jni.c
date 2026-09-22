@@ -620,7 +620,7 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     JNIEnv* env, jobject instance, jint event_capacity, jbyteArray trust_roots_pem, jint session_mode,
     jint transport, jint protocol_version, jint connect_attempts, jint connect_timeout_ms,
     jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms,
-    jbyteArray cm_candidates) {
+    jbyteArray cm_candidates, jbyteArray storage_root, jbyteArray cdn_proxy) {
   (void)instance;
   if (event_capacity <= 0) {
     throw_argument(env, "eventCapacity must be positive");
@@ -647,6 +647,36 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
       }
     }
   }
+  jbyte* storage = NULL;
+  jsize storage_length = 0;
+  if (storage_root != NULL) {
+    storage_length = (*env)->GetArrayLength(env, storage_root);
+    if (storage_length > 0) {
+      storage = (*env)->GetByteArrayElements(env, storage_root, NULL);
+      if (storage == NULL) {
+        if (candidates != NULL)
+          (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
+        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
+        return 0;
+      }
+    }
+  }
+  jbyte* proxy = NULL;
+  jsize proxy_length = 0;
+  if (cdn_proxy != NULL) {
+    proxy_length = (*env)->GetArrayLength(env, cdn_proxy);
+    if (proxy_length > 0) {
+      proxy = (*env)->GetByteArrayElements(env, cdn_proxy, NULL);
+      if (proxy == NULL) {
+        if (storage != NULL)
+          (*env)->ReleaseByteArrayElements(env, storage_root, storage, JNI_ABORT);
+        if (candidates != NULL)
+          (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
+        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
+        return 0;
+      }
+    }
+  }
   sc_engine_settings settings = {0};
   settings.struct_size = (uint32_t)sizeof(settings);
   settings.event_capacity = (uint32_t)event_capacity;
@@ -662,8 +692,18 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   settings.handshake_timeout_ms = (uint32_t)handshake_timeout_ms;
   settings.cm_candidates = (const uint8_t*)candidates;
   settings.cm_candidates_length = (size_t)candidates_length;
+  settings.storage_root = (const uint8_t*)storage;
+  settings.storage_root_length = (size_t)storage_length;
+  settings.cdn_proxy = (const uint8_t*)proxy;
+  settings.cdn_proxy_length = (size_t)proxy_length;
   sc_engine_handle engine = 0;
   sc_status status = sc_engine_create_with_settings(&settings, &engine);
+  if (proxy != NULL) {
+    (*env)->ReleaseByteArrayElements(env, cdn_proxy, proxy, JNI_ABORT);
+  }
+  if (storage != NULL) {
+    (*env)->ReleaseByteArrayElements(env, storage_root, storage, JNI_ABORT);
+  }
   if (candidates != NULL) {
     (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
   }

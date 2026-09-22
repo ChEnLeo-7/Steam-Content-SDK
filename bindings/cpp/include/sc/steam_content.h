@@ -202,6 +202,13 @@ typedef struct sc_engine_settings {
      earlier layout passes the smaller struct_size and these fields are simply absent. */
   const uint8_t* cm_candidates;
   size_t cm_candidates_length;
+  /* Appended next: the storage root for the Rust-owned data plane and an optional CDN HTTP proxy. A
+     non-empty storage root installs the data plane, so DOWNLOAD_CONTROL becomes available; a non-empty
+     proxy routes CDN requests through the host, which is what a blocked network needs. */
+  const uint8_t* storage_root;
+  size_t storage_root_length;
+  const uint8_t* cdn_proxy;
+  size_t cdn_proxy_length;
 } sc_engine_settings;
 
 /* Versioned download structs: the caller sets struct_size to its own sizeof. */
