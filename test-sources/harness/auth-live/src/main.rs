@@ -74,6 +74,7 @@ enum Mode {
         cdn_proxy: Option<String>,
         cm_proxy: Option<String>,
         cm_proxy_authorization: bool,
+        transport: u32,
     },
 }
 
@@ -165,6 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cdn_proxy,
             cm_proxy,
             cm_proxy_authorization,
+            transport,
         } => {
             run_session_abi_download(
                 &account,
@@ -175,6 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cdn_proxy.as_deref(),
                 cm_proxy.as_deref(),
                 cm_proxy_authorization,
+                transport,
             )
             .await
         }
@@ -237,6 +240,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             let mut cdn_proxy = None;
             let mut cm_proxy = None;
             let mut cm_proxy_authorization = false;
+            // Default matches the ABI's own default; a host bridge that terminates TLS needs the WebSocket form.
+            let mut transport = 0_u32;
             while let Some(flag) = arguments.next() {
                 if flag == "--cm-proxy-auth" {
                     cm_proxy_authorization = true;
@@ -252,6 +257,13 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                     "--candidate" => candidate = Some(value),
                     "--cdn-proxy" => cdn_proxy = Some(value),
                     "--cm-proxy" => cm_proxy = Some(value),
+                    "--transport" => {
+                        transport = match value.as_str() {
+                            "steam3" | "tcp" => 0,
+                            "websocket" | "wss" => 1,
+                            other => return Err(format!("unknown transport: {other}").into()),
+                        }
+                    }
                     other => return Err(format!("unexpected argument: {other}").into()),
                 }
             }
@@ -264,6 +276,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 cdn_proxy,
                 cm_proxy,
                 cm_proxy_authorization,
+                transport,
             }
         }
         Some("session-abi-route") => {
@@ -600,7 +613,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
              --app <id> --item <id> | session-abi-download --account <name> --app <id> \
              --depot <id> --out <dir> [--candidate host:port] [--cdn-proxy host:port] \
-             [--cm-proxy host:port [--cm-proxy-auth]])"
+             [--cm-proxy host:port [--cm-proxy-auth]] [--transport steam3|websocket])"
                 .into(),
         ),
     };
@@ -2705,6 +2718,7 @@ async fn run_session_abi_download(
     cdn_proxy: Option<&str>,
     cm_proxy: Option<&str>,
     prompt_for_authorization: bool,
+    transport: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
     let trust_roots_pem = fs::read(&roots_path)?;
@@ -2723,6 +2737,7 @@ async fn run_session_abi_download(
         String::new()
     };
     let mut settings = abi_settings(&trust_roots_pem, 2, 64);
+    settings.transport = transport;
     settings.cm_candidates = candidate_text.as_ptr();
     settings.cm_candidates_length = candidate_text.len();
     settings.storage_root = out_dir.as_ptr();
@@ -2734,11 +2749,12 @@ async fn run_session_abi_download(
     settings.cm_proxy_authorization = cm_proxy_authorization.as_ptr();
     settings.cm_proxy_authorization_length = cm_proxy_authorization.len();
     println!(
-        "SC_ROUTE_INPUTS candidate={} cdn_proxy={} cm_proxy={} cm_proxy_authorization={}",
+        "SC_ROUTE_INPUTS candidate={} cdn_proxy={} cm_proxy={} cm_proxy_authorization={} transport={}",
         !candidate_text.is_empty(),
         !proxy_text.is_empty(),
         !cm_proxy_text.is_empty(),
-        !cm_proxy_authorization.is_empty()
+        !cm_proxy_authorization.is_empty(),
+        if transport == 1 { "websocket" } else { "steam3" }
     );
 
     let mut engine = 0_u64;
