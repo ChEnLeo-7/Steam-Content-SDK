@@ -81,8 +81,6 @@ pub struct ContentTarget {
     manifest: DepotManifest,
     depot_key: [u8; 32],
     candidates: Vec<CdnCandidate>,
-    /// Read by [`ContentTarget::into_parts`], which the download-provider slice consumes.
-    #[allow(dead_code)]
     authorizations: Vec<CandidateAuthorization>,
 }
 
@@ -144,22 +142,25 @@ impl ContentTarget {
     ///
     /// Crate-internal on purpose: a caller outside this crate sees a target as one value and cannot peel the
     /// Depot key out of it.
-    #[allow(dead_code)] // consumed by the download-provider slice
-    pub(crate) fn into_parts(
-        self,
+    /// Borrows the pieces a CDN client needs, cloning only what its constructor owns.
+    ///
+    /// Crate-internal on purpose: a caller outside this crate sees a target as one value and cannot peel the
+    /// Depot key out of it.
+    pub(crate) fn parts_ref(
+        &self,
     ) -> (
         ContentId,
-        DepotManifest,
+        &DepotManifest,
         [u8; 32],
         Vec<CdnCandidate>,
         Vec<CandidateAuthorization>,
     ) {
         (
             self.identity,
-            self.manifest,
+            &self.manifest,
             self.depot_key,
-            self.candidates,
-            self.authorizations,
+            self.candidates.clone(),
+            self.authorizations.clone(),
         )
     }
 }

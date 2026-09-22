@@ -3020,7 +3020,7 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
 
 /// Names the operator-supplied trust bundle as the profile the CDN client reports.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct OperatorTrustProfile;
+pub(crate) struct OperatorTrustProfile;
 
 impl sc_cdn::TrustProvider for OperatorTrustProfile {
     fn profile_id(&self) -> &str {

@@ -61,6 +61,27 @@ download: `sc_download_start(engine, request, *out_task)` with a redacted `sc_ta
 receive a Depot Key, a CDN token, or a signed URL, which is what makes deleting the platform implementations
 possible without moving secrets into them.
 
+## The Download Provider Landed
+
+`SessionDownloadProvider` is the Rust-owned data plane ADR 0023 asks for. It composes a resolved target, a chunk
+source, and a layout into one `DownloadProvider` the engine already knows how to hold:
+
+- [`ContentResolver`] supplies the target; the account session implements it by delegating to
+  `resolve_content_target`, so the same code path serves a host and a test.
+- [`ContentChunkSourceFactory`] supplies the bytes. The real factory builds the CDN client from the target's
+  candidates, authorizations, and Depot Key over an explicit trust bundle; a test supplies an in-memory source.
+- [`DownloadLayout`] decides where files and the journal live, because directories are a host concern.
+  `DepotDirectoryLayout` keeps one directory per depot under one root.
+
+The provider emits a typed `TaskEvent` sequence - `TaskCreated`, `PhaseChanged(Resolving)`,
+`ManifestResolved`, `PhaseChanged(Downloading)`, `CheckpointCommitted`, `PhaseChanged(Completed)`, `Completed`,
+or `Failed` with a typed error - and it bridges the engine's `CancellationToken` to the pipeline's cooperative
+`TaskControl`, so cancellation is observed at the same durable boundaries a pause is.
+
+Pause and resume are deliberately not in this slice: the engine's task surface exposes cancellation today, and a
+pause control needs the same durable-boundary guarantee plus a host-visible paused state. It belongs with the ABI
+task-handle slice rather than being improvised here.
+
 ## Consequences
 
 - The operational path duplicates the probe's RPC sequence for now; the follow-up is to extract the shared

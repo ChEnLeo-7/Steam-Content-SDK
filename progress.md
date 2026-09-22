@@ -2709,3 +2709,26 @@ either `SC_RESOLVE_CONTENT_OK app=.. depot=.. files=.. chunks=.. total_bytes=.. 
 Next in the family: a Rust-owned `DownloadProvider` that consumes a target - `DecodingCdnSource` over the
 authorized candidates plus `download_depot` for plan, checkpoints, publication, and events - which is what turns
 `engine.downloads().start()` into a real data plane, and then the ABI task handles and the Android A/B run.
+
+## CD3b: The Rust-Owned Download Provider
+
+`SessionDownloadProvider` is the data plane the engine needed: it resolves an identity into a `ContentTarget`,
+opens a chunk source for it, and runs the composed pipeline with the engine's plan, journals, and publication.
+Three seams keep it host-shaped and testable - `ContentResolver` (the account session implements it),
+`ContentChunkSourceFactory` (the real factory builds the CDN client over an explicit trust bundle; a test
+supplies an in-memory source), and `DownloadLayout` (`DepotDirectoryLayout` keeps one directory per depot).
+
+The provider emits the typed `TaskEvent` sequence a host will render - created, resolving, manifest resolved,
+downloading, checkpoint committed, completed - or `Failed` with a typed error, and it bridges the engine's
+`CancellationToken` to the pipeline's cooperative `TaskControl`, so cancellation lands at the same durable chunk
+boundary a pause does. Pause and resume are deliberately left to the ABI task-handle slice: they need a
+host-visible paused state and the same durability guarantee, and improvising them here would weaken both.
+
+Evidence: `cargo test -p sc-content` passes **133 tests**, including an end-to-end provider test that resolves a
+two-chunk fixture, downloads it into a temporary root, asserts the published file's bytes, and asserts the emitted
+event order, plus a layout test; `./scripts/check.sh` passes. The download is proven offline with a fixed source;
+the CDN-backed factory is exercised by the live resolution run the operator can now repeat.
+
+Next: the ABI task-handle family - `sc_download_start` returning a task handle, typed `sc_task_status`, pause and
+resume, and task events on the engine queue - then the Android A/B run that compares file trees and hashes
+against the current backend.

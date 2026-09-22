@@ -18,6 +18,7 @@ mod host_ports;
 mod product_info;
 mod published_file_model;
 mod session_bootstrap;
+mod session_download;
 mod wire;
 mod workshop_session;
 
@@ -98,6 +99,11 @@ pub use session_bootstrap::{
 };
 
 pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
+
+pub use session_download::{
+    CdnContentSourceFactory, ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout,
+    DownloadLayout, SessionDownloadProvider,
+};
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,
     is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,
