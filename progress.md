@@ -2830,3 +2830,22 @@ found before a user could, after the C name clash and the collapsed task events.
 
 Evidence: `./scripts/check-all.sh` reports 15 pass, 2 environment skips inside, 0 failed, and the AAR plus device
 programmes pass with the new probe. The staged AAR is `0.1.5`.
+
+## CD3g: The Android Platform Hook
+
+The SDK takes only host-owned inputs, so Android needs exactly one class to supply them:
+`SteamContentSdkEngine` in the application's `data/steam` package. It assembles the system trust store into one
+PEM bundle (Android keeps one PEM file per certificate; re-encoding produces a bundle with no usable roots, which
+the SDK rejects as an argument error), points the storage root at `filesDir/sc-sdk` so every SDK-owned file stays
+in the application sandbox, threads an optional host route (CM candidates and CDN proxy) into the settings, and
+creates an account engine, opens a session, and reports whether the SDK owns both the session and the data plane.
+
+The credential rule is the SDK's, not the adapter's: the password and any Guard answer passed to `logon` /
+`submitGuardAnswer` are forwarded to one SDK operation and never retained. The Android repository references AAR
+`0.1.5` and the change is committed locally (ADR 0020 forbids pushing it).
+
+This is a platform hook rather than a product switch: nothing consumes the engine yet, because the next slice is
+the download adapter that replaces the current transfer path behind an opt-in flag. The construction itself is
+already proven on this device by the SDK's own conformance probe, which builds the same account engine from the
+same system bundle, a candidate route, and a storage root, and reports `SESSION` and `DOWNLOAD_CONTROL` as
+available (`SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true failure_ordinal=5`).
