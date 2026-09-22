@@ -115,5 +115,10 @@ host-visible paused state and the same durable-boundary guarantee. That is its o
 1. Unit tests: target shape, redacted `Debug`, stage naming, and the unauthenticated guard (done).
 2. A live run through the harness mode `resolve-content --account <name> --app <id> --depot <id>`, which prints
    only the target's shape or the typed stage that failed (prepared; operator-run).
-3. The download family's A/B evidence will compare the files a target produces against the old backend's output
-   for the same item.
+3. A live download through the exported ABI: `session-abi-download --account <name> --app <id> --depot <id>
+   --out <dir> [--candidate host:port] [--cdn-proxy host:port]`. It logs in with local echo-disabled prompts,
+   starts the task, polls to a terminal event, and prints `SC_DOWNLOAD_FILE path=... size=... sha256=...` per
+   published file plus a `SC_DOWNLOAD_TREE` total. Offline it is verified to compose the data plane
+   (`download_capability=true`) and to refuse a non-interactive credential prompt.
+4. The download family's A/B evidence will compare that file tree with the old backend's output for the same
+   item: equal relative paths, equal sizes, equal SHA-256.
