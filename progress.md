@@ -2200,3 +2200,22 @@ The waiting line is the observation that was missing: `sent=false` means the req
 and something else holds the client; `sent=true messages=0` means it was sent and the peer answered nothing;
 `sent=true messages>0` with a sample means the peer answered something this client did not correlate. The next
 live run reports one of those three every ten seconds instead of leaving a silent gap.
+
+### The published-file probes deadlocked on their own lock
+
+The holder record answered it in the first ten seconds:
+
+```text
+stage=Some("operation_lock") holder=probe_published_file_details held_ms=179999
+```
+
+The probe was waiting for a lock it already held. When the probes were refactored to wrap the typed reads, each
+kept its own `operation` guard while the typed read it called acquired the same non-reentrant mutex: the
+details and search probes deadlocked, and only the paths that called a typed read directly - the variant steps,
+the own-files step, the composed engine facade - ever worked. That is why every reading in this session showed
+the same shape: a probe step that never returned, and a direct call right after it that succeeded in
+milliseconds.
+
+Both probes no longer take the lock; the typed read they wrap owns it alone, and the rule is stated where the
+probes are defined. The `operation_holder()` record that found this stays: a future recurrence is named in one
+line rather than costing a session of inference.

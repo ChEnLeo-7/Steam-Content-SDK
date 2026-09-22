@@ -1300,7 +1300,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         ca_bundle_path: &str,
         overrides: ManifestProbeOverrides<'_>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
-        let _operation = self.begin_operation("resolve_depot_manifest").await;
+        let _operation = self.begin_operation("probe_manifest").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsProductInfo,
@@ -2290,7 +2290,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         page: u32,
         num_per_page: u32,
     ) -> Result<PublishedFileSearchProbe, AccountContentProbeError> {
-        let _operation = self.begin_operation("probe_published_file_search").await;
+        // The same rule as the details probe: the typed search it wraps owns the operation lock alone.
         if self.state() != ConnectionState::Authenticated
             || !search_bounds_are_valid(page, num_per_page)
         {
@@ -2357,7 +2357,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         published_file_id: u64,
     ) -> Result<PublishedFileDetailsProbe, AccountContentProbeError> {
-        let _operation = self.begin_operation("probe_published_file_details").await;
+        // This probe wraps the typed read below, and that read takes the session's operation lock. Taking it
+        // here as well deadlocks a non-reentrant mutex, which is what a live run showed: the holder record
+        // named this probe while the probe waited for a lock it already held. The typed read below therefore
+        // owns the lock alone.
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PublishedFileDetails,
