@@ -72,4 +72,22 @@ _Static_assert(offsetof(sc_engine_settings, cm_candidates) == 64,
 _Static_assert(offsetof(sc_engine_settings, cm_candidates_length) == 72,
                "sc_engine_settings.cm_candidates_length offset changed");
 
+_Static_assert(sizeof(sc_download_request) == 32, "sc_download_request layout changed");
+_Static_assert(offsetof(sc_download_request, app_id) == 8, "sc_download_request.app_id offset changed");
+_Static_assert(offsetof(sc_download_request, depot_id) == 16,
+               "sc_download_request.depot_id offset changed");
+_Static_assert(offsetof(sc_download_request, manifest_id) == 24,
+               "sc_download_request.manifest_id offset changed");
+
+_Static_assert(sizeof(sc_task_status) == 72, "sc_task_status layout changed");
+_Static_assert(offsetof(sc_task_status, state) == 4, "sc_task_status.state offset changed");
+_Static_assert(offsetof(sc_task_status, network_bytes) == 8,
+               "sc_task_status.network_bytes offset changed");
+_Static_assert(offsetof(sc_task_status, committed_bytes) == 32,
+               "sc_task_status.committed_bytes offset changed");
+_Static_assert(offsetof(sc_task_status, total_decoded_bytes) == 56,
+               "sc_task_status.total_decoded_bytes offset changed");
+_Static_assert(offsetof(sc_task_status, error_ordinal) == 64,
+               "sc_task_status.error_ordinal offset changed");
+
 int main(void) { return 0; }

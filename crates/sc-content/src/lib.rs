@@ -593,6 +593,19 @@ impl DownloadTask {
         }
     }
 
+    /// Returns the runtime handle that owns this task's cancellation and lifetime.
+    pub fn task_handle(&self) -> TaskHandle {
+        self.handle.clone()
+    }
+
+    /// Returns the task's typed event receiver.
+    ///
+    /// The receiver is the same bus the manager publishes on, so a host renders phases, progress, and the
+    /// terminal event from one place instead of polling provider internals.
+    pub const fn events(&mut self) -> &mut EventReceiver<TaskEvent> {
+        &mut self.events
+    }
+
     /// Waits for provider completion.  Events may still be available before this resolves.
     pub async fn wait(mut self) -> Result<DownloadResult, ContentError> {
         let completion = self.completion.take().ok_or_else(|| {
@@ -659,6 +672,11 @@ pub struct DownloadManager {
 }
 
 impl DownloadManager {
+    /// Returns whether a data-plane provider is installed, so a binding can report the capability honestly.
+    pub fn is_configured(&self) -> bool {
+        self.provider.is_some()
+    }
+
     /// Starts a provider-backed download task.
     pub async fn start(&self, request: DownloadRequest) -> Result<DownloadTask, ContentError> {
         let provider = self.provider.clone().ok_or_else(|| {

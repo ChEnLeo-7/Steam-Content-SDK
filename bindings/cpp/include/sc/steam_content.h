@@ -112,6 +112,45 @@ enum {
   SC_SESSION_FAILURE_CANCELLED = 6,
   SC_SESSION_FAILURE_INTERNAL = 7,
 };
+/* Download task states, mirroring the Rust task state. Appended, never renumbered. */
+enum {
+  SC_TASK_STATE_QUEUED = 0,
+  SC_TASK_STATE_RESOLVING = 1,
+  SC_TASK_STATE_AUTHENTICATING = 2,
+  SC_TASK_STATE_DOWNLOADING = 3,
+  SC_TASK_STATE_PAUSED = 4,
+  SC_TASK_STATE_VERIFYING = 5,
+  SC_TASK_STATE_COMMITTING = 6,
+  SC_TASK_STATE_COMPLETED = 7,
+  SC_TASK_STATE_FAILED = 8,
+  SC_TASK_STATE_CANCELLED = 9,
+};
+/* Task event kinds, appended after the runtime lifecycle kinds 1..7. */
+enum {
+  SC_TASK_EVENT_PHASE_CHANGED = 8,
+  SC_TASK_EVENT_MANIFEST_RESOLVED = 9,
+  SC_TASK_EVENT_CHUNK_PROGRESS = 10,
+  SC_TASK_EVENT_CHECKPOINT_COMMITTED = 11,
+  SC_TASK_EVENT_RETRY_SCHEDULED = 12,
+  SC_TASK_EVENT_THROUGHPUT_UPDATED = 13,
+  SC_TASK_EVENT_COMPLETED = 14,
+  SC_TASK_EVENT_FAILED = 15,
+  SC_TASK_EVENT_CANCELLED = 16,
+  SC_TASK_EVENT_PAUSED = 17,
+  SC_TASK_EVENT_RESUMED = 18,
+};
+/* Stable task failure ordinals, so a host switches on a number rather than on text. */
+enum {
+  SC_TASK_FAILURE_NONE = 0,
+  SC_TASK_FAILURE_CANCELLED = 1,
+  SC_TASK_FAILURE_NETWORK = 2,
+  SC_TASK_FAILURE_STORAGE = 3,
+  SC_TASK_FAILURE_CONTENT_CORRUPTED = 4,
+  SC_TASK_FAILURE_AUTHORIZATION = 5,
+  SC_TASK_FAILURE_INVALID_INPUT = 6,
+  SC_TASK_FAILURE_INTERNAL = 7,
+};
+
 /* Session lifecycle states. */
 enum {
   SC_SESSION_STATE_DISCONNECTED = 0,
@@ -164,6 +203,28 @@ typedef struct sc_engine_settings {
   const uint8_t* cm_candidates;
   size_t cm_candidates_length;
 } sc_engine_settings;
+
+/* Versioned download structs: the caller sets struct_size to its own sizeof. */
+typedef struct sc_download_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t app_id;
+  uint64_t depot_id;
+  uint64_t manifest_id;
+} sc_download_request;
+
+typedef struct sc_task_status {
+  uint32_t struct_size;
+  uint32_t state;
+  uint64_t network_bytes;
+  uint64_t decoded_bytes;
+  uint64_t written_bytes;
+  uint64_t committed_bytes;
+  uint64_t cache_bytes;
+  uint64_t duplicate_bytes;
+  uint64_t total_decoded_bytes;
+  uint64_t error_ordinal;
+} sc_task_status;
 
 /* Versioned session structs: the caller sets struct_size to its own sizeof. */
 typedef struct sc_session_capabilities {
@@ -228,6 +289,13 @@ SC_API sc_status sc_stream_release(sc_stream_handle stream);
 SC_API sc_status sc_event_poll(sc_engine_handle engine, sc_event* out, uint32_t timeout_ms);
 SC_API sc_status sc_last_error_message(uint8_t* buffer, size_t capacity, size_t* out_length);
 SC_API sc_status sc_handle_release(uint64_t handle, uint32_t kind);
+/* Starts a provider-backed download. Reports SC_STATUS_UNSUPPORTED without a data plane. */
+SC_API sc_status sc_download_start(sc_engine_handle engine, const sc_download_request* request,
+                                   sc_task_handle* out_task);
+SC_API sc_status sc_task_get_status(sc_task_handle task, sc_task_status* out);
+SC_API sc_status sc_task_poll_event(sc_task_handle task, sc_event* out, uint32_t timeout_ms);
+SC_API sc_status sc_task_last_error(sc_task_handle task, uint8_t* out, size_t capacity,
+                                    size_t* out_length);
 SC_API sc_status sc_session_create(sc_engine_handle engine, sc_session_handle* out_session);
 SC_API sc_status sc_session_get_capabilities(sc_session_handle session, sc_session_capabilities* out);
 SC_API sc_status sc_session_get_state(sc_session_handle session, sc_session_state* out);

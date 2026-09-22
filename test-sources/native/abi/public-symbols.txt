@@ -35,3 +35,7 @@ sc_session_restore
 sc_session_logout
 sc_session_last_error
 sc_session_release
+sc_download_start
+sc_task_get_status
+sc_task_poll_event
+sc_task_last_error

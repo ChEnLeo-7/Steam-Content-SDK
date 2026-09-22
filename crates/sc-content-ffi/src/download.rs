@@ -1,0 +1,670 @@
+//! The download-control family on the host-facing ABI frame (ADR 0024, ADR 0026).
+//!
+//! A start call returns a task handle. The task's typed events are polled from that handle, its status is read
+//! as one versioned struct, and cancellation flows through the same handle the engine already owns. Progress,
+//! state, and the terminal outcome are the only things a host sees: no Depot Key, no CDN token, no path outside
+//! the host's own layout ever crosses this boundary.
+
+use std::sync::Mutex;
+
+use sc_content::{ContentError, ContentId, DownloadRequest, DownloadTask};
+use sc_types::{ErrorCode, TaskEvent, TaskProgress, TaskState};
+
+use crate::{catch_abi, engines, invalid_handle, lock, next_handle, set_error, tasks, ScStatus};
+
+/// Task event kinds. The first seven are reserved by the runtime lifecycle; these follow, append-only.
+pub mod task_event_kind {
+    pub const PHASE_CHANGED: u32 = 8;
+    pub const MANIFEST_RESOLVED: u32 = 9;
+    pub const CHUNK_PROGRESS: u32 = 10;
+    pub const CHECKPOINT_COMMITTED: u32 = 11;
+    pub const RETRY_SCHEDULED: u32 = 12;
+    pub const THROUGHPUT_UPDATED: u32 = 13;
+    pub const COMPLETED: u32 = 14;
+    pub const FAILED: u32 = 15;
+    pub const CANCELLED: u32 = 16;
+    pub const PAUSED: u32 = 17;
+    pub const RESUMED: u32 = 18;
+}
+
+/// Stable task failure ordinals, mirroring the session family's rule: a host switches on a number, not text.
+pub mod task_failure {
+    pub const NONE: u64 = 0;
+    pub const CANCELLED: u64 = 1;
+    pub const NETWORK: u64 = 2;
+    pub const STORAGE: u64 = 3;
+    pub const CONTENT_CORRUPTED: u64 = 4;
+    pub const AUTHORIZATION: u64 = 5;
+    pub const INVALID_INPUT: u64 = 6;
+    pub const INTERNAL: u64 = 7;
+}
+
+/// Task states, mirroring `TaskState`. Appended, never renumbered.
+pub mod task_state {
+    pub const QUEUED: u32 = 0;
+    pub const RESOLVING: u32 = 1;
+    pub const AUTHENTICATING: u32 = 2;
+    pub const DOWNLOADING: u32 = 3;
+    pub const PAUSED: u32 = 4;
+    pub const VERIFYING: u32 = 5;
+    pub const COMMITTING: u32 = 6;
+    pub const COMPLETED: u32 = 7;
+    pub const FAILED: u32 = 8;
+    pub const CANCELLED: u32 = 9;
+}
+
+/// A versioned download request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScDownloadRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub app_id: u64,
+    pub depot_id: u64,
+    pub manifest_id: u64,
+}
+
+/// A versioned task status snapshot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScTaskStatus {
+    pub struct_size: u32,
+    pub state: u32,
+    pub network_bytes: u64,
+    pub decoded_bytes: u64,
+    pub written_bytes: u64,
+    pub committed_bytes: u64,
+    pub cache_bytes: u64,
+    pub duplicate_bytes: u64,
+    pub total_decoded_bytes: u64,
+    pub error_ordinal: u64,
+}
+
+pub(crate) const REQUEST_SIZE: u32 = std::mem::size_of::<ScDownloadRequest>() as u32;
+const STATUS_SIZE: u32 = std::mem::size_of::<ScTaskStatus>() as u32;
+
+/// The part of a registry entry that only a download task has.
+pub(crate) struct DownloadState {
+    task: DownloadTask,
+    state: u32,
+    progress: TaskProgress,
+    error_ordinal: u64,
+    error: Option<String>,
+    /// Mapped events the host has not polled yet, oldest first.
+    pending: std::collections::VecDeque<(u32, u64)>,
+}
+
+impl DownloadState {
+    fn new(task: DownloadTask) -> Self {
+        // The registry token is separate from the runtime task id, so the ABI keeps its own lifetime rules.
+        Self {
+            task,
+            state: task_state::QUEUED,
+            progress: TaskProgress::default(),
+            error_ordinal: task_failure::NONE,
+            error: None,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Applies one event to the snapshot. Returns the ABI event to surface, when there is one.
+    fn apply(&mut self, event: TaskEvent) -> Option<(u32, u64)> {
+        match event {
+            TaskEvent::TaskCreated { .. } => None,
+            TaskEvent::PhaseChanged { state } => {
+                self.state = state_ordinal(state);
+                Some((task_event_kind::PHASE_CHANGED, u64::from(self.state)))
+            }
+            TaskEvent::AuthenticationRequired => Some((
+                task_event_kind::PHASE_CHANGED,
+                u64::from(task_state::AUTHENTICATING),
+            )),
+            TaskEvent::ManifestResolved { .. } => Some((task_event_kind::MANIFEST_RESOLVED, 0)),
+            TaskEvent::ChunkProgress { progress, .. } => {
+                self.progress = progress;
+                Some((task_event_kind::CHUNK_PROGRESS, progress.committed_bytes))
+            }
+            TaskEvent::ThroughputUpdated {
+                network_bytes_per_second,
+            } => Some((
+                task_event_kind::THROUGHPUT_UPDATED,
+                network_bytes_per_second,
+            )),
+            TaskEvent::RetryScheduled { attempt, .. } => {
+                Some((task_event_kind::RETRY_SCHEDULED, u64::from(attempt)))
+            }
+            TaskEvent::CheckpointCommitted { committed_bytes } => {
+                self.progress.committed_bytes = committed_bytes;
+                Some((task_event_kind::CHECKPOINT_COMMITTED, committed_bytes))
+            }
+            TaskEvent::CheckpointRecovered { .. } => None,
+            TaskEvent::Paused => Some((task_event_kind::PAUSED, u64::from(task_state::PAUSED))),
+            TaskEvent::Resumed => {
+                Some((task_event_kind::RESUMED, u64::from(task_state::DOWNLOADING)))
+            }
+            TaskEvent::Completed => {
+                self.state = task_state::COMPLETED;
+                Some((task_event_kind::COMPLETED, 0))
+            }
+            TaskEvent::Failed { error } => {
+                self.state = task_state::FAILED;
+                self.error_ordinal = failure_ordinal(error.code);
+                self.error = Some(error.summary.to_string());
+                Some((task_event_kind::FAILED, self.error_ordinal))
+            }
+            TaskEvent::Cancelled => {
+                self.state = task_state::CANCELLED;
+                self.error_ordinal = task_failure::CANCELLED;
+                Some((task_event_kind::CANCELLED, 0))
+            }
+        }
+    }
+
+    /// Drains everything the task has published so far into the queue the host polls.
+    fn drain(&mut self) {
+        while let Ok(event) = self.task.events().try_recv() {
+            if let Some(mapped) = self.apply(event) {
+                self.pending.push_back(mapped);
+            }
+        }
+    }
+}
+
+fn state_ordinal(state: TaskState) -> u32 {
+    match state {
+        TaskState::Queued => task_state::QUEUED,
+        TaskState::Resolving => task_state::RESOLVING,
+        TaskState::Authenticating => task_state::AUTHENTICATING,
+        TaskState::Downloading => task_state::DOWNLOADING,
+        TaskState::Paused => task_state::PAUSED,
+        TaskState::Verifying => task_state::VERIFYING,
+        TaskState::Committing => task_state::COMMITTING,
+        TaskState::Completed => task_state::COMPLETED,
+        TaskState::Failed => task_state::FAILED,
+        TaskState::Cancelled => task_state::CANCELLED,
+    }
+}
+
+fn failure_ordinal(code: ErrorCode) -> u64 {
+    match code {
+        ErrorCode::Cancelled => task_failure::CANCELLED,
+        ErrorCode::NetworkTimeout | ErrorCode::NetworkChanged | ErrorCode::ProxyFailure => {
+            task_failure::NETWORK
+        }
+        ErrorCode::StorageFull | ErrorCode::StorageUnavailable | ErrorCode::CheckpointInvalid => {
+            task_failure::STORAGE
+        }
+        ErrorCode::ContentCorrupted | ErrorCode::UnsupportedCompression => {
+            task_failure::CONTENT_CORRUPTED
+        }
+        ErrorCode::AuthenticationRequired
+        | ErrorCode::GuardCodeRequired
+        | ErrorCode::DeviceConfirmationRequired
+        | ErrorCode::SessionExpired
+        | ErrorCode::LicenseMissing
+        | ErrorCode::WorkshopAccessDenied
+        | ErrorCode::DepotAccessDenied
+        | ErrorCode::CdnUnavailable
+        | ErrorCode::ManifestUnavailable => task_failure::AUTHORIZATION,
+        ErrorCode::InvalidInput | ErrorCode::LimitExceeded => task_failure::INVALID_INPUT,
+        _ => task_failure::INTERNAL,
+    }
+}
+
+/// Starts a provider-backed download and returns a task handle.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no download provider, so a host negotiates with the
+/// engine capability mask instead of assuming a data plane exists.
+///
+/// # Safety
+/// `request` must point to a readable `sc_download_request` of at least its declared size, and `out_task` must be
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_download_start(
+    engine: u64,
+    request: *const ScDownloadRequest,
+    out_task: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_task.is_null() {
+            set_error("download task output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if request.is_null() {
+            set_error("download request is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        if declared < REQUEST_SIZE {
+            set_error("download request struct size is below the supported minimum");
+            return ScStatus::InvalidStructSize;
+        }
+        let request_values = unsafe { std::ptr::read_unaligned(request) };
+        if request_values.app_id == 0 || request_values.depot_id == 0 {
+            set_error("a download request needs a non-zero app and depot");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        if engine_entry
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return ScStatus::Closed;
+        }
+        let manager = engine_entry.engine.downloads();
+        let content = ContentId::new(
+            sc_types::AppId::new(request_values.app_id),
+            sc_types::DepotId::new(request_values.depot_id),
+            sc_types::ManifestId::new(request_values.manifest_id),
+        );
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // Starting a task is bookkeeping, not network work: the call waits only for the manager to hand back the
+        // task, and the download itself proceeds on the runtime.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let started = manager.start(DownloadRequest { content }).await;
+            let _ = sender.send(started);
+        });
+        let started = match receiver.recv() {
+            Ok(started) => started,
+            Err(_) => {
+                set_error("the download manager did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        let task = match started {
+            Ok(task) => task,
+            Err(error) => return status_for_error(&error),
+        };
+        let token = match next_handle() {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let handle = task.task_handle();
+        let state = Mutex::new(DownloadState::new(task));
+        match lock(tasks(), "task") {
+            Ok(mut registry) => {
+                registry.insert(
+                    token,
+                    crate::TaskEntry {
+                        owner: engine,
+                        handle,
+                        download: Some(state),
+                    },
+                );
+                unsafe { *out_task = token };
+                ScStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+fn status_for_error(error: &ContentError) -> ScStatus {
+    set_error(error.to_string());
+    match error {
+        ContentError::Unsupported { .. } => ScStatus::Unsupported,
+        ContentError::Sdk(inner) if inner.code == ErrorCode::InvalidInput => {
+            ScStatus::InvalidArgument
+        }
+        ContentError::Closed => ScStatus::Closed,
+        ContentError::Cancelled => ScStatus::Closed,
+        _ => ScStatus::Internal,
+    }
+}
+
+/// Reads one task's status, draining the events it has published so far.
+///
+/// # Safety
+/// `out` must point to a writable `sc_task_status` of at least its declared size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_get_status(task: u64, out: *mut ScTaskStatus) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("task status output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if declared < STATUS_SIZE {
+            set_error("task status struct size is below the supported minimum");
+            return ScStatus::InvalidStructSize;
+        }
+        let registry = match lock(tasks(), "task") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Some(entry) = registry.get(&task) else {
+            return invalid_handle("task");
+        };
+        let Some(state) = entry.download.as_ref() else {
+            // A placeholder task has no provider work behind it yet; its state is the runtime's.
+            let status = if entry.handle.is_cancelled() {
+                task_state::CANCELLED
+            } else {
+                task_state::QUEUED
+            };
+            unsafe {
+                std::ptr::write(
+                    out,
+                    ScTaskStatus {
+                        struct_size: declared,
+                        state: status,
+                        ..ScTaskStatus::default()
+                    },
+                )
+            };
+            return ScStatus::Ok;
+        };
+        let mut state = match state.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("task state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        state.drain();
+        let progress = state.progress;
+        let value = ScTaskStatus {
+            struct_size: declared,
+            state: state.state,
+            network_bytes: progress.network_bytes,
+            decoded_bytes: progress.decoded_bytes,
+            written_bytes: progress.written_bytes,
+            committed_bytes: progress.committed_bytes,
+            cache_bytes: progress.cache_bytes,
+            duplicate_bytes: progress.duplicate_bytes,
+            total_decoded_bytes: progress.total_decoded_bytes.unwrap_or(0),
+            error_ordinal: state.error_ordinal,
+        };
+        unsafe { std::ptr::write(out, value) };
+        ScStatus::Ok
+    })
+}
+
+/// Polls at most one task event, waiting no longer than `timeout_ms`.
+///
+/// # Safety
+/// `out` must point to a writable `crate::ScEvent`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_poll_event(
+    task: u64,
+    out: *mut crate::ScEvent,
+    timeout_ms: u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("task event output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let registry = match lock(tasks(), "task") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Some(entry) = registry.get(&task) else {
+            return invalid_handle("task");
+        };
+        let Some(state) = entry.download.as_ref() else {
+            return ScStatus::NoEvent;
+        };
+        let mut state = match state.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("task state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        state.drain();
+        if state.pending.is_empty() && timeout_ms > 0 {
+            // The task publishes from another thread; a short bounded wait keeps the host's poll cadence its own.
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+            state.drain();
+        }
+        let Some((kind, value)) = state.pending.pop_front() else {
+            return ScStatus::NoEvent;
+        };
+        unsafe {
+            std::ptr::write(
+                out,
+                crate::ScEvent {
+                    kind,
+                    id: task,
+                    value,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Copies the last redacted task diagnostic into a caller-owned buffer.
+///
+/// # Safety
+/// `out` must point to `capacity` writable bytes when `capacity` is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_last_error(
+    task: u64,
+    out: *mut u8,
+    capacity: usize,
+    out_length: *mut usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("task error length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        unsafe { *out_length = 0 };
+        if capacity != 0 && out.is_null() {
+            set_error("task error output is null for a non-zero capacity");
+            return ScStatus::InvalidArgument;
+        }
+        let registry = match lock(tasks(), "task") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Some(entry) = registry.get(&task) else {
+            return invalid_handle("task");
+        };
+        let Some(state) = entry.download.as_ref() else {
+            return ScStatus::NoEvent;
+        };
+        let text = match state.lock() {
+            Ok(mut state) => {
+                state.drain();
+                state.error.clone()
+            }
+            Err(_) => {
+                set_error("task state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        let Some(text) = text else {
+            return ScStatus::NoEvent;
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() > capacity {
+            unsafe { *out_length = bytes.len() };
+            set_error("task error buffer is too small");
+            return ScStatus::BufferTooSmall;
+        }
+        if !bytes.is_empty() {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        }
+        unsafe { *out_length = bytes.len() };
+        ScStatus::Ok
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{register_engine_for_test, sc_engine_release, sc_task_cancel, sc_task_release};
+    use sc_content::{
+        BoxFuture, ContentEngine, ContentEngineOptions, DownloadProvider, DownloadResult,
+    };
+    use sc_runtime::{CancellationToken, EventBus};
+    use sc_types::{ChunkId, SdkError};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A provider that publishes the same typed events a real one does, so the ABI surface is verifiable without
+    /// a session, a CDN, or a filesystem.
+    struct FakeDownloadProvider;
+
+    impl DownloadProvider for FakeDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Downloading,
+                });
+                let _ = events.publish(TaskEvent::ChunkProgress {
+                    chunk_id: ChunkId::from_bytes([1; 20]),
+                    progress: TaskProgress {
+                        committed_bytes: 1024,
+                        ..TaskProgress::default()
+                    },
+                });
+                Ok(DownloadResult {
+                    committed_bytes: 1024,
+                })
+            })
+        }
+    }
+
+    fn engine_with(provider: bool) -> u64 {
+        let options = if provider {
+            ContentEngineOptions {
+                download_provider: Some(Arc::new(FakeDownloadProvider)),
+                ..ContentEngineOptions::default()
+            }
+        } else {
+            ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered")
+    }
+
+    fn request() -> ScDownloadRequest {
+        ScDownloadRequest {
+            struct_size: REQUEST_SIZE,
+            reserved: 0,
+            app_id: 7,
+            depot_id: 8,
+            manifest_id: 9,
+        }
+    }
+
+    #[test]
+    fn a_download_task_reports_status_and_events_through_the_abi() {
+        let engine = engine_with(true);
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        let mut saw_progress = false;
+        while Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            match unsafe { sc_task_poll_event(task, &mut event, 20) } {
+                ScStatus::Ok => {
+                    assert_eq!(event.id, task, "an event must name its own task");
+                    if event.kind == task_event_kind::COMPLETED {
+                        completed = true;
+                        break;
+                    }
+                    if event.kind == task_event_kind::CHUNK_PROGRESS {
+                        saw_progress = true;
+                        assert_eq!(event.value, 1024);
+                    }
+                }
+                ScStatus::NoEvent => {}
+                other => panic!("poll returned {other:?}"),
+            }
+        }
+        assert!(completed, "the task never reported completion");
+        assert!(saw_progress, "the task never reported chunk progress");
+
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok
+        );
+        assert_eq!(status.state, task_state::COMPLETED);
+        assert_eq!(status.committed_bytes, 1024);
+        assert_eq!(status.error_ordinal, task_failure::NONE);
+
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn a_download_stays_unsupported_without_a_provider_and_rejects_bad_requests() {
+        let engine = engine_with(false);
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Unsupported,
+            "an engine without a data plane must not hand out a download task"
+        );
+        assert_eq!(task, 0);
+
+        // A struct below the minimum, and an identity without an app or depot, are caller errors.
+        let mut small = request();
+        small.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &small, &mut task) },
+            ScStatus::InvalidStructSize
+        );
+        let mut empty = request();
+        empty.app_id = 0;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &empty, &mut task) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_download_start(engine, std::ptr::null(), &mut task) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+
+        // The frame's struct rule applies to the status struct too.
+        let mut status = ScTaskStatus {
+            struct_size: 4,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(0xfeed, &mut status) },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+}

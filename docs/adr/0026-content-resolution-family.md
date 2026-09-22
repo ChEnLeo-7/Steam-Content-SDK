@@ -82,6 +82,26 @@ Pause and resume are deliberately not in this slice: the engine's task surface e
 pause control needs the same durable-boundary guarantee plus a host-visible paused state. It belongs with the ABI
 task-handle slice rather than being improvised here.
 
+## Download Control On The ABI
+
+The family is reachable from a host now: `sc_download_start` returns a task handle, `sc_task_get_status` reads one
+versioned snapshot (state, network/decoded/written/committed/cache/duplicate bytes, the decoded total, and a
+stable failure ordinal), `sc_task_poll_event` polls the task's typed events, `sc_task_last_error` copies the
+redacted diagnostic, and the existing `sc_task_cancel` and `sc_task_release` govern the same handle. The engine
+capability mask reports `DOWNLOAD_CONTROL` only when a data plane is actually installed, exactly as `SESSION` works.
+
+Two things the implementation settled by measurement:
+
+- The struct/function name clash appeared a third time: a C struct `sc_task_status` and a function
+  `sc_task_status` cannot coexist, so the accessor is `sc_task_get_status` while the struct keeps the noun name.
+  The layout conformance check caught it, as it did for the engine and session families.
+- The first version of the poll drained the task's events and returned only the newest, so a host could miss
+  progress entirely; the test written against the fake provider failed on exactly that. The state now queues
+  mapped events and returns them oldest first.
+
+Pause and resume are still absent: the engine's task surface exposes cancellation, and a pause needs a
+host-visible paused state and the same durable-boundary guarantee. That is its own slice.
+
 ## Consequences
 
 - The operational path duplicates the probe's RPC sequence for now; the follow-up is to extract the shared

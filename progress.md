@@ -2732,3 +2732,28 @@ the CDN-backed factory is exercised by the live resolution run the operator can 
 Next: the ABI task-handle family - `sc_download_start` returning a task handle, typed `sc_task_status`, pause and
 resume, and task events on the engine queue - then the Android A/B run that compares file trees and hashes
 against the current backend.
+
+## CD3c: Download Control On The ABI
+
+The download family is host-reachable: `sc_download_start` hands back a task handle, `sc_task_get_status` reads a
+versioned snapshot (state, network/decoded/written/committed/cache/duplicate bytes, decoded total, stable failure
+ordinal), `sc_task_poll_event` polls the task's typed events oldest-first, `sc_task_last_error` copies the redacted
+diagnostic, and the existing `sc_task_cancel`/`sc_task_release` govern the same handle. `sc_engine_get_info`
+reports `DOWNLOAD_CONTROL` only when a data plane is installed, the same honesty rule `SESSION` follows.
+
+Two findings came out of building it, both caught by checks rather than review:
+
+- The C name clash struck a third time: a struct `sc_task_status` and a function `sc_task_status` cannot coexist,
+  so the accessor is `sc_task_get_status` and the struct keeps the noun name. The layout conformance check found
+  it immediately.
+- The first poll implementation drained the provider's events and returned only the newest, so a host could miss
+  progress entirely. The fake-provider test failed on exactly that assertion; the state now queues mapped events.
+
+Evidence: two FFI tests (a fake provider drives start, progress, completion, status, cancel, and release through
+the ABI; and a provider-less engine reports `UNSUPPORTED` while bad struct sizes and empty identities are
+rejected), `./scripts/check-c.sh` passing with the new struct layouts, symbol allowlist, and runtime program, and
+`./scripts/check.sh` passing. Pause and resume remain outstanding on purpose: they need a host-visible paused
+state and the durable-boundary guarantee, which is its own slice.
+
+Next: the Kotlin/JNI binding for the family, then the Android adapter that switches the download path to the SDK
+and the A/B run that compares file trees, hashes, and event sequences against the current backend.

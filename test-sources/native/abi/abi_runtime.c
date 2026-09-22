@@ -141,5 +141,32 @@ int main(void) {
   settings.struct_size = 64;
   if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_OK) return 53;
   if (sc_engine_release(settings_engine) != SC_STATUS_OK) return 54;
+
+  /* Download control: an engine without a data plane reports unsupported, and the frame's struct and handle
+     rules apply to the download family too. */
+  sc_engine_handle data_engine = 0;
+  if (sc_engine_create(NULL, &data_engine) != SC_STATUS_OK) return 55;
+  sc_download_request download = {0};
+  download.struct_size = (uint32_t)sizeof(download);
+  download.app_id = 7;
+  download.depot_id = 8;
+  sc_task_handle download_task = 0;
+  if (sc_download_start(data_engine, &download, &download_task) != SC_STATUS_UNSUPPORTED) return 56;
+  download.struct_size = 4;
+  if (sc_download_start(data_engine, &download, &download_task) != SC_STATUS_INVALID_STRUCT_SIZE)
+    return 57;
+  download.struct_size = (uint32_t)sizeof(download);
+  download.app_id = 0;
+  if (sc_download_start(data_engine, &download, &download_task) != SC_STATUS_INVALID_ARGUMENT)
+    return 58;
+  download.app_id = 7;
+  sc_task_status snapshot = {0};
+  snapshot.struct_size = (uint32_t)sizeof(snapshot);
+  if (sc_task_get_status(UINT64_C(0xfeed), &snapshot) != SC_STATUS_INVALID_HANDLE) return 59;
+  snapshot.struct_size = 4;
+  if (sc_task_get_status(UINT64_C(0xfeed), &snapshot) != SC_STATUS_INVALID_STRUCT_SIZE) return 60;
+  sc_event task_event = {0};
+  if (sc_task_poll_event(UINT64_C(0xfeed), &task_event, 0) != SC_STATUS_INVALID_HANDLE) return 61;
+  if (sc_engine_release(data_engine) != SC_STATUS_OK) return 62;
   return 0;
 }

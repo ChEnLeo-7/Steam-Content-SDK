@@ -5,6 +5,7 @@
 //! reported without dereferencing arbitrary caller memory.  The registry is process-local; durable
 //! download state remains in `sc-storage` and is never represented by a native handle.
 
+mod download;
 mod session;
 pub use session::{
     challenge_field, challenge_kind, sc_session_begin_account_logon,
@@ -401,9 +402,11 @@ pub(crate) struct EngineEntry {
     pub(crate) closed: std::sync::atomic::AtomicBool,
 }
 
-struct TaskEntry {
-    owner: u64,
-    handle: sc_runtime::TaskHandle,
+pub(crate) struct TaskEntry {
+    pub(crate) owner: u64,
+    pub(crate) handle: sc_runtime::TaskHandle,
+    /// Present when this task is a provider-backed download rather than a placeholder handle.
+    pub(crate) download: Option<Mutex<download::DownloadState>>,
 }
 
 struct StreamState {
@@ -428,7 +431,7 @@ pub(crate) fn engines() -> &'static Mutex<HashMap<u64, Arc<EngineEntry>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn tasks() -> &'static Mutex<HashMap<u64, TaskEntry>> {
+pub(crate) fn tasks() -> &'static Mutex<HashMap<u64, TaskEntry>> {
     TASKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -857,6 +860,7 @@ pub unsafe extern "C" fn sc_task_create(engine: u64, out_task: *mut u64) -> ScSt
                     TaskEntry {
                         owner: engine,
                         handle: task,
+                        download: None,
                     },
                 );
                 unsafe { *out_task = token };
@@ -1426,10 +1430,13 @@ pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo)
             EngineState::Closing => 2,
             EngineState::Closed => 3,
         };
-        // The session family is reported only when a provider is actually installed on this engine.
+        // A family is reported only when the provider behind it is actually installed on this engine.
         let mut capabilities = ENGINE_CAPABILITIES;
         if entry.engine.session().capabilities().is_ok() {
             capabilities |= capability::SESSION;
+        }
+        if entry.engine.downloads().is_configured() {
+            capabilities |= capability::DOWNLOAD_CONTROL;
         }
         let info = ScEngineInfo {
             struct_size: declared,
