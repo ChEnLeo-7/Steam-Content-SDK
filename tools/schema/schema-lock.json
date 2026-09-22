@@ -29,6 +29,7 @@
     "steam/steammessages_contentsystem.steamclient.proto",
     "steam/steammessages_unified_base.steamclient.proto",
     "steam/steammessages_publishedfile.steamclient.proto",
+    "steam/steammessages_community.steamclient.proto",
     "steam/enums_productinfo.proto"
   ],
   "files": [
@@ -148,6 +149,16 @@
         "steammessages_base.proto",
         "steammessages_unified_base.steamclient.proto",
         "enums_productinfo.proto"
+      ]
+    },
+    {
+      "path": "steam/steammessages_community.steamclient.proto",
+      "role": "schema",
+      "sha256": "31badd37ceabfba0ae75455a1475fd03487c88a7d29fc0ffd99ef9d4a088e2a9",
+      "imports": [
+        "steammessages_base.proto",
+        "steammessages_unified_base.steamclient.proto",
+        "enums.proto"
       ]
     }
   ]

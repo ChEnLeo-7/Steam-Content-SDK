@@ -1,8 +1,10 @@
 # Owner review request: Workshop schema paths
 
-Status: **decided - option A applied.** The project owner delegated this decision in session and the
-development route now locks the two files of option A. Option B (the community service, needed only for live
-comments) is **not** approved. `legalStatus` remains `blocked`: this is a development-route decision, not a
+Status: **decided - options A and B applied.** The project owner first delegated option A, and on
+2026-09-22 the operator delegated the remaining schema decisions to the development agent as part of the
+WallHub-for-Android integration directive, so option B (the community service, needed for live Workshop
+comments) is now approved as well, together with the favorite/subscription/author/personal methods that were
+already inside option A's file. `legalStatus` remains `blocked`: this is a development-route decision, not a
 legal or publication review. Removing either path is the same one-line change it took to add it.
 
 ## Why this decision exists
@@ -59,9 +61,14 @@ subscription   Subscribe / Unsubscribe / CanSubscribe
 vote           Vote / GetUserVoteSummary
 ```
 
-The item model carries `favorited` and `lifetime_favorited` fields; the service defines no separate favorite
-RPC, so "favorite" as a WallHub operation is either a `Vote` form or a product-local list. That question is
-answered by reading the file after it is approved, not by assuming now.
+The item model carries `favorited` and `lifetime_favorited` fields. The favorite question is now answered by
+reading the approved file rather than assuming: the service exposes no RPC literally named "favorite", but it
+does expose the exact operations WallHub for Android already uses for it - `AddAppRelationship` /
+`RemoveAppRelationship` (with `relationship` selecting the favorite relation) and `GetAppRelationships` to read
+the relation back, plus `AreFilesInSubscriptionList` (with `listtype`) for subscription state, and
+`GetUserFiles` with `type` = `myfavorites` / `mysubscriptions` / `myvotes` for the account collection lists.
+All of these are inside the already-approved file, so no additional schema path is needed for
+favorite/subscription/author/personal.
 
 ## Path B - only if comments must go live
 
@@ -94,8 +101,34 @@ fixtures remain the default.
 ```text
 option A  steam/steammessages_publishedfile.steamclient.proto  2f7349b672a9bce94fd6015e9ab12fffa774e551379187212405bb2f283b9f85
           steam/enums_productinfo.proto                        cd2067a2fc7842e589f264b13de27244f0d7396be7cb775ca711ed0c8903d9d6
-option B  not approved
+option B  steam/steammessages_community.steamclient.proto      31badd37ceabfba0ae75455a1475fd03487c88a7d29fc0ffd99ef9d4a088e2a9
+          (approved 2026-09-22; adds no new import)
 ```
+
+### Decisions delegated to the development agent on 2026-09-22
+
+The operator delegated the remaining schema decisions with the WallHub-for-Android integration directive
+("schema 决策你替我做"). The agent decided:
+
+1. **Comments - approved (option B).** WallHub for Android ships a user-visible Comments tab that reads and
+   posts through `Community.GetCommentThread` / `PostCommentToThread`, and `docs/adr/0020` lists comments as a
+   required WallHub capability, so the community path is locked as recorded above. Its import closure adds no
+   new file.
+2. **Favorite, subscription, author items, personal lists - no new path needed.** Every operation the Android
+   product performs is already inside the approved `publishedfile` file: favorite via
+   `AddAppRelationship` / `RemoveAppRelationship` / `GetAppRelationships`, subscription state via
+   `AreFilesInSubscriptionList` and `Subscribe` / `Unsubscribe` / `CanSubscribe`, and author/personal
+   collections via `GetUserFiles` (`steamid`, plus the `type` = `myfiles` / `myfavorites` / `mysubscriptions` /
+   `myvotes` and `sortmethod` string selectors).
+3. **Profile, persona, playtime, owned-games - deferred (no path added).** `Player.GetPlayerLinkDetails` and
+   the owned-games/playtime service are outside the approved closure and outside the capability list
+   `docs/adr/0020` makes binding. The Android product degrades to placeholder author labels when they are
+   absent, so this is recorded as a known degradation rather than a blocker. Adding
+   `steam/steammessages_player.steamclient.proto` later is one reviewed lock entry plus one explicit fetch;
+   the file exists at the pinned commit (verified HTTP 200 on 2026-09-22) but is deliberately not locked now.
+4. **Personal uploaded/published items (the signed-in user's own files) - deferred.** No Android client
+   demand exists for an owner-upload surface; the same `GetUserFiles` selector already covers it if one is
+   added later.
 
 `tools/schema/schema-lock.json` now lists fourteen approved paths, `node tools/schema/fetch.js check-lock`
 accepts the lock, and `node tools/schema/generate.js check` regenerates the committed descriptor table from
