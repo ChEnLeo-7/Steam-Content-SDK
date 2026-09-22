@@ -985,8 +985,14 @@ Status: `[~]`
 
 - [x] Establish provider-backed details/search/comments/author/personal/subscribe/favorite seams,
   pagination validation, degradation reporting, and redacted errors.
-- [ ] Implement live typed Workshop dispatch. The engine now exposes the facade over the session, so
-  `engine.workshop()` works with no host-side assembly. Started: the published-file schema path is locked
+- [ ] Implement live typed Workshop dispatch. Live now: `PublishedFile.GetDetails#1` and
+  `PublishedFile.QueryFiles#1` answer on a real account session through the typed dispatch, the redacted smoke
+  reports one item (80057422 bytes, 29099 subscribers, created 1537034583) and a ranked search
+  (`total=230697`, eight entries), and the composed `engine.workshop().details` returns the same item through
+  the seam's per-field model. Subscription has its typed call and seam and is deliberately not exercised
+  against the account; author, personal, comment and favorite operations wait on the decisions recorded in
+  `docs/schema-review-request-workshop.md` and below. The engine exposes the facade over the session, so
+  `engine.workshop()` works with no host-side assembly. Earlier: the published-file schema path is locked
   (`docs/schema-review-request-workshop.md`, option A), `sc-proto` carries bounded codecs for
   `PublishedFile.GetDetails#1` whose field numbers are the generated descriptor constants, `sc-protocol`
   sends the method, and `sc-content` exposes `probe_published_file_details`, a redacted receipt that reports

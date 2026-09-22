@@ -2219,3 +2219,45 @@ milliseconds.
 Both probes no longer take the lock; the typed read they wrap owns it alone, and the rule is stated where the
 probes are defined. The `operation_holder()` record that found this stays: a future recurrence is named in one
 line rather than costing a session of inference.
+
+### Phase 9's details and search are live
+
+With the self-deadlock gone, the whole read-only smoke completed in one session and every step answered:
+
+```text
+SC_ACCOUNT_IDENTITY steam_id=Some(76561199190110282) vanity_url=None
+SC_WORKSHOP app_id=431960 published_file_id=1513497429 depots=2 buffer_bytes=12821 has_depots=true
+            numeric_depot_keys=2 structure_error=None facts_error=None workshop_depot=Some(431960)
+            sources=[431961:own | 431966:own] cause=None
+SC_WORKSHOP_DETAILS_LATENCY elapsed_ms=348 emsgs_delta=2
+SC_WORKSHOP_DETAILS app_id=431960 published_file_id=1513497429 items=1 result=1 title_present=true
+            file_name_present=true preview_present=true file_size=80057422 creator_app_id=Some(431960)
+            consumer_app_id=Some(431960) visibility=0 banned=false subscriptions=29099 favorited=1611
+            time_created=1537034583 cause=None
+SC_WORKSHOP_SEARCH app_id=431960 query_present=true page=1 num_per_page=8 total=230697 items=8
+            first_item_id=Some(3250755486) first_result=1 any_preview=false any_banned=false
+            has_next_cursor=false cause=None
+SC_WORKSHOP_USER_FILES steam_id=76561199190110282 app_id=431960 page=1 num_per_page=8 total=0
+            start_index=1 items=0
+SC_WORKSHOP_FACADE item_id=1513497429 title_present=true app_id_present=true content_type_present=false
+            tags_present=false subscriptions_present=true favorites_present=true file_size_present=true
+            visibility_present=false source=UnifiedMessages degraded=1
+SC_SESSION_METRICS ... last_failure_stage=None
+```
+
+`PublishedFile.GetDetails#1` returned the real item - 80057422 bytes, 29099 subscribers, 1611 favourites,
+created 1537034583, creator and consumer App 431960 - in 348 milliseconds with `holder=none`, and
+`PublishedFile.QueryFiles#1` answered a ranked text search with `total=230697` and eight entries. The receipt
+carries no title, file name or URL text, so the reading is safe to record. The composed path
+(`engine.workshop().details`) reports the same item through the seam's per-field model, with the file-type and
+visibility meanings unavailable by decision and one degradation saying so.
+
+`GetUserFiles` answered too, and that answer is a limitation rather than a bug: with the service's own
+documented default file selection it returns `total=0` for this account and App, so author and personal
+content cannot be built on that default. Naming the `type` and `sortmethod` strings needs a reviewed schema
+path, the same kind of decision as the community path for comments.
+
+What is left in Phase 9 is therefore a decision list rather than a coding list: author and personal content
+(needs the file-selection strings), comments (needs the community schema path), a favorite operation (needs a
+mechanism that is not `Vote` and not the `favorited` count), and a permitted live smoke for subscription,
+which the SDK implements and deliberately does not exercise against the account.
