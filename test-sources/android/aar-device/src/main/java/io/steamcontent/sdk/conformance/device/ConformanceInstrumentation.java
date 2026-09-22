@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.os.Bundle;
 import android.util.Log;
+import io.steamcontent.sdk.AbiFeature;
+import io.steamcontent.sdk.EngineCapability;
 import io.steamcontent.sdk.PreviewStream;
 import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamContentEngine;
@@ -46,6 +48,28 @@ public final class ConformanceInstrumentation extends Instrumentation {
         try {
             engine.start();
             require(engine.poll(0) == null, "unexpected event before stream creation");
+
+            // Frame negotiation (ADR 0024): the library reports its features, the engine reports its
+            // capabilities, and a family bit stays clear until that family lands.
+            require(
+                (SteamContentEngine.abiFeatures() & AbiFeature.CHUNK_PRIMITIVES) != 0,
+                "chunk primitives feature not reported"
+            );
+            require(
+                (SteamContentEngine.abiFeatures() & AbiFeature.CAPABILITY_QUERY) != 0,
+                "capability query feature not reported"
+            );
+            SteamContentEngine.Info info = engine.info();
+            require(
+                info.getAbiMajor() == SteamContentEngine.REQUIRED_ABI_MAJOR,
+                "engine info reported a different ABI major"
+            );
+            require(info.getState() == 1, "engine info did not report the running state");
+            require(info.supports(EngineCapability.TASK_HANDLES), "task handle capability missing");
+            require(
+                !info.supports(EngineCapability.SESSION),
+                "session capability is claimed before the family landed"
+            );
 
             byte[] source = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
             PreviewStream stream = engine.openPreviewStream(source);

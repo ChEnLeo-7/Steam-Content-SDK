@@ -15,6 +15,19 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
 
     data class Event(val kind: Int, val id: Long, val value: Long)
 
+    /** What the library and this engine negotiated (ADR 0024). */
+    data class Info(
+        val abiMajor: Int,
+        val abiMinor: Int,
+        val state: Int,
+        val features: Long,
+        val capabilities: Long,
+    ) {
+        fun supports(capability: Long): Boolean = (capabilities and capability) == capability
+
+        fun provides(feature: Long): Boolean = (features and feature) == feature
+    }
+
     companion object {
         const val REQUIRED_ABI_MAJOR: Int = 0
         const val DEFAULT_EVENT_CAPACITY: Int = 64
@@ -40,11 +53,31 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
             NativeBindings.load()
             return NativeBindings.abiMajor()
         }
+
+        /** Returns the feature mask the library's ABI provides. */
+        @JvmStatic
+        fun abiFeatures(): Long {
+            NativeBindings.load()
+            return NativeBindings.abiFeatures()
+        }
     }
 
     @Synchronized
     fun start() {
         NativeBindings.engineStart(requireOpen())
+    }
+
+    /** Reports the negotiated ABI version, lifecycle state, feature mask, and capability mask. */
+    @Synchronized
+    fun info(): Info {
+        val raw = NativeBindings.engineInfo(requireOpen())
+        return Info(
+            abiMajor = raw[0].toInt(),
+            abiMinor = raw[1].toInt(),
+            state = raw[2].toInt(),
+            features = raw[3],
+            capabilities = raw[4],
+        )
     }
 
     /** Polls at most one event, waiting no longer than [timeoutMs]. */
@@ -141,6 +174,29 @@ object EventKind {
     const val ENGINE_CLOSED: Int = 7
 }
 
+/** Feature bits the ABI provides, mirroring the C constants (ADR 0024). */
+object AbiFeature {
+    const val CHUNK_PRIMITIVES: Long = 1L shl 0
+    const val STRUCT_SIZE_VALIDATION: Long = 1L shl 1
+    const val CAPABILITY_QUERY: Long = 1L shl 2
+}
+
+/**
+ * Capability bits an engine can report, mirroring the C constants (ADR 0024).
+ *
+ * The library sets a bit only when the family is implemented, so [SESSION] and the families after it stay
+ * clear until they land. A host must negotiate with [SteamContentEngine.Info.supports] instead of assuming.
+ */
+object EngineCapability {
+    const val TASK_HANDLES: Long = 1L shl 0
+    const val PREVIEW_STREAM: Long = 1L shl 1
+    const val SESSION: Long = 1L shl 2
+    const val RESOLUTION: Long = 1L shl 3
+    const val DOWNLOAD_CONTROL: Long = 1L shl 4
+    const val RANGE_STREAM: Long = 1L shl 5
+    const val WORKSHOP: Long = 1L shl 6
+}
+
 /**
  * Preview JVM wrapper over the C ABI's chunk content primitives.
  *
@@ -197,6 +253,8 @@ internal object NativeBindings {
     }
 
     @JvmSynthetic external fun abiMajor(): Int
+    @JvmSynthetic external fun abiFeatures(): Long
+    @JvmSynthetic external fun engineInfo(handle: Long): LongArray
     @JvmSynthetic external fun engineCreate(eventCapacity: Int): Long
     @JvmSynthetic external fun engineStart(handle: Long)
     @JvmSynthetic external fun enginePoll(handle: Long, timeoutMs: Int): SteamContentEngine.Event?

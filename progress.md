@@ -2453,3 +2453,41 @@ recorded in `docs/IMPLEMENTATION_TODO.md` Phase 11, with CD0 (the Android chunk 
 Schema evidence for this step: `node tools/schema/fetch.js fetch` verified 18 locked files at the pinned
 commit, and `./scripts/check-schema.sh` reports "schema lock valid; 16 schema paths approved" with 15/15
 self-tests passing and the generator output verified by regeneration.
+
+## CD1: The Host-Facing ABI Frame Landed
+
+`docs/adr/0024-host-facing-abi-frame.md` fixes the frame every capability family will use, and the frame is
+implemented, not just written:
+
+- **Version negotiation** - every struct introduced from here on begins with `struct_size`; the library rejects
+  a size below its known minimum with the new `SC_STATUS_INVALID_STRUCT_SIZE`, accepts a larger size, and leaves
+  the caller's trailing bytes untouched. The three pre-existing structs keep their conformance-controlled
+  layouts and are extended only by new functions.
+- **Features and capabilities** - `sc_abi_features` reports what the ABI provides (chunk primitives,
+  struct-size validation, capability query) and `sc_engine_get_info` reports the ABI version, lifecycle state,
+  feature mask, and the engine's capability mask in one versioned struct. Family bits exist for session,
+  resolution, download control, Range, and Workshop, and are documented as clear until the family lands; the
+  conformance tests assert exactly that, so a plan cannot be mistaken for a capability. `SC_STATUS_UNSUPPORTED`
+  is added for conditions a host must distinguish from an internal failure.
+- **Ownership, events, threading, cancellation** - caller-owned buffers with the required length reported on a
+  short buffer, no host callbacks (hosts poll, so no JNI re-entrancy or Node thread-hop rules), an append-only
+  event envelope whose payloads are fetched through typed accessors, and a process-wide synchronized handle
+  registry that is safe from any thread.
+- **Redaction as a test, not a promise** - a focused test drives a failing decode with a distinctive key and
+  payload, reads the diagnostic message, and asserts it contains neither, so the "diagnostics never carry
+  caller bytes" rule is enforced where it could be broken.
+
+Evidence in this environment: `cargo test -p sc-content-ffi` passes **16 tests** (three new: frame negotiation,
+redaction, multi-thread); `./scripts/check.sh` passes; `./scripts/check-c.sh` reports "ABI conformance passed
+(layout, symbols, shared/static linkage, version, errors, C names)" with the new struct asserts and the updated
+symbol allowlist; the C runtime program checks the feature mask, the capability mask, a too-small struct, and a
+larger struct with an untouched tail; and `./scripts/check-android-aar.sh` plus
+`./scripts/check-android-aar-device.sh` pass, with the device program asserting the negotiated masks on the
+OnePlus 5T.
+
+The bindings expose the frame: the C header declares the struct, the statuses, and the two enums, the C++
+wrapper gains `abi_features()` and `engine::info()`, and the Kotlin binding gains `SteamContentEngine.Info`,
+`abiFeatures()`, `AbiFeature`, and `EngineCapability`. ABI minor is 3.
+
+Next is CD2: the session family, which is the first consumer that exercises challenge exchange, interactive
+input, and the secret-handling rules this frame fixes.

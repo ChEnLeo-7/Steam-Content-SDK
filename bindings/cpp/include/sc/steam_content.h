@@ -24,7 +24,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 2,
+  SC_ABI_MINOR = 3,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -36,6 +36,24 @@ enum {
   SC_STATUS_PANIC = 6,
   SC_STATUS_EVENT_OVERFLOW = 7,
   SC_STATUS_BUFFER_TOO_SMALL = 8,
+  SC_STATUS_INVALID_STRUCT_SIZE = 9,
+  SC_STATUS_UNSUPPORTED = 10,
+};
+/* What the ABI provides, independent of engine state (ADR 0024). */
+enum {
+  SC_FEATURE_CHUNK_PRIMITIVES = 1u << 0,
+  SC_FEATURE_STRUCT_SIZE_VALIDATION = 1u << 1,
+  SC_FEATURE_CAPABILITY_QUERY = 1u << 2,
+};
+/* What an engine can do. A bit is set only when the family is implemented (ADR 0024). */
+enum {
+  SC_CAPABILITY_TASK_HANDLES = 1u << 0,
+  SC_CAPABILITY_PREVIEW_STREAM = 1u << 1,
+  SC_CAPABILITY_SESSION = 1u << 2,
+  SC_CAPABILITY_RESOLUTION = 1u << 3,
+  SC_CAPABILITY_DOWNLOAD_CONTROL = 1u << 4,
+  SC_CAPABILITY_RANGE_STREAM = 1u << 5,
+  SC_CAPABILITY_WORKSHOP = 1u << 6,
 };
 
 typedef struct sc_version {
@@ -55,7 +73,21 @@ typedef struct sc_event {
   uint64_t value;
 } sc_event;
 
+/* Versioned frame struct: the caller sets struct_size to sizeof(sc_engine_info). */
+typedef struct sc_engine_info {
+  uint32_t struct_size;
+  uint32_t abi_major;
+  uint32_t abi_minor;
+  uint32_t engine_state;
+  uint64_t features;
+  uint64_t capabilities;
+  uint64_t reserved0;
+  uint64_t reserved1;
+} sc_engine_info;
+
 SC_API sc_status sc_abi_version(sc_version* out);
+SC_API sc_status sc_abi_features(uint64_t* out_features);
+SC_API sc_status sc_engine_get_info(sc_engine_handle engine, sc_engine_info* out);
 SC_API sc_status sc_engine_create(const sc_engine_options* options, sc_engine_handle* out);
 SC_API sc_status sc_engine_start(sc_engine_handle engine);
 SC_API sc_status sc_engine_state(sc_engine_handle engine, uint32_t* out_state);
@@ -122,6 +154,13 @@ inline void check(sc_status status) {
   if (status != SC_STATUS_OK) throw status_error(status, last_error_message());
 }
 
+/// Returns the feature mask the library's ABI provides.
+inline std::uint64_t abi_features() {
+  std::uint64_t features = 0;
+  check(sc_abi_features(&features));
+  return features;
+}
+
 class task {
  public:
   task() noexcept = default;
@@ -181,6 +220,12 @@ class engine {
   std::uint32_t state() const {
     std::uint32_t value = 0;
     check(sc_engine_state(value_, &value));
+    return value;
+  }
+  sc_engine_info info() const {
+    sc_engine_info value{};
+    value.struct_size = sizeof(sc_engine_info);
+    check(sc_engine_get_info(value_, &value));
     return value;
   }
   task create_task() const {

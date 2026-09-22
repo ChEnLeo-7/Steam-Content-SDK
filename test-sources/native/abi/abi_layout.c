@@ -23,4 +23,15 @@ _Static_assert(offsetof(sc_event, kind) == 0, "sc_event.kind offset changed");
 _Static_assert(offsetof(sc_event, id) == 8, "sc_event.id offset changed");
 _Static_assert(offsetof(sc_event, value) == 16, "sc_event.value offset changed");
 
+_Static_assert(sizeof(sc_engine_info) == 48, "sc_engine_info layout changed");
+_Static_assert(offsetof(sc_engine_info, struct_size) == 0, "sc_engine_info.struct_size offset changed");
+_Static_assert(offsetof(sc_engine_info, abi_major) == 4, "sc_engine_info.abi_major offset changed");
+_Static_assert(offsetof(sc_engine_info, abi_minor) == 8, "sc_engine_info.abi_minor offset changed");
+_Static_assert(offsetof(sc_engine_info, engine_state) == 12, "sc_engine_info.engine_state offset changed");
+_Static_assert(offsetof(sc_engine_info, features) == 16, "sc_engine_info.features offset changed");
+_Static_assert(offsetof(sc_engine_info, capabilities) == 24,
+               "sc_engine_info.capabilities offset changed");
+_Static_assert(offsetof(sc_engine_info, reserved0) == 32, "sc_engine_info.reserved0 offset changed");
+_Static_assert(offsetof(sc_engine_info, reserved1) == 40, "sc_engine_info.reserved1 offset changed");
+
 int main(void) { return 0; }

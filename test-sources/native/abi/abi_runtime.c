@@ -59,5 +59,36 @@ int main(void) {
   for (size_t index = 0; index < sizeof(tiny); ++index) {
     if (tiny[index] != 0xAA) return 25;
   }
+
+  /* Frame v1 (ADR 0024): feature mask, capability mask, and struct-size validation. */
+  uint64_t features = 0;
+  if (sc_abi_features(&features) != SC_STATUS_OK) return 26;
+  if (expect((features & SC_FEATURE_CHUNK_PRIMITIVES) != 0, 27)) return 27;
+  if (expect((features & SC_FEATURE_CAPABILITY_QUERY) != 0, 28)) return 28;
+
+  sc_engine_handle frame_engine = 0;
+  if (sc_engine_create(NULL, &frame_engine) != SC_STATUS_OK) return 29;
+  sc_engine_info info = {0};
+  info.struct_size = (uint32_t)sizeof(info);
+  if (sc_engine_get_info(frame_engine, &info) != SC_STATUS_OK) return 30;
+  if (expect(info.abi_major == SC_ABI_MAJOR && info.abi_minor >= SC_ABI_MINOR, 31)) return 31;
+  if (expect((info.capabilities & SC_CAPABILITY_TASK_HANDLES) != 0, 32)) return 32;
+  /* A family bit must stay clear until the family lands. */
+  if (expect((info.capabilities & SC_CAPABILITY_SESSION) == 0, 33)) return 33;
+
+  sc_engine_info small = {0};
+  small.struct_size = 8;
+  if (sc_engine_get_info(frame_engine, &small) != SC_STATUS_INVALID_STRUCT_SIZE) return 34;
+  if (expect(small.abi_major == 0 && small.capabilities == 0, 35)) return 35;
+
+  struct {
+    sc_engine_info value;
+    uint64_t tail[4];
+  } extended = {0};
+  extended.value.struct_size = (uint32_t)sizeof(extended);
+  extended.tail[0] = UINT64_C(0x1122334455667788);
+  if (sc_engine_get_info(frame_engine, &extended.value) != SC_STATUS_OK) return 36;
+  if (expect(extended.tail[0] == UINT64_C(0x1122334455667788), 37)) return 37;
+  if (sc_engine_release(frame_engine) != SC_STATUS_OK) return 38;
   return 0;
 }

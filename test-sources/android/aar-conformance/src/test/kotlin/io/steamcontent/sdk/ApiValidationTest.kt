@@ -33,4 +33,14 @@ class ApiValidationTest {
             SteamChunkCodec.decode(byteArrayOf(), ByteArray(16), 0, 0)
         }
     }
+
+    @Test
+    fun frameConstantsMatchTheCAbi() {
+        assertEquals(1L shl 0, AbiFeature.CHUNK_PRIMITIVES)
+        assertEquals(1L shl 1, AbiFeature.STRUCT_SIZE_VALIDATION)
+        assertEquals(1L shl 2, AbiFeature.CAPABILITY_QUERY)
+        assertEquals(1L shl 1, EngineCapability.PREVIEW_STREAM)
+        assertEquals(1L shl 2, EngineCapability.SESSION)
+        assertEquals(1L shl 6, EngineCapability.WORKSHOP)
+    }
 }

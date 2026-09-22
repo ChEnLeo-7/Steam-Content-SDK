@@ -1091,11 +1091,18 @@ Status: `[~]`
   rather than that ADR: it fixes the caller-buffer/ownership rule and the status set for the chunk content
   primitives (`sc_chunk_checksum`, `sc_chunk_verify`, `sc_chunk_decode`, `SC_STATUS_BUFFER_TOO_SMALL`,
   ABI minor 2) so WallHub for Android's existing `DepotDownloader` contract can be implemented behind the
-  AAR. Session, resolution, download-control, Range and Workshop commands still need handles, event kinds
-  and redaction before the stable ABI can be written.
-- [ ] Define version negotiation, ownership, thread safety, events, and buffers. The chunk primitives now fix
-  buffers (caller-owned, required length reported on a short buffer) and ownership (no handle, no transfer)
-  for one function family; per-struct minor negotiation and the handle-based families remain open.
+  AAR. ADR 0024 then frames the host-facing ABI itself (handle kinds, event envelope, cancellation, buffer
+  ownership, error/redaction, feature and capability negotiation, `struct_size` versioning) and lands it as
+  `sc_abi_features` and `sc_engine_get_info` at ABI minor 3. The ADR becomes "stable" once the session,
+  resolution, download-control, Range, and Workshop families are expressed on that frame and their typed
+  statuses are added.
+- [x] Define version negotiation, ownership, thread safety, events, and buffers. ADR 0024 fixes all five:
+  `struct_size` validation with `SC_STATUS_INVALID_STRUCT_SIZE`, per-family additive minor releases, a feature
+  mask and a capability mask that only claim landed families, caller-owned output buffers with the required
+  length reported on a short buffer, no host callbacks with the event envelope documented as append-only, and
+  a process-wide synchronized handle registry that is safe from any thread. Conformance covers a struct smaller
+  than the minimum, exactly the minimum, and larger than the library's struct, plus concurrent engine creation,
+  use, and release.
 - [ ] Package supported NuGet, npm, AAR/Maven, and C/C++ artifacts.
 - [ ] Run clean consumer installation/build/runtime tests for every supported package.
 - [ ] Run Windows x86_64 runtime and filesystem conformance.
@@ -1184,7 +1191,7 @@ every capability family; Webview's product adapter follows the stable family set
 | # | Milestone | Exit evidence |
 | --- | --- | --- |
 | CD0 | Android chunk slice (done) | LAN build with the SDK engine selected, real item downloaded, 887 chunks decoded on device, no failures, `wallhub-rust` still the default and still the rollback |
-| CD1 | Host-facing ABI frame | ADR plus a landed frame: handle kinds, event envelope, cancellation, buffer ownership, error/redaction contract, capability reporting, minor-version negotiation; C and binding conformance green on the unchanged chunk slice |
+| CD1 | Host-facing ABI frame | **Landed (ADR 0024)**: handle kinds, event envelope, cancellation, buffer ownership, error/redaction contract, feature and capability negotiation, and `struct_size` versioning, exposed as `sc_abi_features` and `sc_engine_get_info` at ABI minor 3; C layout/runtime, Rust unit, binding, and device conformance green, including a redaction test and a multi-thread test |
 | CD2 | Session family live on Android | typed logon and Guard challenge driven from a local echo-disabled prompt, restore/logout/reconnect; Android session state compared against kSteam for the same account; credential and token material never in chat, logs, or fixtures |
 | CD3 | Resolution, manifest, and download control live on Android | one permitted item resolved and downloaded entirely by the core (PICS, Depot Key, Manifest Request Code, CDN authorization, Manifest decode, chunk pipeline, publication), byte-identical file tree against the old backend, resume across process death; then delete the Android transfer path |
 | CD4 | Range streaming live on Android | playback start, seek, rebuffer, cancel, and cache reuse over the same store, compared against the current stream path; then delete the per-platform stream/cache code |

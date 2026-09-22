@@ -47,6 +47,40 @@ Java_io_steamcontent_sdk_NativeBindings_abiMajor(JNIEnv* env, jobject instance) 
 }
 
 JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_abiFeatures(JNIEnv* env, jobject instance) {
+  (void)instance;
+  uint64_t features = 0;
+  sc_status status = sc_abi_features(&features);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)features;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_engineInfo(JNIEnv* env, jobject instance, jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "engine handle must be positive");
+    return NULL;
+  }
+  sc_engine_info info = {0};
+  info.struct_size = (uint32_t)sizeof(info);
+  sc_status status = sc_engine_get_info((sc_engine_handle)handle, &info);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[6] = {(jlong)info.abi_major,  (jlong)info.abi_minor,      (jlong)info.engine_state,
+                     (jlong)info.features,   (jlong)info.capabilities,   (jlong)info.struct_size};
+  jlongArray result = (*env)->NewLongArray(env, 6);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 6, values);
+  return result;
+}
+
+JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_engineCreate(JNIEnv* env, jobject instance,
                                                       jint event_capacity) {
   (void)instance;

@@ -16,6 +16,8 @@ sc_stream_release
 sc_event_poll
 sc_last_error_message
 sc_handle_release
+sc_abi_features
+sc_engine_get_info
 sc_chunk_checksum
 sc_chunk_verify
 sc_chunk_decode

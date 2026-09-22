@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 2;
+const ABI_MINOR: u16 = 3;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -32,6 +32,8 @@ pub enum ScStatus {
     Panic = 6,
     EventOverflow = 7,
     BufferTooSmall = 8,
+    InvalidStructSize = 9,
+    Unsupported = 10,
 }
 
 /// Runtime ABI version.
@@ -70,6 +72,57 @@ pub mod event_kind {
     pub const STREAM_CLOSED: u32 = 6;
     pub const ENGINE_CLOSED: u32 = 7;
 }
+
+/// What the ABI itself provides, independent of any engine state (ADR 0024).
+pub mod feature {
+    /// `sc_chunk_checksum`, `sc_chunk_verify`, and `sc_chunk_decode`.
+    pub const CHUNK_PRIMITIVES: u64 = 1 << 0;
+    /// Every struct introduced from frame v1 starts with a validated `struct_size`.
+    pub const STRUCT_SIZE_VALIDATION: u64 = 1 << 1;
+    /// `sc_engine_info` reports the engine's capability mask.
+    pub const CAPABILITY_QUERY: u64 = 1 << 2;
+}
+
+/// What an engine can actually do (ADR 0024). A bit is set only when the family is implemented.
+pub mod capability {
+    pub const TASK_HANDLES: u64 = 1 << 0;
+    pub const PREVIEW_STREAM: u64 = 1 << 1;
+    /// Reserved for the session family; never set before it lands.
+    pub const SESSION: u64 = 1 << 2;
+    /// Reserved for resolution and manifest handling.
+    pub const RESOLUTION: u64 = 1 << 3;
+    /// Reserved for download task control.
+    pub const DOWNLOAD_CONTROL: u64 = 1 << 4;
+    /// Reserved for Range streaming over the shared cache.
+    pub const RANGE_STREAM: u64 = 1 << 5;
+    /// Reserved for the Workshop family.
+    pub const WORKSHOP: u64 = 1 << 6;
+}
+
+const FEATURES: u64 =
+    feature::CHUNK_PRIMITIVES | feature::STRUCT_SIZE_VALIDATION | feature::CAPABILITY_QUERY;
+
+const ENGINE_CAPABILITIES: u64 = capability::TASK_HANDLES | capability::PREVIEW_STREAM;
+
+/// One versioned struct reporting the library's and the engine's negotiated state.
+///
+/// `struct_size` must be set by the caller to `sizeof(sc_engine_info)`. A larger value is accepted and
+/// trailing bytes are left untouched; a value below the library's minimum reports
+/// `SC_STATUS_INVALID_STRUCT_SIZE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScEngineInfo {
+    pub struct_size: u32,
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub engine_state: u32,
+    pub features: u64,
+    pub capabilities: u64,
+    pub reserved0: u64,
+    pub reserved1: u64,
+}
+
+const MIN_ENGINE_INFO_SIZE: u32 = std::mem::size_of::<ScEngineInfo>() as u32;
 
 struct EngineEntry {
     engine: ContentEngine,
@@ -945,6 +998,74 @@ pub unsafe extern "C" fn sc_chunk_decode(
     })
 }
 
+/// Reports the feature mask the library's ABI provides (ADR 0024).
+///
+/// # Safety
+/// `out_features` must point to writable storage for one `uint64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_abi_features(out_features: *mut u64) -> ScStatus {
+    catch_abi(|| {
+        if out_features.is_null() {
+            set_error("feature output is null");
+            return ScStatus::InvalidArgument;
+        }
+        unsafe { *out_features = FEATURES };
+        ScStatus::Ok
+    })
+}
+
+/// Reports the ABI version, lifecycle state, feature mask, and capability mask in one struct.
+///
+/// The caller sets `struct_size` to `sizeof(sc_engine_info)`. A value below the library's minimum
+/// reports `SC_STATUS_INVALID_STRUCT_SIZE`; a larger value is accepted and the caller's trailing
+/// bytes are left untouched.
+///
+/// # Safety
+/// `out` must point to a readable and writable `sc_engine_info` of at least its declared
+/// `struct_size` bytes. The engine token is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("engine info output is null");
+            return ScStatus::InvalidArgument;
+        }
+        // Only the declared size may be read before it has been validated.
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if declared < MIN_ENGINE_INFO_SIZE {
+            set_error("engine info struct size is below the supported minimum");
+            return ScStatus::InvalidStructSize;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(value) => value,
+            Err(status) => return status,
+        }
+        .get(&engine)
+        .cloned();
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let state = match entry.engine.state() {
+            EngineState::Created => 0,
+            EngineState::Running => 1,
+            EngineState::Closing => 2,
+            EngineState::Closed => 3,
+        };
+        let info = ScEngineInfo {
+            struct_size: declared,
+            abi_major: u32::from(ABI_MAJOR),
+            abi_minor: u32::from(ABI_MINOR),
+            engine_state: state,
+            features: FEATURES,
+            capabilities: ENGINE_CAPABILITIES,
+            reserved0: 0,
+            reserved1: 0,
+        };
+        unsafe { std::ptr::write(out, info) };
+        ScStatus::Ok
+    })
+}
+
 /// Borrows a caller byte span, rejecting a null pointer for non-empty input.
 ///
 /// # Safety
@@ -1468,5 +1589,168 @@ mod tests {
             },
             ScStatus::InvalidArgument
         );
+    }
+
+    #[test]
+    fn frame_features_and_engine_info_negotiate_without_overclaiming() {
+        let mut features = 0_u64;
+        assert_eq!(unsafe { sc_abi_features(&mut features) }, ScStatus::Ok);
+        assert_eq!(
+            features,
+            feature::CHUNK_PRIMITIVES | feature::STRUCT_SIZE_VALIDATION | feature::CAPABILITY_QUERY
+        );
+        assert_eq!(
+            unsafe { sc_abi_features(std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+
+        let mut engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create(std::ptr::null(), &mut engine) },
+            ScStatus::Ok
+        );
+        let size = std::mem::size_of::<ScEngineInfo>() as u32;
+
+        let mut info = ScEngineInfo {
+            struct_size: size,
+            ..ScEngineInfo::default()
+        };
+        assert_eq!(
+            unsafe { sc_engine_get_info(engine, &mut info) },
+            ScStatus::Ok
+        );
+        assert_eq!(info.abi_major, u32::from(ABI_MAJOR));
+        assert_eq!(info.abi_minor, u32::from(ABI_MINOR));
+        assert_eq!(info.engine_state, 0);
+        assert_eq!(
+            info.features & feature::CHUNK_PRIMITIVES,
+            feature::CHUNK_PRIMITIVES
+        );
+        assert_eq!(info.capabilities, ENGINE_CAPABILITIES);
+        for family in [
+            capability::SESSION,
+            capability::RESOLUTION,
+            capability::DOWNLOAD_CONTROL,
+            capability::RANGE_STREAM,
+            capability::WORKSHOP,
+        ] {
+            assert_eq!(
+                info.capabilities & family,
+                0,
+                "a family bit must not be set before the family lands"
+            );
+        }
+
+        // A struct smaller than the library knows is rejected without touching the caller's bytes.
+        let mut small = ScEngineInfo {
+            struct_size: 8,
+            ..ScEngineInfo::default()
+        };
+        let untouched = small;
+        assert_eq!(
+            unsafe { sc_engine_get_info(engine, &mut small) },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(small, untouched);
+
+        // A larger struct is accepted and the caller's trailing bytes stay untouched.
+        let mut storage = vec![u64::MAX; (size as usize + 32) / 8];
+        let pointer = storage.as_mut_ptr().cast::<ScEngineInfo>();
+        unsafe { std::ptr::write(pointer.cast::<u32>(), size + 32) };
+        assert_eq!(unsafe { sc_engine_get_info(engine, pointer) }, ScStatus::Ok);
+        let tail = size as usize / 8;
+        assert!(
+            storage[tail..].iter().all(|slot| *slot == u64::MAX),
+            "the library wrote past the struct it knows"
+        );
+
+        assert_eq!(
+            unsafe { sc_engine_get_info(0xfeed_beef, &mut info) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(
+            unsafe { sc_engine_get_info(engine, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn diagnostic_text_never_carries_caller_bytes() {
+        let mut key = [0x41_u8; 32];
+        key[..16].copy_from_slice(b"CANARY-KEY-LEAK!");
+        let payload = b"WALLHUB-PAYLOAD-MARKER";
+        let mut out = vec![0_u8; payload.len()];
+        let mut written = 0_usize;
+        assert_eq!(
+            unsafe {
+                sc_chunk_decode(
+                    payload.as_ptr(),
+                    payload.len(),
+                    key.as_ptr(),
+                    key.len(),
+                    0,
+                    u32::try_from(payload.len()).unwrap(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Internal
+        );
+
+        let mut buffer = [0_u8; 512];
+        let mut length = 0_usize;
+        assert_eq!(
+            unsafe { sc_last_error_message(buffer.as_mut_ptr(), buffer.len(), &mut length) },
+            ScStatus::Ok
+        );
+        let text = std::str::from_utf8(&buffer[..length.min(buffer.len())]).unwrap_or_default();
+        assert!(
+            !text.is_empty(),
+            "a failure must leave a diagnostic message"
+        );
+        assert!(
+            !text.contains("CANARY-KEY-LEAK"),
+            "diagnostic text carried key material: {text}"
+        );
+        assert!(
+            !text.contains("WALLHUB-PAYLOAD-MARKER"),
+            "diagnostic text carried payload bytes: {text}"
+        );
+    }
+
+    #[test]
+    fn independent_handles_are_safe_from_several_threads() {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut engine = 0_u64;
+                    assert_eq!(
+                        unsafe { sc_engine_create(std::ptr::null(), &mut engine) },
+                        ScStatus::Ok
+                    );
+                    assert_eq!(unsafe { sc_engine_start(engine) }, ScStatus::Ok);
+                    let mut info = ScEngineInfo {
+                        struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
+                        ..ScEngineInfo::default()
+                    };
+                    assert_eq!(
+                        unsafe { sc_engine_get_info(engine, &mut info) },
+                        ScStatus::Ok
+                    );
+                    assert_eq!(info.engine_state, 1);
+                    let mut checksum = 0_u32;
+                    assert_eq!(
+                        unsafe { sc_chunk_checksum(b"thread".as_ptr(), 6, &mut checksum) },
+                        ScStatus::Ok
+                    );
+                    assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("an engine thread panicked");
+        }
     }
 }
