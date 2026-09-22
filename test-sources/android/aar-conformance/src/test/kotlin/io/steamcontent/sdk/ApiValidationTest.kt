@@ -35,6 +35,16 @@ class ApiValidationTest {
     }
 
     @Test
+    fun sessionConstantsMatchTheCAbi() {
+        assertEquals(1L shl 0, SessionCapabilityBits.STATE)
+        assertEquals(1L shl 8, SessionCapabilityBits.MAINTENANCE)
+        assertEquals(3, SessionEventKind.AUTHENTICATION_CHALLENGE)
+        assertEquals(4, SessionState.AUTHENTICATED)
+        assertEquals(1, ChallengeKind.EMAIL)
+        assertEquals(2L, SessionFailure.AUTHENTICATION_FAILED)
+    }
+
+    @Test
     fun frameConstantsMatchTheCAbi() {
         assertEquals(1L shl 0, AbiFeature.CHUNK_PRIMITIVES)
         assertEquals(1L shl 1, AbiFeature.STRUCT_SIZE_VALIDATION)

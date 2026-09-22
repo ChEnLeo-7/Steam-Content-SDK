@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 typedef uint64_t sc_engine_handle;
+typedef uint64_t sc_session_handle;
 typedef uint64_t sc_task_handle;
 typedef uint64_t sc_stream_handle;
 
@@ -55,6 +56,61 @@ enum {
   SC_CAPABILITY_RANGE_STREAM = 1u << 5,
   SC_CAPABILITY_WORKSHOP = 1u << 6,
 };
+/* Session operations reported per session handle (ADR 0025). */
+enum {
+  SC_SESSION_CAPABILITY_STATE = 1u << 0,
+  SC_SESSION_CAPABILITY_EVENTS = 1u << 1,
+  SC_SESSION_CAPABILITY_ANONYMOUS_LOGIN = 1u << 2,
+  SC_SESSION_CAPABILITY_ACCOUNT_LOGIN = 1u << 3,
+  SC_SESSION_CAPABILITY_CHALLENGE_RESPONSE = 1u << 4,
+  SC_SESSION_CAPABILITY_LOGOUT = 1u << 5,
+  SC_SESSION_CAPABILITY_RECONNECT = 1u << 6,
+  SC_SESSION_CAPABILITY_RESTORE = 1u << 7,
+  SC_SESSION_CAPABILITY_MAINTENANCE = 1u << 8,
+};
+/* Session event kinds. Appended, never renumbered. */
+enum {
+  SC_SESSION_EVENT_STATE_CHANGED = 1,
+  SC_SESSION_EVENT_HEARTBEAT = 2,
+  SC_SESSION_EVENT_AUTHENTICATION_CHALLENGE = 3,
+  SC_SESSION_EVENT_PENDING_FAILED = 4,
+  SC_SESSION_EVENT_LOGGED_OUT = 5,
+  SC_SESSION_EVENT_COMMAND_FAILED = 6,
+};
+/* Authentication challenge kinds. */
+enum {
+  SC_SESSION_CHALLENGE_NONE = 0,
+  SC_SESSION_CHALLENGE_EMAIL = 1,
+  SC_SESSION_CHALLENGE_MOBILE = 2,
+  SC_SESSION_CHALLENGE_DEVICE_CONFIRMATION = 3,
+  SC_SESSION_CHALLENGE_QR = 4,
+};
+/* Challenge text fields for sc_session_challenge_text. A QR URI is a secret; never log it. */
+enum {
+  SC_SESSION_CHALLENGE_FIELD_ID = 0,
+  SC_SESSION_CHALLENGE_FIELD_QR_URI = 1,
+};
+/* Stable failure ordinals carried by SC_SESSION_EVENT_COMMAND_FAILED. */
+enum {
+  SC_SESSION_FAILURE_NONE = 0,
+  SC_SESSION_FAILURE_INVALID_INPUT = 1,
+  SC_SESSION_FAILURE_AUTHENTICATION_FAILED = 2,
+  SC_SESSION_FAILURE_NETWORK = 3,
+  SC_SESSION_FAILURE_UNSUPPORTED = 4,
+  SC_SESSION_FAILURE_SESSION_EXPIRED = 5,
+  SC_SESSION_FAILURE_CANCELLED = 6,
+  SC_SESSION_FAILURE_INTERNAL = 7,
+};
+/* Session lifecycle states. */
+enum {
+  SC_SESSION_STATE_DISCONNECTED = 0,
+  SC_SESSION_STATE_CONNECTING = 1,
+  SC_SESSION_STATE_CONNECTED = 2,
+  SC_SESSION_STATE_AUTHENTICATING = 3,
+  SC_SESSION_STATE_AUTHENTICATED = 4,
+  SC_SESSION_STATE_RECONNECTING = 5,
+  SC_SESSION_STATE_CLOSED = 6,
+};
 
 typedef struct sc_version {
   uint16_t major;
@@ -72,6 +128,34 @@ typedef struct sc_event {
   uint64_t id;
   uint64_t value;
 } sc_event;
+
+/* Versioned session structs: the caller sets struct_size to its own sizeof. */
+typedef struct sc_session_capabilities {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t available;
+  uint64_t known;
+} sc_session_capabilities;
+
+typedef struct sc_session_state {
+  uint32_t struct_size;
+  uint32_t state;
+  uint64_t reserved;
+} sc_session_state;
+
+typedef struct sc_session_event {
+  uint32_t struct_size;
+  uint32_t kind;
+  uint64_t value;
+  uint64_t reserved;
+} sc_session_event;
+
+typedef struct sc_session_challenge {
+  uint32_t struct_size;
+  uint32_t kind;
+  uint64_t id_length;
+  uint64_t uri_length;
+} sc_session_challenge;
 
 /* Versioned frame struct: the caller sets struct_size to sizeof(sc_engine_info). */
 typedef struct sc_engine_info {
@@ -105,6 +189,27 @@ SC_API sc_status sc_stream_release(sc_stream_handle stream);
 SC_API sc_status sc_event_poll(sc_engine_handle engine, sc_event* out, uint32_t timeout_ms);
 SC_API sc_status sc_last_error_message(uint8_t* buffer, size_t capacity, size_t* out_length);
 SC_API sc_status sc_handle_release(uint64_t handle, uint32_t kind);
+SC_API sc_status sc_session_create(sc_engine_handle engine, sc_session_handle* out_session);
+SC_API sc_status sc_session_get_capabilities(sc_session_handle session, sc_session_capabilities* out);
+SC_API sc_status sc_session_get_state(sc_session_handle session, sc_session_state* out);
+SC_API sc_status sc_session_poll_event(sc_session_handle session, sc_session_event* out, uint32_t timeout_ms);
+SC_API sc_status sc_session_get_challenge(sc_session_handle session, sc_session_challenge* out);
+SC_API sc_status sc_session_challenge_text(sc_session_handle session, uint32_t field, uint8_t* out,
+                                           size_t capacity, size_t* out_length);
+SC_API sc_status sc_session_begin_anonymous_logon(sc_session_handle session);
+SC_API sc_status sc_session_begin_account_logon(sc_session_handle session, const uint8_t* account_name,
+                                                size_t account_name_length, const uint8_t* password,
+                                                size_t password_length);
+SC_API sc_status sc_session_respond_to_challenge(sc_session_handle session, const uint8_t* challenge_id,
+                                                 size_t challenge_id_length, const uint8_t* answer,
+                                                 size_t answer_length);
+SC_API sc_status sc_session_restore(sc_session_handle session, const uint8_t* account_name,
+                                    size_t account_name_length, const uint8_t* token,
+                                    size_t token_length);
+SC_API sc_status sc_session_logout(sc_session_handle session);
+SC_API sc_status sc_session_last_error(sc_session_handle session, uint8_t* out, size_t capacity,
+                                       size_t* out_length);
+SC_API sc_status sc_session_release(sc_session_handle session);
 SC_API sc_status sc_chunk_checksum(const uint8_t* data, size_t length, uint32_t* out_checksum);
 SC_API sc_status sc_chunk_verify(const uint8_t* data, size_t length, uint32_t expected_checksum,
                                  uint8_t* out_matches);
@@ -193,6 +298,106 @@ class task {
   friend class engine;
 };
 
+class session {
+ public:
+  session() noexcept = default;
+  session(const session&) = delete;
+  session& operator=(const session&) = delete;
+  session(session&& other) noexcept : value_(std::exchange(other.value_, 0)) {}
+  session& operator=(session&& other) noexcept {
+    if (this != &other) {
+      reset();
+      value_ = std::exchange(other.value_, 0);
+    }
+    return *this;
+  }
+  ~session() { reset(); }
+
+  sc_session_handle get() const noexcept { return value_; }
+  explicit operator bool() const noexcept { return value_ != 0; }
+
+  sc_session_capabilities capabilities() const {
+    sc_session_capabilities value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_get_capabilities(value_, &value));
+    return value;
+  }
+  std::uint32_t state() const {
+    sc_session_state value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_get_state(value_, &value));
+    return value.state;
+  }
+  sc_session_event poll_event(std::uint32_t timeout_ms = 0) const {
+    sc_session_event value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_poll_event(value_, &value, timeout_ms));
+    return value;
+  }
+  sc_session_challenge challenge() const {
+    sc_session_challenge value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_get_challenge(value_, &value));
+    return value;
+  }
+  /// Reads the pending challenge identifier or QR URI. A QR URI is a secret; never log it.
+  std::string challenge_text(std::uint32_t field) const {
+    std::size_t length = 0;
+    check(sc_session_challenge_text(value_, field, nullptr, 0, &length));
+    std::string text(length, '\0');
+    std::size_t actual = 0;
+    check(sc_session_challenge_text(value_, field, reinterpret_cast<std::uint8_t*>(text.data()),
+                                     text.size(), &actual));
+    text.resize(actual);
+    return text;
+  }
+  void begin_anonymous_logon() const { check(sc_session_begin_anonymous_logon(value_)); }
+  /// The password exists only for this call; the SDK never returns, logs, or stores it.
+  void begin_account_logon(const std::string& account_name, const std::string& password) const {
+    check(sc_session_begin_account_logon(
+        value_, reinterpret_cast<const std::uint8_t*>(account_name.data()), account_name.size(),
+        reinterpret_cast<const std::uint8_t*>(password.data()), password.size()));
+  }
+  void respond_to_challenge(const std::string& challenge_id, const std::string& answer) const {
+    check(sc_session_respond_to_challenge(
+        value_, reinterpret_cast<const std::uint8_t*>(challenge_id.data()), challenge_id.size(),
+        reinterpret_cast<const std::uint8_t*>(answer.data()), answer.size()));
+  }
+  void restore(const std::string& account_name, const std::string& token) const {
+    check(sc_session_restore(value_, reinterpret_cast<const std::uint8_t*>(account_name.data()),
+                             account_name.size(),
+                             reinterpret_cast<const std::uint8_t*>(token.data()), token.size()));
+  }
+  void logout() const { check(sc_session_logout(value_)); }
+  std::string last_error() const {
+    std::size_t length = 0;
+    check(sc_session_last_error(value_, nullptr, 0, &length));
+    std::string text(length, '\0');
+    std::size_t actual = 0;
+    check(sc_session_last_error(value_, reinterpret_cast<std::uint8_t*>(text.data()), text.size(),
+                                &actual));
+    text.resize(actual);
+    return text;
+  }
+  void release() {
+    if (value_ != 0) {
+      check(sc_session_release(value_));
+      value_ = 0;
+    }
+  }
+  void reset() noexcept {
+    if (value_ != 0) {
+      (void)sc_session_release(value_);
+      value_ = 0;
+    }
+  }
+
+ private:
+  explicit session(sc_session_handle value) noexcept : value_(value) {}
+  sc_session_handle value_ = 0;
+  friend class engine;
+};
+
 class engine {
  public:
   engine() noexcept = default;
@@ -232,6 +437,11 @@ class engine {
     sc_task_handle value = 0;
     check(sc_task_create(value_, &value));
     return task(value);
+  }
+  session open_session() const {
+    sc_session_handle value = 0;
+    check(sc_session_create(value_, &value));
+    return session(value);
   }
   sc_event poll_event(std::uint32_t timeout_ms = 0) const {
     sc_event event{};

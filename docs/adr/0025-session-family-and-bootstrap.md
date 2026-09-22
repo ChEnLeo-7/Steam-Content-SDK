@@ -81,9 +81,10 @@ stays host-owned (a host has the lifecycle and the timer). The SDK does not run 
   Keystore - no protocol, channel, or discovery code.
 - `sc-content` now enables `sc-protocol`'s `tls` feature; the supply-chain inventory and the ABI conformance
   checks are the gates that confirm the dependency change is declared.
-- The session family is not "landed" until the ABI commands exist and a real account logon with a Guard
-  challenge passes through them; this ADR records the bootstrap half, which is verified, and the ABI half,
-  which follows immediately.
+- Both halves of this ADR are now landed: the bootstrap is live-verified, and the ABI commands exist with
+  conformance at the C layout, C runtime, Rust unit, Kotlin binding, and device levels. What remains before the
+  family is *live on Android* is a real account logon with a Guard challenge through the ABI, which needs the
+  engine-settings entry point that supplies host trust and a session mode, and then the Android adapter.
 
 ## Evidence Required
 

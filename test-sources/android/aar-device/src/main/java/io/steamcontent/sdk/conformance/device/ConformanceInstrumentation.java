@@ -7,6 +7,7 @@ import android.util.Log;
 import io.steamcontent.sdk.AbiFeature;
 import io.steamcontent.sdk.EngineCapability;
 import io.steamcontent.sdk.PreviewStream;
+import io.steamcontent.sdk.SessionCapabilityBits;
 import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamContentEngine;
 import java.nio.charset.StandardCharsets;
@@ -66,9 +67,16 @@ public final class ConformanceInstrumentation extends Instrumentation {
             );
             require(info.getState() == 1, "engine info did not report the running state");
             require(info.supports(EngineCapability.TASK_HANDLES), "task handle capability missing");
+            // This engine is built without a session provider, so the session family must report itself
+            // unavailable rather than handing out a handle that cannot do anything.
             require(
                 !info.supports(EngineCapability.SESSION),
-                "session capability is claimed before the family landed"
+                "session capability is claimed without a session provider"
+            );
+            require(engine.openSession() == null, "a provider-less engine handed out a session handle");
+            require(
+                SessionCapabilityBits.MAINTENANCE == (1L << 8),
+                "session capability constants drifted from the C ABI"
             );
 
             byte[] source = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);

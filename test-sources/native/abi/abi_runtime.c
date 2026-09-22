@@ -90,5 +90,23 @@ int main(void) {
   if (sc_engine_get_info(frame_engine, &extended.value) != SC_STATUS_OK) return 36;
   if (expect(extended.tail[0] == UINT64_C(0x1122334455667788), 37)) return 37;
   if (sc_engine_release(frame_engine) != SC_STATUS_OK) return 38;
+
+  /* Session family: an engine without a session provider must say so instead of pretending. */
+  sc_engine_handle session_engine = 0;
+  if (sc_engine_create(NULL, &session_engine) != SC_STATUS_OK) return 39;
+  sc_session_handle session = 0;
+  if (sc_session_create(session_engine, &session) != SC_STATUS_UNSUPPORTED) return 40;
+  if (sc_session_create(session_engine, NULL) != SC_STATUS_INVALID_ARGUMENT) return 41;
+  sc_session_capabilities capabilities = {0};
+  capabilities.struct_size = (uint32_t)sizeof(capabilities);
+  if (sc_session_get_capabilities(UINT64_C(0xfeed), &capabilities) != SC_STATUS_INVALID_HANDLE) return 42;
+  /* The struct is validated before the handle, so a malformed struct reports its own status. */
+  sc_session_state session_state = {0};
+  session_state.struct_size = (uint32_t)sizeof(session_state);
+  if (sc_session_get_state(UINT64_C(0xfeed), &session_state) != SC_STATUS_INVALID_HANDLE) return 43;
+  session_state.struct_size = 4;
+  if (sc_session_get_state(UINT64_C(0xfeed), &session_state) != SC_STATUS_INVALID_STRUCT_SIZE) return 46;
+  if (sc_session_release(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 44;
+  if (sc_engine_release(session_engine) != SC_STATUS_OK) return 45;
   return 0;
 }

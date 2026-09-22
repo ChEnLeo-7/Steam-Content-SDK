@@ -322,3 +322,295 @@ Java_io_steamcontent_sdk_NativeBindings_chunkDecode(JNIEnv* env, jobject instanc
   }
   return destination;
 }
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionCreate(JNIEnv* env, jobject instance, jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "engine handle must be positive");
+    return 0;
+  }
+  sc_session_handle session = 0;
+  sc_status status = sc_session_create((sc_engine_handle)handle, &session);
+  if (status == SC_STATUS_UNSUPPORTED) return 0;
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)session;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionCapabilities(JNIEnv* env, jobject instance,
+                                                             jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  sc_session_capabilities capabilities = {0};
+  capabilities.struct_size = (uint32_t)sizeof(capabilities);
+  sc_status status = sc_session_get_capabilities((sc_session_handle)session, &capabilities);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[2] = {(jlong)capabilities.available, (jlong)capabilities.known};
+  jlongArray result = (*env)->NewLongArray(env, 2);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  return result;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionState(JNIEnv* env, jobject instance, jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return -1;
+  }
+  sc_session_state state = {0};
+  state.struct_size = (uint32_t)sizeof(state);
+  sc_status status = sc_session_get_state((sc_session_handle)session, &state);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return -1;
+  }
+  return (jint)state.state;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionPollEvent(JNIEnv* env, jobject instance,
+                                                          jlong session, jint timeout_ms) {
+  (void)instance;
+  if (session <= 0 || timeout_ms < 0 || timeout_ms > 60000) {
+    throw_argument(env, "invalid session handle or poll timeout");
+    return NULL;
+  }
+  sc_session_event event = {0};
+  event.struct_size = (uint32_t)sizeof(event);
+  sc_status status = sc_session_poll_event((sc_session_handle)session, &event, (uint32_t)timeout_ms);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[2] = {(jlong)event.kind, (jlong)event.value};
+  jlongArray result = (*env)->NewLongArray(env, 2);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionChallenge(JNIEnv* env, jobject instance,
+                                                          jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  sc_session_challenge challenge = {0};
+  challenge.struct_size = (uint32_t)sizeof(challenge);
+  sc_status status = sc_session_get_challenge((sc_session_handle)session, &challenge);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[3] = {(jlong)challenge.kind, (jlong)challenge.id_length, (jlong)challenge.uri_length};
+  jlongArray result = (*env)->NewLongArray(env, 3);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 3, values);
+  return result;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionChallengeText(JNIEnv* env, jobject instance,
+                                                              jlong session, jint field) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  size_t length = 0;
+  sc_status status = sc_session_challenge_text((sc_session_handle)session, (uint32_t)field, NULL, 0,
+                                               &length);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK && status != SC_STATUS_BUFFER_TOO_SMALL) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  if (length == 0) return result;
+  jbyte* data = (*env)->GetByteArrayElements(env, result, NULL);
+  if (data == NULL) return NULL;
+  size_t written = 0;
+  status = sc_session_challenge_text((sc_session_handle)session, (uint32_t)field, (uint8_t*)data,
+                                     length, &written);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, data, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  (*env)->ReleaseByteArrayElements(env, result, data, 0);
+  return result;
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionBeginAnonymousLogon(JNIEnv* env, jobject instance,
+                                                                    jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return;
+  }
+  sc_status status = sc_session_begin_anonymous_logon((sc_session_handle)session);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionBeginAccountLogon(JNIEnv* env, jobject instance,
+                                                                  jlong session, jbyteArray account,
+                                                                  jbyteArray password) {
+  (void)instance;
+  if (session <= 0 || account == NULL || password == NULL) {
+    throw_argument(env, "session handle, account, and password must be present");
+    return;
+  }
+  jsize account_length = (*env)->GetArrayLength(env, account);
+  jsize password_length = (*env)->GetArrayLength(env, password);
+  jbyte* account_bytes =
+      account_length == 0 ? NULL : (*env)->GetByteArrayElements(env, account, NULL);
+  jbyte* password_bytes =
+      password_length == 0 ? NULL : (*env)->GetByteArrayElements(env, password, NULL);
+  if ((account_length != 0 && account_bytes == NULL) ||
+      (password_length != 0 && password_bytes == NULL)) {
+    if (account_bytes != NULL) (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
+    if (password_bytes != NULL)
+      (*env)->ReleaseByteArrayElements(env, password, password_bytes, JNI_ABORT);
+    return;
+  }
+  sc_status status = sc_session_begin_account_logon(
+      (sc_session_handle)session, (const uint8_t*)account_bytes, (size_t)account_length,
+      (const uint8_t*)password_bytes, (size_t)password_length);
+  /* The password copy is dropped here; it is never retained by the host layer either. */
+  if (account_bytes != NULL)
+    (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
+  if (password_bytes != NULL)
+    (*env)->ReleaseByteArrayElements(env, password, password_bytes, JNI_ABORT);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionRespondToChallenge(JNIEnv* env, jobject instance,
+                                                                   jlong session,
+                                                                   jbyteArray challenge_id,
+                                                                   jbyteArray answer) {
+  (void)instance;
+  if (session <= 0 || challenge_id == NULL || answer == NULL) {
+    throw_argument(env, "session handle, challenge id, and answer must be present");
+    return;
+  }
+  jsize id_length = (*env)->GetArrayLength(env, challenge_id);
+  jsize answer_length = (*env)->GetArrayLength(env, answer);
+  jbyte* id_bytes = id_length == 0 ? NULL : (*env)->GetByteArrayElements(env, challenge_id, NULL);
+  jbyte* answer_bytes =
+      answer_length == 0 ? NULL : (*env)->GetByteArrayElements(env, answer, NULL);
+  if ((id_length != 0 && id_bytes == NULL) || (answer_length != 0 && answer_bytes == NULL)) {
+    if (id_bytes != NULL) (*env)->ReleaseByteArrayElements(env, challenge_id, id_bytes, JNI_ABORT);
+    if (answer_bytes != NULL)
+      (*env)->ReleaseByteArrayElements(env, answer, answer_bytes, JNI_ABORT);
+    return;
+  }
+  sc_status status = sc_session_respond_to_challenge(
+      (sc_session_handle)session, (const uint8_t*)id_bytes, (size_t)id_length,
+      (const uint8_t*)answer_bytes, (size_t)answer_length);
+  if (id_bytes != NULL) (*env)->ReleaseByteArrayElements(env, challenge_id, id_bytes, JNI_ABORT);
+  if (answer_bytes != NULL)
+    (*env)->ReleaseByteArrayElements(env, answer, answer_bytes, JNI_ABORT);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionRestore(JNIEnv* env, jobject instance, jlong session,
+                                                        jbyteArray account, jbyteArray token) {
+  (void)instance;
+  if (session <= 0 || account == NULL || token == NULL) {
+    throw_argument(env, "session handle, account, and token must be present");
+    return;
+  }
+  jsize account_length = (*env)->GetArrayLength(env, account);
+  jsize token_length = (*env)->GetArrayLength(env, token);
+  jbyte* account_bytes =
+      account_length == 0 ? NULL : (*env)->GetByteArrayElements(env, account, NULL);
+  jbyte* token_bytes = token_length == 0 ? NULL : (*env)->GetByteArrayElements(env, token, NULL);
+  if ((account_length != 0 && account_bytes == NULL) ||
+      (token_length != 0 && token_bytes == NULL)) {
+    if (account_bytes != NULL) (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
+    if (token_bytes != NULL) (*env)->ReleaseByteArrayElements(env, token, token_bytes, JNI_ABORT);
+    return;
+  }
+  sc_status status = sc_session_restore((sc_session_handle)session, (const uint8_t*)account_bytes,
+                                        (size_t)account_length, (const uint8_t*)token_bytes,
+                                        (size_t)token_length);
+  if (account_bytes != NULL)
+    (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
+  if (token_bytes != NULL) (*env)->ReleaseByteArrayElements(env, token, token_bytes, JNI_ABORT);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionLogout(JNIEnv* env, jobject instance, jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return;
+  }
+  sc_status status = sc_session_logout((sc_session_handle)session);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionLastError(JNIEnv* env, jobject instance,
+                                                          jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  size_t length = 0;
+  sc_status status = sc_session_last_error((sc_session_handle)session, NULL, 0, &length);
+  if (status == SC_STATUS_NO_EVENT) return NULL;
+  if (status != SC_STATUS_OK && status != SC_STATUS_BUFFER_TOO_SMALL) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  if (length == 0) return result;
+  jbyte* data = (*env)->GetByteArrayElements(env, result, NULL);
+  if (data == NULL) return NULL;
+  size_t written = 0;
+  status = sc_session_last_error((sc_session_handle)session, (uint8_t*)data, length, &written);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, data, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  (*env)->ReleaseByteArrayElements(env, result, data, 0);
+  return result;
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionRelease(JNIEnv* env, jobject instance,
+                                                        jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return;
+  }
+  sc_status status = sc_session_release((sc_session_handle)session);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}

@@ -16,3 +16,4 @@ sc-content.workspace = true
 sc-depot.workspace = true
 sc-runtime.workspace = true
 sc-types.workspace = true
+tokio.workspace = true

@@ -2528,3 +2528,40 @@ Next in this family: the session ABI commands on ADR 0024's frame - a `session` 
 capability report, typed state, session events with the challenge payload read from the handle, logon entry
 points, challenge response, restore, logout, and release - followed by a real account logon with a Guard
 challenge (operator-entered locally) and then the Android adapter.
+
+## CD2b: The Session ABI Landed
+
+The session family now exists on ADR 0024's frame, with the secrecy rules ADR 0025 fixed:
+
+- `sc_session_create` returns `SC_STATUS_UNSUPPORTED` for an engine without a session provider, so a host
+  cannot obtain a handle that does nothing. `sc_session_release` is idempotent-by-report only (a second
+  release is an invalid handle), and releasing an engine invalidates its sessions - the frame's child-handle
+  rule, asserted by a test.
+- `sc_session_get_capabilities` reports one bit per operation plus the mask of bits this library knows, so a
+  host negotiates instead of assuming. `sc_session_get_state` reports the seven lifecycle states.
+- `sc_session_poll_event` drains a dedicated session queue: command outcomes first, then provider events
+  (`state_changed`, `heartbeat`, `authentication_challenge`, `pending_failed`, `logged_out`). A challenge event
+  stores the pending challenge on the handle; `sc_session_get_challenge` reports its kind and lengths and
+  `sc_session_challenge_text` copies the identifier, or the QR URI, which is documented as a secret.
+- Commands are asynchronous and report failure through a `COMMAND_FAILED` event carrying a stable ordinal plus
+  `sc_session_last_error`, which holds a redacted, bounded diagnostic. A failing logon with a distinctive
+  password is asserted not to leak it.
+- The password enters only through `sc_session_begin_account_logon` and is consumed by a one-shot
+  `SlotPasswordProvider` installed on every FFI engine. A test proves the slot hands the secret over exactly
+  once and never a second time.
+
+The same C name-clash rule as ADR 0024 applied here and is worth recording: struct types and functions share
+C's ordinary identifier namespace, so the accessors are `sc_session_get_capabilities`,
+`sc_session_get_state`, and `sc_session_get_challenge` while the structs keep the noun names. The conformance
+check is what caught it.
+
+Evidence: `cargo test -p sc-content-ffi` passes **21 tests** (five new session tests: provider requirement and
+child-handle lifetime, a full account logon/challenge/respond/logout run through the ABI, a typed failure with
+password redaction, the one-shot password slot, and struct-size rejection); `./scripts/check-c.sh` reports ABI
+conformance passed with the new struct layouts, the extended symbol allowlist, and a runtime program that
+asserts `UNSUPPORTED` for a provider-less engine and `INVALID_STRUCT_SIZE` for a four-byte struct;
+`./scripts/check.sh` passes; and the AAR plus device programmes assert that the framework constants match and
+that a provider-less engine refuses to hand out a session.
+
+Next: `sc_engine_create_with_settings` (host trust bundle, transport, session mode) so a session can exist on
+Android, then a real account logon with a Guard challenge driven by the operator's local prompt.

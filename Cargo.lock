@@ -555,6 +555,7 @@ dependencies = [
  "sc-depot",
  "sc-runtime",
  "sc-types",
+ "tokio",
 ]
 
 [[package]]

@@ -34,4 +34,24 @@ _Static_assert(offsetof(sc_engine_info, capabilities) == 24,
 _Static_assert(offsetof(sc_engine_info, reserved0) == 32, "sc_engine_info.reserved0 offset changed");
 _Static_assert(offsetof(sc_engine_info, reserved1) == 40, "sc_engine_info.reserved1 offset changed");
 
+_Static_assert(sizeof(sc_session_capabilities) == 24, "sc_session_capabilities layout changed");
+_Static_assert(offsetof(sc_session_capabilities, available) == 8,
+               "sc_session_capabilities.available offset changed");
+_Static_assert(offsetof(sc_session_capabilities, known) == 16,
+               "sc_session_capabilities.known offset changed");
+
+_Static_assert(sizeof(sc_session_state) == 16, "sc_session_state layout changed");
+_Static_assert(offsetof(sc_session_state, state) == 4, "sc_session_state.state offset changed");
+
+_Static_assert(sizeof(sc_session_event) == 24, "sc_session_event layout changed");
+_Static_assert(offsetof(sc_session_event, kind) == 4, "sc_session_event.kind offset changed");
+_Static_assert(offsetof(sc_session_event, value) == 8, "sc_session_event.value offset changed");
+
+_Static_assert(sizeof(sc_session_challenge) == 24, "sc_session_challenge layout changed");
+_Static_assert(offsetof(sc_session_challenge, kind) == 4, "sc_session_challenge.kind offset changed");
+_Static_assert(offsetof(sc_session_challenge, id_length) == 8,
+               "sc_session_challenge.id_length offset changed");
+_Static_assert(offsetof(sc_session_challenge, uri_length) == 16,
+               "sc_session_challenge.uri_length offset changed");
+
 int main(void) { return 0; }

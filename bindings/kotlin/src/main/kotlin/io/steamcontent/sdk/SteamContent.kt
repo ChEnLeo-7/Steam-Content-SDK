@@ -83,8 +83,8 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     /** Polls at most one event, waiting no longer than [timeoutMs]. */
     @JvmOverloads
     fun poll(timeoutMs: Int = 0): Event? {
-        require(timeoutMs in 0..MAX_POLL_TIMEOUT_MS) {
-            "timeoutMs must be between 0 and $MAX_POLL_TIMEOUT_MS"
+        require(timeoutMs in 0..SteamContentEngine.MAX_POLL_TIMEOUT_MS) {
+            "timeoutMs must be between 0 and ${SteamContentEngine.MAX_POLL_TIMEOUT_MS}"
         }
         return NativeBindings.enginePoll(requireOpen(), timeoutMs)
     }
@@ -114,6 +114,13 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         }
         requireOpen()
         return PreviewStream.fromNativeHandle(NativeBindings.streamCreate(bytes))
+    }
+
+    /** Opens a session handle, or returns null when this engine has no session provider. */
+    @Synchronized
+    fun openSession(): SteamSession? {
+        val token = NativeBindings.sessionCreate(requireOpen())
+        return if (token == 0L) null else SteamSession(token)
     }
 
     @Synchronized
@@ -164,6 +171,86 @@ class PreviewStream private constructor(private var nativeHandle: Long) : Closea
         ?: throw IllegalStateException("stream is closed")
 }
 
+/**
+ * A session handle owned by an engine (ADR 0025).
+ *
+ * Commands are asynchronous: they return immediately and their outcome arrives as a
+ * [SessionEventKind.COMMAND_FAILED] event plus [lastError]. Credentials are byte arrays that exist only for
+ * the call; the SDK never returns, logs, or stores them.
+ */
+class SteamSession internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    data class Capabilities(val available: Long, val known: Long) {
+        fun supports(capability: Long): Boolean = (available and capability) == capability
+    }
+
+    data class Event(val kind: Int, val value: Long)
+
+    data class Challenge(val kind: Int, val idLength: Long, val uriLength: Long)
+
+    fun capabilities(): Capabilities {
+        val raw = NativeBindings.sessionCapabilities(requireOpen())
+        return Capabilities(raw[0], raw[1])
+    }
+
+    /** Returns the lifecycle state, or throws when the provider cannot report one. */
+    fun state(): Int = NativeBindings.sessionState(requireOpen())
+
+    /** Polls at most one event; null means the queue was empty. */
+    @JvmOverloads
+    fun pollEvent(timeoutMs: Int = 0): Event? {
+        require(timeoutMs in 0..SteamContentEngine.MAX_POLL_TIMEOUT_MS) {
+            "timeoutMs must be between 0 and ${SteamContentEngine.MAX_POLL_TIMEOUT_MS}"
+        }
+        val raw = NativeBindings.sessionPollEvent(requireOpen(), timeoutMs) ?: return null
+        return Event(raw[0].toInt(), raw[1])
+    }
+
+    /** Returns the pending authentication challenge, or null when none is pending. */
+    fun challenge(): Challenge? {
+        val raw = NativeBindings.sessionChallenge(requireOpen()) ?: return null
+        return Challenge(raw[0].toInt(), raw[1], raw[2])
+    }
+
+    /** Reads the pending challenge identifier or QR URI. A QR URI is a secret; never log it. */
+    fun challengeText(field: Int): ByteArray? = NativeBindings.sessionChallengeText(requireOpen(), field)
+
+    fun beginAnonymousLogon() {
+        NativeBindings.sessionBeginAnonymousLogon(requireOpen())
+    }
+
+    /** The password exists only for this call and is not retained by this layer. */
+    fun beginAccountLogon(accountName: ByteArray, password: ByteArray) {
+        NativeBindings.sessionBeginAccountLogon(requireOpen(), accountName, password)
+    }
+
+    fun respondToChallenge(challengeId: ByteArray, answer: ByteArray) {
+        NativeBindings.sessionRespondToChallenge(requireOpen(), challengeId, answer)
+    }
+
+    fun restore(accountName: ByteArray, token: ByteArray) {
+        NativeBindings.sessionRestore(requireOpen(), accountName, token)
+    }
+
+    fun logout() {
+        NativeBindings.sessionLogout(requireOpen())
+    }
+
+    /** Returns the last redacted session diagnostic, or null when there is none. */
+    fun lastError(): String? =
+        NativeBindings.sessionLastError(requireOpen())?.toString(Charsets.UTF_8)
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.sessionRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long = nativeHandle.takeIf { it != 0L }
+        ?: throw IllegalStateException("session is closed")
+}
+
 object EventKind {
     const val TASK_CREATED: Int = 1
     const val TASK_CANCELLED: Int = 2
@@ -195,6 +282,67 @@ object EngineCapability {
     const val DOWNLOAD_CONTROL: Long = 1L shl 4
     const val RANGE_STREAM: Long = 1L shl 5
     const val WORKSHOP: Long = 1L shl 6
+}
+
+/** Session operation bits, mirroring the C constants (ADR 0025). */
+object SessionCapabilityBits {
+    const val STATE: Long = 1L shl 0
+    const val EVENTS: Long = 1L shl 1
+    const val ANONYMOUS_LOGIN: Long = 1L shl 2
+    const val ACCOUNT_LOGIN: Long = 1L shl 3
+    const val CHALLENGE_RESPONSE: Long = 1L shl 4
+    const val LOGOUT: Long = 1L shl 5
+    const val RECONNECT: Long = 1L shl 6
+    const val RESTORE: Long = 1L shl 7
+    const val MAINTENANCE: Long = 1L shl 8
+}
+
+/** Session event kinds, mirroring the C constants. */
+object SessionEventKind {
+    const val STATE_CHANGED: Int = 1
+    const val HEARTBEAT: Int = 2
+    const val AUTHENTICATION_CHALLENGE: Int = 3
+    const val PENDING_FAILED: Int = 4
+    const val LOGGED_OUT: Int = 5
+    const val COMMAND_FAILED: Int = 6
+}
+
+/** Session lifecycle states, mirroring the C constants. */
+object SessionState {
+    const val DISCONNECTED: Int = 0
+    const val CONNECTING: Int = 1
+    const val CONNECTED: Int = 2
+    const val AUTHENTICATING: Int = 3
+    const val AUTHENTICATED: Int = 4
+    const val RECONNECTING: Int = 5
+    const val CLOSED: Int = 6
+}
+
+/** Authentication challenge kinds. */
+object ChallengeKind {
+    const val NONE: Int = 0
+    const val EMAIL: Int = 1
+    const val MOBILE: Int = 2
+    const val DEVICE_CONFIRMATION: Int = 3
+    const val QR: Int = 4
+}
+
+/** Challenge text fields for [SteamSession.challengeText]. */
+object ChallengeField {
+    const val ID: Int = 0
+    const val QR_URI: Int = 1
+}
+
+/** Stable failure ordinals carried by [SessionEventKind.COMMAND_FAILED]. */
+object SessionFailure {
+    const val NONE: Long = 0
+    const val INVALID_INPUT: Long = 1
+    const val AUTHENTICATION_FAILED: Long = 2
+    const val NETWORK: Long = 3
+    const val UNSUPPORTED: Long = 4
+    const val SESSION_EXPIRED: Long = 5
+    const val CANCELLED: Long = 6
+    const val INTERNAL: Long = 7
 }
 
 /**
@@ -265,6 +413,19 @@ internal object NativeBindings {
     @JvmSynthetic external fun streamRelease(handle: Long)
     @JvmSynthetic external fun chunkChecksum(data: ByteArray): Int
     @JvmSynthetic external fun chunkVerify(data: ByteArray, expectedChecksum: Int): Boolean
+    @JvmSynthetic external fun sessionCreate(handle: Long): Long
+    @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray
+    @JvmSynthetic external fun sessionState(session: Long): Int
+    @JvmSynthetic external fun sessionPollEvent(session: Long, timeoutMs: Int): LongArray?
+    @JvmSynthetic external fun sessionChallenge(session: Long): LongArray?
+    @JvmSynthetic external fun sessionChallengeText(session: Long, field: Int): ByteArray?
+    @JvmSynthetic external fun sessionBeginAnonymousLogon(session: Long)
+    @JvmSynthetic external fun sessionBeginAccountLogon(session: Long, accountName: ByteArray, password: ByteArray)
+    @JvmSynthetic external fun sessionRespondToChallenge(session: Long, challengeId: ByteArray, answer: ByteArray)
+    @JvmSynthetic external fun sessionRestore(session: Long, accountName: ByteArray, token: ByteArray)
+    @JvmSynthetic external fun sessionLogout(session: Long)
+    @JvmSynthetic external fun sessionLastError(session: Long): ByteArray?
+    @JvmSynthetic external fun sessionRelease(session: Long)
     @JvmSynthetic external fun chunkDecode(
         encrypted: ByteArray,
         key: ByteArray,

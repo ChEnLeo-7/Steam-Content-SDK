@@ -5,6 +5,8 @@
 //! reported without dereferencing arbitrary caller memory.  The registry is process-local; durable
 //! download state remains in `sc-storage` and is never represented by a native handle.
 
+mod session;
+
 use sc_content::{ContentEngine, ContentEngineOptions};
 use sc_depot::{chunk_checksum, decode_chunk_auto, DecodeLimits};
 use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
@@ -124,11 +126,12 @@ pub struct ScEngineInfo {
 
 const MIN_ENGINE_INFO_SIZE: u32 = std::mem::size_of::<ScEngineInfo>() as u32;
 
-struct EngineEntry {
-    engine: ContentEngine,
+pub(crate) struct EngineEntry {
+    pub(crate) engine: ContentEngine,
+    pub(crate) password_slot: Arc<session::SlotPasswordProvider>,
     events: Mutex<EventReceiver<RuntimeEvent>>,
     gate: Mutex<()>,
-    closed: std::sync::atomic::AtomicBool,
+    pub(crate) closed: std::sync::atomic::AtomicBool,
 }
 
 struct TaskEntry {
@@ -154,7 +157,7 @@ thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn engines() -> &'static Mutex<HashMap<u64, Arc<EngineEntry>>> {
+pub(crate) fn engines() -> &'static Mutex<HashMap<u64, Arc<EngineEntry>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -166,7 +169,7 @@ fn streams() -> &'static Mutex<HashMap<u64, Arc<StreamEntry>>> {
     STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_handle() -> Result<u64, ScStatus> {
+pub(crate) fn next_handle() -> Result<u64, ScStatus> {
     NEXT_HANDLE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             value.checked_add(1)
@@ -177,7 +180,7 @@ fn next_handle() -> Result<u64, ScStatus> {
         })
 }
 
-fn set_error(message: impl Into<String>) {
+pub(crate) fn set_error(message: impl Into<String>) {
     LAST_ERROR.with(|error| *error.borrow_mut() = Some(message.into()));
 }
 
@@ -185,19 +188,22 @@ fn clear_error() {
     LAST_ERROR.with(|error| *error.borrow_mut() = None);
 }
 
-fn invalid_handle(kind: &str) -> ScStatus {
+pub(crate) fn invalid_handle(kind: &str) -> ScStatus {
     set_error(format!("invalid {kind} handle"));
     ScStatus::InvalidHandle
 }
 
-fn lock<'a, T>(value: &'a Mutex<T>, name: &str) -> Result<std::sync::MutexGuard<'a, T>, ScStatus> {
+pub(crate) fn lock<'a, T>(
+    value: &'a Mutex<T>,
+    name: &str,
+) -> Result<std::sync::MutexGuard<'a, T>, ScStatus> {
     value.lock().map_err(|_| {
         set_error(format!("{name} registry is poisoned"));
         ScStatus::Internal
     })
 }
 
-fn catch_abi(function: impl FnOnce() -> ScStatus + std::panic::UnwindSafe) -> ScStatus {
+pub(crate) fn catch_abi(function: impl FnOnce() -> ScStatus + std::panic::UnwindSafe) -> ScStatus {
     clear_error();
     catch_abi_preserving_error(function)
 }
@@ -230,6 +236,8 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
     };
     entry.closed.store(true, Ordering::Release);
+    // Child handles die with their owner (ADR 0024).
+    session::release_engine_sessions(owner);
     if let Err(error) = entry.engine.close() {
         set_error(error.to_string());
         return ScStatus::Internal;
@@ -241,6 +249,25 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
         Err(status) => status,
     }
+}
+
+/// Registers an engine the tests built themselves, so the session family can be exercised without a
+/// live CM. Never exported and never reachable from the C ABI.
+#[cfg(test)]
+pub(crate) fn register_engine_for_test(
+    engine: ContentEngine,
+    password_slot: Arc<session::SlotPasswordProvider>,
+) -> Result<u64, ScStatus> {
+    let token = next_handle()?;
+    let entry = Arc::new(EngineEntry {
+        events: Mutex::new(engine.events()),
+        gate: Mutex::new(()),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        engine,
+        password_slot,
+    });
+    lock(engines(), "engine")?.insert(token, entry);
+    Ok(token)
 }
 
 fn engine_options(options: *const ScEngineOptions) -> Result<EngineOptions, ScStatus> {
@@ -340,8 +367,12 @@ pub unsafe extern "C" fn sc_engine_create(
             Ok(value) => value,
             Err(status) => return status,
         };
+        let password_slot = Arc::new(session::SlotPasswordProvider::new());
         let engine = match ContentEngine::new(ContentEngineOptions {
             runtime: options,
+            account_password_provider: Some(
+                Arc::clone(&password_slot) as Arc<dyn sc_content::AccountPasswordProvider>
+            ),
             ..ContentEngineOptions::default()
         }) {
             Ok(value) => value,
@@ -359,6 +390,7 @@ pub unsafe extern "C" fn sc_engine_create(
             gate: Mutex::new(()),
             closed: std::sync::atomic::AtomicBool::new(false),
             engine,
+            password_slot,
         });
         match lock(engines(), "engine") {
             Ok(mut registry) => {
