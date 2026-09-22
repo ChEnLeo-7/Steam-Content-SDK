@@ -80,6 +80,26 @@ diagnostic test drives a failing logon with a distinctive password and asserts t
 `maintain` and `reconnect` exist in the provider contract and are exposed as operations, but scheduling them
 stays host-owned (a host has the lifecycle and the timer). The SDK does not run its own background loop.
 
+### 5. Platform stores and platform routes
+
+Two platform facts were measured on the Android target and shape the adapter, not the frame:
+
+- Android keeps its system roots as individual **PEM** files under `/system/etc/security/cacerts`. Concatenating
+  them is a valid bundle: locally, 149 of 149 entries become usable roots and an anonymous logon through them
+  reaches `Authenticated`. Re-encoding them (a first attempt assumed DER) produces a bundle with zero usable
+  roots; the bootstrap rejects that as an argument error rather than silently trusting nothing.
+- The same device **cannot reach the CM directory** with a direct request: the AAR reports
+  `network_timeout: CM discovery did not return a usable endpoint set` while the same call from this host
+  succeeds in under half a second, and the device resolves the host and answers ICMP intermittently. WallHub
+  for Android carries a whole transport-acceleration layer (`data/steamaccess`, including a no-SNI dialer and a
+  loopback TLS bridge) for exactly this network.
+
+The consequence is a decision for the next session slice: a host must be able to hand the SDK its own route.
+The frame forbids host callbacks, so the frame-consistent shape is a **static route input** in the engine
+settings - a directory endpoint override and/or an explicit CM candidate list pointing at the host's local
+bridge - rather than a callback or a per-request hook. The download family will need the same input for CDN
+access, so it belongs in the settings struct that family will extend.
+
 ## Consequences
 
 - The harness gains a credential-free `bootstrap-anonymous` mode that exercises the SDK-owned path, so the

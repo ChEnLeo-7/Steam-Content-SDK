@@ -150,12 +150,14 @@ impl SessionBootstrap {
         for certificate in sc_cdn::pem_certificates(&self.trust_roots_pem)
             .map_err(|_| SessionBootstrapFailure::InvalidTrustRoots)?
         {
-            roots
-                .add(CertificateDer::from(certificate))
-                .map_err(|_| SessionBootstrapFailure::InvalidTrustRoots)?;
+            // A trust bundle is a set. A platform store can carry entries the TLS stack cannot parse -
+            // Android's system store does - and a platform loads such a store by skipping them. Skipping can
+            // only remove trust, never add it, so this stays fail-closed: the bootstrap still fails when
+            // nothing in the bundle is usable.
+            let _ = roots.add(CertificateDer::from(certificate));
         }
         if roots.is_empty() {
-            return Err(SessionBootstrapFailure::EmptyTrustRoots);
+            return Err(SessionBootstrapFailure::InvalidTrustRoots);
         }
         let tls =
             AsyncTlsTcpChannelConfig::from_root_certificates(tcp, self.handshake_timeout, roots)

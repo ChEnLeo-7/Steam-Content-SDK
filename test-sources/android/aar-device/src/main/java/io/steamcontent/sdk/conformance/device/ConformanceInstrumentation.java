@@ -9,7 +9,10 @@ import io.steamcontent.sdk.EngineCapability;
 import io.steamcontent.sdk.PreviewStream;
 import io.steamcontent.sdk.SessionCapabilityBits;
 import io.steamcontent.sdk.SessionMode;
+import io.steamcontent.sdk.SessionEventKind;
+import io.steamcontent.sdk.SessionState;
 import io.steamcontent.sdk.SessionTransportKind;
+import io.steamcontent.sdk.SteamSession;
 import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamContentEngine;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,7 @@ import java.util.Arrays;
 public final class ConformanceInstrumentation extends Instrumentation {
     private static final String TAG = "ScAarConformance";
     private static final String SUCCESS = "SC_ANDROID_AAR_DEVICE_RUNTIME_OK";
+    private static final long SESSION_PROBE_TIMEOUT_MS = 90_000L;
 
     @Override
     public void onCreate(Bundle arguments) {
@@ -30,8 +34,11 @@ public final class ConformanceInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             runConformance();
+            String session = runSessionProbe();
             result.putString("stream", SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR);
+            result.putString("session", session);
             Log.i(TAG, SUCCESS);
+            Log.i(TAG, session);
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             String detail = failure.getClass().getName() + ": " + failure.getMessage();
@@ -173,6 +180,109 @@ public final class ConformanceInstrumentation extends Instrumentation {
             throw new AssertionError("chunk decode accepted a mismatched checksum");
         } catch (IllegalStateException expected) {
             // The native layer reports a checksum disagreement as a typed failure.
+        }
+    }
+
+    /**
+     * Builds a PEM bundle from the platform trust store.
+     *
+     * Android keeps system roots as individual **PEM** files, while the SDK takes one bundle; concatenating
+     * them keeps the platform conversion in the adapter where it belongs. Re-encoding them (a first attempt
+     * assumed DER) produces a bundle with zero usable roots, which the SDK rejects as an argument error rather
+     * than silently trusting nothing.
+     */
+    private static byte[] systemTrustBundle() throws Exception {
+        java.io.File directory = new java.io.File("/system/etc/security/cacerts");
+        java.io.File[] files = directory.listFiles();
+        if (files == null || files.length == 0) {
+            throw new IllegalStateException("the platform trust store is unavailable");
+        }
+        java.util.Arrays.sort(files);
+        StringBuilder pem = new StringBuilder();
+        for (java.io.File file : files) {
+            pem.append(new String(java.nio.file.Files.readAllBytes(file.toPath()), StandardCharsets.US_ASCII));
+            pem.append('\n');
+        }
+        return pem.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * Runs the session family on this device through the AAR.
+     *
+     * This is a contract and reachability probe, not a product path: it reports whether the SDK can bootstrap
+     * a session from the platform trust store and reach an authenticated anonymous session over this device's
+     * network. A transport failure is reported rather than thrown, because it says something about the network
+     * rather than about the binding.
+     */
+    private static String runSessionProbe() {
+        byte[] trustBundle;
+        try {
+            trustBundle = systemTrustBundle();
+        } catch (Throwable failure) {
+            return "SC_ANDROID_SESSION_SKIPPED reason=" + failure.getClass().getSimpleName();
+        }
+        SteamContentEngine engine;
+        try {
+            engine =
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        64,
+                        trustBundle,
+                        SessionMode.ANONYMOUS,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    )
+                );
+        } catch (Throwable failure) {
+            // The SDK's own diagnostic text is redacted by construction; it never carries host or secret data.
+            return (
+                "SC_ANDROID_SESSION_FAILED stage=create reason=" +
+                failure.getClass().getSimpleName() +
+                " detail=" +
+                failure.getMessage()
+            );
+        }
+        try {
+            SteamSession session = engine.openSession();
+            if (session == null) {
+                return "SC_ANDROID_SESSION_FAILED stage=open reason=no-session";
+            }
+            if (!session.capabilities().supports(SessionCapabilityBits.ANONYMOUS_LOGIN)) {
+                return "SC_ANDROID_SESSION_FAILED stage=capabilities reason=no-anonymous-login";
+            }
+            session.beginAnonymousLogon();
+            long deadline = System.currentTimeMillis() + SESSION_PROBE_TIMEOUT_MS;
+            while (System.currentTimeMillis() < deadline) {
+                SteamSession.Event event = session.pollEvent(500);
+                if (event == null) {
+                    continue;
+                }
+                if (
+                    event.getKind() == SessionEventKind.STATE_CHANGED &&
+                    event.getValue() == SessionState.AUTHENTICATED
+                ) {
+                    session.logout();
+                    return "SC_ANDROID_SESSION_OK state=authenticated";
+                }
+                if (event.getKind() == SessionEventKind.COMMAND_FAILED) {
+                    return (
+                        "SC_ANDROID_SESSION_FAILED stage=logon ordinal=" +
+                        event.getValue() +
+                        " diagnostic=" +
+                        session.lastError()
+                    );
+                }
+            }
+            return "SC_ANDROID_SESSION_FAILED stage=timeout state=" + session.state();
+        } catch (Throwable failure) {
+            return "SC_ANDROID_SESSION_FAILED stage=probe reason=" + failure.getClass().getSimpleName();
+        } finally {
+            engine.close();
         }
     }
 

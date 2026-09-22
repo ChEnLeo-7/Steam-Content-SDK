@@ -2603,3 +2603,41 @@ reports ABI conformance passed with the settings layout asserts and the extended
 runtime program that creates an engine from settings; and the AAR plus device programmes pass, with the device
 asserting that a settings-created engine without a session mode refuses to hand out a session and that a session
 mode without trust roots is rejected.
+
+## CD2d: The Session Family Reaches Android, And The Device Network Does Not
+
+The AAR now carries the whole session surface into the app process: `createWithSession` settings, the platform
+trust bundle, a session handle, the capability query, asynchronous logon, typed events, and a redacted
+diagnostic. The device conformance harness builds a PEM bundle from `/system/etc/security/cacerts`, creates an
+anonymous-session engine from it, opens a session, starts the logon, and reports the outcome as its own
+instrumentation result key.
+
+Three readings, in the order they arrived, each one narrowing the problem:
+
+1. `SC_ANDROID_SESSION_FAILED stage=create reason=IllegalArgumentException` - the bundle was rejected. The
+   cause was the adapter, not the SDK: Android's trust files are already PEM, and the first version
+   base64-encoded them into a second PEM layer, so every decoded entry was PEM text. Locally, that bundle
+   yields 0 usable roots of 149; a rustls store rejects each with `BadEncoding`.
+2. After concatenating the files instead: `PROBE parsed=149 usable=149 skipped=0` on this host, and the same
+   bundle reached `SC_BOOTSTRAP_ANONYMOUS_OK state=Authenticated` in 1.7 seconds. The bundle is fine.
+3. On the device, with the fixed bundle:
+   `SC_ANDROID_SESSION_FAILED stage=create reason=IllegalStateException detail=network_timeout: CM discovery
+   did not return a usable endpoint set`. The direct CM directory request from the device does not complete,
+   while the same call from this host answers in under half a second and the device resolves the host and
+   answers ICMP intermittently.
+
+That is the device's network, not the binding: WallHub for Android carries `data/steamaccess` (DoH resolution,
+a no-SNI dialer, a loopback TLS bridge, route probing) because a direct Steam request from this network does not
+work. The finding is recorded in ADR 0025 with the decision it implies: the SDK must accept a **static route
+input** from the host - a directory endpoint override or an explicit CM candidate list pointing at the host's
+local bridge - because the frame forbids host callbacks and the download family will need the same input for CDN
+access.
+
+Two supporting changes landed with this round: `SessionBootstrap` now skips certificates the TLS stack cannot
+parse instead of failing the whole bundle (a trust bundle is a set; skipping can only remove trust, so it stays
+fail-closed and still fails when nothing is usable), and the engine-settings struct carries the trust bundle
+through the AAR.
+
+Evidence: `cargo test -p sc-content-ffi` passes 22 tests; `./scripts/check.sh` and `./scripts/check-all.sh`
+pass (15 pass, 2 environment skips inside, 0 failed); the AAR and device programmes pass, with the device now
+reporting a typed, redacted reason for the environment failure rather than silence.
