@@ -1119,8 +1119,7 @@ Exit gate: every support claim has runtime evidence rather than cross-compilatio
 
 ## Phase 11: WallHub Integration And Release
 
-Status: `[~]` - the SDK-side prerequisites for the first Android slice exist and are verified; no Android
-source has been changed yet.
+Status: `[~]` - the first Android slice is live on the device; the remaining capabilities are not started.
 
 The operator directed on 2026-09-22 that WallHub for Android integration is the priority, and provided the LAN
 Windows Gradle worker and an ARM64 ADB device (OnePlus 5T, Android 16 / API 36). Reconnaissance of the Android
@@ -1133,10 +1132,13 @@ therefore replaced the duplicated chunk core first (ADR 0022, `SC_ANDROID_AAR_BU
 Gradle build runs on the LAN worker, never in this LXC, and Android changes are committed locally without
 being pushed.
 
-- [ ] Integrate an opt-in SDK backend into WallHub Android. Started on the SDK side: the AAR resolves the
-  chunk content primitives WallHub's `DepotDownloader` contract needs, with the C ABI conformance, AAR build
-  and on-device conformance all passing. The adapter, the local Maven publication and the DI switch in the
-  Android repository are the next step.
+- [ ] Integrate an opt-in SDK backend into WallHub Android. **First slice landed and verified on the device**:
+  the local Maven AAR (0.1.1, arm64-v8a), the `SteamContentSdkDepotDownloader` adapter behind
+  `DepotDownloader`, and the `wallhub.useSdkDepotCore` switch exist in the Android repository; a LAN build with
+  the switch on reported `available=true capabilities=[CHUNK_VERIFICATION, CHUNK_DECODE]` and
+  `selected=steam-content-sdk`, and a 43.8 MB permitted Workshop item downloaded through the app with 887
+  chunks decoded by `sc_depot` on the device and no failures. `wallhub-rust` remains the default and the
+  rollback. Session, resolution, Range, and Workshop adapters are the next slice.
 - [ ] Add Android SDK adapters for the existing session, Workshop, content gateway, download, and
   stream repository contracts without changing Compose UI behavior.
 - [ ] Remove Android download-layer references to concrete `KSteamSessionRepository`, kSteam

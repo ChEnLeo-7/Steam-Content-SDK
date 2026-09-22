@@ -2384,3 +2384,25 @@ travel together in one artifact.
   consumer keep rules for `io.steamcontent.sdk.NativeBindings` and its native methods, which the release build
   needs since it minifies. The Android repository references `0.1.1`, so the next artifact proves both the keep
   rules and the opt-in switch at once.
+
+### Real chunks decoded by the SDK inside the application (first Android integration milestone)
+
+- The opt-in switch cannot ride in the queue request: appending `-Pwallhub.useSdkDepotCore=true` to the
+  request's `task` field builds successfully but the property never reaches Gradle - that artifact reports
+  `depot engine selected=wallhub-rust`. The property has to come from the project's own `gradle.properties`,
+  which the worker does read. A temporary commit set it there, the run below used it, and the commit was
+  reverted immediately afterwards (`f0b30b3`), so the product default stays on `wallhub-rust`.
+- Device reading from the opt-in build (revision `427e4ea`, OnePlus 5T, Android 16 / API 36):
+  `Steam Content SDK depot engine available=true capabilities=[CHUNK_VERIFICATION, CHUNK_DECODE]`,
+  `depot engine selected=steam-content-sdk`, and `nativeloader ... libsc_content_jni.so ... : ok`. The engine
+  is packaged, loadable, and selected inside the real application.
+- One permitted Workshop item (43.8 MB, 29099 subscribers from the earlier details reading) was downloaded
+  from the app's home feed with that build. The device log records 889 chunk requests and **887
+  `formal_chunk_decode_completed` events**, each paired with a `formal_chunk_file_write_completed`, with no SDK
+  or download failure anywhere in the run, and the download manager lists the item under 已完成. Every one of
+  those chunks was decrypted, decompressed, and Adler-32 verified by `sc_depot` through `SteamChunkCodec`
+  inside the WallHub process, on real Steam CDN content.
+- This closes the first Stage 7 increment: an opt-in SDK backend behind the existing `DepotDownloader`
+  contract, with `wallhub-rust` still the default and still present as the rollback. What is not yet proven is
+  the paired A/B comparison (same item through both engines with compared output trees) and every capability
+  outside the depot seam - session, resolution, Range streaming, and Workshop still run through Kotlin kSteam.
