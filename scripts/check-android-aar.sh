@@ -90,11 +90,13 @@ readelf -d "${native_dir}/libsc_content_jni.so" | grep 'libsc_content_ffi.so'
 
 # Stage the AAR in a Maven layout under this repository's own target directory. A consuming
 # repository copies this directory into its local repository; this script never writes into a
-# sibling WallHub checkout.
-maven_out="${PWD}/target/build/android-aar/maven/io/steamcontent/sdk/sc-content-android-preview/0.1.0"
+# sibling WallHub checkout. The version is bumped whenever the artifact content changes, because a
+# Gradle consumer caches a static version and would otherwise keep using the previous AAR.
+aar_version="${SC_ANDROID_AAR_VERSION:-0.1.1}"
+maven_out="${PWD}/target/build/android-aar/maven/io/steamcontent/sdk/sc-content-android-preview/${aar_version}"
 mkdir -p "${maven_out}"
-cp "${aar}" "${maven_out}/sc-content-android-preview-0.1.0.aar"
-cat > "${maven_out}/sc-content-android-preview-0.1.0.pom" <<'POM'
+cp "${aar}" "${maven_out}/sc-content-android-preview-${aar_version}.aar"
+cat > "${maven_out}/sc-content-android-preview-${aar_version}.pom" <<POM
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -102,7 +104,7 @@ cat > "${maven_out}/sc-content-android-preview-0.1.0.pom" <<'POM'
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.steamcontent.sdk</groupId>
   <artifactId>sc-content-android-preview</artifactId>
-  <version>0.1.0</version>
+  <version>${aar_version}</version>
   <packaging>aar</packaging>
   <description>Local preview of the Steam Content SDK Android AAR (arm64-v8a). Not published.</description>
   <dependencies>
