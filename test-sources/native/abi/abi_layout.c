@@ -54,7 +54,7 @@ _Static_assert(offsetof(sc_session_challenge, id_length) == 8,
 _Static_assert(offsetof(sc_session_challenge, uri_length) == 16,
                "sc_session_challenge.uri_length offset changed");
 
-_Static_assert(sizeof(sc_engine_settings) == 64, "sc_engine_settings layout changed");
+_Static_assert(sizeof(sc_engine_settings) == 80, "sc_engine_settings layout changed");
 _Static_assert(offsetof(sc_engine_settings, event_capacity) == 4,
                "sc_engine_settings.event_capacity offset changed");
 _Static_assert(offsetof(sc_engine_settings, trust_roots_pem) == 8,
@@ -67,5 +67,9 @@ _Static_assert(offsetof(sc_engine_settings, transport) == 28,
                "sc_engine_settings.transport offset changed");
 _Static_assert(offsetof(sc_engine_settings, handshake_timeout_ms) == 52,
                "sc_engine_settings.handshake_timeout_ms offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_candidates) == 64,
+               "sc_engine_settings.cm_candidates offset changed");
+_Static_assert(offsetof(sc_engine_settings, cm_candidates_length) == 72,
+               "sc_engine_settings.cm_candidates_length offset changed");
 
 int main(void) { return 0; }

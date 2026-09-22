@@ -2641,3 +2641,42 @@ through the AAR.
 Evidence: `cargo test -p sc-content-ffi` passes 22 tests; `./scripts/check.sh` and `./scripts/check-all.sh`
 pass (15 pass, 2 environment skips inside, 0 failed); the AAR and device programmes pass, with the device now
 reporting a typed, redacted reason for the environment failure rather than silence.
+
+## CD2e: A Host-Supplied CM Route
+
+Android's device reading in the previous round was a network failure, so the host-route input moved from plan to
+implementation in this round. `SessionBootstrap::candidates` takes explicit `(host, port)` endpoints and skips
+discovery **entirely** when the list is non-empty; the engine settings carry a newline-separated `host:port` list
+in two appended fields (`cm_candidates`, `cm_candidates_length`), and the AAR/JNI/Kotlin surfaces pass it as a
+string.
+
+The versioned-struct rule mattered here. The settings struct grew from 64 to 80 bytes, and the minimum accepted
+size stayed at the first release: the appended fields are read only when the caller's `struct_size` covers them.
+A host compiled against the earlier layout keeps working and simply gets discovery; a malformed candidate is an
+argument error rather than a silent fall back to the blocked directory. `@JvmOverloads` on the Kotlin
+`SessionOptions` constructor keeps Java callers with fewer arguments compiling.
+
+Readings:
+
+```text
+# this host, route supplied, discovery skipped
+SC_SESSION_ABI_ROUTE_OK state=authenticated candidates=1 elapsed_ms=551
+
+# Android device, without a route
+SC_ANDROID_SESSION_FAILED stage=create detail=network_timeout: CM discovery did not return a usable endpoint set
+
+# Android device, with a loopback candidate nothing listens on
+SC_ANDROID_ROUTE_EXERCISED stage=logon ordinal=3
+```
+
+With a route supplied, engine creation performs no directory request at all on the device, and the failure moves
+from creation to the logon stage against the host's endpoint - which is exactly what WallHub's transport bridge
+needs. The route path is also faster on this host (551 ms against 1.9 s) because the directory round trip is
+gone.
+
+Evidence: `cargo test -p sc-content-ffi` passes **23 tests** (the new one accepts the first-release size, rejects
+malformed candidates, and parses bracketed IPv6 plus comments); `./scripts/check-c.sh` reports ABI conformance
+passed with the appended-field offsets and a runtime program that exercises the route; `./scripts/check.sh`
+passes; and the AAR plus device programmes pass with the device reporting both the no-route and with-route
+outcomes. The staged AAR version is now `0.1.2` so the next publication to the Android repository cannot be
+served from Gradle's cache.

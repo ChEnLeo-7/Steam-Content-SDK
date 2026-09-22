@@ -13,8 +13,8 @@ use rustls::RootCertStore;
 use sc_protocol::{
     fetch_cm_directory, AsyncCmChannel, AsyncCmDirectoryConfig, AsyncHeartbeatPolicy,
     AsyncSteam3TcpChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig, AsyncWssChannel,
-    AsyncWssChannelConfig, CmClientConfig, CmDirectoryLimits, CmDiscovery, CmTransport,
-    DiscoveryConnectPolicy, Steam3ChannelConfig, TcpEnvelopeLimits,
+    AsyncWssChannelConfig, CmClientConfig, CmDirectoryLimits, CmDiscovery, CmEndpoint, CmTransport,
+    DiscoveryCandidate, DiscoveryConnectPolicy, Steam3ChannelConfig, TcpEnvelopeLimits,
 };
 use sc_types::{ErrorCode, SdkError};
 
@@ -58,6 +58,8 @@ pub enum SessionBootstrapFailure {
     InvalidTrustRoots,
     /// CM discovery did not return an endpoint set that can be used.
     DiscoveryFailed,
+    /// A host-supplied CM candidate is not a usable endpoint.
+    InvalidCandidate,
     /// The transport could not be configured for the chosen transport.
     ChannelFailed,
 }
@@ -69,6 +71,7 @@ impl SessionBootstrapFailure {
             Self::EmptyTrustRoots => "session bootstrap requires at least one trust root",
             Self::InvalidTrustRoots => "session bootstrap trust roots are not a usable PEM bundle",
             Self::DiscoveryFailed => "CM discovery did not return a usable endpoint set",
+            Self::InvalidCandidate => "a session bootstrap candidate is not a usable endpoint",
             Self::ChannelFailed => "the CM channel could not be configured",
         }
     }
@@ -76,7 +79,9 @@ impl SessionBootstrapFailure {
     /// The error code a binding should report for this failure.
     pub const fn error_code(self) -> ErrorCode {
         match self {
-            Self::EmptyTrustRoots | Self::InvalidTrustRoots => ErrorCode::InvalidInput,
+            Self::EmptyTrustRoots
+            | Self::InvalidTrustRoots
+            | Self::InvalidCandidate => ErrorCode::InvalidInput,
             Self::DiscoveryFailed | Self::ChannelFailed => ErrorCode::NetworkTimeout,
         }
     }
@@ -103,6 +108,13 @@ pub struct SessionBootstrap {
     pub write_timeout: Duration,
     /// Host-chosen heartbeat policy, when the host does not accept the value Steam suggests.
     pub heartbeat: Option<AsyncHeartbeatPolicy>,
+    /// Explicit CM endpoints as `(host, port)`.
+    ///
+    /// When non-empty, discovery is skipped entirely and these endpoints are the whole candidate set. A host
+    /// that already knows the route - an Android transport bridge, a fixed gateway, a test rig - can therefore
+    /// run without any directory request, which is the only way to work on a network where the directory host
+    /// is blocked.
+    pub candidates: Vec<(String, u16)>,
 }
 
 impl Default for SessionBootstrap {
@@ -117,6 +129,7 @@ impl Default for SessionBootstrap {
             read_timeout: Duration::from_secs(90),
             write_timeout: Duration::from_secs(30),
             heartbeat: None,
+            candidates: Vec::new(),
         }
     }
 }
@@ -162,15 +175,32 @@ impl SessionBootstrap {
         let tls =
             AsyncTlsTcpChannelConfig::from_root_certificates(tcp, self.handshake_timeout, roots)
                 .map_err(|_| SessionBootstrapFailure::InvalidTrustRoots)?;
-        let directory_config =
-            AsyncCmDirectoryConfig::new(tls.clone(), CmDirectoryLimits::default())
-                .map_err(|_| SessionBootstrapFailure::ChannelFailed)?;
-        let directory = fetch_cm_directory(0, directory_config)
-            .await
-            .map_err(|_| SessionBootstrapFailure::DiscoveryFailed)?;
-        let discovery = directory
-            .into_discovery(self.transport.discovery_transport(), self.connect_attempts)
-            .map_err(|_| SessionBootstrapFailure::DiscoveryFailed)?;
+        let discovery = if self.candidates.is_empty() {
+            let directory_config =
+                AsyncCmDirectoryConfig::new(tls.clone(), CmDirectoryLimits::default())
+                    .map_err(|_| SessionBootstrapFailure::ChannelFailed)?;
+            let directory = fetch_cm_directory(0, directory_config)
+                .await
+                .map_err(|_| SessionBootstrapFailure::DiscoveryFailed)?;
+            directory
+                .into_discovery(self.transport.discovery_transport(), self.connect_attempts)
+                .map_err(|_| SessionBootstrapFailure::DiscoveryFailed)?
+        } else {
+            // A host-supplied route replaces discovery completely; a bad entry is a caller error rather than a
+            // silent fall back to the blocked directory.
+            let transport = self.transport.discovery_transport();
+            let mut entries = Vec::with_capacity(self.candidates.len());
+            for (rank, (host, port)) in self.candidates.iter().enumerate() {
+                let endpoint = CmEndpoint::new(host.clone(), *port, transport)
+                    .map_err(|_| SessionBootstrapFailure::InvalidCandidate)?;
+                entries.push(DiscoveryCandidate::new(
+                    endpoint,
+                    u32::try_from(rank).unwrap_or(u32::MAX),
+                ));
+            }
+            CmDiscovery::new(entries, self.connect_attempts)
+                .map_err(|_| SessionBootstrapFailure::InvalidCandidate)?
+        };
         let channel: Box<dyn AsyncCmChannel> = match self.transport {
             SessionTransport::Steam3 => Box::new(
                 AsyncSteam3TcpChannel::new(Steam3ChannelConfig::public(tcp))

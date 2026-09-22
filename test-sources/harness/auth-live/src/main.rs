@@ -62,6 +62,8 @@ enum Mode {
     SessionAbiAnonymous,
     /// Drives the session family through the exported C ABI with a real account.
     SessionAbiAccount { account: String },
+    /// Drives the session family through the ABI using a host-supplied CM route instead of discovery.
+    SessionAbiRoute { transport: Transport },
 }
 
 /// Which bounded content probe, if any, follows a successful account login.
@@ -139,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Mode::Bootstrap { transport } => run_bootstrap_anonymous(transport, &roots_path).await,
         Mode::SessionAbiAnonymous => run_session_abi_anonymous(&roots_path).await,
+        Mode::SessionAbiRoute { transport } => run_session_abi_route(transport, &roots_path).await,
         Mode::SessionAbiAccount { account } => run_session_abi_account(&account, &roots_path).await,
         Mode::Account {
             account,
@@ -182,6 +185,10 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             Mode::Anonymous { transport }
         }
         Some("session-abi-anonymous") => Mode::SessionAbiAnonymous,
+        Some("session-abi-route") => {
+            let transport = parse_transport(&mut arguments)?;
+            Mode::SessionAbiRoute { transport }
+        }
         Some("session-abi-account") => {
             let flag = arguments.next().ok_or("session-abi-account requires --account")?;
             if flag != "--account" {
@@ -2271,6 +2278,8 @@ fn abi_settings(
         handshake_timeout_ms: 0,
         reserved0: 0,
         reserved1: 0,
+        cm_candidates: std::ptr::null(),
+        cm_candidates_length: 0,
     }
 }
 
@@ -2396,6 +2405,59 @@ fn abi_challenge_id(session: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>>
     }
     id.truncate(length);
     Ok(id)
+}
+
+/// Proves a host-supplied CM route: discovery is skipped, the route is the whole candidate set.
+///
+/// The route is taken from the real directory in the same run, so the reading exercises the override path
+/// without printing any endpoint.
+async fn run_session_abi_route(
+    transport: Transport,
+    roots_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let roots = load_roots(roots_path)?;
+    let directory = fetch_cm_directory(
+        0,
+        AsyncCmDirectoryConfig::new(tls_config(roots.clone())?, CmDirectoryLimits::default())?,
+    )
+    .await?;
+    let candidate = directory
+        .candidates(transport.kind())
+        .first()
+        .ok_or("the directory returned no candidate for this transport")?;
+    let route = format!(
+        "{}:{}",
+        candidate.endpoint().host(),
+        candidate.endpoint().port()
+    );
+    let mut settings = abi_settings(&trust_roots_pem, 1, 64);
+    settings.cm_candidates = route.as_ptr();
+    settings.cm_candidates_length = route.len();
+    let mut engine = 0_u64;
+    let status = unsafe { sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine) };
+    if status != ScStatus::Ok {
+        return Err(format!("engine creation on the host route failed: {status:?}").into());
+    }
+    let started = std::time::Instant::now();
+    let mut session = 0_u64;
+    let status = unsafe { sc_content_ffi::sc_session_create(engine, &mut session) };
+    if status != ScStatus::Ok {
+        return Err(format!("session creation failed: {status:?}").into());
+    }
+    let status = unsafe { sc_content_ffi::sc_session_begin_anonymous_logon(session) };
+    if status != ScStatus::Ok {
+        return Err(format!("anonymous logon did not start: {status:?}").into());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    abi_wait_for_state(session, 4, deadline, |_| Ok(()))?;
+    println!(
+        "SC_SESSION_ABI_ROUTE_OK state=authenticated candidates=1 elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
 }
 
 /// Proves the session family through the exported C ABI, credential-free.

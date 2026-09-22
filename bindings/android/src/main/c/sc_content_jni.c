@@ -619,7 +619,8 @@ JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     JNIEnv* env, jobject instance, jint event_capacity, jbyteArray trust_roots_pem, jint session_mode,
     jint transport, jint protocol_version, jint connect_attempts, jint connect_timeout_ms,
-    jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms) {
+    jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms,
+    jbyteArray cm_candidates) {
   (void)instance;
   if (event_capacity <= 0) {
     throw_argument(env, "eventCapacity must be positive");
@@ -632,6 +633,18 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     if (roots_length > 0) {
       roots = (*env)->GetByteArrayElements(env, trust_roots_pem, NULL);
       if (roots == NULL) return 0;
+    }
+  }
+  jbyte* candidates = NULL;
+  jsize candidates_length = 0;
+  if (cm_candidates != NULL) {
+    candidates_length = (*env)->GetArrayLength(env, cm_candidates);
+    if (candidates_length > 0) {
+      candidates = (*env)->GetByteArrayElements(env, cm_candidates, NULL);
+      if (candidates == NULL) {
+        if (roots != NULL) (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
+        return 0;
+      }
     }
   }
   sc_engine_settings settings = {0};
@@ -647,8 +660,13 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   settings.read_timeout_ms = (uint32_t)read_timeout_ms;
   settings.write_timeout_ms = (uint32_t)write_timeout_ms;
   settings.handshake_timeout_ms = (uint32_t)handshake_timeout_ms;
+  settings.cm_candidates = (const uint8_t*)candidates;
+  settings.cm_candidates_length = (size_t)candidates_length;
   sc_engine_handle engine = 0;
   sc_status status = sc_engine_create_with_settings(&settings, &engine);
+  if (candidates != NULL) {
+    (*env)->ReleaseByteArrayElements(env, cm_candidates, candidates, JNI_ABORT);
+  }
   if (roots != NULL) {
     (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
   }

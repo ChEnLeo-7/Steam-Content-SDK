@@ -158,6 +158,11 @@ typedef struct sc_engine_settings {
   uint32_t handshake_timeout_ms;
   uint32_t reserved0;
   uint32_t reserved1;
+  /* Appended after the first release: newline-separated host:port CM endpoints. A non-empty list skips
+     CM discovery entirely, which is how a host supplies its own route. A caller compiled against the
+     earlier layout passes the smaller struct_size and these fields are simply absent. */
+  const uint8_t* cm_candidates;
+  size_t cm_candidates_length;
 } sc_engine_settings;
 
 /* Versioned session structs: the caller sets struct_size to its own sizeof. */

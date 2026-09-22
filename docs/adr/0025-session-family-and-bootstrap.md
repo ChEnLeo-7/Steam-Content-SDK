@@ -94,11 +94,31 @@ Two platform facts were measured on the Android target and shape the adapter, no
   for Android carries a whole transport-acceleration layer (`data/steamaccess`, including a no-SNI dialer and a
   loopback TLS bridge) for exactly this network.
 
-The consequence is a decision for the next session slice: a host must be able to hand the SDK its own route.
-The frame forbids host callbacks, so the frame-consistent shape is a **static route input** in the engine
-settings - a directory endpoint override and/or an explicit CM candidate list pointing at the host's local
-bridge - rather than a callback or a per-request hook. The download family will need the same input for CDN
-access, so it belongs in the settings struct that family will extend.
+The consequence was implemented in the same round rather than deferred: a host can now hand the SDK its own
+route. `SessionBootstrap::candidates` takes explicit `(host, port)` endpoints and **skips discovery entirely**
+when it is non-empty, and the settings struct carries a newline-separated `host:port` list in two appended
+fields. The frame forbids host callbacks, so a static route input is the frame-consistent shape; a per-request
+hook or a callback would not be.
+
+Compatibility is the reason the appended fields are read only when the caller's `struct_size` covers them: a host
+compiled against the first release keeps working and simply gets discovery, and the minimum accepted size stays
+at the first release. A malformed candidate is a caller error (`SC_STATUS_INVALID_ARGUMENT`), never a silent fall
+back to the blocked directory. The download family will need the same input for CDN access.
+
+Both readings confirm it:
+
+```text
+# host route, discovery skipped, one candidate
+SC_SESSION_ABI_ROUTE_OK state=authenticated candidates=1 elapsed_ms=551
+
+# on the Android device, without a route
+SC_ANDROID_SESSION_FAILED stage=create detail=network_timeout: CM discovery did not return a usable endpoint set
+# on the Android device, with a loopback candidate nothing listens on
+SC_ANDROID_ROUTE_EXERCISED stage=logon ordinal=3
+```
+
+The contrast is the point: with a route supplied, creation performs no directory request at all, and the failure
+moves from creation to the logon stage against the host's endpoint.
 
 ## Consequences
 

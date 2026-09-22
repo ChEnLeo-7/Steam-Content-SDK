@@ -34,11 +34,15 @@ public final class ConformanceInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             runConformance();
-            String session = runSessionProbe();
+            byte[] trustBundle = systemTrustBundle();
+            String session = runSessionProbe(trustBundle);
+            String route = runRouteProbe(trustBundle);
             result.putString("stream", SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR);
             result.putString("session", session);
+            result.putString("route", route);
             Log.i(TAG, SUCCESS);
             Log.i(TAG, session);
+            Log.i(TAG, route);
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             String detail = failure.getClass().getName() + ": " + failure.getMessage();
@@ -214,13 +218,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
      * network. A transport failure is reported rather than thrown, because it says something about the network
      * rather than about the binding.
      */
-    private static String runSessionProbe() {
-        byte[] trustBundle;
-        try {
-            trustBundle = systemTrustBundle();
-        } catch (Throwable failure) {
-            return "SC_ANDROID_SESSION_SKIPPED reason=" + failure.getClass().getSimpleName();
-        }
+    private static String runSessionProbe(byte[] trustBundle) {
         SteamContentEngine engine;
         try {
             engine =
@@ -281,6 +279,71 @@ public final class ConformanceInstrumentation extends Instrumentation {
             return "SC_ANDROID_SESSION_FAILED stage=timeout state=" + session.state();
         } catch (Throwable failure) {
             return "SC_ANDROID_SESSION_FAILED stage=probe reason=" + failure.getClass().getSimpleName();
+        } finally {
+            engine.close();
+        }
+    }
+
+    /**
+     * Proves that a host-supplied CM route is honoured on this device.
+     *
+     * The route points at a loopback port nothing listens on, so the expected outcome is a logon-stage network
+     * failure. Reaching the logon stage at all is the point: with the route supplied, creation performs no
+     * directory request, which is the blocked step on this network.
+     */
+    private static String runRouteProbe(byte[] trustBundle) {
+        SteamContentEngine engine;
+        try {
+            engine =
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        64,
+                        trustBundle,
+                        SessionMode.ANONYMOUS,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        "127.0.0.1:27017"
+                    )
+                );
+        } catch (Throwable failure) {
+            return (
+                "SC_ANDROID_ROUTE_FAILED stage=create reason=" +
+                failure.getClass().getSimpleName() +
+                " detail=" +
+                failure.getMessage()
+            );
+        }
+        try {
+            SteamSession session = engine.openSession();
+            if (session == null) {
+                return "SC_ANDROID_ROUTE_FAILED stage=open reason=no-session";
+            }
+            session.beginAnonymousLogon();
+            long deadline = System.currentTimeMillis() + 30_000L;
+            while (System.currentTimeMillis() < deadline) {
+                SteamSession.Event event = session.pollEvent(500);
+                if (event == null) {
+                    continue;
+                }
+                if (
+                    event.getKind() == SessionEventKind.STATE_CHANGED &&
+                    event.getValue() == SessionState.AUTHENTICATED
+                ) {
+                    return "SC_ANDROID_ROUTE_OK state=authenticated";
+                }
+                if (event.getKind() == SessionEventKind.COMMAND_FAILED) {
+                    // Reaching this stage proves discovery was skipped for the supplied route.
+                    return "SC_ANDROID_ROUTE_EXERCISED stage=logon ordinal=" + event.getValue();
+                }
+            }
+            return "SC_ANDROID_ROUTE_EXERCISED stage=timeout state=" + session.state();
+        } catch (Throwable failure) {
+            return "SC_ANDROID_ROUTE_FAILED stage=probe reason=" + failure.getClass().getSimpleName();
         } finally {
             engine.close();
         }

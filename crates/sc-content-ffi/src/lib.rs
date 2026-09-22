@@ -170,13 +170,95 @@ pub struct ScEngineSettings {
     pub handshake_timeout_ms: u32,
     pub reserved0: u32,
     pub reserved1: u32,
+    /// Newline-separated `host:port` CM endpoints. A non-empty list skips discovery entirely.
+    ///
+    /// Appended after this struct's first release, so a caller compiled against the earlier layout keeps
+    /// working: its smaller `struct_size` means these fields are absent and discovery is used instead.
+    pub cm_candidates: *const u8,
+    pub cm_candidates_length: usize,
 }
 
-const MIN_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() as u32;
+/// The first release of the settings struct, kept so its prefix can be read for every accepted size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ScEngineSettingsPrefix {
+    struct_size: u32,
+    event_capacity: u32,
+    trust_roots_pem: *const u8,
+    trust_roots_length: usize,
+    session_mode: u32,
+    transport: u32,
+    protocol_version: u32,
+    connect_attempts: u32,
+    connect_timeout_ms: u32,
+    read_timeout_ms: u32,
+    write_timeout_ms: u32,
+    handshake_timeout_ms: u32,
+    reserved0: u32,
+    reserved1: u32,
+}
+
+/// Smallest accepted settings struct: the first release, without the appended candidate list.
+const MIN_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettingsPrefix>() as u32;
+/// The current settings struct, including the appended candidate list.
+const FULL_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() as u32;
+/// Offset of `cm_candidates` inside the current struct.
+const CM_CANDIDATES_OFFSET: usize = MIN_ENGINE_SETTINGS_SIZE as usize;
+/// Offset of `cm_candidates_length` inside the current struct.
+const CM_CANDIDATES_LENGTH_OFFSET: usize = CM_CANDIDATES_OFFSET + std::mem::size_of::<*const u8>();
+
+/// Parses a newline-separated `host:port` candidate list. Blank lines and `#` comments are skipped.
+fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String, u16)>, ScStatus> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if pointer.is_null() {
+        set_error("CM candidates are null for a non-zero length");
+        return Err(ScStatus::InvalidArgument);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
+    let text = match std::str::from_utf8(bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            set_error("the CM candidate list is not valid UTF-8");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((host, port)) = line.rsplit_once(':') else {
+            set_error("a CM candidate must be written as host:port");
+            return Err(ScStatus::InvalidArgument);
+        };
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            set_error("a CM candidate has an empty host");
+            return Err(ScStatus::InvalidArgument);
+        }
+        let port: u16 = match port.trim().parse() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("a CM candidate port is not a number");
+                return Err(ScStatus::InvalidArgument);
+            }
+        };
+        if port == 0 {
+            set_error("a CM candidate port must not be zero");
+            return Err(ScStatus::InvalidArgument);
+        }
+        entries.push((host.to_owned(), port));
+    }
+    Ok(entries)
+}
 
 /// A bootstrap parsed from caller settings, or `None` when the engine should own no session.
 fn bootstrap_from_settings(
-    settings: &ScEngineSettings,
+    settings: &ScEngineSettingsPrefix,
+    candidates: Vec<(String, u16)>,
 ) -> Result<Option<SessionBootstrap>, ScStatus> {
     match settings.session_mode {
         sc_session_mode::NONE => Ok(None),
@@ -233,6 +315,7 @@ fn bootstrap_from_settings(
                 read_timeout: millis(settings.read_timeout_ms, defaults.read_timeout),
                 write_timeout: millis(settings.write_timeout_ms, defaults.write_timeout),
                 heartbeat: None,
+                candidates,
             }))
         }
         _ => {
@@ -605,21 +688,38 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             set_error("engine settings struct size is below the supported minimum");
             return ScStatus::InvalidStructSize;
         }
-        let settings = unsafe { std::ptr::read(settings) };
-        let event_capacity = if settings.event_capacity == 0 {
+        // The first release's prefix is always present; the appended candidate list only when the caller's
+        // struct covers it, which is exactly what keeps an older caller working unchanged.
+        let prefix = unsafe { std::ptr::read_unaligned(settings.cast::<ScEngineSettingsPrefix>()) };
+        let candidates = if declared >= FULL_ENGINE_SETTINGS_SIZE {
+            let base = settings.cast::<u8>();
+            let pointer = unsafe {
+                std::ptr::read_unaligned(base.add(CM_CANDIDATES_OFFSET).cast::<*const u8>())
+            };
+            let length = unsafe {
+                std::ptr::read_unaligned(base.add(CM_CANDIDATES_LENGTH_OFFSET).cast::<usize>())
+            };
+            match parse_cm_candidates(pointer, length) {
+                Ok(value) => value,
+                Err(status) => return status,
+            }
+        } else {
+            Vec::new()
+        };
+        let event_capacity = if prefix.event_capacity == 0 {
             ScEngineOptions::default().event_capacity
         } else {
-            settings.event_capacity
+            prefix.event_capacity
         };
         if event_capacity == 0 {
             set_error("event capacity must be positive");
             return ScStatus::InvalidArgument;
         }
-        let bootstrap = match bootstrap_from_settings(&settings) {
+        let bootstrap = match bootstrap_from_settings(&prefix, candidates) {
             Ok(value) => value,
             Err(status) => return status,
         };
-        create_engine(event_capacity, settings.session_mode, bootstrap, out_engine)
+        create_engine(event_capacity, prefix.session_mode, bootstrap, out_engine)
     })
 }
 
@@ -1970,7 +2070,63 @@ mod tests {
             handshake_timeout_ms: 0,
             reserved0: 0,
             reserved1: 0,
+            cm_candidates: std::ptr::null(),
+            cm_candidates_length: 0,
         }
+    }
+
+    #[test]
+    fn engine_settings_accept_a_host_route_and_keep_the_earlier_layout_working() {
+        // The first release's size is still accepted; the appended candidate list is then simply absent.
+        let prefix_only = ScEngineSettings {
+            struct_size: MIN_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            ..zeroed_settings()
+        };
+        let mut engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&prefix_only, &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A malformed candidate list is a caller error, whether the port is not a number, the host is empty,
+        // the port is zero, or the entry has no port at all.
+        let malformed = [
+            "cm.invalid:not-a-port",
+            ":27017",
+            "cm.invalid:0",
+            "cm.invalid",
+        ];
+        for entry in malformed {
+            let settings = ScEngineSettings {
+                struct_size: FULL_ENGINE_SETTINGS_SIZE,
+                event_capacity: 8,
+                session_mode: sc_session_mode::ANONYMOUS,
+                trust_roots_pem: b"x".as_ptr(),
+                trust_roots_length: 1,
+                cm_candidates: entry.as_ptr(),
+                cm_candidates_length: entry.len(),
+                ..zeroed_settings()
+            };
+            assert_eq!(
+                unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+                ScStatus::InvalidArgument,
+                "candidate {entry} must be rejected"
+            );
+        }
+
+        // A well-formed list parses, including a bracketed IPv6 literal and a comment line.
+        let list = "# route supplied by the host\n127.0.0.1:27017\n[::1]:27018\n";
+        let parsed = parse_cm_candidates(list.as_ptr(), list.len()).expect("parsed");
+        assert_eq!(
+            parsed,
+            vec![
+                ("127.0.0.1".to_owned(), 27017),
+                ("::1".to_owned(), 27018)
+            ]
+        );
+        assert!(parse_cm_candidates(std::ptr::null(), 0).expect("empty").is_empty());
     }
 
     #[test]

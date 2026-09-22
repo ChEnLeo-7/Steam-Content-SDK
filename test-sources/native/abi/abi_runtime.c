@@ -128,5 +128,18 @@ int main(void) {
   if (sc_engine_get_info(settings_engine, &settings_info) != SC_STATUS_OK) return 49;
   if (expect((settings_info.capabilities & SC_CAPABILITY_SESSION) == 0, 50)) return 50;
   if (sc_engine_release(settings_engine) != SC_STATUS_OK) return 51;
+
+  /* A host route replaces discovery: a malformed candidate is a caller error, and the first-release size
+     keeps working with the appended fields absent. */
+  settings.struct_size = (uint32_t)sizeof(settings);
+  settings.cm_candidates = (const uint8_t*)"cm.invalid:not-a-port";
+  settings.cm_candidates_length = 22;
+  if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_INVALID_ARGUMENT)
+    return 52;
+  settings.cm_candidates = NULL;
+  settings.cm_candidates_length = 0;
+  settings.struct_size = 64;
+  if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_OK) return 53;
+  if (sc_engine_release(settings_engine) != SC_STATUS_OK) return 54;
   return 0;
 }

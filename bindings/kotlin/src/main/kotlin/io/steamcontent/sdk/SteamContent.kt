@@ -22,7 +22,9 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * must not run on a UI thread. [trustRootsPem] is required in that case; there is no permissive or
      * plaintext fallback.
      */
-    data class SessionOptions(
+    data class SessionOptions
+    @JvmOverloads
+    constructor(
         val eventCapacity: Int = DEFAULT_EVENT_CAPACITY,
         val trustRootsPem: ByteArray? = null,
         val sessionMode: Int = SessionMode.NONE,
@@ -33,6 +35,11 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val readTimeoutMs: Int = 0,
         val writeTimeoutMs: Int = 0,
         val handshakeTimeoutMs: Int = 0,
+        /**
+         * Newline-separated `host:port` CM endpoints. A non-empty list skips discovery entirely, which is how
+         * a host supplies its own route (for example a local transport bridge).
+         */
+        val cmCandidates: String? = null,
     )
 
     /** What the library and this engine negotiated (ADR 0024). */
@@ -87,6 +94,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     readTimeoutMs = options.readTimeoutMs,
                     writeTimeoutMs = options.writeTimeoutMs,
                     handshakeTimeoutMs = options.handshakeTimeoutMs,
+                    cmCandidates = options.cmCandidates?.toByteArray(Charsets.UTF_8),
                 )
             return SteamContentEngine(token)
         }
@@ -481,6 +489,7 @@ internal object NativeBindings {
         readTimeoutMs: Int,
         writeTimeoutMs: Int,
         handshakeTimeoutMs: Int,
+        cmCandidates: ByteArray?,
     ): Long
     @JvmSynthetic external fun sessionCreate(handle: Long): Long
     @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray
