@@ -14,7 +14,8 @@ use sc_protocol::{
     fetch_cm_directory, AsyncCmChannel, AsyncCmDirectoryConfig, AsyncHeartbeatPolicy,
     AsyncSteam3TcpChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig, AsyncWssChannel,
     AsyncWssChannelConfig, CmClientConfig, CmDirectoryLimits, CmDiscovery, CmEndpoint, CmTransport,
-    DiscoveryCandidate, DiscoveryConnectPolicy, Steam3ChannelConfig, TcpEnvelopeLimits,
+    DiscoveryCandidate, DiscoveryConnectPolicy, ProxyEndpoint, Steam3ChannelConfig,
+    TcpEnvelopeLimits,
 };
 use sc_types::{ErrorCode, SdkError};
 
@@ -60,6 +61,8 @@ pub enum SessionBootstrapFailure {
     DiscoveryFailed,
     /// A host-supplied CM candidate is not a usable endpoint.
     InvalidCandidate,
+    /// A host-supplied proxy is not a usable endpoint.
+    InvalidProxy,
     /// The transport could not be configured for the chosen transport.
     ChannelFailed,
 }
@@ -72,6 +75,7 @@ impl SessionBootstrapFailure {
             Self::InvalidTrustRoots => "session bootstrap trust roots are not a usable PEM bundle",
             Self::DiscoveryFailed => "CM discovery did not return a usable endpoint set",
             Self::InvalidCandidate => "a session bootstrap candidate is not a usable endpoint",
+            Self::InvalidProxy => "the session bootstrap proxy is not a usable endpoint",
             Self::ChannelFailed => "the CM channel could not be configured",
         }
     }
@@ -79,9 +83,10 @@ impl SessionBootstrapFailure {
     /// The error code a binding should report for this failure.
     pub const fn error_code(self) -> ErrorCode {
         match self {
-            Self::EmptyTrustRoots | Self::InvalidTrustRoots | Self::InvalidCandidate => {
-                ErrorCode::InvalidInput
-            }
+            Self::EmptyTrustRoots
+            | Self::InvalidTrustRoots
+            | Self::InvalidCandidate
+            | Self::InvalidProxy => ErrorCode::InvalidInput,
             Self::DiscoveryFailed | Self::ChannelFailed => ErrorCode::NetworkTimeout,
         }
     }
@@ -115,6 +120,12 @@ pub struct SessionBootstrap {
     /// run without any directory request, which is the only way to work on a network where the directory host
     /// is blocked.
     pub candidates: Vec<(String, u16)>,
+    /// Host-supplied HTTP proxy for the CM transport, when the network only passes one.
+    ///
+    /// The SDK never reads proxy environment variables and never guesses an endpoint. Only the TLS and
+    /// WebSocket transports use it: a `CONNECT` names the CM authority, and TLS still runs end to end to the
+    /// origin, so certificate verification and the WebSocket upgrade inside it are unchanged.
+    pub cm_proxy: Option<ProxyEndpoint>,
 }
 
 impl Default for SessionBootstrap {
@@ -130,6 +141,7 @@ impl Default for SessionBootstrap {
             write_timeout: Duration::from_secs(30),
             heartbeat: None,
             candidates: Vec::new(),
+            cm_proxy: None,
         }
     }
 }
@@ -175,6 +187,12 @@ impl SessionBootstrap {
         let tls =
             AsyncTlsTcpChannelConfig::from_root_certificates(tcp, self.handshake_timeout, roots)
                 .map_err(|_| SessionBootstrapFailure::InvalidTrustRoots)?;
+        // The proxy applies to the directory fetch as well: a host route that exists because the origin is
+        // unreachable directly is the route discovery has to use too.
+        let tls = match self.cm_proxy.clone() {
+            Some(proxy) => tls.with_proxy(proxy),
+            None => tls,
+        };
         let discovery = if self.candidates.is_empty() {
             let directory_config =
                 AsyncCmDirectoryConfig::new(tls.clone(), CmDirectoryLimits::default())
@@ -313,5 +331,29 @@ mod tests {
             !failure.reason().contains("WALLHUB-TRUST-BUNDLE-MARKER"),
             "a bootstrap reason must never carry host trust bytes"
         );
+    }
+
+    #[test]
+    fn a_proxy_is_optional_and_its_authorization_is_never_echoed() {
+        assert!(SessionBootstrap::default().cm_proxy.is_none());
+        let proxy = ProxyEndpoint::new("127.0.0.1", 8080)
+            .unwrap()
+            .with_authorization("Basic dXNlcjpwYXNz")
+            .unwrap();
+        let bootstrap = SessionBootstrap {
+            cm_proxy: Some(proxy),
+            ..SessionBootstrap::default()
+        };
+        assert!(bootstrap.cm_proxy.as_ref().unwrap().has_authorization());
+        let rendered = format!("{bootstrap:?}");
+        assert!(
+            !rendered.contains("dXNlcjpwYXNz"),
+            "a bootstrap debug rendering must never carry a proxy authorization"
+        );
+        assert_eq!(
+            SessionBootstrapFailure::InvalidProxy.error_code(),
+            ErrorCode::InvalidInput
+        );
+        assert!(!SessionBootstrapFailure::InvalidProxy.reason().is_empty());
     }
 }

@@ -58,6 +58,8 @@ pub enum AsyncTcpChannelError {
     #[cfg(feature = "tls")]
     Wss(AsyncWssChannelError),
     Io(io::Error),
+    /// A host-supplied proxy refused or could not carry the tunnel.
+    Proxy(super::ProxyTunnelError),
     ConnectTimeout,
     ReadTimeout,
     WriteTimeout,
@@ -243,6 +245,21 @@ impl fmt::Display for AsyncTcpChannelError {
             #[cfg(feature = "tls")]
             Self::Wss(error) => error.fmt(formatter),
             Self::Io(error) => write!(formatter, "async TCP I/O failed: {error}"),
+            Self::Proxy(error) => {
+                match error {
+                    // The endpoint and any authorization stay out of a diagnostic by construction.
+                    super::ProxyTunnelError::WriteTimeout => formatter
+                        .write_str("the configured proxy did not accept the tunnel request"),
+                    super::ProxyTunnelError::ReadTimeout => formatter
+                        .write_str("the configured proxy did not answer the tunnel request"),
+                    super::ProxyTunnelError::Rejected => {
+                        formatter.write_str("the configured proxy refused the tunnel")
+                    }
+                    super::ProxyTunnelError::Malformed => {
+                        formatter.write_str("the configured proxy answered an unusable response")
+                    }
+                }
+            }
             Self::ConnectTimeout => formatter.write_str("async TCP connect timed out"),
             Self::ReadTimeout => formatter.write_str("async TCP read timed out"),
             Self::WriteTimeout => formatter.write_str("async TCP write timed out"),
@@ -355,36 +372,64 @@ impl From<AsyncTcpChannelError> for AsyncTcpLinkError {
 pub(crate) async fn connect_tcp_stream(
     config: AsyncTcpChannelConfig,
     endpoint: &CmEndpoint,
+    proxy: Option<&super::ProxyEndpoint>,
 ) -> Result<TcpStream, AsyncTcpChannelError> {
-    let addresses = timeout(config.connect_timeout, lookup_host(endpoint.address()))
-        .await
-        .map_err(|_| AsyncTcpChannelError::ConnectTimeout)?
-        .map_err(AsyncTcpChannelError::Io)?
-        .take(usize::try_from(config.max_address_candidates).unwrap_or(usize::MAX));
+    // A proxy is connected to instead of the endpoint; the endpoint is then named in the tunnel request, so a
+    // host-supplied proxy never changes which origin the connection is bound to, only which path reaches it.
+    let (dial_host, dial_port) = match proxy {
+        Some(proxy) => (proxy.host().to_owned(), proxy.port()),
+        None => (endpoint.host().to_owned(), endpoint.port()),
+    };
+    let mut stream = None;
+    let addresses = timeout(
+        config.connect_timeout,
+        lookup_host(format!("{dial_host}:{dial_port}")),
+    )
+    .await
+    .map_err(|_| AsyncTcpChannelError::ConnectTimeout)?
+    .map_err(AsyncTcpChannelError::Io)?
+    .take(usize::try_from(config.max_address_candidates).unwrap_or(usize::MAX));
     let mut attempted = false;
     let mut last_error = None;
     for address in addresses {
         attempted = true;
         match timeout(config.connect_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                stream.set_nodelay(true).map_err(AsyncTcpChannelError::Io)?;
-                return Ok(stream);
+            Ok(Ok(connected)) => {
+                connected
+                    .set_nodelay(true)
+                    .map_err(AsyncTcpChannelError::Io)?;
+                stream = Some(connected);
+                break;
             }
             Ok(Err(error)) => last_error = Some(AsyncTcpChannelError::Io(error)),
             Err(_) => last_error = Some(AsyncTcpChannelError::ConnectTimeout),
         }
     }
-    if let Some(error) = last_error {
-        return Err(error);
+    let Some(mut stream) = stream else {
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+        return Err(AsyncTcpChannelError::Io(io::Error::new(
+            if attempted {
+                io::ErrorKind::ConnectionRefused
+            } else {
+                io::ErrorKind::AddrNotAvailable
+            },
+            "CM endpoint did not resolve to a usable address",
+        )));
+    };
+    if let Some(proxy) = proxy {
+        crate::proxy::open_tunnel(
+            &mut stream,
+            &endpoint.address(),
+            proxy,
+            config.write_timeout,
+            config.read_timeout,
+        )
+        .await
+        .map_err(AsyncTcpChannelError::Proxy)?;
     }
-    Err(AsyncTcpChannelError::Io(io::Error::new(
-        if attempted {
-            io::ErrorKind::ConnectionRefused
-        } else {
-            io::ErrorKind::AddrNotAvailable
-        },
-        "CM endpoint did not resolve to a usable address",
-    )))
+    Ok(stream)
 }
 
 impl From<TcpEnvelopeError> for AsyncTcpLinkError {
@@ -441,7 +486,7 @@ impl AsyncTcpChannel {
             ));
         }
         self.close();
-        self.stream = Some(connect_tcp_stream(self.config, endpoint).await?);
+        self.stream = Some(connect_tcp_stream(self.config, endpoint, None).await?);
         Ok(())
     }
 

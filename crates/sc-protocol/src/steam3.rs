@@ -293,7 +293,7 @@ impl AsyncSteam3TcpChannel {
             ));
         }
         self.close();
-        let stream = connect_tcp_stream(self.config.tcp, endpoint)
+        let stream = connect_tcp_stream(self.config.tcp, endpoint, None)
             .await
             .map_err(map_tcp_error)?;
         self.stream = Some(stream);

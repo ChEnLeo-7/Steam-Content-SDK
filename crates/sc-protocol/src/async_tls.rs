@@ -21,6 +21,7 @@ pub struct AsyncTlsTcpChannelConfig {
     tcp: AsyncTcpChannelConfig,
     handshake_timeout: Duration,
     client_config: Arc<ClientConfig>,
+    proxy: Option<super::ProxyEndpoint>,
 }
 
 impl fmt::Debug for AsyncTlsTcpChannelConfig {
@@ -30,6 +31,7 @@ impl fmt::Debug for AsyncTlsTcpChannelConfig {
             .field("tcp", &self.tcp)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("client_config", &"[REDACTED]")
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -56,6 +58,7 @@ impl AsyncTlsTcpChannelConfig {
             tcp,
             handshake_timeout,
             client_config,
+            proxy: None,
         };
         config.validate()?;
         Ok(config)
@@ -77,6 +80,21 @@ impl AsyncTlsTcpChannelConfig {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         Self::from_client_config(tcp, handshake_timeout, Arc::new(client_config))
+    }
+
+    /// Routes this channel through a host-supplied HTTP proxy.
+    ///
+    /// The proxy is connected to instead of the endpoint and receives one `CONNECT` for the endpoint's
+    /// authority; TLS then runs end to end to the origin, so certificate verification is unchanged and the
+    /// WebSocket upgrade inside it is untouched.
+    pub fn with_proxy(mut self, proxy: super::ProxyEndpoint) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// Returns the configured proxy, so a caller can assert what was applied.
+    pub fn proxy(&self) -> Option<&super::ProxyEndpoint> {
+        self.proxy.as_ref()
     }
 }
 
@@ -153,7 +171,7 @@ impl AsyncTlsTcpChannel {
             .unwrap_or(endpoint.host());
         let server_name = ServerName::try_from(server_host.to_owned())
             .map_err(|_| AsyncTcpChannelError::Tls(AsyncTlsChannelError::InvalidServerName))?;
-        let tcp = connect_tcp_stream(self.config.tcp, endpoint).await?;
+        let tcp = connect_tcp_stream(self.config.tcp, endpoint, self.config.proxy.as_ref()).await?;
         let connector = TlsConnector::from(self.config.client_config.clone());
         let stream = match timeout(
             self.config.handshake_timeout,
@@ -589,5 +607,106 @@ pub(crate) mod tests {
         assert!(!channel.is_connected());
         server.await.unwrap();
         assert!(format!("{:?}", channel.config()).contains("[REDACTED]"));
+    }
+
+    /// Proves a host-supplied proxy carries the CM TLS session end to end.
+    ///
+    /// The proxy is a loopback stand-in for the platform bridge: it must receive one `CONNECT` naming the CM
+    /// authority with the supplied authorization, and the certificate the channel verifies must still be the
+    /// origin's, because the tunnel is transparent to TLS.
+    #[tokio::test]
+    async fn a_host_supplied_proxy_carries_the_tls_session() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let origin_server = tokio::spawn(async move {
+            let (stream, _) = origin.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config());
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut request = [0_u8; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"hello");
+            stream.write_all(b"world").await.unwrap();
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let expected_authority = format!("localhost:{}", origin_address.port());
+        let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+        let proxy_server = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = client.read(&mut byte).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8(request).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(origin_address)
+                .await
+                .unwrap();
+            // The tunnel request is reported before relaying, so the assertion does not have to wait for the
+            // channel to close: the relay itself only ends when the client does.
+            let _ = request_sender.send(text);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let proxy = super::super::ProxyEndpoint::new("127.0.0.1", proxy_address.port())
+            .unwrap()
+            .with_authorization("Basic dXNlcjpwYXNz")
+            .unwrap();
+        let config = test_channel_config(Duration::from_secs(2)).with_proxy(proxy.clone());
+        assert_eq!(
+            config.proxy().map(|value| value.port()),
+            Some(proxy_address.port())
+        );
+        let endpoint =
+            CmEndpoint::new("localhost", origin_address.port(), CmTransport::Tcp).unwrap();
+        let mut channel = AsyncTlsTcpChannel::new(config).unwrap();
+        channel.connect(&endpoint).await.unwrap();
+        channel.send(b"hello").await.unwrap();
+        let mut response = [0_u8; 5];
+        let received = channel.receive(&mut response).await.unwrap();
+        assert_eq!(received, 5);
+        assert_eq!(&response, b"world");
+
+        let request = request_receiver.await.unwrap();
+        assert!(request.starts_with(&format!("CONNECT {expected_authority} HTTP/1.1\r\n")));
+        assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        origin_server.await.unwrap();
+        channel.shutdown().await.unwrap();
+        proxy_server.await.unwrap();
+    }
+
+    /// A proxy that refuses the tunnel is a proxy failure, never a certificate failure.
+    #[tokio::test]
+    async fn a_refusing_proxy_is_reported_before_tls() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut buffer = vec![0_u8; 512];
+            let _ = client.read(&mut buffer).await;
+            let _ = client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await;
+        });
+        let proxy = super::super::ProxyEndpoint::new("127.0.0.1", proxy_address.port()).unwrap();
+        let config = test_channel_config(Duration::from_secs(2)).with_proxy(proxy);
+        let endpoint = CmEndpoint::new("localhost", 27017, CmTransport::Tcp).unwrap();
+        let mut channel = AsyncTlsTcpChannel::new(config).unwrap();
+        assert!(matches!(
+            channel.connect(&endpoint).await,
+            Err(AsyncTcpChannelError::Proxy(
+                super::super::ProxyTunnelError::Rejected
+            ))
+        ));
+        assert!(!channel.is_connected());
     }
 }

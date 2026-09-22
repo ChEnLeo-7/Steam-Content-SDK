@@ -2953,6 +2953,9 @@ fn classify_connect_failure(error: &AsyncCmClientError) -> Option<DiscoveryFailu
     };
     match channel_error {
         super::AsyncTcpChannelError::ConnectTimeout => Some(DiscoveryFailure::ConnectTimeout),
+        // A host-supplied proxy that will not carry the tunnel is an operator-actionable route problem, not a
+        // protocol problem: the caller can fix the endpoint or drop it and let discovery run.
+        super::AsyncTcpChannelError::Proxy(_) => Some(DiscoveryFailure::RequiresCallerAction),
         super::AsyncTcpChannelError::UnsupportedTransport(_) => {
             Some(DiscoveryFailure::RequiresCallerAction)
         }

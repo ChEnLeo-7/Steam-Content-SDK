@@ -269,6 +269,7 @@ mod cm_directory;
 mod dispatch;
 #[cfg(feature = "tls")]
 mod http_upgrade;
+mod proxy;
 mod replay;
 mod router;
 mod steam3;
@@ -309,6 +310,7 @@ pub use http_upgrade::{
     build_upgrade_request, compute_websocket_accept, parse_upgrade_response, HttpUpgradeError,
     HttpUpgradeLimits, UpgradeRequest,
 };
+pub use proxy::{ProxyEndpoint, ProxyEndpointError, ProxyTunnelError};
 pub use replay::{ReplayDriver, ReplayDriverError, ReplayRequest};
 pub use router::{
     MessageRouter, PendingRoute, RouteError, RouteOutcome, RouterLimits, UnsolicitedMessage,
