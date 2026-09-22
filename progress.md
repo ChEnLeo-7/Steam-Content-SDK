@@ -2323,3 +2323,26 @@ the `DepotDownloader` seam: publish the AAR into a local Maven repository the An
 the adapter and the DI switch, and compare it against `wallhub-rust` for identical chunk inputs before
 anything is deleted. The LAN worker builds and the device installs the result. Session, content resolution,
 download control, Range streaming, and Workshop commands follow as later additive ABI slices.
+
+### Android adapter wired (local commit `5ef9db4`, not pushed)
+
+The Android repository now consumes the SDK AAR behind its existing `DepotDownloader` contract:
+
+- `sc-sdk-maven/repository/io/steamcontent/sdk/sc-content-android-preview/0.1.0/` holds the AAR (608 KiB,
+  arm64-v8a, both native libraries) and a hand-written POM; the directory is gitignored like `ksteam-maven/`,
+  and `settings.gradle.kts` resolves it as a local Maven repository.
+- `SteamContentSdkDepotDownloader` bridges `verifyChunk`/`decodeChunk` onto `SteamChunkCodec`. It declares
+  only `CHUNK_VERIFICATION` and `CHUNK_DECODE`, because `SteamContentTransfer.downloadChunk` already downloads
+  the encrypted chunk itself and calls `decodeChunk`, and it reports no capabilities when the native library
+  cannot be loaded, so an ABI the preview AAR does not ship degrades instead of failing silently.
+- `RepositoryModule` keeps the existing hybrid wrapper (failure accounting and re-probe) and selects the
+  engine from `BuildConfig.USE_SDK_DEPOT_CORE`, which comes from `-Pwallhub.useSdkDepotCore=true`. The default
+  stays on `wallhub-rust` until A/B parity evidence exists, per ADR 0020.
+- Because the DI provider injects both engines, even a default (flag-off) build instantiates the SDK engine
+  and therefore loads `libsc_content_jni.so` on the device, which is itself integration evidence.
+
+The LAN baseline build and the adapter build are requested through
+`/usr/local/bin/request-android-release-build --wait`, which syncs the repository to the Windows worker and
+returns the APK under `/root/builds`. The worker's own status line (`Building the Rust depot core`) confirms it
+runs `scripts/build-rust.sh` before `:app:assembleRelease`, so the application-local Rust core and the SDK AAR
+travel together in one artifact.
