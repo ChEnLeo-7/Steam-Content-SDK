@@ -79,9 +79,9 @@ impl SessionBootstrapFailure {
     /// The error code a binding should report for this failure.
     pub const fn error_code(self) -> ErrorCode {
         match self {
-            Self::EmptyTrustRoots
-            | Self::InvalidTrustRoots
-            | Self::InvalidCandidate => ErrorCode::InvalidInput,
+            Self::EmptyTrustRoots | Self::InvalidTrustRoots | Self::InvalidCandidate => {
+                ErrorCode::InvalidInput
+            }
             Self::DiscoveryFailed | Self::ChannelFailed => ErrorCode::NetworkTimeout,
         }
     }

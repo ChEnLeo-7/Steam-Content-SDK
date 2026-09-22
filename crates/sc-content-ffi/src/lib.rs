@@ -2121,12 +2121,11 @@ mod tests {
         let parsed = parse_cm_candidates(list.as_ptr(), list.len()).expect("parsed");
         assert_eq!(
             parsed,
-            vec![
-                ("127.0.0.1".to_owned(), 27017),
-                ("::1".to_owned(), 27018)
-            ]
+            vec![("127.0.0.1".to_owned(), 27017), ("::1".to_owned(), 27018)]
         );
-        assert!(parse_cm_candidates(std::ptr::null(), 0).expect("empty").is_empty());
+        assert!(parse_cm_candidates(std::ptr::null(), 0)
+            .expect("empty")
+            .is_empty());
     }
 
     #[test]
