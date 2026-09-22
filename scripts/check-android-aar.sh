@@ -5,13 +5,13 @@ export PATH="/root/.cargo/bin:/opt/android-sdk/platform-tools:${PATH}"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/27.0.12077973}"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang}"
 # `ring` and other build-script crates compile C/assembly through cc-rs, which reads the
 # `CC_<target>`/`CXX_<target>`/`AR_<target>` variables rather than the cargo linker variable,
 # so the NDK tools must also be exported under those names for the cross build to succeed.
 ndk_bin="$(dirname "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}")"
 export CC_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
-export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android31-clang++"
+export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android26-clang++"
 export AR_aarch64_linux_android="${ndk_bin}/llvm-ar"
 export CARGO_TARGET_DIR="${PWD}/target/build/android-aar/rust"
 export GRADLE_USER_HOME="${PWD}/target/build/android-aar/gradle-user-home"
