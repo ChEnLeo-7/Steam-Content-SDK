@@ -2402,6 +2402,16 @@ travel together in one artifact.
   or download failure anywhere in the run, and the download manager lists the item under 已完成. Every one of
   those chunks was decrypted, decompressed, and Adler-32 verified by `sc_depot` through `SteamChunkCodec`
   inside the WallHub process, on real Steam CDN content.
+- **Scope of that artifact, stated precisely so it is not overstated:** the only SDK code the application
+  drives is the chunk codec. It calls `SteamContentEngine.nativeAbiMajor()` for the ABI check and then
+  `SteamChunkCodec.verify`/`decode`; it never calls `SteamContentEngine.create()` or any command, because the
+  AAR exposes no session, resolution, download, Range, or Workshop entry point. Login/session, PICS, Depot Key,
+  Manifest Request Code, CDN authorization, Manifest fetch and parse, chunk HTTP download, retry/checkpoint
+  persistence, scheduling, and all Workshop services still run through the old backend (patched kSteam `r50`
+  plus Kotlin `KSteamSessionRepository`/`SteamContentTransfer`), and `libwallhub_rust.so` is still packaged for
+  all four ABIs and still owns ETC2 compression. The Rust session/protocol/CDN/Range code that exists in this
+  repository is linked into `libsc_content_ffi.so` but has no C ABI entry point yet, so it is compiled and
+  unreachable rather than in use.
 - This closes the first Stage 7 increment: an opt-in SDK backend behind the existing `DepotDownloader`
   contract, with `wallhub-rust` still the default and still present as the rollback. What is not yet proven is
   the paired A/B comparison (same item through both engines with compared output trees) and every capability
