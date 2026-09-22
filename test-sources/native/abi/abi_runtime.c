@@ -28,5 +28,36 @@ int main(void) {
   if (sc_engine_create(NULL, &engine) != SC_STATUS_OK || engine == 0) return 12;
   if (sc_engine_release(engine) != SC_STATUS_OK) return 13;
   if (sc_engine_release(engine) != SC_STATUS_INVALID_HANDLE) return 14;
+
+  /* Chunk content primitives: the checksum rule, the verify answer, and a stored decode. */
+  const uint8_t chunk[] = "wallhub chunk fixture";
+  const size_t chunk_length = sizeof(chunk) - 1;
+  uint32_t checksum = 0;
+  if (sc_chunk_checksum(chunk, chunk_length, &checksum) != SC_STATUS_OK) return 15;
+  if (expect(checksum != 0, 16)) return 16;
+
+  uint8_t matches = 0;
+  if (sc_chunk_verify(chunk, chunk_length, checksum, &matches) != SC_STATUS_OK) return 17;
+  if (expect(matches == 1, 18)) return 18;
+  if (sc_chunk_verify(chunk, chunk_length, checksum ^ 1u, &matches) != SC_STATUS_OK) return 19;
+  if (expect(matches == 0, 20)) return 20;
+
+  uint8_t decoded[32] = {0};
+  size_t written = 0;
+  if (sc_chunk_decode(chunk, chunk_length, NULL, 0, checksum, (uint32_t)chunk_length, decoded,
+                      sizeof(decoded), &written) != SC_STATUS_OK)
+    return 21;
+  if (expect(written == chunk_length && memcmp(decoded, chunk, chunk_length) == 0, 22)) return 22;
+
+  /* A short buffer reports the required length and leaves the caller's bytes untouched. */
+  uint8_t tiny[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+  written = 0;
+  if (sc_chunk_decode(chunk, chunk_length, NULL, 0, checksum, (uint32_t)chunk_length, tiny,
+                      sizeof(tiny), &written) != SC_STATUS_BUFFER_TOO_SMALL)
+    return 23;
+  if (expect(written == chunk_length, 24)) return 24;
+  for (size_t index = 0; index < sizeof(tiny); ++index) {
+    if (tiny[index] != 0xAA) return 25;
+  }
   return 0;
 }

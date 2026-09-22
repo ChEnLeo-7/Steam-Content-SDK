@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.os.Bundle;
 import android.util.Log;
 import io.steamcontent.sdk.PreviewStream;
+import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamContentEngine;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -73,6 +74,25 @@ public final class ConformanceInstrumentation extends Instrumentation {
 
         expectIllegalState(engine::start, "closed engine accepted start");
         engine.close();
+
+        // Chunk content primitives: a stored payload round-trips and the checksum rule is the
+        // documented Steam Adler-32 variant, so a mismatch is detected rather than accepted.
+        byte[] chunk = "wallhub chunk fixture payload".getBytes(StandardCharsets.US_ASCII);
+        int checksum = SteamChunkCodec.checksum(chunk);
+        require(SteamChunkCodec.verify(chunk, checksum), "checksum verify rejected matching bytes");
+        require(!SteamChunkCodec.verify(chunk, checksum ^ 0x1), "checksum verify accepted a mismatch");
+        byte[] decoded = SteamChunkCodec.decode(chunk, new byte[0], checksum, chunk.length);
+        require(Arrays.equals(decoded, chunk), "chunk decode changed stored bytes");
+        require(
+            SteamChunkCodec.decode(chunk, new byte[0], checksum, chunk.length).length == chunk.length,
+            "chunk decode returned the wrong length"
+        );
+        try {
+            SteamChunkCodec.decode(chunk, new byte[0], checksum ^ 0x1, chunk.length);
+            throw new AssertionError("chunk decode accepted a mismatched checksum");
+        } catch (IllegalStateException expected) {
+            // The native layer reports a checksum disagreement as a typed failure.
+        }
     }
 
     private static void expectIllegalState(Runnable action, String message) {

@@ -86,5 +86,17 @@ adb -s "${serial}" install -r "${apk}" >/dev/null
 installed=1
 output_text="$(adb -s "${serial}" shell am instrument -w "${runner}")"
 printf '%s\n' "${output_text}"
+if grep -Fq 'SC_ANDROID_AAR_DEVICE_RUNTIME_FAILED' <<<"${output_text}" ||
+  grep -Fq 'INSTRUMENTATION_FAILED' <<<"${output_text}" ||
+  grep -Fq 'INSTRUMENTATION_ABORTED' <<<"${output_text}"; then
+  printf '%s\n' "device conformance reported a failure" >&2
+  exit 1
+fi
 grep -F 'SC_ANDROID_AAR_DEVICE_RUNTIME_OK' <<<"${output_text}"
-grep -F 'INSTRUMENTATION_CODE: -1' <<<"${output_text}"
+# The instrumentation only prints the success line after every assertion passed, and prints the
+# FAILED line instead when one did not. `am instrument` on API 36 reports the result bundle in its
+# raw status format and no longer emits the legacy `INSTRUMENTATION_CODE` trailer, so that trailer is
+# accepted when present rather than required.
+if grep -Fq 'INSTRUMENTATION_CODE' <<<"${output_text}"; then
+  grep -F 'INSTRUMENTATION_CODE: -1' <<<"${output_text}"
+fi

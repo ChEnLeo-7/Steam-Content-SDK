@@ -24,7 +24,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 1,
+  SC_ABI_MINOR = 2,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -35,6 +35,7 @@ enum {
   SC_STATUS_INTERNAL = 5,
   SC_STATUS_PANIC = 6,
   SC_STATUS_EVENT_OVERFLOW = 7,
+  SC_STATUS_BUFFER_TOO_SMALL = 8,
 };
 
 typedef struct sc_version {
@@ -72,6 +73,13 @@ SC_API sc_status sc_stream_release(sc_stream_handle stream);
 SC_API sc_status sc_event_poll(sc_engine_handle engine, sc_event* out, uint32_t timeout_ms);
 SC_API sc_status sc_last_error_message(uint8_t* buffer, size_t capacity, size_t* out_length);
 SC_API sc_status sc_handle_release(uint64_t handle, uint32_t kind);
+SC_API sc_status sc_chunk_checksum(const uint8_t* data, size_t length, uint32_t* out_checksum);
+SC_API sc_status sc_chunk_verify(const uint8_t* data, size_t length, uint32_t expected_checksum,
+                                 uint8_t* out_matches);
+SC_API sc_status sc_chunk_decode(const uint8_t* encrypted, size_t length, const uint8_t* key,
+                                 size_t key_length, uint32_t expected_checksum,
+                                 uint32_t uncompressed_length, uint8_t* out, size_t out_capacity,
+                                 size_t* out_length);
 
 #ifdef __cplusplus
 }

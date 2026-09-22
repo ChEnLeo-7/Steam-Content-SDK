@@ -141,6 +141,50 @@ object EventKind {
     const val ENGINE_CLOSED: Int = 7
 }
 
+/**
+ * Preview JVM wrapper over the C ABI's chunk content primitives.
+ *
+ * These calls are pure computation over caller memory: no engine handle, no session, and no network. A
+ * caller that already holds an encrypted depot chunk, its AES-256 key, the checksum the manifest states for
+ * the decompressed bytes, and the uncompressed length can decode it without assembling any other SDK state,
+ * which lets a host keep ownership of HTTP transport and CDN authorization.
+ */
+object SteamChunkCodec {
+    /** Steam's Adler-32 variant, the checksum a manifest states for decompressed chunk bytes. */
+    @JvmStatic
+    fun checksum(data: ByteArray): Int {
+        NativeBindings.load()
+        return NativeBindings.chunkChecksum(data)
+    }
+
+    /** Reports whether [data] already matches [expectedChecksum]. */
+    @JvmStatic
+    fun verify(data: ByteArray, expectedChecksum: Int): Boolean {
+        NativeBindings.load()
+        return NativeBindings.chunkVerify(data, expectedChecksum)
+    }
+
+    /**
+     * Decrypts and decompresses one depot chunk.
+     *
+     * [key] is empty for a plaintext payload or 32 bytes for AES-256. The container is read from the
+     * decrypted first four bytes. Returns exactly [uncompressedLength] bytes and throws when the checksum or
+     * the decoded length disagrees with the stated values.
+     */
+    @JvmStatic
+    fun decode(
+        encrypted: ByteArray,
+        key: ByteArray,
+        expectedChecksum: Int,
+        uncompressedLength: Int,
+    ): ByteArray {
+        require(uncompressedLength >= 0) { "uncompressedLength must not be negative" }
+        require(key.isEmpty() || key.size == 32) { "key must be empty or 32 bytes" }
+        NativeBindings.load()
+        return NativeBindings.chunkDecode(encrypted, key, expectedChecksum, uncompressedLength)
+    }
+}
+
 internal object NativeBindings {
     @Volatile private var loaded = false
 
@@ -161,4 +205,12 @@ internal object NativeBindings {
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
     @JvmSynthetic external fun streamCancel(handle: Long)
     @JvmSynthetic external fun streamRelease(handle: Long)
+    @JvmSynthetic external fun chunkChecksum(data: ByteArray): Int
+    @JvmSynthetic external fun chunkVerify(data: ByteArray, expectedChecksum: Int): Boolean
+    @JvmSynthetic external fun chunkDecode(
+        encrypted: ByteArray,
+        key: ByteArray,
+        expectedChecksum: Int,
+        uncompressedLength: Int,
+    ): ByteArray
 }

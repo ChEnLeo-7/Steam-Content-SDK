@@ -10,7 +10,7 @@ Every row in the verification section below names a command that was actually ru
 Rows that could not be run say so with the reason, and no check is reported as passing unless it was
 observed to pass here.
 
-Last updated: 2026-09-19
+Last updated: 2026-09-22
 
 ## Current Status
 
@@ -2261,3 +2261,65 @@ What is left in Phase 9 is therefore a decision list rather than a coding list: 
 (needs the file-selection strings), comments (needs the community schema path), a favorite operation (needs a
 mechanism that is not `Vote` and not the `favorited` count), and a permitted live smoke for subscription,
 which the SDK implements and deliberately does not exercise against the account.
+
+## 2026-09-22: Schema Decisions, The Android Build Path, And The First Chunk ABI Slice
+
+The operator delegated the remaining schema decisions ("schema 决策你替我做"), provided the LAN Windows
+Gradle worker and an ADB device, and directed that WallHub for Android integration is the priority. The
+paragraph above is superseded where it disagrees with what follows: reading the approved file showed that the
+file-selection strings and the favorite mechanism were already inside the locked closure.
+
+### Schema decisions (recorded in `docs/schema-review-request-workshop.md`)
+
+- **Comments approved.** `steam/steammessages_community.steamclient.proto`
+  (`31badd37ceabfba0ae75455a1475fd03487c88a7d29fc0ffd99ef9d4a088e2a9`) is added to
+  `tools/schema/schema-lock.json`; it imports no new file. WallHub for Android ships a user-visible Comments
+  tab and `docs/adr/0020` lists comments as required, so this is a requirement rather than an option.
+- **Favorite, subscription, author items, and personal lists need no new path.** They are inside the
+  already-approved published-file file: favorite through `AddAppRelationship` / `RemoveAppRelationship` /
+  `GetAppRelationships`, subscription state through `AreFilesInSubscriptionList` and
+  `Subscribe` / `Unsubscribe` / `CanSubscribe`, and author/personal collections through `GetUserFiles`
+  with `steamid` and the `type` / `sortmethod` selectors (`myfiles`, `myfavorites`, `mysubscriptions`,
+  `myvotes`) that the file documents at fields 6 and 7.
+- **Profile, persona, playtime, and owned-games deferred.** They are outside the approved closure and outside
+  ADR 0020's binding capability list, and the Android product degrades to placeholder author labels without
+  them. `steam/steammessages_player.steamclient.proto` exists at the pinned commit but is deliberately not
+  locked.
+- **Personal uploaded items deferred.** No Android client surface requests the signed-in user's own files.
+- Evidence: `node tools/schema/fetch.js fetch` verified 17 locked files at the pinned commit, and
+  `./scripts/check-schema.sh` reports "schema lock valid; 15 schema paths approved" with 15/15 harness
+  self-tests passing.
+
+### Android build path
+
+- Gradle 8.12.1 is now unpacked under the path `scripts/check-android-aar.sh` expects, so the isolated AAR
+  preview builds in this environment; the earlier env-skip was a missing distribution, not a code defect.
+- `scripts/check-android-aar.sh` had to export `CC_/CXX_/AR_aarch64_linux_android`. `ring`'s build script
+  compiles C through cc-rs, which reads those variables instead of the cargo linker variable, so the cross
+  build failed with "failed to find tool aarch64-linux-android-clang" until they were set. With the fix the
+  AAR builds and reports `SC_ANDROID_AAR_BUILD_OK`.
+- The device harness runs on the provided target - OnePlus 5T, Android 16 / API 36, `arm64-v8a` - and prints
+  `SC_ANDROID_AAR_DEVICE_RUNTIME_OK abi=0`. `am instrument` on API 36 reports the result bundle in its raw
+  status format and no longer emits the legacy `INSTRUMENTATION_CODE` trailer, so the script now fails on the
+  instrumentation's own failure line and requires its success line, treating the trailer as optional when a
+  device still prints it.
+
+### First C ABI slice for the Android data plane (ADR 0022)
+
+- `docs/adr/0022-c-abi-chunk-content-primitives.md` records the additive minor release: `sc_chunk_checksum`,
+  `sc_chunk_verify`, `sc_chunk_decode`, the new `SC_STATUS_BUFFER_TOO_SMALL = 8`, ABI minor 2.
+- The functions are pure computation over caller buffers - no handle, no session, no network - which lets the
+  Android host keep its HTTP transport and CDN authorization while the SDK owns the Steam rule. That maps
+  directly onto WallHub for Android's existing `DepotDownloader` seam (`verifyChunk`, `decodeChunk`), whose
+  only implementation today is the application-local `wallhub-rust` crate.
+- Evidence: `cargo test -p sc-content-ffi` passes 13 tests (4 new), the C runtime conformance program
+  exercises the three functions, the AAR builds with the new symbols, and the on-device conformance run
+  decodes a chunk, rejects a mismatched checksum, and reports `SC_ANDROID_AAR_DEVICE_RUNTIME_OK`.
+
+### Next
+
+WallHub for Android gains the SDK as an opt-in backend behind existing repository contracts, beginning with
+the `DepotDownloader` seam: publish the AAR into a local Maven repository the Android build can resolve, add
+the adapter and the DI switch, and compare it against `wallhub-rust` for identical chunk inputs before
+anything is deleted. The LAN worker builds and the device installs the result. Session, content resolution,
+download control, Range streaming, and Workshop commands follow as later additive ABI slices.

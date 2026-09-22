@@ -6,14 +6,16 @@
 //! download state remains in `sc-storage` and is never represented by a native handle.
 
 use sc_content::{ContentEngine, ContentEngineOptions};
+use sc_depot::{chunk_checksum, decode_chunk_auto, DecodeLimits};
 use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
+use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 1;
+const ABI_MINOR: u16 = 2;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -29,6 +31,7 @@ pub enum ScStatus {
     Internal = 5,
     Panic = 6,
     EventOverflow = 7,
+    BufferTooSmall = 8,
 }
 
 /// Runtime ABI version.
@@ -789,6 +792,178 @@ pub unsafe extern "C" fn sc_handle_release(handle: u64, kind: u32) -> ScStatus {
     })
 }
 
+/// Returns Steam's Adler-32 variant of a decompressed chunk payload.
+///
+/// A manifest states this checksum for the **decompressed** chunk bytes, so a caller that holds
+/// decoded bytes compares them with one rule instead of reimplementing the variant.
+///
+/// # Safety
+/// `data` must point to `length` readable bytes when `length` is non-zero, and `out_checksum` must
+/// point to writable storage for one `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_chunk_checksum(
+    data: *const u8,
+    length: usize,
+    out_checksum: *mut u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_checksum.is_null() {
+            set_error("chunk checksum output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let bytes = match input_bytes(data, length, "chunk") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        unsafe { *out_checksum = chunk_checksum(bytes) };
+        ScStatus::Ok
+    })
+}
+
+/// Reports whether bytes already match an expected chunk checksum.
+///
+/// Writes `1` for a match and `0` for a mismatch. The output is left untouched when the call fails.
+///
+/// # Safety
+/// `data` must point to `length` readable bytes when `length` is non-zero, and `out_matches` must
+/// point to writable storage for one `u8`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_chunk_verify(
+    data: *const u8,
+    length: usize,
+    expected_checksum: u32,
+    out_matches: *mut u8,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_matches.is_null() {
+            set_error("chunk verify output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let bytes = match input_bytes(data, length, "chunk") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let matches = chunk_checksum(bytes) == expected_checksum;
+        unsafe { *out_matches = u8::from(matches) };
+        ScStatus::Ok
+    })
+}
+
+/// Decrypts, decompresses, and verifies one depot chunk into a caller-owned buffer.
+///
+/// `key_length` must be 0 (a payload that is already plaintext) or 32 (AES-256). The compression
+/// container is read from the decrypted first four bytes (`VSZa`, `VZa`, `PK\x03\x04`) and the
+/// decompressed bytes must hash to `expected_checksum` and be exactly `uncompressed_length` long.
+/// Output is written only on success; when the buffer is too small the call returns
+/// `SC_STATUS_BUFFER_TOO_SMALL` and reports the required length so the caller can retry.
+///
+/// # Safety
+/// `encrypted` must point to `length` readable bytes when `length` is non-zero, `key` must point to
+/// 32 readable bytes when `key_length` is 32, `out` must point to `out_capacity` writable bytes when
+/// `out_capacity` is non-zero, and `out_length` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_chunk_decode(
+    encrypted: *const u8,
+    length: usize,
+    key: *const u8,
+    key_length: usize,
+    expected_checksum: u32,
+    uncompressed_length: u32,
+    out: *mut u8,
+    out_capacity: usize,
+    out_length: *mut usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("chunk decode length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        unsafe { *out_length = 0 };
+        let payload = match input_bytes(encrypted, length, "encrypted chunk") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if out_capacity != 0 && out.is_null() {
+            set_error("chunk decode output is null for a non-zero capacity");
+            return ScStatus::InvalidArgument;
+        }
+        let key_bytes: Option<[u8; 32]> = match key_length {
+            0 => None,
+            32 => {
+                if key.is_null() {
+                    set_error("chunk key is null for a 32-byte key length");
+                    return ScStatus::InvalidArgument;
+                }
+                let mut buffer = [0_u8; 32];
+                unsafe { std::ptr::copy_nonoverlapping(key, buffer.as_mut_ptr(), 32) };
+                Some(buffer)
+            }
+            _ => {
+                set_error("chunk key length must be 0 or 32");
+                return ScStatus::InvalidArgument;
+            }
+        };
+        let compressed_size = match u64::try_from(length) {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("encrypted chunk length does not fit in 64 bits");
+                return ScStatus::InvalidArgument;
+            }
+        };
+        let metadata = ManifestChunk {
+            id: ChunkId::from_bytes([0_u8; 20]),
+            offset: 0,
+            compressed_size,
+            uncompressed_size: u64::from(uncompressed_length),
+            checksum: expected_checksum,
+            // A real depot manifest carries no compression field, so the payload declares the
+            // container itself and this placeholder selects the self-describing path.
+            compression: ChunkCompression::Stored,
+        };
+        let decoded = match decode_chunk_auto(
+            payload,
+            &metadata,
+            key_bytes.as_ref(),
+            DecodeLimits::default(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+        };
+        if decoded.len() > out_capacity {
+            unsafe { *out_length = decoded.len() };
+            set_error("chunk decode buffer is too small");
+            return ScStatus::BufferTooSmall;
+        }
+        if !decoded.is_empty() {
+            unsafe { std::ptr::copy_nonoverlapping(decoded.as_ptr(), out, decoded.len()) };
+        }
+        unsafe { *out_length = decoded.len() };
+        ScStatus::Ok
+    })
+}
+
+/// Borrows a caller byte span, rejecting a null pointer for non-empty input.
+///
+/// # Safety
+/// The caller guarantees that `data` points to `length` readable bytes when `length` is non-zero.
+unsafe fn input_bytes<'a>(
+    data: *const u8,
+    length: usize,
+    label: &str,
+) -> Result<&'a [u8], ScStatus> {
+    if length != 0 && data.is_null() {
+        set_error(format!("{label} data is null for non-empty input"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    if length == 0 {
+        return Ok(&[]);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data, length) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +1297,176 @@ mod tests {
         assert_eq!(unsafe { sc_task_release(first) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(second) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn chunk_checksum_and_verify_answer_with_one_steam_rule() {
+        let payload = b"wallhub chunk fixture payload";
+        assert_eq!(
+            unsafe { sc_chunk_checksum(std::ptr::null(), 0, &mut 0_u32) },
+            ScStatus::Ok
+        );
+        let mut actual = 0_u32;
+        assert_eq!(
+            unsafe { sc_chunk_checksum(payload.as_ptr(), payload.len(), &mut actual) },
+            ScStatus::Ok
+        );
+        assert_eq!(actual, sc_depot::chunk_checksum(payload));
+
+        let mut matches = 0xAA_u8;
+        assert_eq!(
+            unsafe { sc_chunk_verify(payload.as_ptr(), payload.len(), actual, &mut matches) },
+            ScStatus::Ok
+        );
+        assert_eq!(matches, 1);
+        assert_eq!(
+            unsafe {
+                sc_chunk_verify(
+                    payload.as_ptr(),
+                    payload.len(),
+                    actual.wrapping_add(1),
+                    &mut matches,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(matches, 0);
+
+        // A rejected call leaves the caller's output untouched.
+        let mut untouched = 0xAA_u8;
+        assert_eq!(
+            unsafe { sc_chunk_verify(std::ptr::null(), 4, actual, &mut untouched) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(untouched, 0xAA);
+    }
+
+    #[test]
+    fn chunk_decode_round_trips_plaintext_and_encrypted_payloads() {
+        let key = [7_u8; 32];
+        let iv = [9_u8; 16];
+        let plaintext = b"wallhub chunk fixture payload".to_vec();
+        let checksum = sc_depot::chunk_checksum(&plaintext);
+        let uncompressed = u32::try_from(plaintext.len()).unwrap();
+
+        // A payload without a container magic is stored bytes, with and without a key.
+        for encrypted in [
+            plaintext.clone(),
+            sc_depot::encrypt_chunk_for_fixture(&plaintext, &key, &iv).unwrap(),
+        ] {
+            let key_bytes: &[u8] = if encrypted == plaintext { &[] } else { &key };
+            let mut buffer = vec![0xAA_u8; plaintext.len() + 8];
+            let mut written = usize::MAX;
+            let status = unsafe {
+                sc_chunk_decode(
+                    encrypted.as_ptr(),
+                    encrypted.len(),
+                    key_bytes.as_ptr(),
+                    key_bytes.len(),
+                    checksum,
+                    uncompressed,
+                    buffer.as_mut_ptr(),
+                    plaintext.len(),
+                    &mut written,
+                )
+            };
+            assert_eq!(status, ScStatus::Ok);
+            assert_eq!(written, plaintext.len());
+            assert_eq!(&buffer[..written], plaintext.as_slice());
+            for byte in &buffer[plaintext.len()..] {
+                assert_eq!(*byte, 0xAA, "decode wrote past its reported length");
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_decode_reports_required_length_without_partial_output() {
+        let plaintext = b"wallhub short buffer fixture".to_vec();
+        let checksum = sc_depot::chunk_checksum(&plaintext);
+        let mut buffer = vec![0xAA_u8; 4];
+        let mut written = usize::MAX;
+        assert_eq!(
+            unsafe {
+                sc_chunk_decode(
+                    plaintext.as_ptr(),
+                    plaintext.len(),
+                    std::ptr::null(),
+                    0,
+                    checksum,
+                    u32::try_from(plaintext.len()).unwrap(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::BufferTooSmall
+        );
+        assert_eq!(written, plaintext.len());
+        assert!(buffer.iter().all(|byte| *byte == 0xAA));
+
+        // A mismatched checksum and an unusable key length are distinct, typed failures.
+        let mut full = vec![0_u8; plaintext.len()];
+        let mut written = 0_usize;
+        assert_eq!(
+            unsafe {
+                sc_chunk_decode(
+                    plaintext.as_ptr(),
+                    plaintext.len(),
+                    std::ptr::null(),
+                    0,
+                    checksum.wrapping_add(1),
+                    u32::try_from(plaintext.len()).unwrap(),
+                    full.as_mut_ptr(),
+                    full.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Internal
+        );
+        assert_eq!(written, 0);
+        assert_eq!(
+            unsafe {
+                sc_chunk_decode(
+                    plaintext.as_ptr(),
+                    plaintext.len(),
+                    plaintext.as_ptr(),
+                    16,
+                    checksum,
+                    u32::try_from(plaintext.len()).unwrap(),
+                    full.as_mut_ptr(),
+                    full.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn chunk_primitives_reject_null_outputs() {
+        assert_eq!(
+            unsafe { sc_chunk_checksum(std::ptr::null(), 0, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_chunk_verify(std::ptr::null(), 0, 0, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_chunk_decode(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            ScStatus::InvalidArgument
+        );
     }
 }

@@ -971,6 +971,22 @@ fields this SDK consumes, with field numbers taken from the generated constants)
 decoded response. The remaining Phase 9 operations (search, subscription, vote, comments) are the next
 slices.
 
+On 2026-09-22 the operator delegated the remaining schema decisions to the development agent, and the outcome
+removes the last governance blockers from this phase. **Comments are approved**:
+`steam/steammessages_community.steamclient.proto` (sha256
+`31badd37ceabfba0ae75455a1475fd03487c88a7d29fc0ffd99ef9d4a088e2a9`) is now locked and imports no new file,
+because WallHub for Android ships a user-visible Comments tab (read and post) and ADR 0020 lists comments as a
+required capability. **Favorite, subscription, author items and personal collections needed no new path at
+all**: reading the already-approved published-file file showed favorite is
+`AddAppRelationship`/`RemoveAppRelationship`/`GetAppRelationships`, subscription state is
+`AreFilesInSubscriptionList` plus `Subscribe`/`Unsubscribe`/`CanSubscribe`, and author/personal lists are
+`GetUserFiles` with `steamid` and the `type`/`sortmethod` selectors the file documents at fields 6 and 7
+(`myfiles`, `myfavorites`, `mysubscriptions`, `myvotes`). **Profile, persona, playtime and personal uploaded
+files are deferred**: they sit outside the approved closure and outside ADR 0020's binding capability list,
+and the Android product degrades to placeholder author labels without them.
+`docs/schema-review-request-workshop.md` records all four decisions and
+`./scripts/check-schema.sh` reports fifteen approved schema paths with seventeen verified locked files.
+
 What can proceed without that decision is everything that does not speak to Steam -
 the provider seam (done), synthetic fixtures, and availability, rate-limit and retry policy over the
 existing seam. The `depots=0` reconciliation point recorded in `progress.md` is resolved and pinned
@@ -1067,8 +1083,15 @@ Status: `[~]`
   may define local helpers sharing our prefix - `ring`'s curve25519 C code defines a local `sc_muladd` - and
   a local symbol is not part of a public ABI. With that filter the archive's 17 global `sc_*` definitions are
   exactly the allowlist, and the one local `sc_*` symbol is reported as such.
-- [ ] Write the stable C ABI ADR after real Rust APIs are proven.
-- [ ] Define version negotiation, ownership, thread safety, events, and buffers.
+- [ ] Write the stable C ABI ADR after real Rust APIs are proven. ADR 0022 is the first additive slice
+  rather than that ADR: it fixes the caller-buffer/ownership rule and the status set for the chunk content
+  primitives (`sc_chunk_checksum`, `sc_chunk_verify`, `sc_chunk_decode`, `SC_STATUS_BUFFER_TOO_SMALL`,
+  ABI minor 2) so WallHub for Android's existing `DepotDownloader` contract can be implemented behind the
+  AAR. Session, resolution, download-control, Range and Workshop commands still need handles, event kinds
+  and redaction before the stable ABI can be written.
+- [ ] Define version negotiation, ownership, thread safety, events, and buffers. The chunk primitives now fix
+  buffers (caller-owned, required length reported on a short buffer) and ownership (no handle, no transfer)
+  for one function family; per-struct minor negotiation and the handle-based families remain open.
 - [ ] Package supported NuGet, npm, AAR/Maven, and C/C++ artifacts.
 - [ ] Run clean consumer installation/build/runtime tests for every supported package.
 - [ ] Run Windows x86_64 runtime and filesystem conformance.
@@ -1096,9 +1119,24 @@ Exit gate: every support claim has runtime evidence rather than cross-compilatio
 
 ## Phase 11: WallHub Integration And Release
 
-Status: `[ ]`
+Status: `[~]` - the SDK-side prerequisites for the first Android slice exist and are verified; no Android
+source has been changed yet.
 
-- [ ] Integrate an opt-in SDK backend into WallHub Android.
+The operator directed on 2026-09-22 that WallHub for Android integration is the priority, and provided the LAN
+Windows Gradle worker and an ARM64 ADB device (OnePlus 5T, Android 16 / API 36). Reconnaissance of the Android
+repository established the seam this phase starts from: the application-local `wallhub-rust` crate implements
+only chunk verification/decoding/download and ETC2 compression, its Kotlin surface is the `DepotDownloader`
+interface (`core/model/DepotDownloader.kt`) bound to `HybridDepotDownloader` over `RustDepotDownloader`, and the
+Steam protocol itself lives in Kotlin kSteam (`KSteamSessionRepository`) plus `SteamContentTransfer`. The SDK
+therefore replaced the duplicated chunk core first (ADR 0022, `SC_ANDROID_AAR_BUILD_OK` and
+`SC_ANDROID_AAR_DEVICE_RUNTIME_OK abi=0` on the provided device) and moves to the adapter next. The Android
+Gradle build runs on the LAN worker, never in this LXC, and Android changes are committed locally without
+being pushed.
+
+- [ ] Integrate an opt-in SDK backend into WallHub Android. Started on the SDK side: the AAR resolves the
+  chunk content primitives WallHub's `DepotDownloader` contract needs, with the C ABI conformance, AAR build
+  and on-device conformance all passing. The adapter, the local Maven publication and the DI switch in the
+  Android repository are the next step.
 - [ ] Add Android SDK adapters for the existing session, Workshop, content gateway, download, and
   stream repository contracts without changing Compose UI behavior.
 - [ ] Remove Android download-layer references to concrete `KSteamSessionRepository`, kSteam

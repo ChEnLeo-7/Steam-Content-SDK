@@ -23,4 +23,14 @@ class ApiValidationTest {
         assertEquals(16 * 1024 * 1024, PreviewStream.MAX_PREVIEW_BYTES)
         assertEquals(0, SteamContentEngine.REQUIRED_ABI_MAJOR)
     }
+
+    @Test
+    fun chunkCodecRejectsInvalidArgumentsBeforeNativeLoading() {
+        assertThrows(IllegalArgumentException::class.java) {
+            SteamChunkCodec.decode(byteArrayOf(), ByteArray(0), 0, -1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SteamChunkCodec.decode(byteArrayOf(), ByteArray(16), 0, 0)
+        }
+    }
 }

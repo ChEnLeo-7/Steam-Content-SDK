@@ -551,6 +551,7 @@ name = "sc-content-ffi"
 version = "0.1.0"
 dependencies = [
  "sc-content",
+ "sc-depot",
  "sc-runtime",
  "sc-types",
 ]

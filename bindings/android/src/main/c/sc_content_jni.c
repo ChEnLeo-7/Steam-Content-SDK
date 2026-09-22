@@ -179,3 +179,112 @@ Java_io_steamcontent_sdk_NativeBindings_streamRelease(JNIEnv* env, jobject insta
   sc_status status = sc_stream_release((sc_stream_handle)handle);
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
+
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_chunkChecksum(JNIEnv* env, jobject instance,
+                                                       jbyteArray bytes) {
+  (void)instance;
+  if (bytes == NULL) {
+    throw_argument(env, "chunk bytes must not be null");
+    return 0;
+  }
+  jsize length = (*env)->GetArrayLength(env, bytes);
+  jbyte* data = length == 0 ? NULL : (*env)->GetByteArrayElements(env, bytes, NULL);
+  if (length != 0 && data == NULL) return 0;
+  uint32_t checksum = 0;
+  sc_status status = sc_chunk_checksum((const uint8_t*)data, (size_t)length, &checksum);
+  if (data != NULL) (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jint)checksum;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_steamcontent_sdk_NativeBindings_chunkVerify(JNIEnv* env, jobject instance, jbyteArray bytes,
+                                                     jint expected_checksum) {
+  (void)instance;
+  if (bytes == NULL) {
+    throw_argument(env, "chunk bytes must not be null");
+    return JNI_FALSE;
+  }
+  jsize length = (*env)->GetArrayLength(env, bytes);
+  jbyte* data = length == 0 ? NULL : (*env)->GetByteArrayElements(env, bytes, NULL);
+  if (length != 0 && data == NULL) return JNI_FALSE;
+  uint8_t matches = 0;
+  sc_status status =
+      sc_chunk_verify((const uint8_t*)data, (size_t)length, (uint32_t)expected_checksum, &matches);
+  if (data != NULL) (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return JNI_FALSE;
+  }
+  return matches != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_chunkDecode(JNIEnv* env, jobject instance,
+                                                     jbyteArray encrypted, jbyteArray key,
+                                                     jint expected_checksum,
+                                                     jint uncompressed_length) {
+  (void)instance;
+  if (encrypted == NULL || key == NULL) {
+    throw_argument(env, "encrypted chunk and key must not be null");
+    return NULL;
+  }
+  if (uncompressed_length < 0) {
+    throw_argument(env, "uncompressed length must not be negative");
+    return NULL;
+  }
+  jsize key_length = (*env)->GetArrayLength(env, key);
+  if (key_length != 0 && key_length != 32) {
+    throw_argument(env, "chunk key must be empty or 32 bytes");
+    return NULL;
+  }
+  jsize length = (*env)->GetArrayLength(env, encrypted);
+  jbyte* data = length == 0 ? NULL : (*env)->GetByteArrayElements(env, encrypted, NULL);
+  if (length != 0 && data == NULL) return NULL;
+  jbyte* key_bytes = key_length == 0 ? NULL : (*env)->GetByteArrayElements(env, key, NULL);
+  if (key_length != 0 && key_bytes == NULL) {
+    if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
+    return NULL;
+  }
+
+  jbyteArray destination = (*env)->NewByteArray(env, uncompressed_length);
+  if (destination == NULL) {
+    if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+    if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
+    return NULL;
+  }
+  jbyte* output = uncompressed_length == 0 ? NULL : (*env)->GetByteArrayElements(env, destination, NULL);
+  if (uncompressed_length != 0 && output == NULL) {
+    if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+    if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
+    return NULL;
+  }
+
+  size_t written = 0;
+  sc_status status =
+      sc_chunk_decode((const uint8_t*)data, (size_t)length, (const uint8_t*)key_bytes,
+                      (size_t)key_length, (uint32_t)expected_checksum,
+                      (uint32_t)uncompressed_length, (uint8_t*)output,
+                      (size_t)uncompressed_length, &written);
+
+  if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+  if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
+  if (output != NULL) {
+    (*env)->ReleaseByteArrayElements(env, destination, output,
+                                     status == SC_STATUS_OK ? 0 : JNI_ABORT);
+  }
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  if (written != (size_t)uncompressed_length) {
+    throw_exception(env, "java/lang/IllegalStateException",
+                    "chunk decode length disagrees with the stated uncompressed length");
+    return NULL;
+  }
+  return destination;
+}
