@@ -82,10 +82,23 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# A host-supplied CM endpoint turns the run into a live network probe, so it is opt-in: the default
+# stays the loopback route, which touches nothing outside the device. The value is a public address,
+# never a credential, and a live run belongs to the operator.
+instrument_args=()
+if [ -n "${SC_ANDROID_CM_CANDIDATE:-}" ]; then
+  instrument_args=(-e cmCandidate "${SC_ANDROID_CM_CANDIDATE}")
+fi
+
 adb -s "${serial}" install -r "${apk}" >/dev/null
 installed=1
-output_text="$(adb -s "${serial}" shell am instrument -w "${runner}")"
+# The probes report one result line per stage through the result bundle and the log, and `am
+# instrument -w` does not print every bundle key on every platform version. The log is drained
+# separately so a stage reading is never lost to the launcher's output format.
+adb -s "${serial}" logcat -c >/dev/null 2>&1 || true
+output_text="$(adb -s "${serial}" shell am instrument -w ${instrument_args[@]+"${instrument_args[@]}"} "${runner}")"
 printf '%s\n' "${output_text}"
+adb -s "${serial}" logcat -d -s ScAarConformance:I 2>/dev/null | grep -F 'SC_ANDROID_' || true
 if grep -Fq 'SC_ANDROID_AAR_DEVICE_RUNTIME_FAILED' <<<"${output_text}" ||
   grep -Fq 'INSTRUMENTATION_FAILED' <<<"${output_text}" ||
   grep -Fq 'INSTRUMENTATION_ABORTED' <<<"${output_text}"; then

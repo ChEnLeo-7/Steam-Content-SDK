@@ -25,9 +25,19 @@ public final class ConformanceInstrumentation extends Instrumentation {
     private static final String SUCCESS = "SC_ANDROID_AAR_DEVICE_RUNTIME_OK";
     private static final long SESSION_PROBE_TIMEOUT_MS = 90_000L;
 
+    /**
+     * A host-supplied CM endpoint, as `-e cmCandidate host:port`, or null for "let the SDK discover".
+     *
+     * The blocked network this device sits on never completes directory discovery, so a run that must reach a
+     * real CM has to be handed an endpoint. The value is a public address, never a credential.
+     */
+    private String suppliedCandidate;
+
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        String candidate = arguments == null ? null : arguments.getString("cmCandidate");
+        suppliedCandidate = candidate == null || candidate.isEmpty() ? null : candidate;
         start();
     }
 
@@ -37,11 +47,18 @@ public final class ConformanceInstrumentation extends Instrumentation {
         try {
             runConformance();
             byte[] trustBundle = systemTrustBundle();
-            String session = runSessionProbe(trustBundle);
-            String route = runRouteProbe(trustBundle);
+            String session = runSessionProbe(trustBundle, suppliedCandidate);
+            String route = runRouteProbe(trustBundle, suppliedCandidate);
             String dataPlane =
-                runDataPlaneProbe(trustBundle, getContext().getFilesDir().getAbsolutePath() + "/sc-sdk-probe");
-            result.putString("stream", SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR);
+                runDataPlaneProbe(
+                    trustBundle,
+                    getContext().getFilesDir().getAbsolutePath() + "/sc-sdk-probe",
+                    suppliedCandidate
+                );
+            result.putString(
+                "stream",
+                SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR + " candidate=" + (suppliedCandidate != null)
+            );
             result.putString("session", session);
             result.putString("route", route);
             result.putString("dataPlane", dataPlane);
@@ -258,7 +275,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
      * network. A transport failure is reported rather than thrown, because it says something about the network
      * rather than about the binding.
      */
-    private static String runSessionProbe(byte[] trustBundle) {
+    private static String runSessionProbe(byte[] trustBundle, String candidate) {
         SteamContentEngine engine;
         try {
             engine =
@@ -273,7 +290,8 @@ public final class ConformanceInstrumentation extends Instrumentation {
                         0,
                         0,
                         0,
-                        0
+                        0,
+                        candidate
                     )
                 );
         } catch (Throwable failure) {
@@ -331,7 +349,8 @@ public final class ConformanceInstrumentation extends Instrumentation {
      * failure. Reaching the logon stage at all is the point: with the route supplied, creation performs no
      * directory request, which is the blocked step on this network.
      */
-    private static String runRouteProbe(byte[] trustBundle) {
+    private static String runRouteProbe(byte[] trustBundle, String suppliedCandidate) {
+        String candidate = suppliedCandidate == null ? "127.0.0.1:27017" : suppliedCandidate;
         SteamContentEngine engine;
         try {
             engine =
@@ -347,7 +366,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
                         0,
                         0,
                         0,
-                        "127.0.0.1:27017"
+                        candidate
                     )
                 );
         } catch (Throwable failure) {
@@ -374,7 +393,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
                     event.getKind() == SessionEventKind.STATE_CHANGED &&
                     event.getValue() == SessionState.AUTHENTICATED
                 ) {
-                    return "SC_ANDROID_ROUTE_OK state=authenticated";
+                    return "SC_ANDROID_ROUTE_OK state=authenticated supplied=" + (suppliedCandidate != null);
                 }
                 if (event.getKind() == SessionEventKind.COMMAND_FAILED) {
                     // Reaching this stage proves discovery was skipped for the supplied route.
@@ -397,7 +416,8 @@ public final class ConformanceInstrumentation extends Instrumentation {
      * capabilities. The download itself then fails at the route, which is the point: the wiring is exercised,
      * and a real download needs a real account reading from the operator.
      */
-    private static String runDataPlaneProbe(byte[] trustBundle, String storageRoot) {
+    private static String runDataPlaneProbe(byte[] trustBundle, String storageRoot, String suppliedCandidate) {
+        String candidate = suppliedCandidate == null ? "127.0.0.1:27017" : suppliedCandidate;
         SteamContentEngine engine;
         try {
             engine =
@@ -413,7 +433,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
                         0,
                         0,
                         0,
-                        "127.0.0.1:27017",
+                        candidate,
                         storageRoot,
                         null
                     )
