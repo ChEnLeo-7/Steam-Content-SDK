@@ -2371,6 +2371,16 @@ travel together in one artifact.
   inside the real application, which means DI constructed the SDK engine and `nativeAbiMajor()` used the
   packaged library rather than degrading to an unavailable engine.
 - Still open for this slice: routing actual chunks through the SDK. The repository helper writes a fixed
-  `app:assembleRelease` task, so `-Pwallhub.useSdkDepotCore=true` is being requested through a hand-written
-  queue request, and the adapter now logs one availability line per process so a flag-on install can be told
-  apart from a flag-off one.
+  `app:assembleRelease` task, so `-Pwallhub.useSdkDepotCore=true` is appended to the queue request's `task`
+  field by hand. The worker accepted that string and built the requested revision successfully
+  (`20260922T153154Z-2374623822`, revision `6801bbd`; the dex differs from the previous artifact and carries
+  the availability-log string), but whether the property reached Gradle is verified by the next build's
+  selection log rather than assumed.
+- Full sweep after these changes: `./scripts/check-all.sh` reports **15 pass, 2 pass with an environment skip
+  inside, 0 skipped for the environment, 0 failed**. `check-android.sh` (aarch64 + armv7 cross builds at the
+  lowered API 26 level), `check-c.sh` (ABI conformance with the three new symbols) and `check-schema.sh`
+  (fifteen approved paths) are all pure passes.
+- The AAR is now staged as `0.1.1` because a Gradle consumer caches a static Maven version; 0.1.1 adds
+  consumer keep rules for `io.steamcontent.sdk.NativeBindings` and its native methods, which the release build
+  needs since it minifies. The Android repository references `0.1.1`, so the next artifact proves both the keep
+  rules and the opt-in switch at once.
