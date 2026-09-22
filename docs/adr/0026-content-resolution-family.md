@@ -1,0 +1,78 @@
+# ADR 0026: Content Resolution Family
+
+Status: accepted (operational target landed; download control follows)
+
+## Context
+
+ADR 0023 orders the families session, resolution and manifest, download control, Range, Workshop. The session
+family is host-usable, and the download family cannot start without an authorized target: an App/Depot pair is
+not enough, because a real download needs the decoded manifest, the Depot Key, and authorized CDN candidates,
+and ADR 0020 forbids a platform from assembling that material itself.
+
+The repository already had one path that obtains all of it: the diagnostics probes in `account_session`. Those
+probes are deliberately shaped as evidence - they return counts, redacted labels, URL shapes, candidate
+outcomes, and never the material - so a download cannot use them, and rewriting them to return material would
+destroy the evidence they exist to produce.
+
+## Decision
+
+### 1. Two paths over one RPC sequence
+
+The diagnostics probes stay exactly as they are. The operational path is a separate entry,
+`AccountSessionProvider::resolve_content_target(app_id, depot_id, ca_bundle_path)`, which performs the same
+sequence - product info for the default-branch manifest identity, Manifest Request Code, content servers,
+Depot Key, per-server CDN token, manifest fetch, manifest decode - but returns a target instead of a receipt.
+Sharing the sequence rather than the code is deliberate for now: the probe's value is its diagnostics, and
+bending it to also serve downloads would put receipts and material in one function. Extracting the shared stages
+is a follow-up refactor, not a prerequisite.
+
+### 2. Material stays in the process and never formats
+
+`ContentTarget` owns the manifest, the Depot Key, the candidates, and their authorizations as private fields.
+It implements `Debug` by hand and prints the identity, file and chunk counts, total bytes, candidate count, and
+the key's length in bits - never a key byte, a host name, or a token. The only way to obtain the pieces a CDN
+client needs is `ContentTarget::into_parts`, which is crate-internal, so a host holding a target cannot peel the
+key out of it.
+
+This is the same rule the frame applies to diagnostics, applied to the object a download will consume: a value
+that carries secrets must be safe to log, and its secrets must be unreachable except by the code that needs
+them.
+
+### 3. Failures name a stage and carry Steam's result, nothing else
+
+`ContentResolutionError { stage, result }` uses `ContentResolutionStage`:
+`not_authenticated`, `product_info`, `manifest_request_code`, `content_servers`, `depot_key`, `manifest_fetch`,
+`manifest_decode`. `Display` renders the stage and, when Steam answered, its `EResult`; it never renders an
+input. A caller can therefore retry or re-authenticate on a stage without parsing text, and a log line from a
+failed resolution is safe to record.
+
+### 4. A real manifest states no compression
+
+`manifest_from_validated` converts the validated manifest model into the model the download plan consumes. A
+real manifest carries no compression method - the payload declares it - so every chunk records `Stored` as the
+documented placeholder, and the decode path reads the container from the payload's own first bytes. This is the
+same rule the chunk primitives already follow.
+
+### 5. What the ABI will expose
+
+The host-facing ABI will not return a target and will not return material. Resolution will be reachable as a
+*call* whose result is a download task handle, and the target will live inside the engine between resolution and
+download: `sc_download_start(engine, request, *out_task)` with a redacted `sc_task_status`. Hosts therefore never
+receive a Depot Key, a CDN token, or a signed URL, which is what makes deleting the platform implementations
+possible without moving secrets into them.
+
+## Consequences
+
+- The operational path duplicates the probe's RPC sequence for now; the follow-up is to extract the shared
+  stages so both callers use one implementation.
+- `ContentTarget` needs no ABI surface of its own; the download family consumes it inside the engine.
+- The `authorizations` field and `into_parts` are unused until the download provider lands, and carry a
+  documented temporary `dead_code` allowance that the provider slice removes.
+
+## Evidence Required
+
+1. Unit tests: target shape, redacted `Debug`, stage naming, and the unauthenticated guard (done).
+2. A live run through the harness mode `resolve-content --account <name> --app <id> --depot <id>`, which prints
+   only the target's shape or the typed stage that failed (prepared; operator-run).
+3. The download family's A/B evidence will compare the files a target produces against the old backend's output
+   for the same item.

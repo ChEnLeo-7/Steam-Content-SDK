@@ -2680,3 +2680,32 @@ passed with the appended-field offsets and a runtime program that exercises the 
 passes; and the AAR plus device programmes pass with the device reporting both the no-route and with-route
 outcomes. The staged AAR version is now `0.1.2` so the next publication to the Android repository cannot be
 served from Gradle's cache.
+
+## CD3a: The Operational Content Target
+
+Resolution needed a second path. The diagnostics probes return *facts about* a run by design, and a download
+needs the material itself, so `AccountSessionProvider::resolve_content_target(app_id, depot_id, ca_bundle_path)`
+now performs the same sequence - product info, Manifest Request Code, content servers, Depot Key, per-server CDN
+token, manifest fetch, manifest decode - and returns a `ContentTarget` instead of a receipt. The probes are
+untouched; extracting the shared stages is a follow-up refactor rather than a prerequisite.
+
+The secrecy rule is enforced by the type, not by discipline: `ContentTarget` keeps the manifest, the Depot Key,
+the candidates, and their authorizations private, implements `Debug` by hand (identity, files, chunks, total
+bytes, candidate count, key length in bits), and exposes the pieces a CDN client needs only through the
+crate-internal `into_parts`. A host holding a target cannot peel the key out, and a log line or a test failure
+can print one safely.
+
+Failures are typed by stage - `not_authenticated`, `product_info`, `manifest_request_code`, `content_servers`,
+`depot_key`, `manifest_fetch`, `manifest_decode` - and carry Steam's result code when it answered; `Display`
+renders nothing else. A real manifest states no compression, so every chunk records `Stored` as the documented
+placeholder and the decode path reads the container from the payload, exactly as the chunk primitives do.
+
+Evidence: three `content_target` unit tests (shape, redacted `Debug`, stage naming) and one `account_session`
+test proving an unauthenticated provider refuses at `not_authenticated` without sending anything and without
+echoing its inputs; the harness gained `resolve-content --account <name> --app <id> --depot <id>`, which prints
+either `SC_RESOLVE_CONTENT_OK app=.. depot=.. files=.. chunks=.. total_bytes=.. candidates=..` or
+`SC_RESOLVE_CONTENT_FAILED stage=.. result=..` for the operator's live run.
+
+Next in the family: a Rust-owned `DownloadProvider` that consumes a target - `DecodingCdnSource` over the
+authorized candidates plus `download_depot` for plan, checkpoints, publication, and events - which is what turns
+`engine.downloads().start()` into a real data plane, and then the ABI task handles and the Android A/B run.

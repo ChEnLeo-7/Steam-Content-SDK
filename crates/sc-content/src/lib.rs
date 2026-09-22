@@ -11,6 +11,7 @@ mod cdn_chunk_source;
 mod chunk_download;
 mod chunk_reader;
 mod composition;
+mod content_target;
 mod device_identity;
 mod events;
 mod host_ports;
@@ -95,6 +96,8 @@ pub use session_bootstrap::{
     PreparedSession, SessionBootstrap, SessionBootstrapFailure, SessionTransport,
     DEFAULT_PROTOCOL_VERSION,
 };
+
+pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,
     is_event_record, is_safe_record_name, CommandEncoding, WireError, COMMAND_ENCODINGS,

@@ -81,6 +81,8 @@ enum AccountProbe {
     WorkshopSmoke { steam_id: Option<u64> },
     AccountIdentity,
     PicsDiagnosis,
+    /// Resolves an App/Depot into an operational target, which is what a download needs.
+    ResolveContent { app_id: u32, depot_id: u32 },
     SessionLiveness,
     PicsEmesgProbe,
 }
@@ -100,6 +102,7 @@ impl AccountProbe {
             Self::WorkshopSmoke { .. } => "workshop_smoke",
             Self::AccountIdentity => "account_identity",
             Self::PicsDiagnosis => "pics_diagnosis",
+            Self::ResolveContent { .. } => "resolve_content",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
         }
@@ -357,6 +360,40 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 account,
                 transport,
                 probe: AccountProbe::AccountIdentity,
+            }
+        }
+        Some("resolve-content") => {
+            let flag = arguments.next().ok_or("resolve-content requires --account")?;
+            if flag != "--account" {
+                return Err("resolve-content requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let app_flag = arguments.next().ok_or("resolve-content requires --app")?;
+            if app_flag != "--app" {
+                return Err("resolve-content requires --app <id>".into());
+            }
+            let app_id = arguments
+                .next()
+                .ok_or("app id is required")?
+                .parse::<u32>()
+                .map_err(|_| "app id must be a number")?;
+            let depot_flag = arguments.next().ok_or("resolve-content requires --depot")?;
+            if depot_flag != "--depot" {
+                return Err("resolve-content requires --depot <id>".into());
+            }
+            let depot_id = arguments
+                .next()
+                .ok_or("depot id is required")?
+                .parse::<u32>()
+                .map_err(|_| "depot id must be a number")?;
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::ResolveContent { app_id, depot_id },
             }
         }
         Some("depot-key") => {
@@ -1533,6 +1570,30 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             Err(error) => println!(
                 "SC_WORKSHOP_FAILED stage={:?} cause={:?} result={:?}",
                 error.stage, error.cause, error.result
+            ),
+        }
+    }
+
+    if let AccountProbe::ResolveContent { app_id, depot_id } = probe {
+        // The operational resolution: app/depot in, a target out. Only its shape is printed.
+        let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
+        match provider
+            .resolve_content_target(app_id, depot_id, &roots_path)
+            .await
+        {
+            Ok(target) => println!(
+                "SC_RESOLVE_CONTENT_OK app={} depot={} files={} chunks={} total_bytes={} candidates={}",
+                u64::from(target.identity().app_id),
+                u64::from(target.identity().depot_id),
+                target.files(),
+                target.chunks(),
+                target.total_bytes(),
+                target.candidate_count(),
+            ),
+            Err(error) => println!(
+                "SC_RESOLVE_CONTENT_FAILED stage={} result={:?}",
+                error.stage.as_str(),
+                error.result
             ),
         }
     }

@@ -2108,6 +2108,235 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// that Depot, and the key is the input the real Manifest and download paths require. The request
     /// is the same typed call a working client makes, so a refusal here is an entitlement answer rather
     /// than a framing question.
+    /// Resolves one App/Depot pair into a usable, authorized target.
+    ///
+    /// This is the operational counterpart of the diagnostics probes: instead of reporting facts about a run,
+    /// it returns the material a download needs - the decoded manifest, the Depot key, and the authorized CDN
+    /// candidates - and keeps it inside this process. Every failure names the stage it stopped at and carries
+    /// Steam's result code, never material.
+    pub async fn resolve_content_target(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        ca_bundle_path: &str,
+    ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
+        use crate::content_target::{
+            ContentResolutionError as Failure, ContentResolutionStage as Stage,
+        };
+        let _operation = self.begin_operation("resolve_content_target").await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(Failure {
+                stage: Stage::NotAuthenticated,
+                result: None,
+            });
+        }
+        let mut client = self.client.lock().await;
+        let manifest_id = match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                return Err(Failure {
+                    stage: Stage::ProductInfo,
+                    result: None,
+                })
+            }
+            Err(error) => {
+                return Err(Failure {
+                    stage: Stage::ProductInfo,
+                    result: map_content_probe_error(
+                        AccountContentProbeStage::PicsProductInfo,
+                        error,
+                    )
+                    .result,
+                })
+            }
+        };
+        let request_code = match client
+            .get_manifest_request_code(app_id, depot_id, manifest_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Failure {
+                    stage: Stage::ManifestRequestCode,
+                    result: map_content_probe_error(
+                        AccountContentProbeStage::PicsProductInfo,
+                        error,
+                    )
+                    .result,
+                })
+            }
+        };
+        let servers = match client.get_content_servers(0, 8).await {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Failure {
+                    stage: Stage::ContentServers,
+                    result: map_content_probe_error(
+                        AccountContentProbeStage::PicsAccessToken,
+                        error,
+                    )
+                    .result,
+                })
+            }
+        };
+        let depot_key = match client.get_depot_decryption_key(app_id, depot_id).await {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Failure {
+                    stage: Stage::DepotKey,
+                    result: map_content_probe_error(
+                        AccountContentProbeStage::PicsAccessToken,
+                        error,
+                    )
+                    .result,
+                })
+            }
+        };
+        let mut candidates = Vec::new();
+        let mut authorizations = Vec::new();
+        for (index, server) in servers.iter().enumerate() {
+            let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            let (token, expiry) = match client.get_cdn_auth_token(app_id, depot_id, &host).await {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(Failure {
+                        stage: Stage::ContentServers,
+                        result: map_content_probe_error(
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        )
+                        .result,
+                    })
+                }
+            };
+            let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
+                continue;
+            };
+            let mandates_https = server
+                .https_support
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"));
+            let mut schemes = vec![sc_cdn::CandidateScheme::Https];
+            if !mandates_https {
+                schemes.push(sc_cdn::CandidateScheme::Http);
+            }
+            for scheme in schemes {
+                let label = match scheme {
+                    sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
+                    sc_cdn::CandidateScheme::Http => format!("cdn-{index}-http"),
+                };
+                let Ok(candidate) = sc_cdn::CdnCandidate::new(
+                    label.clone(),
+                    host.clone(),
+                    "",
+                    u32::try_from(index).unwrap_or(u32::MAX),
+                )
+                .map(|candidate| candidate.with_scheme(scheme)) else {
+                    continue;
+                };
+                let Ok(authorization) =
+                    sc_cdn::CandidateAuthorization::new(label, Some(secret.clone()), Some(expiry))
+                else {
+                    continue;
+                };
+                candidates.push(candidate);
+                authorizations.push(authorization);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(Failure {
+                stage: Stage::ContentServers,
+                result: None,
+            });
+        }
+
+        let Ok(bundle) = std::fs::read(ca_bundle_path) else {
+            return Err(Failure {
+                stage: Stage::ManifestFetch,
+                result: None,
+            });
+        };
+        let Ok(http) =
+            sc_cdn::TlsHttpClient::from_pem_bundle(&bundle, sc_cdn::TlsHttpClientConfig::default())
+        else {
+            return Err(Failure {
+                stage: Stage::ManifestFetch,
+                result: None,
+            });
+        };
+        let access = sc_cdn::DepotAccess {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+            depot_key,
+            manifest_request_code: request_code,
+            candidates: candidates.clone(),
+            candidate_authorizations: authorizations.clone(),
+        };
+        let config = sc_cdn::CdnConfig {
+            auth_placement: sc_cdn::AuthPlacement::Query,
+            omit_connection_close: true,
+            prefer_ipv4: true,
+            ..sc_cdn::CdnConfig::default()
+        };
+        let Ok(mut cdn) = sc_cdn::CdnClient::new(
+            http,
+            OperatorTrustProfile,
+            sc_cdn::NoAuthorizationRefresh,
+            access,
+            config,
+        ) else {
+            return Err(Failure {
+                stage: Stage::ManifestFetch,
+                result: None,
+            });
+        };
+        let bytes = match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+            Ok(Ok(value)) => value,
+            _ => {
+                return Err(Failure {
+                    stage: Stage::ManifestFetch,
+                    result: None,
+                })
+            }
+        };
+
+        let identity = sc_depot::ContentManifestIdentity {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+        };
+        let decode_failed = Failure {
+            stage: Stage::ManifestDecode,
+            result: None,
+        };
+        let Ok(container) = sc_depot::extract_manifest_container(
+            &bytes,
+            sc_depot::ManifestContainerLimits::default(),
+        ) else {
+            return Err(decode_failed);
+        };
+        let Ok(validated) = sc_depot::decode_content_manifest_envelope_with_key(
+            identity,
+            &container,
+            sc_depot::ContentManifestDecodeLimits::default(),
+            sc_depot::ContentManifestLimits::default(),
+            Some(&depot_key),
+        ) else {
+            return Err(decode_failed);
+        };
+        let manifest = manifest_from_validated(&validated);
+        Ok(crate::ContentTarget::new(
+            crate::content_target::content_identity(app_id, depot_id, manifest_id),
+            manifest,
+            depot_key,
+            candidates,
+            authorizations,
+        ))
+    }
+
     pub async fn probe_depot_key(
         &self,
         app_id: u32,
@@ -3671,6 +3900,41 @@ fn map_auth_client_error(
     }
 }
 
+/// Converts a validated real manifest into the model the download plan consumes.
+///
+/// A real manifest states no compression method - the payload declares it - so every chunk records `Stored` as
+/// the documented placeholder and the decode path reads the container from the payload itself.
+fn manifest_from_validated(
+    validated: &sc_depot::StructurallyValidatedContentManifest,
+) -> sc_types::DepotManifest {
+    sc_types::DepotManifest {
+        app_id: sc_types::AppId::new(validated.app_id().get()),
+        depot_id: sc_types::DepotId::new(validated.depot_id().get()),
+        manifest_id: sc_types::ManifestId::new(validated.manifest_id().get()),
+        files: validated
+            .files()
+            .iter()
+            .map(|file| sc_types::ManifestFile {
+                path: file.filename().clone(),
+                size: file.size(),
+                flags: file.flags(),
+                chunks: file
+                    .chunks()
+                    .iter()
+                    .map(|chunk| sc_types::ManifestChunk {
+                        id: chunk.id(),
+                        offset: chunk.offset(),
+                        compressed_size: chunk.size_compressed(),
+                        uncompressed_size: chunk.size_original(),
+                        checksum: chunk.crc(),
+                        compression: sc_types::ChunkCompression::Stored,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
 fn map_content_probe_error(
     stage: AccountContentProbeStage,
     error: AsyncCmClientError,
@@ -4285,6 +4549,50 @@ pub struct ManifestReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resolving_content_requires_an_authenticated_session() {
+        // The operational path must refuse before it sends anything, and its failure must name only the stage.
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        let provider = AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+                heartbeat_policy: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider");
+        let failure = provider
+            .resolve_content_target(431_960, 431_961, "/nonexistent/ca-bundle.pem")
+            .await
+            .expect_err("an unauthenticated session must refuse to resolve content");
+        assert_eq!(
+            failure.stage,
+            crate::ContentResolutionStage::NotAuthenticated
+        );
+        assert_eq!(failure.result, None);
+        let text = failure.to_string();
+        assert!(
+            !text.contains("431") && !text.contains("ca-bundle"),
+            "a resolution failure must not echo its inputs: {text}"
+        );
+    }
 
     #[test]
     fn an_empty_product_info_request_reports_a_silent_server() {
