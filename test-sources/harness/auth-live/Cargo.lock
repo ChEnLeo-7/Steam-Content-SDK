@@ -526,6 +526,7 @@ dependencies = [
  "rustls",
  "sc-content",
  "sc-content-ffi",
+ "sc-depot",
  "sc-protocol",
  "sc-runtime",
  "sc-session",

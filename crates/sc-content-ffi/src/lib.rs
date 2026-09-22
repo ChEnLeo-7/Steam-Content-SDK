@@ -7,6 +7,11 @@
 
 mod download;
 mod session;
+
+pub use download::{
+    sc_download_start, sc_task_get_status, sc_task_last_error, sc_task_poll_event, task_event_kind,
+    task_failure, task_state, ScDownloadRequest, ScTaskStatus,
+};
 pub use session::{
     challenge_field, challenge_kind, sc_session_begin_account_logon,
     sc_session_begin_anonymous_logon, sc_session_challenge_text, sc_session_create,

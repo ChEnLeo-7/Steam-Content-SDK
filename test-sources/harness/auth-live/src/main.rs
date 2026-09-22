@@ -64,6 +64,15 @@ enum Mode {
     SessionAbiAccount { account: String },
     /// Drives the session family through the ABI using a host-supplied CM route instead of discovery.
     SessionAbiRoute { transport: Transport },
+    /// Logs in locally and downloads one depot through the ABI, then prints the published tree.
+    SessionAbiDownload {
+        account: String,
+        app_id: u32,
+        depot_id: u32,
+        out_dir: String,
+        candidate: Option<String>,
+        cdn_proxy: Option<String>,
+    },
 }
 
 /// Which bounded content probe, if any, follows a successful account login.
@@ -145,6 +154,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Bootstrap { transport } => run_bootstrap_anonymous(transport, &roots_path).await,
         Mode::SessionAbiAnonymous => run_session_abi_anonymous(&roots_path).await,
         Mode::SessionAbiRoute { transport } => run_session_abi_route(transport, &roots_path).await,
+        Mode::SessionAbiDownload {
+            account,
+            app_id,
+            depot_id,
+            out_dir,
+            candidate,
+            cdn_proxy,
+        } => {
+            run_session_abi_download(
+                &account,
+                app_id,
+                depot_id,
+                &out_dir,
+                candidate.as_deref(),
+                cdn_proxy.as_deref(),
+            )
+            .await
+        }
         Mode::SessionAbiAccount { account } => run_session_abi_account(&account, &roots_path).await,
         Mode::Account {
             account,
@@ -188,6 +215,42 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             Mode::Anonymous { transport }
         }
         Some("session-abi-anonymous") => Mode::SessionAbiAnonymous,
+        Some("session-abi-download") => {
+            let flag = arguments.next().ok_or("session-abi-download requires --account")?;
+            if flag != "--account" {
+                return Err("session-abi-download requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is invalid".into());
+            }
+            let mut app_id = None;
+            let mut depot_id = None;
+            let mut out_dir = None;
+            let mut candidate = None;
+            let mut cdn_proxy = None;
+            while let Some(flag) = arguments.next() {
+                let value = arguments.next().ok_or("a flag needs a value")?;
+                match flag.as_str() {
+                    "--app" => app_id = Some(value.parse::<u32>().map_err(|_| "app id must be a number")?),
+                    "--depot" => {
+                        depot_id = Some(value.parse::<u32>().map_err(|_| "depot id must be a number")?)
+                    }
+                    "--out" => out_dir = Some(value),
+                    "--candidate" => candidate = Some(value),
+                    "--cdn-proxy" => cdn_proxy = Some(value),
+                    other => return Err(format!("unexpected argument: {other}").into()),
+                }
+            }
+            Mode::SessionAbiDownload {
+                account,
+                app_id: app_id.ok_or("session-abi-download requires --app")?,
+                depot_id: depot_id.ok_or("session-abi-download requires --depot")?,
+                out_dir: out_dir.ok_or("session-abi-download requires --out")?,
+                candidate,
+                cdn_proxy,
+            }
+        }
         Some("session-abi-route") => {
             let transport = parse_transport(&mut arguments)?;
             Mode::SessionAbiRoute { transport }
@@ -520,7 +583,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
-             --app <id> --item <id>)"
+             --app <id> --item <id> | session-abi-download --account <name> --app <id> \
+             --depot <id> --out <dir> [--candidate host:port] [--cdn-proxy host:port])"
                 .into(),
         ),
     };
@@ -2559,6 +2623,17 @@ async fn run_session_abi_account(
     if available & (1 << 3) == 0 {
         return Err("the account engine does not advertise account login".into());
     }
+    abi_login(session, account)?;
+    println!("SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true");
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
+}
+
+/// Logs in with a locally entered password and Guard answer, through the exported ABI only.
+///
+/// Every secret is read from an echo-disabled prompt and passed to exactly one SDK call.
+fn abi_login(session: u64, account: &str) -> Result<(), Box<dyn std::error::Error>> {
     let password = read_hidden_secret("Steam password: ")?;
     let account_bytes = account.as_bytes().to_vec();
     let password_bytes = password.expose_secret().as_bytes().to_vec();
@@ -2593,8 +2668,161 @@ async fn run_session_abi_account(
             return Err(format!("challenge response failed: {status:?}").into());
         }
         Ok(())
-    })?;
-    println!("SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true");
+    })
+}
+
+/// Downloads one depot through the exported ABI and prints the published file tree with hashes.
+///
+/// This is the new backend's side of an A/B comparison: the same item through the current platform backend must
+/// produce the same tree and the same hashes. The route inputs let a blocked network supply its own bridge.
+async fn run_session_abi_download(
+    account: &str,
+    app_id: u32,
+    depot_id: u32,
+    out_dir: &str,
+    candidate: Option<&str>,
+    cdn_proxy: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
+    let trust_roots_pem = fs::read(&roots_path)?;
+    fs::create_dir_all(out_dir)?;
+    let candidate_text = candidate.unwrap_or_default();
+    let proxy_text = cdn_proxy.unwrap_or_default();
+    let mut settings = abi_settings(&trust_roots_pem, 2, 64);
+    settings.cm_candidates = candidate_text.as_ptr();
+    settings.cm_candidates_length = candidate_text.len();
+    settings.storage_root = out_dir.as_ptr();
+    settings.storage_root_length = out_dir.len();
+    settings.cdn_proxy = proxy_text.as_ptr();
+    settings.cdn_proxy_length = proxy_text.len();
+
+    let mut engine = 0_u64;
+    let status = unsafe { sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine) };
+    if status != ScStatus::Ok {
+        return Err(format!("engine creation failed: {status:?}").into());
+    }
+    let mut info = ScEngineInfo {
+        struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
+        ..ScEngineInfo::default()
+    };
+    let status = unsafe { sc_content_ffi::sc_engine_get_info(engine, &mut info) };
+    if status != ScStatus::Ok {
+        return Err(format!("engine info failed: {status:?}").into());
+    }
+    let download_capability = (info.capabilities & (1 << 4)) != 0;
+    println!("SC_DOWNLOAD_ENGINE download_capability={download_capability}");
+
+    let mut session = 0_u64;
+    let status = unsafe { sc_content_ffi::sc_session_create(engine, &mut session) };
+    if status != ScStatus::Ok {
+        return Err(format!("session creation failed: {status:?}").into());
+    }
+    abi_login(session, account)?;
+
+    let mut task = 0_u64;
+    let request = sc_content_ffi::ScDownloadRequest {
+        struct_size: std::mem::size_of::<sc_content_ffi::ScDownloadRequest>() as u32,
+        reserved: 0,
+        app_id: u64::from(app_id),
+        depot_id: u64::from(depot_id),
+        manifest_id: 0,
+    };
+    let status = unsafe { sc_content_ffi::sc_download_start(engine, &request, &mut task) };
+    if status != ScStatus::Ok {
+        return Err(format!("download start failed: {status:?}").into());
+    }
+    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err("the download did not finish within thirty minutes".into());
+        }
+        let mut event = sc_content_ffi::ScEvent::default();
+        match unsafe { sc_content_ffi::sc_task_poll_event(task, &mut event, 500) } {
+            ScStatus::Ok => match event.kind {
+                sc_content_ffi::task_event_kind::COMPLETED => break,
+                sc_content_ffi::task_event_kind::FAILED => {
+                    let mut buffer = vec![0_u8; 512];
+                    let mut length = 0_usize;
+                    let _ = unsafe {
+                        sc_content_ffi::sc_task_last_error(
+                            task,
+                            buffer.as_mut_ptr(),
+                            buffer.len(),
+                            &mut length,
+                        )
+                    };
+                    buffer.truncate(length);
+                    return Err(format!(
+                        "the download failed ordinal={} diagnostic={}",
+                        event.value,
+                        String::from_utf8_lossy(&buffer)
+                    )
+                    .into());
+                }
+                sc_content_ffi::task_event_kind::CANCELLED => {
+                    return Err("the download was cancelled".into())
+                }
+                sc_content_ffi::task_event_kind::CHECKPOINT_COMMITTED => {
+                    println!("SC_DOWNLOAD_PROGRESS committed_bytes={}", event.value)
+                }
+                _ => {}
+            },
+            ScStatus::NoEvent => {}
+            other => return Err(format!("task poll failed: {other:?}").into()),
+        }
+    }
+    let mut status_snapshot = sc_content_ffi::ScTaskStatus {
+        struct_size: std::mem::size_of::<sc_content_ffi::ScTaskStatus>() as u32,
+        ..sc_content_ffi::ScTaskStatus::default()
+    };
+    let _ = unsafe { sc_content_ffi::sc_task_get_status(task, &mut status_snapshot) };
+    println!(
+        "SC_DOWNLOAD_OK state={} committed_bytes={} written_bytes={} elapsed_ms={}",
+        status_snapshot.state,
+        status_snapshot.committed_bytes,
+        status_snapshot.written_bytes,
+        started.elapsed().as_millis()
+    );
+
+    // The published tree, with hashes: the artifact an A/B comparison consumes.
+    let root = std::path::Path::new(out_dir);
+    let mut files = 0_u32;
+    let mut total = 0_u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|value| value.to_str()) == Some("journal") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            files = files.saturating_add(1);
+            total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
+            println!(
+                "SC_DOWNLOAD_FILE path={} size={} sha256={}",
+                relative,
+                bytes.len(),
+                sc_depot::hex_lower(&sc_depot::received_bytes_sha256(&bytes))
+            );
+        }
+    }
+    println!("SC_DOWNLOAD_TREE files={files} bytes={total}");
+    let _ = unsafe { sc_content_ffi::sc_task_release(task) };
     let _ = unsafe { sc_content_ffi::sc_session_release(session) };
     let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
     Ok(())
