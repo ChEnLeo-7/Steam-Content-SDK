@@ -47,22 +47,26 @@ public final class ConformanceInstrumentation extends Instrumentation {
         try {
             runConformance();
             byte[] trustBundle = systemTrustBundle();
-            String session = runSessionProbe(trustBundle, suppliedCandidate);
-            String route = runRouteProbe(trustBundle, suppliedCandidate);
+            String reachability = runReachabilityProbe(suppliedCandidate);
+            String probeCandidate = firstCandidate(suppliedCandidate);
+            String session = runSessionProbe(trustBundle, probeCandidate);
+            String route = runRouteProbe(trustBundle, probeCandidate);
             String dataPlane =
                 runDataPlaneProbe(
                     trustBundle,
                     getContext().getFilesDir().getAbsolutePath() + "/sc-sdk-probe",
-                    suppliedCandidate
+                    probeCandidate
                 );
             result.putString(
                 "stream",
                 SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR + " candidate=" + (suppliedCandidate != null)
             );
+            result.putString("reachability", reachability);
             result.putString("session", session);
             result.putString("route", route);
             result.putString("dataPlane", dataPlane);
             Log.i(TAG, SUCCESS);
+            Log.i(TAG, reachability);
             Log.i(TAG, session);
             Log.i(TAG, route);
             Log.i(TAG, dataPlane);
@@ -275,6 +279,86 @@ public final class ConformanceInstrumentation extends Instrumentation {
      * network. A transport failure is reported rather than thrown, because it says something about the network
      * rather than about the binding.
      */
+    /**
+     * Reports, per supplied endpoint, whether this device can open a TCP connection at all.
+     *
+     * A logon-stage network failure cannot distinguish "the endpoint is unreachable" from "the endpoint
+     * answered and the protocol timed out", and the Android adapter needs that distinction: the platform's
+     * own route supplies a resolved address, so the SDK must be able to use one. Several endpoints are tested
+     * in one run so a whole candidate list is answered without one process per address. Only the index, the
+     * port, and the outcome are reported; the address stays local.
+     */
+    private String runReachabilityProbe(String supplied) {
+        if (supplied == null) {
+            return "SC_ANDROID_CM_TCP_SKIPPED reason=no-candidate";
+        }
+        StringBuilder report = new StringBuilder();
+        int index = 0;
+        for (String entry : supplied.split("[,\\n]")) {
+            String candidate = entry.trim();
+            if (candidate.isEmpty()) {
+                continue;
+            }
+            int separator = candidate.lastIndexOf(':');
+            String host = separator > 0 ? candidate.substring(0, separator) : "";
+            String portText = separator > 0 ? candidate.substring(separator + 1) : "";
+            if (host.isEmpty() || portText.isEmpty()) {
+                appendLine(report, "SC_ANDROID_CM_TCP_RESULT index=" + index + " ok=false reason=invalid-candidate");
+                index++;
+                continue;
+            }
+            java.net.Socket socket = new java.net.Socket();
+            String outcome;
+            try {
+                socket.connect(new java.net.InetSocketAddress(host, Integer.parseInt(portText)), 6_000);
+                outcome = "SC_ANDROID_CM_TCP_RESULT index=" + index + " port=" + portText + " ok=true";
+            } catch (Throwable failure) {
+                outcome =
+                    "SC_ANDROID_CM_TCP_RESULT index=" +
+                    index +
+                    " port=" +
+                    portText +
+                    " ok=false reason=" +
+                    failure.getClass().getSimpleName();
+            } finally {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {
+                    // Closing a socket that never connected is best-effort.
+                }
+            }
+            appendLine(report, outcome);
+            index++;
+        }
+        return report.length() == 0 ? "SC_ANDROID_CM_TCP_SKIPPED reason=empty-candidate-list" : report.toString();
+    }
+
+    /**
+     * The first endpoint of a candidate list, which is the one the SDK probes are handed.
+     *
+     * A comma-separated list is a reachability sweep, and the SDK takes its candidates newline-separated, so
+     * one run can map the network and still exercise the session path with a single real endpoint.
+     */
+    private static String firstCandidate(String supplied) {
+        if (supplied == null) {
+            return null;
+        }
+        for (String entry : supplied.split("[,\\n]")) {
+            String candidate = entry.trim();
+            if (!candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static void appendLine(StringBuilder report, String line) {
+        if (report.length() > 0) {
+            report.append('\n');
+        }
+        report.append(line);
+    }
+
     private static String runSessionProbe(byte[] trustBundle, String candidate) {
         SteamContentEngine engine;
         try {
