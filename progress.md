@@ -2346,3 +2346,31 @@ The LAN baseline build and the adapter build are requested through
 returns the APK under `/root/builds`. The worker's own status line (`Building the Rust depot core`) confirms it
 runs `scripts/build-rust.sh` before `:app:assembleRelease`, so the application-local Rust core and the SDK AAR
 travel together in one artifact.
+
+### First integrated LAN build (job 20260922T151208Z-2801424397, revision `5ef9db4`)
+
+- The worker agent on 192.168.2.109 had died, not the network: `worker-heartbeat.json` was 9.4 hours stale
+  and the earlier job's request had been renamed `.request.json.processing` and never finished, while the host
+  answered `ping` and kept SMB 445 open. The operator restarted the agent (heartbeat pid 5156), the stale
+  request and its forever-`running` status were archived to `/root/build-queue-stale/`, and the re-requested
+  build succeeded: `"message": "Release APK built successfully."`, Gradle `BUILD SUCCESSFUL in 11m 10s`
+  (97 tasks).
+- The build answers the delivery question: `sc-sdk-maven/` is gitignored, yet the worker resolved the AAR
+  from it, so the SMB sync carries untracked directories. The APK contains
+  `lib/arm64-v8a/libsc_content_jni.so` (12608 bytes) and `lib/arm64-v8a/libsc_content_ffi.so` (1582856 bytes)
+  from the AAR, next to `libwallhub_rust.so` for all four ABIs from `scripts/build-rust.sh`.
+- The release build runs with `isMinifyEnabled = true`, and R8 kept what JNI needs:
+  `io/steamcontent/sdk/NativeBindings` and its native method names survive in `classes.dex` (`abiMajor`,
+  `chunkDecode`, `loadLibrary`). The AAR's consumer rules are empty, so this currently relies on the default
+  `-keepclasseswithmembernames` rule; adding an explicit keep rule for the binding class is the safer
+  follow-up before the ABI grows.
+- On the device (OnePlus 5T, Android 16 / API 36) the APK installed over the existing package
+  (`versionCode=35 minSdk=26 targetSdk=35 versionName=0.8.9`), cold-started with a live pid and no
+  FATAL/ANR, and `nativeloader` reported
+  `Load .../base.apk!/lib/arm64-v8a/libsc_content_jni.so ... : ok`. The SDK's JNI library therefore loads
+  inside the real application, which means DI constructed the SDK engine and `nativeAbiMajor()` used the
+  packaged library rather than degrading to an unavailable engine.
+- Still open for this slice: routing actual chunks through the SDK. The repository helper writes a fixed
+  `app:assembleRelease` task, so `-Pwallhub.useSdkDepotCore=true` is being requested through a hand-written
+  queue request, and the adapter now logs one availability line per process so a flag-on install can be told
+  apart from a flag-off one.
