@@ -1152,19 +1152,21 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         provider.respond_to_challenge(response).await?;
         let _ = drain_account_events(&mut events);
     }
-    // Keep the session alive while a probe works. The probes release the session client lock before their data
-    // plane runs, so this loop can send a due heartbeat or reconnect during a manifest fetch, a chunk
-    // download or a range read; that is the whole point of scheduling it here rather than after the probe.
-    // Draining holds the session client for up to the read deadline, which is exactly what a long data plane
-    // needs and exactly what a CM call the operator is waiting on must not compete with. So the loop drains
-    // only while a data plane is in flight, and a probe step is never starved by its own maintenance.
+    // Keep the session alive while a probe works: the probes release the session client lock before their data
+    // plane runs, so this loop can send a due heartbeat or reconnect during a manifest fetch, a chunk download
+    // or a range read. The loop exists for that long data plane, which is the only phase that leaves the socket
+    // undriven; a short probe step must not queue behind a maintenance step that holds the session's operation
+    // lock, so it runs only for the manifest run. Draining holds the session client for up to the read
+    // deadline, which is what a data plane needs and what a CM call the operator waits on must not compete
+    // with, so the loop drains only while a data plane is in flight.
+    let maintain_session = probe == AccountProbe::Manifest;
     let data_plane_active = Arc::new(AtomicBool::new(false));
     let maintenance_steps = Arc::new(AtomicU64::new(0));
     let heartbeats_sent = Arc::new(AtomicU64::new(0));
     let reconnects = Arc::new(AtomicU64::new(0));
     let pump_reads = Arc::new(AtomicU64::new(0));
     let messages_drained = Arc::new(AtomicU64::new(0));
-    let maintenance = {
+    let maintenance = if maintain_session {
         let provider = Arc::clone(&provider);
         let steps = Arc::clone(&maintenance_steps);
         let beats = Arc::clone(&heartbeats_sent);
@@ -1178,7 +1180,18 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             loop {
                 ticker.tick().await;
                 steps.fetch_add(1, Ordering::Relaxed);
-                match provider.maintain(AutoReconnectPolicy::Enabled).await {
+                // A maintenance step that takes long is reported: it holds the session's operation lock while
+                // it runs, so a slow one is what a probe step waits behind.
+                let maintain_started = std::time::Instant::now();
+                let maintained = provider.maintain(AutoReconnectPolicy::Enabled).await;
+                let maintain_ms = u64::try_from(maintain_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if maintain_ms > 1_000 {
+                    println!(
+                        "SC_MAINTENANCE_SLOW call=maintain step={} elapsed_ms={maintain_ms}",
+                        steps.load(Ordering::Relaxed)
+                    );
+                }
+                match maintained {
                     Ok(SessionMaintenance::HeartbeatSent) => {
                         beats.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1195,7 +1208,13 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 if !data_plane.load(Ordering::Relaxed) {
                     continue;
                 }
-                match provider.pump().await {
+                let pump_started = std::time::Instant::now();
+                let pumped = provider.pump().await;
+                let pump_ms = u64::try_from(pump_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if pump_ms > 1_000 {
+                    println!("SC_MAINTENANCE_SLOW call=pump elapsed_ms={pump_ms}");
+                }
+                match pumped {
                     Ok(SessionPump::Read { messages }) => {
                         reads.fetch_add(1, Ordering::Relaxed);
                         drained.fetch_add(u64::from(messages), Ordering::Relaxed);
@@ -1205,6 +1224,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 }
             }
         })
+    } else {
+        tokio::spawn(async {})
     };
 
     if probe == AccountProbe::Content {
