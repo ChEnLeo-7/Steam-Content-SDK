@@ -308,25 +308,15 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
     /// What Steam reported about the signed-in account, cleared when the session ends.
     identity: AsyncMutex<Option<AccountIdentity>>,
-    /// What the last unified-service request observed while it waited, when it had to give up.
-    service_wait: AsyncMutex<Option<ServiceWaitRecord>>,
+    /// The client's own progress record for the last unified-service request, shared rather than copied.
+    service_wait: Arc<std::sync::Mutex<ServiceWaitRecord>>,
 }
 
-/// What one unified-service request observed while it waited for its answer.
+/// What one unified-service request observed while it waited.
 ///
-/// The transport read deadline bounds a single read, not a request, so a CM that keeps sending unrelated
-/// traffic can leave a request waiting past any read deadline. This is the record of that wait: how long it
-/// was, how many messages arrived, and a bounded sample of their EMsg values, which is what says whether the
-/// peer answered something this client failed to correlate or answered nothing at all.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ServiceWaitRecord {
-    /// How long the request had waited when it gave up.
-    pub waited_ms: u64,
-    /// How many messages arrived while it waited.
-    pub messages: u32,
-    /// A bounded sample of the EMsg values that arrived.
-    pub emsg_samples: Vec<u32>,
-}
+/// The record lives behind a plain mutex on the client, so reading it never blocks behind the request it
+/// describes - which matters because a stuck request holds the session client for as long as it waits.
+pub use sc_protocol::ServiceWaitProgress as ServiceWaitRecord;
 
 /// What Steam reported about the account that is signed in.
 ///
@@ -363,6 +353,9 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             .map_err(AccountSessionProviderError::Client)?;
         let events = EventBus::new(session_config.event_capacity)
             .map_err(|_| AccountSessionProviderError::EventBus)?;
+        // The progress record is shared with the client rather than copied out of it, so a caller can read it
+        // while a request still holds the client.
+        let service_wait = client.service_wait_progress();
         Ok(Self {
             client: AsyncMutex::new(client),
             discovery: AsyncMutex::new(discovery),
@@ -379,7 +372,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             session_token: AsyncMutex::new(None),
             heartbeat_policy: session_config.heartbeat_policy,
             identity: AsyncMutex::new(None),
-            service_wait: AsyncMutex::new(None),
+            service_wait,
         })
     }
 
@@ -2155,10 +2148,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut client = self.client.lock().await;
         match client.published_file_get_details(&request).await {
             Ok(response) => Ok(response.published_file_details),
-            Err(error) => {
-                self.remember_service_wait(&error).await;
-                Err(published_file_call_error(error))
-            }
+            Err(error) => Err(published_file_call_error(error)),
         }
     }
 
@@ -2176,10 +2166,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut client = self.client.lock().await;
         match client.published_file_query_files(&request).await {
             Ok(response) => Ok(response),
-            Err(error) => {
-                self.remember_service_wait(&error).await;
-                Err(published_file_call_error(error))
-            }
+            Err(error) => Err(published_file_call_error(error)),
         }
     }
 
@@ -2202,10 +2189,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .await
         {
             Ok(()) => Ok(()),
-            Err(error) => {
-                self.remember_service_wait(&error).await;
-                Err(published_file_call_error(error))
-            }
+            Err(error) => Err(published_file_call_error(error)),
         }
     }
 
@@ -2238,10 +2222,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut client = self.client.lock().await;
         match client.published_file_get_user_files(&request).await {
             Ok(response) => Ok(response),
-            Err(error) => {
-                self.remember_service_wait(&error).await;
-                Err(published_file_call_error(error))
-            }
+            Err(error) => Err(published_file_call_error(error)),
         }
     }
 
@@ -2257,10 +2238,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut client = self.client.lock().await;
         match client.published_file_can_subscribe(published_file_id).await {
             Ok(response) => Ok(response.can_subscribe),
-            Err(error) => {
-                self.remember_service_wait(&error).await;
-                Err(published_file_call_error(error))
-            }
+            Err(error) => Err(published_file_call_error(error)),
         }
     }
 
@@ -3083,25 +3061,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
-    /// What the last unified-service request observed while it waited, when it had to give up.
-    pub async fn last_service_wait(&self) -> Option<ServiceWaitRecord> {
-        self.service_wait.lock().await.clone()
-    }
-
-    /// Records a service request that gave up, so a caller can report what arrived instead.
-    async fn remember_service_wait(&self, error: &AsyncCmClientError) {
-        if let AsyncCmClientError::ServiceMethodTimeout {
-            waited_ms,
-            messages,
-            emsg_samples,
-        } = error
-        {
-            *self.service_wait.lock().await = Some(ServiceWaitRecord {
-                waited_ms: *waited_ms,
-                messages: *messages,
-                emsg_samples: emsg_samples.clone(),
-            });
-        }
+    /// The progress record of the last unified-service request.
+    ///
+    /// The record is behind a plain mutex on the session client, so a caller can read it while a request is
+    /// still waiting - including a request that is holding the client itself.
+    pub fn service_wait_progress(&self) -> Arc<std::sync::Mutex<ServiceWaitRecord>> {
+        Arc::clone(&self.service_wait)
     }
 
     /// The CM counters this session has observed.

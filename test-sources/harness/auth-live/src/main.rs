@@ -949,14 +949,20 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
 ///
 /// This is the record that says whether the peer answered something this client failed to correlate or
 /// answered nothing at all, which is the difference between a request-shape problem and a dead service.
-async fn print_service_wait<C: AsyncCmChannel + 'static>(
+fn service_wait_line<C: AsyncCmChannel + 'static>(
     provider: &AccountSessionProvider<C, InMemoryAccountPasswordProvider>,
-) {
-    if let Some(wait) = provider.last_service_wait().await {
-        println!(
-            "SC_SERVICE_WAIT waited_ms={} messages={} emsgs={:?}",
-            wait.waited_ms, wait.messages, wait.emsg_samples
-        );
+) -> String {
+    match provider.service_wait_progress().lock() {
+        Ok(progress) => format!(
+            "method={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
+            progress.method,
+            progress.sent,
+            progress.waited_ms,
+            progress.messages,
+            progress.emsg_samples,
+            progress.timed_out
+        ),
+        Err(_) => "unavailable=true".to_owned(),
     }
 }
 
@@ -964,13 +970,39 @@ async fn print_service_wait<C: AsyncCmChannel + 'static>(
 ///
 /// A published-file call that gets no answer must not leave the whole run hanging, and an operator watching a
 /// long-running probe needs to see which step is outstanding.
-async fn bounded_step<T>(name: &str, future: impl std::future::Future<Output = T>) -> Option<T> {
+async fn bounded_step<C, T>(
+    name: &str,
+    provider: &AccountSessionProvider<C, InMemoryAccountPasswordProvider>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T>
+where
+    C: AsyncCmChannel + 'static,
+{
+    // A step that is waiting reports what it is waiting on every ten seconds. The progress record lives behind
+    // a plain mutex, so reading it cannot block behind the request it describes - which is the whole point,
+    // because a stuck request holds the session client for as long as it waits.
+    let started = std::time::Instant::now();
     println!("SC_WORKSHOP_STEP step={name} status=start");
-    match tokio::time::timeout(Duration::from_secs(180), future).await {
-        Ok(value) => Some(value),
-        Err(_) => {
-            println!("SC_WORKSHOP_STEP step={name} status=timeout");
-            None
+    tokio::pin!(future);
+    let mut ticker = tokio::time::interval(Duration::from_secs(10));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            value = &mut future => return Some(value),
+            _ = ticker.tick() => {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                println!(
+                    "SC_WORKSHOP_STEP step={name} status=waiting elapsed_ms={elapsed_ms} {}",
+                    service_wait_line(provider)
+                );
+            }
+            _ = tokio::time::sleep_until(
+                tokio::time::Instant::from_std(started) + Duration::from_secs(180)
+            ) => {
+                println!("SC_WORKSHOP_STEP step={name} status=timeout");
+                return None;
+            }
         }
     }
 }
@@ -1460,7 +1492,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             None => println!("SC_ACCOUNT_IDENTITY unknown=true"),
         }
 
-        if bounded_step("resolution", async {
+        if bounded_step("resolution", &provider, async {
             let mut resolution = provider
                 .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
                 .await;
@@ -1487,7 +1519,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             recover_connection(&provider, "after_timeout", true).await;
         }
 
-        if bounded_step("details", async {
+        if bounded_step("details", &provider, async {
             // The first published-file call of an account is the one that can take tens of seconds, so its
             // latency is measured and reported rather than inferred from whether it survived a deadline.
             let before = provider.counters().await.decoded_emsgs;
@@ -1502,7 +1534,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .decoded_emsgs
                 .saturating_sub(before);
             println!("SC_WORKSHOP_DETAILS_LATENCY elapsed_ms={elapsed_ms} emsgs_delta={delta}");
-            print_service_wait(&provider).await;
+            println!("SC_SERVICE_WAIT {}", service_wait_line(&provider));
             match details {
                 Ok(receipt) => print_published_file_details(&receipt),
                 Err(error) => println!(
@@ -1519,7 +1551,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             recover_connection(&provider, "after_timeout", true).await;
         }
 
-        if bounded_step("search", async {
+        if bounded_step("search", &provider, async {
             let mut search = provider
                 .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
                 .await;
@@ -1552,7 +1584,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             recover_connection(&provider, "after_timeout", true).await;
         }
 
-        bounded_step("details_variants", async {
+        bounded_step("details_variants", &provider, async {
             // Two request shapes on one connection. A service that never answers times out for both; a shape the
             // service refuses to answer shows up as one succeeding and the other not, and the counter delta says
             // whether anything arrived at all while a shape waited.
@@ -1580,14 +1612,14 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                         provider.counters().await.decoded_emsgs.saturating_sub(before),
                     ),
                 }
-                print_service_wait(&provider).await;
+                println!("SC_SERVICE_WAIT {}", service_wait_line(&provider));
                 // A read dropped by the deadline closes the link, so the second shape starts fresh.
                 recover_connection(&provider, "variant", true).await;
             }
         })
         .await;
 
-        bounded_step("search_without_app_id", async {
+        bounded_step("search_without_app_id", &provider, async {
             let request = sc_protocol::ProtoPublishedFileQueryFilesRequest {
                 query_type: sc_protocol::QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
                 page: 1,
@@ -1624,7 +1656,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         })
         .await;
 
-        if bounded_step("user_files", async {
+        if bounded_step("user_files", &provider, async {
             // The account's own files: the SteamID comes from the caller when given, and otherwise from what
             // the CM said about the account that just signed in.
             let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
@@ -1653,7 +1685,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             recover_connection(&provider, "after_timeout", true).await;
         }
 
-        if bounded_step("facade", async {
+        if bounded_step("facade", &provider, async {
             // The composed path: the engine builds the Workshop facade over this same session, so the reading
             // covers what a host would actually call rather than only the provider probe.
             let engine_session: Arc<dyn sc_content::SessionProvider> = provider.clone();

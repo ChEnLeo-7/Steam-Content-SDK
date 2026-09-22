@@ -24,6 +24,7 @@ use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Whether a caller permits a request to be re-issued after a connection loss.
@@ -557,6 +558,27 @@ pub struct PicsProductInfoDiagnostics {
     pub unknown_shape_count: u8,
 }
 
+/// Progress of one in-flight unified-service request, readable while it waits.
+///
+/// A caller that wants to know whether a request was sent and whether the peer is answering anything can read
+/// this without taking the client's own async lock - which is exactly the lock a stuck request holds. That is
+/// why it lives behind a plain mutex: a progress read must never be able to block behind the call it observes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServiceWaitProgress {
+    /// The method the request was sent for.
+    pub method: Option<String>,
+    /// Whether the request left this process.
+    pub sent: bool,
+    /// How long the request had waited when this record was last updated.
+    pub waited_ms: u64,
+    /// How many messages arrived while it waited.
+    pub messages: u32,
+    /// A bounded sample of the EMsg values that arrived.
+    pub emsg_samples: Vec<u32>,
+    /// Whether the request gave up on its own deadline.
+    pub timed_out: bool,
+}
+
 /// A bounded response from a legacy unified service method.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceMethodResponse {
@@ -651,6 +673,8 @@ pub struct AsyncCmClient<C = AsyncTcpChannel> {
     session_steam_id: Option<u64>,
     /// Client session id stamped on outgoing messages, learned from the logon response header.
     session_client_id: Option<i32>,
+    /// Progress of the last unified-service request, readable without this client's async lock.
+    service_wait: Arc<Mutex<ServiceWaitProgress>>,
     /// License records Steam pushes during logon.
     ///
     /// The pinned reference has no license request at all: `ClientLicenseList` arrives as a callback and
@@ -823,6 +847,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             decoded_emsgs: 0,
             last_decoded_emsg: None,
             last_failure_stage: None,
+            service_wait: Arc::new(Mutex::new(ServiceWaitProgress::default())),
             replayable_ids: BTreeSet::new(),
             observations: DeliveryObservations::default(),
             session_steam_id: None,
@@ -1304,6 +1329,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
     }
 
+    /// Returns a handle to the last unified-service request's progress.
+    ///
+    /// The handle is a plain mutex around a bounded record, so reading it can never block behind the request
+    /// being observed.
+    pub fn service_wait_progress(&self) -> Arc<Mutex<ServiceWaitProgress>> {
+        Arc::clone(&self.service_wait)
+    }
+
     /// Sends one bounded legacy unified-service request and waits for its correlated response.
     ///
     /// The method body is opaque to the CM layer. Authentication and other service clients own
@@ -1441,6 +1474,27 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             }
             .into());
         }
+        // The record is published before the send and updated while waiting, so a caller watching it can tell
+        // a request that was never sent from one that was sent and is waiting for an answer nobody sends. The
+        // transport read deadline bounds one read rather than the request, and a CM that keeps sending
+        // unrelated traffic never trips it, so the request needs a deadline of its own.
+        let started = Instant::now();
+        let mut seen_messages = 0_u32;
+        let mut emsg_samples: Vec<u32> = Vec::new();
+        let service_wait = Arc::clone(&self.service_wait);
+        let publish = |sent: bool, seen: u32, samples: &[u32], timed_out: bool| {
+            if let Ok(mut progress) = service_wait.lock() {
+                *progress = ServiceWaitProgress {
+                    method: Some(method_name.to_owned()),
+                    sent,
+                    waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    messages: seen,
+                    emsg_samples: samples.to_vec(),
+                    timed_out,
+                };
+            }
+        };
+        publish(false, 0, &[], false);
         let (request_id, _) = self
             .send_protobuf_request_with_header(
                 request_emsg,
@@ -1451,8 +1505,22 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 body,
             )
             .await?;
+        publish(true, 0, &[], false);
         loop {
+            if started.elapsed() >= self.config.service_method_timeout {
+                publish(true, seen_messages, &emsg_samples, true);
+                return Err(AsyncCmClientError::ServiceMethodTimeout {
+                    waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    messages: seen_messages,
+                    emsg_samples,
+                });
+            }
             for received in self.receive_typed().await? {
+                seen_messages = seen_messages.saturating_add(1);
+                if emsg_samples.len() < 8 {
+                    emsg_samples.push(received.typed.emsg.value());
+                }
+                publish(true, seen_messages, &emsg_samples, false);
                 let RouteOutcome::Completed {
                     request_id: completed,
                     response_emsg,

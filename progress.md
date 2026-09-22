@@ -2176,3 +2176,27 @@ SC_SERVICE_WAIT waited_ms=... messages=... emsgs=[...]
 `waited_ms`, the message count and the EMsg sample are what separate the two remaining possibilities: a peer
 that answered something this client did not correlate (a non-empty sample) from a peer that answered nothing
 (an empty one). The next live run says which, and the smoke run prints it beside each published-file step.
+
+### The request deadline was in the wrong function, and the diagnosis was locked out by the call it observed
+
+Two mistakes of mine explain why the last two runs looked the same. The deadline I added in `6c2f686` went
+into the **legacy** `service_method` (EMsg 5594/5595), while published-file calls go through
+`service_method_standard` - so the timeout never applied to the request that was hanging. And the diagnostic
+read took the session client's async lock, which is exactly the lock a stuck request holds, so the record
+could not be printed while it was needed.
+
+Both are fixed properly rather than worked around:
+
+```text
+service_method_standard      now has the per-request deadline and the message sample
+ServiceWaitProgress          on the client, behind a plain mutex, published before the send, after the send,
+                             after every message and on the deadline
+service_wait_progress()      a handle a caller can read without the client lock
+SC_WORKSHOP_STEP ... status=waiting elapsed_ms=<n> method=... sent=<bool> waited_ms=<n> messages=<n>
+                             emsgs=[...] timed_out=<bool>
+```
+
+The waiting line is the observation that was missing: `sent=false` means the request never left the process
+and something else holds the client; `sent=true messages=0` means it was sent and the peer answered nothing;
+`sent=true messages>0` with a sample means the peer answered something this client did not correlate. The next
+live run reports one of those three every ten seconds instead of leaving a silent gap.
