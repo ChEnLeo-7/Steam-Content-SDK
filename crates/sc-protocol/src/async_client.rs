@@ -92,6 +92,15 @@ pub enum AsyncCmClientError {
         expected: String,
         actual: String,
     },
+    /// One unified-service request waited past its deadline without a correlated answer.
+    ServiceMethodTimeout {
+        /// The wait this build allows one service request.
+        waited_ms: u64,
+        /// How many messages arrived while it waited.
+        messages: u32,
+        /// Bounded sample of the EMsg values that arrived, so a caller can see what the peer sent instead.
+        emsg_samples: Vec<u32>,
+    },
     ServiceMethodFailed {
         result: Option<i32>,
     },
@@ -162,6 +171,14 @@ impl fmt::Display for AsyncCmClientError {
             Self::InvalidServiceMethodName => {
                 formatter.write_str("CM service method name is invalid")
             }
+            Self::ServiceMethodTimeout {
+                waited_ms,
+                messages,
+                emsg_samples,
+            } => write!(
+                formatter,
+                "CM service request waited {waited_ms}ms without its answer; {messages} messages arrived, emsgs {emsg_samples:?}"
+            ),
             Self::ServiceMethodNameMismatch { expected, actual } => {
                 write!(
                     formatter,
@@ -1319,8 +1336,25 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 is_notification: Some(false),
             });
         let (request_id, _) = self.send_typed_request(&request).await?;
+        let started = Instant::now();
+        let mut seen_messages = 0_u32;
+        let mut emsg_samples: Vec<u32> = Vec::new();
         loop {
+            if started.elapsed() >= self.config.service_method_timeout {
+                // The transport read deadline bounds one read, not the request: a CM that keeps sending
+                // unrelated traffic never trips it, so a request whose answer never arrives would wait
+                // forever. This is the bound that makes such a request fail with something to look at.
+                return Err(AsyncCmClientError::ServiceMethodTimeout {
+                    waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    messages: seen_messages,
+                    emsg_samples,
+                });
+            }
             for received in self.receive_typed().await? {
+                seen_messages = seen_messages.saturating_add(1);
+                if emsg_samples.len() < 8 {
+                    emsg_samples.push(received.typed.emsg.value());
+                }
                 let RouteOutcome::Completed {
                     request_id: completed,
                     response_emsg,
@@ -3190,6 +3224,8 @@ mod tests {
 
     fn config() -> CmClientConfig {
         CmClientConfig {
+            // The tests wait on a loopback server, so a short request deadline keeps a failure quick.
+            service_method_timeout: Duration::from_secs(5),
             envelope_limits: TcpEnvelopeLimits {
                 max_payload_bytes: 4096,
                 max_buffered_bytes: 8192,

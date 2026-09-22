@@ -2150,3 +2150,29 @@ something this client is not correlating, which is the next thing to look at.
 The same session's manifest run also improved: depot 431961 read completely, the probe for depot 431966 was
 reconnected and re-issued once (`SC_PROBE_RECOVERY probe=manifest`), and both depots plus the Workshop
 resolution then read with `cause=None` and `pump_reads=3 messages_drained=11`.
+
+### A service request had no overall deadline, which is why two steps never returned
+
+The run with a ninety-second read deadline and a three-minute step deadline still ended the details step on its
+step deadline, and `SC_WORKSHOP_DETAILS_LATENCY` never printed: the call had not returned at all. That is the
+real defect, and it is in the client rather than in the request:
+
+```text
+service_method_standard waits for its answer by looping over receive_typed()
+the transport read deadline bounds ONE read, not the request
+a CM that keeps sending unrelated traffic never trips it, so the loop can spin indefinitely
+```
+
+The same session's successful calls reported `emsgs_delta=5` and `emsgs_delta=17`, which is exactly that
+unrelated traffic. So the client now bounds the request, not just the read:
+
+```text
+CmClientConfig::service_method_timeout (60s)   a service request that waits past this fails
+AsyncCmClientError::ServiceMethodTimeout       reports waited_ms, message count and a bounded EMsg sample
+AccountSessionProvider::last_service_wait()    the same record, for a receipt or a harness line
+SC_SERVICE_WAIT waited_ms=... messages=... emsgs=[...]
+```
+
+`waited_ms`, the message count and the EMsg sample are what separate the two remaining possibilities: a peer
+that answered something this client did not correlate (a non-empty sample) from a peer that answered nothing
+(an empty one). The next live run says which, and the smoke run prints it beside each published-file step.

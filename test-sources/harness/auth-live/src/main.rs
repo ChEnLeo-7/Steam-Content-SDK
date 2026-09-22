@@ -945,6 +945,21 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
     );
 }
 
+/// Reports what a service request observed while it waited, when it had to give up.
+///
+/// This is the record that says whether the peer answered something this client failed to correlate or
+/// answered nothing at all, which is the difference between a request-shape problem and a dead service.
+async fn print_service_wait<C: AsyncCmChannel + 'static>(
+    provider: &AccountSessionProvider<C, InMemoryAccountPasswordProvider>,
+) {
+    if let Some(wait) = provider.last_service_wait().await {
+        println!(
+            "SC_SERVICE_WAIT waited_ms={} messages={} emsgs={:?}",
+            wait.waited_ms, wait.messages, wait.emsg_samples
+        );
+    }
+}
+
 /// Runs one smoke step under a deadline and reports its start and, if it expires, its timeout.
 ///
 /// A published-file call that gets no answer must not leave the whole run hanging, and an operator watching a
@@ -1487,6 +1502,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .decoded_emsgs
                 .saturating_sub(before);
             println!("SC_WORKSHOP_DETAILS_LATENCY elapsed_ms={elapsed_ms} emsgs_delta={delta}");
+            print_service_wait(&provider).await;
             match details {
                 Ok(receipt) => print_published_file_details(&receipt),
                 Err(error) => println!(
@@ -1564,6 +1580,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                         provider.counters().await.decoded_emsgs.saturating_sub(before),
                     ),
                 }
+                print_service_wait(&provider).await;
                 // A read dropped by the deadline closes the link, so the second shape starts fresh.
                 recover_connection(&provider, "variant", true).await;
             }

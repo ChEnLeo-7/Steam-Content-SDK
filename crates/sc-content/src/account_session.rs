@@ -308,6 +308,24 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     heartbeat_policy: Option<sc_protocol::AsyncHeartbeatPolicy>,
     /// What Steam reported about the signed-in account, cleared when the session ends.
     identity: AsyncMutex<Option<AccountIdentity>>,
+    /// What the last unified-service request observed while it waited, when it had to give up.
+    service_wait: AsyncMutex<Option<ServiceWaitRecord>>,
+}
+
+/// What one unified-service request observed while it waited for its answer.
+///
+/// The transport read deadline bounds a single read, not a request, so a CM that keeps sending unrelated
+/// traffic can leave a request waiting past any read deadline. This is the record of that wait: how long it
+/// was, how many messages arrived, and a bounded sample of their EMsg values, which is what says whether the
+/// peer answered something this client failed to correlate or answered nothing at all.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServiceWaitRecord {
+    /// How long the request had waited when it gave up.
+    pub waited_ms: u64,
+    /// How many messages arrived while it waited.
+    pub messages: u32,
+    /// A bounded sample of the EMsg values that arrived.
+    pub emsg_samples: Vec<u32>,
 }
 
 /// What Steam reported about the account that is signed in.
@@ -361,6 +379,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             session_token: AsyncMutex::new(None),
             heartbeat_policy: session_config.heartbeat_policy,
             identity: AsyncMutex::new(None),
+            service_wait: AsyncMutex::new(None),
         })
     }
 
@@ -2134,11 +2153,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_id,
         };
         let mut client = self.client.lock().await;
-        client
-            .published_file_get_details(&request)
-            .await
-            .map(|response| response.published_file_details)
-            .map_err(published_file_call_error)
+        match client.published_file_get_details(&request).await {
+            Ok(response) => Ok(response.published_file_details),
+            Err(error) => {
+                self.remember_service_wait(&error).await;
+                Err(published_file_call_error(error))
+            }
+        }
     }
 
     /// Searches one App's Workshop and returns the service's own page model.
@@ -2153,10 +2174,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(published_file_guard_error());
         }
         let mut client = self.client.lock().await;
-        client
-            .published_file_query_files(&request)
-            .await
-            .map_err(published_file_call_error)
+        match client.published_file_query_files(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.remember_service_wait(&error).await;
+                Err(published_file_call_error(error))
+            }
+        }
     }
 
     /// Subscribes to or unsubscribes from one Workshop item.
@@ -2173,10 +2197,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(published_file_guard_error());
         }
         let mut client = self.client.lock().await;
-        client
+        match client
             .published_file_set_subscribed(published_file_id, subscribed)
             .await
-            .map_err(published_file_call_error)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.remember_service_wait(&error).await;
+                Err(published_file_call_error(error))
+            }
+        }
     }
 
     /// Lists one account's Workshop files for one App.
@@ -2206,10 +2236,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             num_per_page,
         };
         let mut client = self.client.lock().await;
-        client
-            .published_file_get_user_files(&request)
-            .await
-            .map_err(published_file_call_error)
+        match client.published_file_get_user_files(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.remember_service_wait(&error).await;
+                Err(published_file_call_error(error))
+            }
+        }
     }
 
     /// Asks whether the account could subscribe to one item.
@@ -2222,11 +2255,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(published_file_guard_error());
         }
         let mut client = self.client.lock().await;
-        client
-            .published_file_can_subscribe(published_file_id)
-            .await
-            .map(|response| response.can_subscribe)
-            .map_err(published_file_call_error)
+        match client.published_file_can_subscribe(published_file_id).await {
+            Ok(response) => Ok(response.can_subscribe),
+            Err(error) => {
+                self.remember_service_wait(&error).await;
+                Err(published_file_call_error(error))
+            }
+        }
     }
 
     /// Searches one App's Workshop through `PublishedFile.QueryFiles#1` and reports a redacted receipt.
@@ -3045,6 +3080,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // state changes when an operation fails, and a passive drain that flipped it to `Disconnected`
             // made the next probe refuse before it sent anything.
             Err(error) => Err(Self::map_client_error(error)),
+        }
+    }
+
+    /// What the last unified-service request observed while it waited, when it had to give up.
+    pub async fn last_service_wait(&self) -> Option<ServiceWaitRecord> {
+        self.service_wait.lock().await.clone()
+    }
+
+    /// Records a service request that gave up, so a caller can report what arrived instead.
+    async fn remember_service_wait(&self, error: &AsyncCmClientError) {
+        if let AsyncCmClientError::ServiceMethodTimeout {
+            waited_ms,
+            messages,
+            emsg_samples,
+        } = error
+        {
+            *self.service_wait.lock().await = Some(ServiceWaitRecord {
+                waited_ms: *waited_ms,
+                messages: *messages,
+                emsg_samples: emsg_samples.clone(),
+            });
         }
     }
 

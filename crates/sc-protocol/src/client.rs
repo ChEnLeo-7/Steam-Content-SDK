@@ -7,6 +7,7 @@ use super::{
 };
 use sc_transport::RequestId;
 use std::fmt;
+use std::time::Duration;
 
 /// Configuration for the synchronous, typed CM client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +18,12 @@ pub struct CmClientConfig {
     pub proto_limits: ProtoLimits,
     pub max_multi_depth: u32,
     pub receive_buffer_bytes: u32,
+    /// How long one unified-service request may wait for its answer.
+    ///
+    /// The transport read deadline bounds a single read, not a request: a CM that keeps sending unrelated
+    /// traffic never trips it, so a request whose answer never arrives would wait forever without this. A
+    /// service call that other callers measured in tens of seconds is the reason this is not shorter.
+    pub service_method_timeout: Duration,
 }
 
 impl Default for CmClientConfig {
@@ -28,6 +35,7 @@ impl Default for CmClientConfig {
             proto_limits: ProtoLimits::default(),
             max_multi_depth: 4,
             receive_buffer_bytes: 16 * 1024,
+            service_method_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -320,6 +328,8 @@ mod tests {
 
     fn config() -> CmClientConfig {
         CmClientConfig {
+            // The tests wait on a loopback server, so a short request deadline keeps a failure quick.
+            service_method_timeout: Duration::from_secs(5),
             envelope_limits: crate::TcpEnvelopeLimits {
                 max_payload_bytes: 4096,
                 max_buffered_bytes: 8192,
