@@ -952,6 +952,10 @@ fn print_published_file_details(receipt: &sc_content::PublishedFileDetailsProbe)
 fn service_wait_line<C: AsyncCmChannel + 'static>(
     provider: &AccountSessionProvider<C, InMemoryAccountPasswordProvider>,
 ) -> String {
+    let holder = match provider.operation_holder() {
+        Some(holder) => format!("holder={} held_ms={}", holder.operation, holder.held_ms),
+        None => "holder=none".to_owned(),
+    };
     match provider.service_wait_progress().lock() {
         Ok(progress) => format!(
             "method={:?} stage={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
@@ -962,7 +966,7 @@ fn service_wait_line<C: AsyncCmChannel + 'static>(
             progress.messages,
             progress.emsg_samples,
             progress.timed_out
-        ),
+        ) + " " + &holder,
         Err(_) => "unavailable=true".to_owned(),
     }
 }

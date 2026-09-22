@@ -310,6 +310,34 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     identity: AsyncMutex<Option<AccountIdentity>>,
     /// The client's own progress record for the last unified-service request, shared rather than copied.
     service_wait: Arc<std::sync::Mutex<ServiceWaitRecord>>,
+    /// Which operation currently holds the session's operation lock, if any.
+    operation_holder: Arc<std::sync::Mutex<Option<(&'static str, Instant)>>>,
+}
+
+/// Which call holds the session's operation lock, and since when.
+///
+/// The lock serializes every control-plane operation, so a probe that waits for it needs to know who holds it -
+/// a name and an age are what turn "the operation lock is held" into an answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OperationHolder {
+    /// The operation that acquired the lock.
+    pub operation: &'static str,
+    /// How long it has held the lock, in milliseconds, at the moment this was read.
+    pub held_ms: u64,
+}
+
+/// Holds the session's operation lock and clears the holder record when it is released.
+struct OperationGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    holder: Arc<std::sync::Mutex<Option<(&'static str, Instant)>>>,
+}
+
+impl Drop for OperationGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut holder) = self.holder.lock() {
+            *holder = None;
+        }
+    }
 }
 
 /// What one unified-service request observed while it waited.
@@ -373,6 +401,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             heartbeat_policy: session_config.heartbeat_policy,
             identity: AsyncMutex::new(None),
             service_wait,
+            operation_holder: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -830,7 +859,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     pub async fn probe_pics_empty_request(
         &self,
     ) -> Result<PicsEmptyRequestProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("connect").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsProductInfo,
@@ -982,7 +1011,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 product_info_diagnostics: None,
             });
         }
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_session_liveness").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsAccessToken,
@@ -1057,7 +1086,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 product_info_diagnostics: None,
             });
         }
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_app_content").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsAccessToken,
@@ -1136,7 +1165,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         depot_id: u32,
     ) -> Result<ManifestAccessProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_manifest_access").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::Licenses,
@@ -1271,7 +1300,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         ca_bundle_path: &str,
         overrides: ManifestProbeOverrides<'_>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("resolve_depot_manifest").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsProductInfo,
@@ -2084,7 +2113,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         depot_id: u32,
     ) -> Result<DepotKeyProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_depot_key").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::Licenses,
@@ -2132,7 +2161,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         published_file_ids: &[u64],
     ) -> Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError> {
         self.note_service_stage("operation_lock");
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("read_published_file_details").await;
         if self.state() != ConnectionState::Authenticated
             || published_file_ids.is_empty()
             || published_file_ids.len() > MAX_PUBLISHED_FILE_IDS
@@ -2160,7 +2189,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         request: PublishedFileQueryFilesRequest,
     ) -> Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError> {
         self.note_service_stage("operation_lock");
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("search_published_files").await;
         if self.state() != ConnectionState::Authenticated
             || !search_bounds_are_valid(request.page, request.num_per_page)
         {
@@ -2183,7 +2212,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         published_file_id: u64,
         subscribed: bool,
     ) -> Result<(), AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("set_published_file_subscribed").await;
         if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
             return Err(published_file_guard_error());
         }
@@ -2209,7 +2238,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         page: u32,
         num_per_page: u32,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("read_published_file_user_files").await;
         if self.state() != ConnectionState::Authenticated
             || steam_id == 0
             || app_id == 0
@@ -2236,7 +2265,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         published_file_id: u64,
     ) -> Result<bool, AccountContentProbeError> {
         self.note_service_stage("operation_lock");
-        let _operation = self.operation.lock().await;
+        let _operation = self
+            .begin_operation("read_published_file_can_subscribe")
+            .await;
         if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
             return Err(published_file_guard_error());
         }
@@ -2259,7 +2290,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         page: u32,
         num_per_page: u32,
     ) -> Result<PublishedFileSearchProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_published_file_search").await;
         if self.state() != ConnectionState::Authenticated
             || !search_bounds_are_valid(page, num_per_page)
         {
@@ -2326,7 +2357,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         published_file_id: u64,
     ) -> Result<PublishedFileDetailsProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_published_file_details").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PublishedFileDetails,
@@ -2374,7 +2405,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         published_file_id: u64,
     ) -> Result<WorkshopResolutionProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_workshop_resolution").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::Licenses,
@@ -2470,7 +2501,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     pub async fn probe_license_package_depots(
         &self,
     ) -> Result<PackageDepotProbe, AccountContentProbeError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("probe_license_package_depots").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsAccessToken,
@@ -2600,7 +2631,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 product_info_diagnostics: None,
             });
         }
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("diagnose_pics_product_info").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsAccessToken,
@@ -2959,7 +2990,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 None,
             ));
         }
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("restore_session").await;
         let mut client = self.client.lock().await;
         // Restoring is an explicit host action that replaces any current session, so the previous
         // physical connection and its pending correlation are torn down first. Nothing is replayed.
@@ -3021,7 +3052,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         match decision {
             AsyncHeartbeatDecision::Idle => Ok(SessionMaintenance::Idle),
             AsyncHeartbeatDecision::Send => {
-                let _operation = self.operation.lock().await;
+                let _operation = self.begin_operation("maintain_heartbeat").await;
                 let mut client = self.client.lock().await;
                 // Re-check under the operation lock so a concurrent logon or logout wins the race.
                 if client.heartbeat_decision() != AsyncHeartbeatDecision::Send {
@@ -3067,6 +3098,28 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// Acquires the session's operation lock and records which operation holds it.
+    async fn begin_operation(&self, operation: &'static str) -> OperationGuard<'_> {
+        let guard = self.operation.lock().await;
+        if let Ok(mut holder) = self.operation_holder.lock() {
+            *holder = Some((operation, Instant::now()));
+        }
+        OperationGuard {
+            _guard: guard,
+            holder: Arc::clone(&self.operation_holder),
+        }
+    }
+
+    /// Which operation currently holds the session's operation lock, and for how long.
+    pub fn operation_holder(&self) -> Option<OperationHolder> {
+        let holder = self.operation_holder.lock().ok()?;
+        let (operation, since) = (*holder)?;
+        Some(OperationHolder {
+            operation,
+            held_ms: u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
     /// Marks which lock a published-file read is waiting for, so a stuck call says where it stopped.
     fn note_service_stage(&self, stage: &str) {
         if let Ok(mut progress) = self.service_wait.lock() {
@@ -3098,7 +3151,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// Nothing is re-sent automatically. Without a retained token this reports an authentication
     /// failure, because only the caller can obtain a new one.
     pub async fn reconnect(&self) -> Result<ReconnectOutcome, SessionError> {
-        let _operation = self.operation.lock().await;
+        let _operation = self.begin_operation("reconnect").await;
         let mut client = self.client.lock().await;
         let disposition = client.abandon_pending();
         client.close();
@@ -3375,7 +3428,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             if account_name.is_empty() || account_name.chars().any(char::is_control) {
                 return Err(SessionError::AdapterFailure);
             }
-            let _operation = self.operation.lock().await;
+            let _operation = self.begin_operation("restore_session").await;
             if self.state() == ConnectionState::Authenticated {
                 return Ok(());
             }
@@ -3397,7 +3450,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         response: crate::ChallengeResponse,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
-            let _operation = self.operation.lock().await;
+            let _operation = self.begin_operation("respond_to_challenge").await;
             let pending = self
                 .pending
                 .lock()
@@ -3432,7 +3485,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
 
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
-            let _operation = self.operation.lock().await;
+            let _operation = self.begin_operation("logout").await;
             // A logout must not leave a restorable token behind.
             *self.session_token.lock().await = None;
             let mut client = self.client.lock().await;
