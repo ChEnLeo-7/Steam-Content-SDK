@@ -13,7 +13,9 @@ import io.steamcontent.sdk.SessionEventKind;
 import io.steamcontent.sdk.SessionState;
 import io.steamcontent.sdk.SessionTransportKind;
 import io.steamcontent.sdk.SteamSession;
+import io.steamcontent.sdk.TaskEventKind;
 import io.steamcontent.sdk.SteamChunkCodec;
+import io.steamcontent.sdk.SteamDownloadTask;
 import io.steamcontent.sdk.SteamContentEngine;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -37,12 +39,16 @@ public final class ConformanceInstrumentation extends Instrumentation {
             byte[] trustBundle = systemTrustBundle();
             String session = runSessionProbe(trustBundle);
             String route = runRouteProbe(trustBundle);
+            String dataPlane =
+                runDataPlaneProbe(trustBundle, getContext().getFilesDir().getAbsolutePath() + "/sc-sdk-probe");
             result.putString("stream", SUCCESS + " abi=" + SteamContentEngine.REQUIRED_ABI_MAJOR);
             result.putString("session", session);
             result.putString("route", route);
+            result.putString("dataPlane", dataPlane);
             Log.i(TAG, SUCCESS);
             Log.i(TAG, session);
             Log.i(TAG, route);
+            Log.i(TAG, dataPlane);
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             String detail = failure.getClass().getName() + ": " + failure.getMessage();
@@ -378,6 +384,89 @@ public final class ConformanceInstrumentation extends Instrumentation {
             return "SC_ANDROID_ROUTE_EXERCISED stage=timeout state=" + session.state();
         } catch (Throwable failure) {
             return "SC_ANDROID_ROUTE_FAILED stage=probe reason=" + failure.getClass().getSimpleName();
+        } finally {
+            engine.close();
+        }
+    }
+
+    /**
+     * Proves the Rust data plane is composed on this device.
+     *
+     * An account session with a host route and a storage root installs the SDK's own download provider without
+     * any network work at creation time, so the engine must report both the session and the download-control
+     * capabilities. The download itself then fails at the route, which is the point: the wiring is exercised,
+     * and a real download needs a real account reading from the operator.
+     */
+    private static String runDataPlaneProbe(byte[] trustBundle, String storageRoot) {
+        SteamContentEngine engine;
+        try {
+            engine =
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        64,
+                        trustBundle,
+                        SessionMode.ACCOUNT,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        "127.0.0.1:27017",
+                        storageRoot,
+                        null
+                    )
+                );
+        } catch (Throwable failure) {
+            return (
+                "SC_ANDROID_DATA_PLANE_FAILED stage=create reason=" +
+                failure.getClass().getSimpleName() +
+                " detail=" +
+                failure.getMessage()
+            );
+        }
+        try {
+            SteamContentEngine.Info info = engine.info();
+            boolean sessionCapability = info.supports(EngineCapability.SESSION);
+            boolean downloadCapability = info.supports(EngineCapability.DOWNLOAD_CONTROL);
+            if (!sessionCapability || !downloadCapability) {
+                return (
+                    "SC_ANDROID_DATA_PLANE_FAILED stage=capabilities session=" +
+                    sessionCapability +
+                    " download=" +
+                    downloadCapability
+                );
+            }
+            engine.start();
+            if (engine.openSession() == null) {
+                return "SC_ANDROID_DATA_PLANE_FAILED stage=open";
+            }
+            SteamDownloadTask task = engine.startDownload(7L, 8L, 0L);
+            long deadline = System.currentTimeMillis() + 20_000L;
+            while (System.currentTimeMillis() < deadline) {
+                SteamDownloadTask.Event event = task.pollEvent(500);
+                if (event == null) {
+                    continue;
+                }
+                if (event.getKind() == TaskEventKind.FAILED) {
+                    return (
+                        "SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true failure_ordinal=" +
+                        event.getValue()
+                    );
+                }
+                if (event.getKind() == TaskEventKind.COMPLETED) {
+                    return "SC_ANDROID_DATA_PLANE_OK completed=true";
+                }
+            }
+            return "SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true stage=timeout";
+        } catch (Throwable failure) {
+            return (
+                "SC_ANDROID_DATA_PLANE_FAILED stage=probe reason=" +
+                failure.getClass().getSimpleName() +
+                " detail=" +
+                failure.getMessage()
+            );
         } finally {
             engine.close();
         }

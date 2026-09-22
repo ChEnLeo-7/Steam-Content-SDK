@@ -409,13 +409,15 @@ fn engine_options_with_session(
     let (sender, receiver) = std::sync::mpsc::channel();
     let account_mode = matches!(session_mode, sc_session_mode::ACCOUNT);
     let capacity = usize::try_from(event_capacity).unwrap_or(64);
+    // The account provider validates the protocol version, so it takes the bootstrap's own rather than zero.
+    let protocol_version = bootstrap.protocol_version;
     runtime.spawn(async move {
         let built = if account_mode {
             options
                 .with_account_session_from_bootstrap(
                     bootstrap,
                     AccountSessionConfig {
-                        protocol_version: 0,
+                        protocol_version,
                         event_capacity: capacity,
                         machine_id: None,
                         cell_id: None,

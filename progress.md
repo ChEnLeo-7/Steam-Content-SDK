@@ -2807,3 +2807,26 @@ including the new assertion that a storage root without a session is rejected. T
 Next: the Android adapter itself - system trust bundle, the app's bridge endpoint as the CM candidate and CDN
 proxy, a storage root under the app's files directory, and the A/B run comparing file trees, hashes, and event
 sequences against the current backend.
+
+## CD3f: The Data Plane Is Composed On The Device
+
+The Android device now proves the wiring without any credentials. The probe creates an **account** engine with a
+host CM candidate (`127.0.0.1:27017`, nothing listening), a storage root under the app's files directory, and the
+system trust bundle assembled from `/system/etc/security/cacerts`:
+
+```text
+SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true failure_ordinal=5
+```
+
+Creation performs no network work, `sc_engine_get_info` reports both `SESSION` and `DOWNLOAD_CONTROL` (so the
+Rust-owned data plane is composed inside the application process), `startDownload` accepts the task, and the task
+then fails with ordinal 5 - `AUTHORIZATION` - which is exactly right: no login happened and the only route points
+at a dead loopback port. A real download needs the operator's account reading; everything else is in place.
+
+The probe caught a real defect on its first run: the account session was being built with
+`protocol_version: 0`, so the provider rejected it with `invalid_input: account session configuration is invalid`.
+The FFI now passes the bootstrap's own protocol version. That is the third defect this round's device harness
+found before a user could, after the C name clash and the collapsed task events.
+
+Evidence: `./scripts/check-all.sh` reports 15 pass, 2 environment skips inside, 0 failed, and the AAR plus device
+programmes pass with the new probe. The staged AAR is `0.1.5`.
