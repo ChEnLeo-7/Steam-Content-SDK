@@ -39,6 +39,14 @@ the integration test is what caught it - a documentation-only design would have 
 `Box<dyn AsyncCmChannel>` is what makes a non-generic composition root possible; `sc-protocol` forwards the
 channel boundary through a boxed adapter for that reason.
 
+The ABI reaches that bootstrap through `sc_engine_create_with_settings`: a versioned settings struct carries the
+event capacity, the trust bundle, the session mode, the transport, and the timeouts, and the library fills every
+zero field with its own default. A non-zero session mode therefore performs bounded network work during
+creation, which the settings documentation states so a host keeps it off a UI thread. The bootstrap runs on the
+library's own runtime and the caller waits on a channel rather than blocking that runtime, so creation is also
+safe when a host calls it from inside its own async context - a first attempt using `block_on` panicked exactly
+there, which the live run caught.
+
 ### 2. Session commands, capability-gated
 
 The family lands as additive ABI on the frame: a `session` handle owned by an engine, plus

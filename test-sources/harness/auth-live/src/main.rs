@@ -7,6 +7,10 @@ use sc_content::{
     LoginRequest, SessionBootstrap, SessionCapability, SessionEvent, SessionMaintenance,
     SessionProvider, SessionPump, SessionTransport,
 };
+use sc_content_ffi::{
+    ScEngineInfo, ScEngineSettings, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent,
+    ScStatus,
+};
 use sc_runtime::EngineOptions;
 use sc_protocol::{
     AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
@@ -54,6 +58,10 @@ enum Mode {
     },
     /// Exercises the SDK-owned session bootstrap: the harness supplies only trust roots and a transport.
     Bootstrap { transport: Transport },
+    /// Drives the session family through the exported C ABI, anonymously.
+    SessionAbiAnonymous,
+    /// Drives the session family through the exported C ABI with a real account.
+    SessionAbiAccount { account: String },
 }
 
 /// Which bounded content probe, if any, follows a successful account login.
@@ -130,6 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Transport::WebSocket => run_anonymous(wss_channel(roots.clone())?, transport, roots).await,
         },
         Mode::Bootstrap { transport } => run_bootstrap_anonymous(transport, &roots_path).await,
+        Mode::SessionAbiAnonymous => run_session_abi_anonymous(&roots_path).await,
+        Mode::SessionAbiAccount { account } => run_session_abi_account(&account, &roots_path).await,
         Mode::Account {
             account,
             transport,
@@ -170,6 +180,18 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
         Some("anonymous") => {
             let transport = parse_transport(&mut arguments)?;
             Mode::Anonymous { transport }
+        }
+        Some("session-abi-anonymous") => Mode::SessionAbiAnonymous,
+        Some("session-abi-account") => {
+            let flag = arguments.next().ok_or("session-abi-account requires --account")?;
+            if flag != "--account" {
+                return Err("session-abi-account requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is invalid".into());
+            }
+            Mode::SessionAbiAccount { account }
         }
         Some("bootstrap-anonymous") => {
             let transport = parse_transport(&mut arguments)?;
@@ -2226,6 +2248,229 @@ impl Drop for TerminalEchoGuard {
     fn drop(&mut self) {
         let _ = Command::new("stty").arg("echo").status();
     }
+}
+
+/// Builds the versioned settings the ABI expects for a session mode.
+fn abi_settings(
+    trust_roots_pem: &[u8],
+    session_mode: u32,
+    event_capacity: u32,
+) -> ScEngineSettings {
+    ScEngineSettings {
+        struct_size: std::mem::size_of::<ScEngineSettings>() as u32,
+        event_capacity,
+        trust_roots_pem: trust_roots_pem.as_ptr(),
+        trust_roots_length: trust_roots_pem.len(),
+        session_mode,
+        transport: 0,
+        protocol_version: 0,
+        connect_attempts: 0,
+        connect_timeout_ms: 0,
+        read_timeout_ms: 0,
+        write_timeout_ms: 0,
+        handshake_timeout_ms: 0,
+        reserved0: 0,
+        reserved1: 0,
+    }
+}
+
+/// Creates an engine through the ABI and reports the negotiated masks.
+unsafe fn abi_open_engine(
+    trust_roots_pem: &[u8],
+    session_mode: u32,
+) -> Result<(u64, u64, u64), Box<dyn std::error::Error>> {
+    let settings = abi_settings(trust_roots_pem, session_mode, 64);
+    let mut engine = 0_u64;
+    let status = sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine);
+    if status != ScStatus::Ok {
+        return Err(format!("engine creation failed: {status:?}").into());
+    }
+    let mut info = ScEngineInfo {
+        struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
+        ..ScEngineInfo::default()
+    };
+    let status = sc_content_ffi::sc_engine_get_info(engine, &mut info);
+    if status != ScStatus::Ok {
+        return Err(format!("engine info failed: {status:?}").into());
+    }
+    let mut session = 0_u64;
+    let status = sc_content_ffi::sc_session_create(engine, &mut session);
+    if status != ScStatus::Ok {
+        return Err(format!("session creation failed: {status:?}").into());
+    }
+    let mut capabilities = ScSessionCapabilities {
+        struct_size: std::mem::size_of::<ScSessionCapabilities>() as u32,
+        ..ScSessionCapabilities::default()
+    };
+    let status = sc_content_ffi::sc_session_get_capabilities(session, &mut capabilities);
+    if status != ScStatus::Ok {
+        return Err(format!("session capabilities failed: {status:?}").into());
+    }
+    println!(
+        "SC_SESSION_ABI_ENGINE session_capability={} engine_state={} available={:#x} known={:#x}",
+        (info.capabilities & (1 << 2)) != 0,
+        info.engine_state,
+        capabilities.available,
+        capabilities.known,
+    );
+    Ok((engine, session, capabilities.available))
+}
+
+fn abi_last_error(session: u64) -> String {
+    let mut buffer = vec![0_u8; 512];
+    let mut length = 0_usize;
+    let status = unsafe {
+        sc_content_ffi::sc_session_last_error(session, buffer.as_mut_ptr(), buffer.len(), &mut length)
+    };
+    if status != ScStatus::Ok {
+        return String::new();
+    }
+    buffer.truncate(length);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// Pumps session events until the state becomes `wanted`, honouring challenges through `on_challenge`.
+fn abi_wait_for_state<F>(
+    session: u64,
+    wanted: u64,
+    deadline: std::time::Instant,
+    mut on_challenge: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnMut(u32) -> Result<(), Box<dyn std::error::Error>>,
+{
+    while std::time::Instant::now() < deadline {
+        let mut event = ScSessionEvent {
+            struct_size: std::mem::size_of::<ScSessionEvent>() as u32,
+            ..ScSessionEvent::default()
+        };
+        match unsafe { sc_content_ffi::sc_session_poll_event(session, &mut event, 50) } {
+            ScStatus::Ok => match event.kind {
+                1 if event.value == wanted => return Ok(()),
+                1 => {}
+                3 => on_challenge(event.value as u32)?,
+                6 => {
+                    return Err(format!(
+                        "session command failed ordinal={} diagnostic={}",
+                        event.value,
+                        abi_last_error(session)
+                    )
+                    .into())
+                }
+                _ => {}
+            },
+            ScStatus::NoEvent => {}
+            other => return Err(format!("session poll failed: {other:?}").into()),
+        }
+    }
+    Err(format!(
+        "session never reached state {wanted}; diagnostic={}",
+        abi_last_error(session)
+    )
+    .into())
+}
+
+/// Reads the pending challenge identifier through the ABI.
+fn abi_challenge_id(session: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut challenge = ScSessionChallenge {
+        struct_size: std::mem::size_of::<ScSessionChallenge>() as u32,
+        ..ScSessionChallenge::default()
+    };
+    let status = unsafe { sc_content_ffi::sc_session_get_challenge(session, &mut challenge) };
+    if status != ScStatus::Ok {
+        return Err(format!("challenge read failed: {status:?}").into());
+    }
+    let mut id = vec![0_u8; challenge.id_length as usize];
+    let mut length = 0_usize;
+    let status = unsafe {
+        sc_content_ffi::sc_session_challenge_text(
+            session,
+            sc_content_ffi::challenge_field::ID,
+            id.as_mut_ptr(),
+            id.len(),
+            &mut length,
+        )
+    };
+    if status != ScStatus::Ok {
+        return Err(format!("challenge text failed: {status:?}").into());
+    }
+    id.truncate(length);
+    Ok(id)
+}
+
+/// Proves the session family through the exported C ABI, credential-free.
+async fn run_session_abi_anonymous(roots_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let started = std::time::Instant::now();
+    let (engine, session, available) = unsafe { abi_open_engine(&trust_roots_pem, 1)? };
+    if available & (1 << 2) == 0 {
+        return Err("the anonymous engine does not advertise anonymous login".into());
+    }
+    let status = unsafe { sc_content_ffi::sc_session_begin_anonymous_logon(session) };
+    if status != ScStatus::Ok {
+        return Err(format!("anonymous logon did not start: {status:?}").into());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    abi_wait_for_state(session, 4, deadline, |_| Ok(()))?;
+    println!(
+        "SC_SESSION_ABI_ANONYMOUS_OK state=authenticated elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let _ = unsafe { sc_content_ffi::sc_session_logout(session) };
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
+}
+
+/// Drives a real account logon through the ABI. Every secret is read from a local echo-disabled prompt.
+async fn run_session_abi_account(
+    account: &str,
+    roots_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let (engine, session, available) = unsafe { abi_open_engine(&trust_roots_pem, 2)? };
+    if available & (1 << 3) == 0 {
+        return Err("the account engine does not advertise account login".into());
+    }
+    let password = read_hidden_secret("Steam password: ")?;
+    let account_bytes = account.as_bytes().to_vec();
+    let password_bytes = password.expose_secret().as_bytes().to_vec();
+    let status = unsafe {
+        sc_content_ffi::sc_session_begin_account_logon(
+            session,
+            account_bytes.as_ptr(),
+            account_bytes.len(),
+            password_bytes.as_ptr(),
+            password_bytes.len(),
+        )
+    };
+    if status != ScStatus::Ok {
+        return Err(format!("account logon did not start: {status:?}").into());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    abi_wait_for_state(session, 4, deadline, |kind| {
+        println!("SC_SESSION_ABI_CHALLENGE kind={kind}");
+        let id = abi_challenge_id(session)?;
+        let answer = read_hidden_secret("Steam Guard answer (local only): ")?;
+        let answer_bytes = answer.expose_secret().as_bytes().to_vec();
+        let status = unsafe {
+            sc_content_ffi::sc_session_respond_to_challenge(
+                session,
+                id.as_ptr(),
+                id.len(),
+                answer_bytes.as_ptr(),
+                answer_bytes.len(),
+            )
+        };
+        if status != ScStatus::Ok {
+            return Err(format!("challenge response failed: {status:?}").into());
+        }
+        Ok(())
+    })?;
+    println!("SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true");
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
 }
 
 /// Proves the SDK can build its own session from host-owned inputs.

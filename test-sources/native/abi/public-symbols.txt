@@ -1,6 +1,7 @@
 # Public C ABI symbols. Keep this list limited to deliberate sc_* exports.
 sc_abi_version
 sc_engine_create
+sc_engine_create_with_settings
 sc_engine_start
 sc_engine_state
 sc_engine_close

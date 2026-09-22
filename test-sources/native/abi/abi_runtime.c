@@ -108,5 +108,25 @@ int main(void) {
   if (sc_session_get_state(UINT64_C(0xfeed), &session_state) != SC_STATUS_INVALID_STRUCT_SIZE) return 46;
   if (sc_session_release(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 44;
   if (sc_engine_release(session_engine) != SC_STATUS_OK) return 45;
+
+  /* Engine settings: a size below the minimum is rejected, session mode without trust roots is an
+     argument error, and mode NONE builds an engine that advertises no session family. */
+  sc_engine_settings settings = {0};
+  settings.struct_size = 8;
+  sc_engine_handle settings_engine = 0;
+  if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_INVALID_STRUCT_SIZE)
+    return 46;
+  settings.struct_size = (uint32_t)sizeof(settings);
+  settings.event_capacity = 8;
+  settings.session_mode = SC_SESSION_MODE_ANONYMOUS;
+  if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_INVALID_ARGUMENT)
+    return 47;
+  settings.session_mode = SC_SESSION_MODE_NONE;
+  if (sc_engine_create_with_settings(&settings, &settings_engine) != SC_STATUS_OK) return 48;
+  sc_engine_info settings_info = {0};
+  settings_info.struct_size = (uint32_t)sizeof(settings_info);
+  if (sc_engine_get_info(settings_engine, &settings_info) != SC_STATUS_OK) return 49;
+  if (expect((settings_info.capabilities & SC_CAPABILITY_SESSION) == 0, 50)) return 50;
+  if (sc_engine_release(settings_engine) != SC_STATUS_OK) return 51;
   return 0;
 }

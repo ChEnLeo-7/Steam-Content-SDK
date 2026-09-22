@@ -6,8 +6,18 @@
 //! download state remains in `sc-storage` and is never represented by a native handle.
 
 mod session;
+pub use session::{
+    challenge_field, challenge_kind, sc_session_begin_account_logon,
+    sc_session_begin_anonymous_logon, sc_session_challenge_text, sc_session_create,
+    sc_session_get_capabilities, sc_session_get_challenge, sc_session_get_state,
+    sc_session_last_error, sc_session_logout, sc_session_poll_event, sc_session_release,
+    sc_session_respond_to_challenge, sc_session_restore, session_capability, session_event_kind,
+    session_failure, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent, ScSessionState,
+};
 
-use sc_content::{ContentEngine, ContentEngineOptions};
+use sc_content::{
+    AccountSessionConfig, ContentEngine, ContentEngineOptions, SessionBootstrap, SessionTransport,
+};
 use sc_depot::{chunk_checksum, decode_chunk_auto, DecodeLimits};
 use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
@@ -125,6 +135,180 @@ pub struct ScEngineInfo {
 }
 
 const MIN_ENGINE_INFO_SIZE: u32 = std::mem::size_of::<ScEngineInfo>() as u32;
+
+/// How the engine should obtain a session. `NONE` leaves the engine without a session provider.
+pub mod sc_session_mode {
+    pub const NONE: u32 = 0;
+    pub const ANONYMOUS: u32 = 1;
+    pub const ACCOUNT: u32 = 2;
+}
+
+/// Transport used for a bootstrapped session.
+pub mod sc_session_transport {
+    pub const STEAM3: u32 = 0;
+    pub const WEBSOCKET: u32 = 1;
+}
+
+/// Versioned engine settings. The caller sets `struct_size` to `sizeof(sc_engine_settings)`.
+///
+/// A zero numeric field means "library default". `trust_roots_pem` is required whenever `session_mode` is not
+/// `NONE`; there is no permissive fallback and no plaintext fallback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ScEngineSettings {
+    pub struct_size: u32,
+    pub event_capacity: u32,
+    pub trust_roots_pem: *const u8,
+    pub trust_roots_length: usize,
+    pub session_mode: u32,
+    pub transport: u32,
+    pub protocol_version: u32,
+    pub connect_attempts: u32,
+    pub connect_timeout_ms: u32,
+    pub read_timeout_ms: u32,
+    pub write_timeout_ms: u32,
+    pub handshake_timeout_ms: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+const MIN_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() as u32;
+
+/// A bootstrap parsed from caller settings, or `None` when the engine should own no session.
+fn bootstrap_from_settings(
+    settings: &ScEngineSettings,
+) -> Result<Option<SessionBootstrap>, ScStatus> {
+    match settings.session_mode {
+        sc_session_mode::NONE => Ok(None),
+        sc_session_mode::ANONYMOUS | sc_session_mode::ACCOUNT => {
+            // Read the trust bundle before the session is built; the memory is the caller's and is copied.
+            let trust_roots_pem = if settings.trust_roots_length == 0 {
+                Vec::new()
+            } else if settings.trust_roots_pem.is_null() {
+                set_error("trust roots are null for a non-zero length");
+                return Err(ScStatus::InvalidArgument);
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        settings.trust_roots_pem,
+                        settings.trust_roots_length,
+                    )
+                }
+                .to_vec()
+            };
+            let transport = match settings.transport {
+                sc_session_transport::STEAM3 => SessionTransport::Steam3,
+                sc_session_transport::WEBSOCKET => SessionTransport::WebSocket,
+                _ => {
+                    set_error("unknown session transport");
+                    return Err(ScStatus::InvalidArgument);
+                }
+            };
+            let defaults = SessionBootstrap::default();
+            let millis = |value: u32, fallback: std::time::Duration| {
+                if value == 0 {
+                    fallback
+                } else {
+                    std::time::Duration::from_millis(u64::from(value))
+                }
+            };
+            Ok(Some(SessionBootstrap {
+                transport,
+                trust_roots_pem,
+                protocol_version: if settings.protocol_version == 0 {
+                    sc_content::DEFAULT_PROTOCOL_VERSION
+                } else {
+                    settings.protocol_version
+                },
+                connect_attempts: if settings.connect_attempts == 0 {
+                    defaults.connect_attempts
+                } else {
+                    settings.connect_attempts
+                },
+                connect_timeout: millis(settings.connect_timeout_ms, defaults.connect_timeout),
+                handshake_timeout: millis(
+                    settings.handshake_timeout_ms,
+                    defaults.handshake_timeout,
+                ),
+                read_timeout: millis(settings.read_timeout_ms, defaults.read_timeout),
+                write_timeout: millis(settings.write_timeout_ms, defaults.write_timeout),
+                heartbeat: None,
+            }))
+        }
+        _ => {
+            set_error("unknown session mode");
+            Err(ScStatus::InvalidArgument)
+        }
+    }
+}
+
+/// Builds the options an engine is created from, including a bootstrapped session when asked for.
+fn engine_options_with_session(
+    event_capacity: u32,
+    session_mode: u32,
+    bootstrap: Option<SessionBootstrap>,
+    password_slot: &Arc<session::SlotPasswordProvider>,
+) -> Result<ContentEngineOptions, ScStatus> {
+    let options = ContentEngineOptions {
+        runtime: EngineOptions {
+            event_capacity: usize::try_from(event_capacity).unwrap_or(64),
+        },
+        account_password_provider: Some(
+            Arc::clone(password_slot) as Arc<dyn sc_content::AccountPasswordProvider>
+        ),
+        ..ContentEngineOptions::default()
+    };
+    let Some(bootstrap) = bootstrap else {
+        return Ok(options);
+    };
+    let runtime = session::runtime()?;
+    // The bootstrap runs on the library's own runtime and the caller waits on a channel rather than blocking
+    // that runtime, so engine creation is also safe from inside a host's own async context.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let account_mode = matches!(session_mode, sc_session_mode::ACCOUNT);
+    let capacity = usize::try_from(event_capacity).unwrap_or(64);
+    runtime.spawn(async move {
+        let built = if account_mode {
+            options
+                .with_account_session_from_bootstrap(
+                    bootstrap,
+                    AccountSessionConfig {
+                        protocol_version: 0,
+                        event_capacity: capacity,
+                        machine_id: None,
+                        cell_id: None,
+                        heartbeat_policy: None,
+                    },
+                )
+                .await
+        } else {
+            options
+                .with_anonymous_session_from_bootstrap(bootstrap)
+                .await
+        };
+        let _ = sender.send(built);
+    });
+    match receiver.recv() {
+        Ok(Ok(options)) => Ok(options),
+        // A host input problem (missing or unusable trust roots) is an argument error; a discovery or channel
+        // failure is internal. Both carry only the SDK's own redacted reason text.
+        Ok(Err(error)) => {
+            set_error(error.to_string());
+            match &error {
+                sc_content::ContentError::Sdk(inner)
+                    if inner.code == sc_types::ErrorCode::InvalidInput =>
+                {
+                    Err(ScStatus::InvalidArgument)
+                }
+                _ => Err(ScStatus::Internal),
+            }
+        }
+        Err(_) => {
+            set_error("the session bootstrap task ended without producing an engine");
+            Err(ScStatus::Internal)
+        }
+    }
+}
 
 pub(crate) struct EngineEntry {
     pub(crate) engine: ContentEngine,
@@ -348,6 +532,97 @@ pub unsafe extern "C" fn sc_abi_version(out: *mut ScVersion) -> ScStatus {
     })
 }
 
+/// Builds an engine, registers it, and writes its handle. Shared by both creation entry points.
+fn create_engine(
+    event_capacity: u32,
+    session_mode: u32,
+    bootstrap: Option<SessionBootstrap>,
+    out_engine: *mut u64,
+) -> ScStatus {
+    let password_slot = Arc::new(session::SlotPasswordProvider::new());
+    let options = match engine_options_with_session(
+        event_capacity,
+        session_mode,
+        bootstrap,
+        &password_slot,
+    ) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let engine = match ContentEngine::new(options) {
+        Ok(value) => value,
+        Err(error) => {
+            set_error(error.to_string());
+            return ScStatus::Internal;
+        }
+    };
+    let token = match next_handle() {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let entry = Arc::new(EngineEntry {
+        events: Mutex::new(engine.events()),
+        gate: Mutex::new(()),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        engine,
+        password_slot,
+    });
+    match lock(engines(), "engine") {
+        Ok(mut registry) => {
+            registry.insert(token, entry);
+            unsafe { *out_engine = token };
+            ScStatus::Ok
+        }
+        Err(status) => status,
+    }
+}
+
+/// Creates an engine from versioned settings, optionally with a session the SDK bootstraps itself.
+///
+/// A non-zero `session_mode` performs a bounded CM directory fetch and channel construction, so it must be
+/// called off a host UI thread. The trust bundle is required in that case; empty or unusable roots report
+/// `SC_STATUS_INVALID_ARGUMENT` and a discovery or channel failure reports `SC_STATUS_INTERNAL`.
+///
+/// # Safety
+/// `settings` must point to a readable `sc_engine_settings` of at least its declared `struct_size`; the trust
+/// bundle must point to its stated length for the duration of the call. `out_engine` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_create_with_settings(
+    settings: *const ScEngineSettings,
+    out_engine: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_engine.is_null() {
+            set_error("engine output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if settings.is_null() {
+            set_error("engine settings are null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(settings.cast::<u32>()) };
+        if declared < MIN_ENGINE_SETTINGS_SIZE {
+            set_error("engine settings struct size is below the supported minimum");
+            return ScStatus::InvalidStructSize;
+        }
+        let settings = unsafe { std::ptr::read(settings) };
+        let event_capacity = if settings.event_capacity == 0 {
+            ScEngineOptions::default().event_capacity
+        } else {
+            settings.event_capacity
+        };
+        if event_capacity == 0 {
+            set_error("event capacity must be positive");
+            return ScStatus::InvalidArgument;
+        }
+        let bootstrap = match bootstrap_from_settings(&settings) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        create_engine(event_capacity, settings.session_mode, bootstrap, out_engine)
+    })
+}
+
 /// Creates an engine and returns an opaque registry token.
 ///
 /// # Safety
@@ -363,43 +638,11 @@ pub unsafe extern "C" fn sc_engine_create(
             set_error("engine output is null");
             return ScStatus::InvalidArgument;
         }
-        let options = match engine_options(options) {
-            Ok(value) => value,
+        let event_capacity = match engine_options(options) {
+            Ok(value) => u32::try_from(value.event_capacity).unwrap_or(0),
             Err(status) => return status,
         };
-        let password_slot = Arc::new(session::SlotPasswordProvider::new());
-        let engine = match ContentEngine::new(ContentEngineOptions {
-            runtime: options,
-            account_password_provider: Some(
-                Arc::clone(&password_slot) as Arc<dyn sc_content::AccountPasswordProvider>
-            ),
-            ..ContentEngineOptions::default()
-        }) {
-            Ok(value) => value,
-            Err(error) => {
-                set_error(error.to_string());
-                return ScStatus::Internal;
-            }
-        };
-        let token = match next_handle() {
-            Ok(value) => value,
-            Err(status) => return status,
-        };
-        let entry = Arc::new(EngineEntry {
-            events: Mutex::new(engine.events()),
-            gate: Mutex::new(()),
-            closed: std::sync::atomic::AtomicBool::new(false),
-            engine,
-            password_slot,
-        });
-        match lock(engines(), "engine") {
-            Ok(mut registry) => {
-                registry.insert(token, entry);
-                unsafe { *out_engine = token };
-                ScStatus::Ok
-            }
-            Err(status) => status,
-        }
+        create_engine(event_capacity, sc_session_mode::NONE, None, out_engine)
     })
 }
 
@@ -1083,13 +1326,18 @@ pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo)
             EngineState::Closing => 2,
             EngineState::Closed => 3,
         };
+        // The session family is reported only when a provider is actually installed on this engine.
+        let mut capabilities = ENGINE_CAPABILITIES;
+        if entry.engine.session().capabilities().is_ok() {
+            capabilities |= capability::SESSION;
+        }
         let info = ScEngineInfo {
             struct_size: declared,
             abi_major: u32::from(ABI_MAJOR),
             abi_minor: u32::from(ABI_MINOR),
             engine_state: state,
             features: FEATURES,
-            capabilities: ENGINE_CAPABILITIES,
+            capabilities,
             reserved0: 0,
             reserved1: 0,
         };
@@ -1621,6 +1869,108 @@ mod tests {
             },
             ScStatus::InvalidArgument
         );
+    }
+
+    #[test]
+    fn engine_settings_validate_before_touching_the_network() {
+        // A struct below the minimum is rejected.
+        let mut settings = ScEngineSettings {
+            struct_size: 8,
+            ..zeroed_settings()
+        };
+        let mut engine = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::InvalidStructSize
+        );
+
+        // Session mode NONE needs no trust bundle and yields an engine without a session provider.
+        settings = ScEngineSettings {
+            struct_size: MIN_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::Ok
+        );
+        let mut info = ScEngineInfo {
+            struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
+            ..ScEngineInfo::default()
+        };
+        assert_eq!(
+            unsafe { sc_engine_get_info(engine, &mut info) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            info.capabilities & capability::SESSION,
+            0,
+            "an engine without a provider must not advertise the session family"
+        );
+        let mut session = 0_u64;
+        assert_eq!(
+            unsafe { session::sc_session_create(engine, &mut session) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A session mode without trust roots is rejected before any request is attempted.
+        settings = ScEngineSettings {
+            struct_size: MIN_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            session_mode: sc_session_mode::ANONYMOUS,
+            ..zeroed_settings()
+        };
+        let mut failed = 0_u64;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut failed) },
+            ScStatus::InvalidArgument
+        );
+        settings.session_mode = sc_session_mode::ACCOUNT;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut failed) },
+            ScStatus::InvalidArgument
+        );
+
+        // An unknown mode or transport is a caller error, not a silent default.
+        settings.session_mode = 7;
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut failed) },
+            ScStatus::InvalidArgument
+        );
+        settings = ScEngineSettings {
+            struct_size: MIN_ENGINE_SETTINGS_SIZE,
+            event_capacity: 8,
+            session_mode: sc_session_mode::ANONYMOUS,
+            transport: 9,
+            trust_roots_pem: b"x".as_ptr(),
+            trust_roots_length: 1,
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut failed) },
+            ScStatus::InvalidArgument
+        );
+        assert!(failed == 0, "a failed creation must not hand out a handle");
+    }
+
+    fn zeroed_settings() -> ScEngineSettings {
+        ScEngineSettings {
+            struct_size: 0,
+            event_capacity: 0,
+            trust_roots_pem: std::ptr::null(),
+            trust_roots_length: 0,
+            session_mode: 0,
+            transport: 0,
+            protocol_version: 0,
+            connect_attempts: 0,
+            connect_timeout_ms: 0,
+            read_timeout_ms: 0,
+            write_timeout_ms: 0,
+            handshake_timeout_ms: 0,
+            reserved0: 0,
+            reserved1: 0,
+        }
     }
 
     #[test]

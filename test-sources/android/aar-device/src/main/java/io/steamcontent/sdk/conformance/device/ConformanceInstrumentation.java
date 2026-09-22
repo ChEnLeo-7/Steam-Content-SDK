@@ -8,6 +8,8 @@ import io.steamcontent.sdk.AbiFeature;
 import io.steamcontent.sdk.EngineCapability;
 import io.steamcontent.sdk.PreviewStream;
 import io.steamcontent.sdk.SessionCapabilityBits;
+import io.steamcontent.sdk.SessionMode;
+import io.steamcontent.sdk.SessionTransportKind;
 import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamContentEngine;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +76,53 @@ public final class ConformanceInstrumentation extends Instrumentation {
                 "session capability is claimed without a session provider"
             );
             require(engine.openSession() == null, "a provider-less engine handed out a session handle");
+
+            // Settings-based creation: mode NONE needs no trust bundle, and a session mode without roots is a
+            // typed argument failure rather than a permissive fallback.
+            SteamContentEngine settingsEngine =
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        8,
+                        null,
+                        SessionMode.NONE,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    )
+                );
+            require(
+                settingsEngine.info().supports(EngineCapability.TASK_HANDLES),
+                "a settings-created engine is unusable"
+            );
+            require(
+                settingsEngine.openSession() == null,
+                "a settings-created engine without a session mode handed out a session"
+            );
+            settingsEngine.close();
+            boolean rejectedSessionMode = false;
+            try {
+                SteamContentEngine.createWithSession(
+                    new SteamContentEngine.SessionOptions(
+                        8,
+                        null,
+                        SessionMode.ANONYMOUS,
+                        SessionTransportKind.STEAM3,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    )
+                );
+            } catch (IllegalArgumentException | IllegalStateException expected) {
+                rejectedSessionMode = true;
+            }
+            require(rejectedSessionMode, "a session mode without trust roots must be rejected");
             require(
                 SessionCapabilityBits.MAINTENANCE == (1L << 8),
                 "session capability constants drifted from the C ABI"

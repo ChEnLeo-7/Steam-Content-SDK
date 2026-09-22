@@ -56,6 +56,17 @@ enum {
   SC_CAPABILITY_RANGE_STREAM = 1u << 5,
   SC_CAPABILITY_WORKSHOP = 1u << 6,
 };
+/* How an engine obtains a session (ADR 0025). */
+enum {
+  SC_SESSION_MODE_NONE = 0,
+  SC_SESSION_MODE_ANONYMOUS = 1,
+  SC_SESSION_MODE_ACCOUNT = 2,
+};
+/* Transport used for a bootstrapped session. */
+enum {
+  SC_SESSION_TRANSPORT_STEAM3 = 0,
+  SC_SESSION_TRANSPORT_WEBSOCKET = 1,
+};
 /* Session operations reported per session handle (ADR 0025). */
 enum {
   SC_SESSION_CAPABILITY_STATE = 1u << 0,
@@ -129,6 +140,26 @@ typedef struct sc_event {
   uint64_t value;
 } sc_event;
 
+/* Versioned engine settings: the caller sets struct_size to sizeof(sc_engine_settings).
+   A zero numeric field means the library default. trust_roots_pem is required whenever
+   session_mode is not SC_SESSION_MODE_NONE; there is no permissive or plaintext fallback. */
+typedef struct sc_engine_settings {
+  uint32_t struct_size;
+  uint32_t event_capacity;
+  const uint8_t* trust_roots_pem;
+  size_t trust_roots_length;
+  uint32_t session_mode;
+  uint32_t transport;
+  uint32_t protocol_version;
+  uint32_t connect_attempts;
+  uint32_t connect_timeout_ms;
+  uint32_t read_timeout_ms;
+  uint32_t write_timeout_ms;
+  uint32_t handshake_timeout_ms;
+  uint32_t reserved0;
+  uint32_t reserved1;
+} sc_engine_settings;
+
 /* Versioned session structs: the caller sets struct_size to its own sizeof. */
 typedef struct sc_session_capabilities {
   uint32_t struct_size;
@@ -173,6 +204,9 @@ SC_API sc_status sc_abi_version(sc_version* out);
 SC_API sc_status sc_abi_features(uint64_t* out_features);
 SC_API sc_status sc_engine_get_info(sc_engine_handle engine, sc_engine_info* out);
 SC_API sc_status sc_engine_create(const sc_engine_options* options, sc_engine_handle* out);
+/* Creates an engine from versioned settings; a non-zero session_mode performs bounded network work. */
+SC_API sc_status sc_engine_create_with_settings(const sc_engine_settings* settings,
+                                                sc_engine_handle* out);
 SC_API sc_status sc_engine_start(sc_engine_handle engine);
 SC_API sc_status sc_engine_state(sc_engine_handle engine, uint32_t* out_state);
 SC_API sc_status sc_engine_close(sc_engine_handle engine);
@@ -413,6 +447,12 @@ class engine {
   }
   ~engine() { reset(); }
 
+  /// Creates an engine with host-owned settings; a session mode performs bounded network work.
+  static engine create_with_settings(const sc_engine_settings& settings) {
+    sc_engine_handle value = 0;
+    check(sc_engine_create_with_settings(&settings, &value));
+    return engine(value);
+  }
   static engine create(const sc_engine_options* options = nullptr) {
     sc_engine_handle value = 0;
     check(sc_engine_create(options, &value));

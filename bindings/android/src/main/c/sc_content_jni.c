@@ -614,3 +614,47 @@ Java_io_steamcontent_sdk_NativeBindings_sessionRelease(JNIEnv* env, jobject inst
   sc_status status = sc_session_release((sc_session_handle)session);
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
+    JNIEnv* env, jobject instance, jint event_capacity, jbyteArray trust_roots_pem, jint session_mode,
+    jint transport, jint protocol_version, jint connect_attempts, jint connect_timeout_ms,
+    jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms) {
+  (void)instance;
+  if (event_capacity <= 0) {
+    throw_argument(env, "eventCapacity must be positive");
+    return 0;
+  }
+  jbyte* roots = NULL;
+  jsize roots_length = 0;
+  if (trust_roots_pem != NULL) {
+    roots_length = (*env)->GetArrayLength(env, trust_roots_pem);
+    if (roots_length > 0) {
+      roots = (*env)->GetByteArrayElements(env, trust_roots_pem, NULL);
+      if (roots == NULL) return 0;
+    }
+  }
+  sc_engine_settings settings = {0};
+  settings.struct_size = (uint32_t)sizeof(settings);
+  settings.event_capacity = (uint32_t)event_capacity;
+  settings.trust_roots_pem = (const uint8_t*)roots;
+  settings.trust_roots_length = (size_t)roots_length;
+  settings.session_mode = (uint32_t)session_mode;
+  settings.transport = (uint32_t)transport;
+  settings.protocol_version = (uint32_t)protocol_version;
+  settings.connect_attempts = (uint32_t)connect_attempts;
+  settings.connect_timeout_ms = (uint32_t)connect_timeout_ms;
+  settings.read_timeout_ms = (uint32_t)read_timeout_ms;
+  settings.write_timeout_ms = (uint32_t)write_timeout_ms;
+  settings.handshake_timeout_ms = (uint32_t)handshake_timeout_ms;
+  sc_engine_handle engine = 0;
+  sc_status status = sc_engine_create_with_settings(&settings, &engine);
+  if (roots != NULL) {
+    (*env)->ReleaseByteArrayElements(env, trust_roots_pem, roots, JNI_ABORT);
+  }
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)engine;
+}

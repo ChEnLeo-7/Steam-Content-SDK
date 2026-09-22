@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 base64 = "0.22.1"
 sc-content = { path = "../../../crates/sc-content" }
+sc-content-ffi = { path = "../../../crates/sc-content-ffi" }
 sc-protocol = { path = "../../../crates/sc-protocol", features = ["tls"] }
 sc-runtime = { path = "../../../crates/sc-runtime" }
 sc-session = { path = "../../../crates/sc-session" }

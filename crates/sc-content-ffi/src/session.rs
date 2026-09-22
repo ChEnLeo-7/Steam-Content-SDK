@@ -186,7 +186,7 @@ fn sessions() -> &'static Mutex<HashMap<u64, Arc<SessionEntry>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn runtime() -> Result<&'static tokio::runtime::Runtime, ScStatus> {
+pub(crate) fn runtime() -> Result<&'static tokio::runtime::Runtime, ScStatus> {
     match RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1207,6 +1207,20 @@ mod tests {
         let engine = ContentEngine::new(options_with(Arc::clone(&provider), Arc::clone(&slot)))
             .expect("engine");
         let token = register_engine_for_test(engine, Arc::clone(&slot)).expect("registered");
+        // An engine that does have a provider reports the session family through the frame query.
+        let mut info = crate::ScEngineInfo {
+            struct_size: std::mem::size_of::<crate::ScEngineInfo>() as u32,
+            ..crate::ScEngineInfo::default()
+        };
+        assert_eq!(
+            unsafe { crate::sc_engine_get_info(token, &mut info) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            info.capabilities & crate::capability::SESSION,
+            crate::capability::SESSION,
+            "an engine with a provider must advertise the session family"
+        );
         let mut session = 0_u64;
         assert_eq!(
             unsafe { sc_session_create(token, &mut session) },

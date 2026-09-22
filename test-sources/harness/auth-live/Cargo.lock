@@ -525,6 +525,7 @@ dependencies = [
  "base64",
  "rustls",
  "sc-content",
+ "sc-content-ffi",
  "sc-protocol",
  "sc-runtime",
  "sc-session",
@@ -557,6 +558,17 @@ dependencies = [
  "sc-stream",
  "sc-types",
  "sc-workshop",
+ "tokio",
+]
+
+[[package]]
+name = "sc-content-ffi"
+version = "0.1.0"
+dependencies = [
+ "sc-content",
+ "sc-depot",
+ "sc-runtime",
+ "sc-types",
  "tokio",
 ]
 

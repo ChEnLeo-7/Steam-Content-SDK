@@ -15,6 +15,26 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
 
     data class Event(val kind: Int, val id: Long, val value: Long)
 
+    /**
+     * Host-owned engine settings (ADR 0025).
+     *
+     * A non-zero [sessionMode] performs a bounded CM directory fetch and channel construction, so creation
+     * must not run on a UI thread. [trustRootsPem] is required in that case; there is no permissive or
+     * plaintext fallback.
+     */
+    data class SessionOptions(
+        val eventCapacity: Int = DEFAULT_EVENT_CAPACITY,
+        val trustRootsPem: ByteArray? = null,
+        val sessionMode: Int = SessionMode.NONE,
+        val transport: Int = SessionTransportKind.STEAM3,
+        val protocolVersion: Int = 0,
+        val connectAttempts: Int = 0,
+        val connectTimeoutMs: Int = 0,
+        val readTimeoutMs: Int = 0,
+        val writeTimeoutMs: Int = 0,
+        val handshakeTimeoutMs: Int = 0,
+    )
+
     /** What the library and this engine negotiated (ADR 0024). */
     data class Info(
         val abiMajor: Int,
@@ -46,6 +66,30 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
 
         @JvmStatic
         fun create(eventCapacity: Int): SteamContentEngine = create(Options(eventCapacity))
+
+        /** Creates an engine with host-owned settings, optionally bootstrapping a session. */
+        @JvmStatic
+        fun createWithSession(options: SessionOptions): SteamContentEngine {
+            require(options.eventCapacity > 0) { "eventCapacity must be positive" }
+            val abiMajor = nativeAbiMajor()
+            check(abiMajor == REQUIRED_ABI_MAJOR) {
+                "native ABI major $abiMajor is incompatible with required major $REQUIRED_ABI_MAJOR"
+            }
+            val token =
+                NativeBindings.engineCreateWithSettings(
+                    eventCapacity = options.eventCapacity,
+                    trustRootsPem = options.trustRootsPem,
+                    sessionMode = options.sessionMode,
+                    transport = options.transport,
+                    protocolVersion = options.protocolVersion,
+                    connectAttempts = options.connectAttempts,
+                    connectTimeoutMs = options.connectTimeoutMs,
+                    readTimeoutMs = options.readTimeoutMs,
+                    writeTimeoutMs = options.writeTimeoutMs,
+                    handshakeTimeoutMs = options.handshakeTimeoutMs,
+                )
+            return SteamContentEngine(token)
+        }
 
         /** Loads the JNI library and returns the native C ABI major for explicit negotiation. */
         @JvmStatic
@@ -251,6 +295,19 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
         ?: throw IllegalStateException("session is closed")
 }
 
+/** How an engine obtains a session, mirroring the C constants. */
+object SessionMode {
+    const val NONE: Int = 0
+    const val ANONYMOUS: Int = 1
+    const val ACCOUNT: Int = 2
+}
+
+/** Transport used for a bootstrapped session, mirroring the C constants. */
+object SessionTransportKind {
+    const val STEAM3: Int = 0
+    const val WEBSOCKET: Int = 1
+}
+
 object EventKind {
     const val TASK_CREATED: Int = 1
     const val TASK_CANCELLED: Int = 2
@@ -413,6 +470,18 @@ internal object NativeBindings {
     @JvmSynthetic external fun streamRelease(handle: Long)
     @JvmSynthetic external fun chunkChecksum(data: ByteArray): Int
     @JvmSynthetic external fun chunkVerify(data: ByteArray, expectedChecksum: Int): Boolean
+    @JvmSynthetic external fun engineCreateWithSettings(
+        eventCapacity: Int,
+        trustRootsPem: ByteArray?,
+        sessionMode: Int,
+        transport: Int,
+        protocolVersion: Int,
+        connectAttempts: Int,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        writeTimeoutMs: Int,
+        handshakeTimeoutMs: Int,
+    ): Long
     @JvmSynthetic external fun sessionCreate(handle: Long): Long
     @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray
     @JvmSynthetic external fun sessionState(session: Long): Int

@@ -2565,3 +2565,41 @@ that a provider-less engine refuses to hand out a session.
 
 Next: `sc_engine_create_with_settings` (host trust bundle, transport, session mode) so a session can exist on
 Android, then a real account logon with a Guard challenge driven by the operator's local prompt.
+
+## CD2c: The ABI Builds Its Own Session (live)
+
+`sc_engine_create_with_settings` is the entry point an Android or Webview host needs: one versioned struct
+carries the event capacity, the PEM trust bundle, the session mode, the transport, and the timeouts, and the
+library turns that into a bootstrapped engine whose session provider it owns. `sc_engine_get_info` now reports
+the `SESSION` capability bit only when a provider is actually installed on that engine, so the capability mask
+stays honest per engine instead of per library.
+
+The credential-free live reading, driven entirely through the exported C ABI functions:
+
+```text
+SC_SESSION_ABI_ENGINE session_capability=true engine_state=0 available=0x67 known=0x1ff
+SC_SESSION_ABI_ANONYMOUS_OK state=authenticated elapsed_ms=1905
+```
+
+`available=0x67` is `STATE | EVENTS | ANONYMOUS_LOGIN | LOGOUT | RECONNECT` - exactly the anonymous provider's
+operations - against `known=0x1ff` for all nine. The path covers settings validation, CM directory fetch,
+Steam3 channel construction, provider installation, the session handle, the capability query, asynchronous
+logon, the state event, and release.
+
+The first attempt panicked with "Cannot start a runtime from within a runtime": the harness's `main` is a tokio
+runtime and the bootstrap used `block_on`. `catch_abi` contained it as a typed `Panic` status, which is how the
+defect surfaced instead of aborting the process. The bootstrap now runs on the library's own runtime while the
+caller waits on a channel, so creation is safe from inside a host's async context as well; that is recorded in
+ADR 0025 because a Rust or Node host would have hit it.
+
+Also waiting for the operator: `session-abi-account --account <name>` drives a real account logon through the
+same ABI, prompting for the password and any Guard answer with terminal echo disabled, and printing
+`SC_SESSION_ABI_CHALLENGE kind=N` and `SC_SESSION_ABI_ACCOUNT_OK` with no secret text.
+
+Evidence: `cargo test -p sc-content-ffi` passes **22 tests** (the new one validates the settings struct -
+too-small size, session mode without trust roots, unknown mode and transport - before any network work and
+asserts the session bit is absent without a provider); `./scripts/check.sh` passes; `./scripts/check-c.sh`
+reports ABI conformance passed with the settings layout asserts and the extended symbol allowlist including a
+runtime program that creates an engine from settings; and the AAR plus device programmes pass, with the device
+asserting that a settings-created engine without a session mode refuses to hand out a session and that a session
+mode without trust roots is rejected.
