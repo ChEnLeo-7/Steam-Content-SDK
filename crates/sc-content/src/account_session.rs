@@ -3585,6 +3585,18 @@ fn authentication_failure(
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> SessionProvider
     for AccountSessionProvider<C, P>
 {
+    fn retained_refresh_token<'a>(&'a self) -> crate::BoxFuture<'a, Option<SecretText>> {
+        // The token is read here only to hand the caller its own copy; this provider never logs, formats, or
+        // keeps a second copy of it.
+        Box::pin(async move {
+            self.session_token
+                .lock()
+                .await
+                .as_ref()
+                .map(|session| session.token.clone())
+        })
+    }
+
     fn capabilities(&self) -> SessionCapabilityReport {
         SessionCapabilityReport {
             capabilities: vec![

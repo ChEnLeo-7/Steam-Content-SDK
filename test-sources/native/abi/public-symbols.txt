@@ -53,6 +53,7 @@ sc_session_challenge_text
 sc_session_begin_anonymous_logon
 sc_session_begin_account_logon
 sc_session_respond_to_challenge
+sc_session_refresh_token
 sc_session_restore
 sc_session_logout
 sc_session_last_error

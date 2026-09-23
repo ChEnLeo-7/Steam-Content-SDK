@@ -33,9 +33,10 @@ pub use session::{
     challenge_field, challenge_kind, sc_session_begin_account_logon,
     sc_session_begin_anonymous_logon, sc_session_challenge_text, sc_session_create,
     sc_session_get_capabilities, sc_session_get_challenge, sc_session_get_state,
-    sc_session_last_error, sc_session_logout, sc_session_poll_event, sc_session_release,
-    sc_session_respond_to_challenge, sc_session_restore, session_capability, session_event_kind,
-    session_failure, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent, ScSessionState,
+    sc_session_last_error, sc_session_logout, sc_session_poll_event, sc_session_refresh_token,
+    sc_session_release, sc_session_respond_to_challenge, sc_session_restore, session_capability,
+    session_event_kind, session_failure, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent,
+    ScSessionState,
 };
 
 use sc_content::{
@@ -50,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 13;
+const ABI_MINOR: u16 = 14;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

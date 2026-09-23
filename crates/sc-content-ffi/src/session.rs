@@ -917,6 +917,76 @@ pub unsafe extern "C" fn sc_session_restore(
     })
 }
 
+/// Copies the refresh token the session retained after a logon into a caller-owned buffer.
+///
+/// A host persists this in its own encrypted store so a later start restores without a password. The value is a
+/// secret: it is written only into the caller's buffer and never into a diagnostic, a log, or the registry. A
+/// session that has not logged on reports `SC_STATUS_NO_EVENT` with a zero length, and a buffer that is too
+/// small reports the required length without truncating.
+///
+/// # Safety
+/// `out` must point to `capacity` writable bytes when `capacity` is non-zero, and `out_length` must be
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_refresh_token(
+    session: u64,
+    out: *mut u8,
+    capacity: usize,
+    out_length: *mut usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("refresh token length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        unsafe { *out_length = 0 };
+        if capacity != 0 && out.is_null() {
+            set_error("refresh token output is null for a non-zero capacity");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.retained_refresh_token().await);
+        });
+        let token = match receiver.recv() {
+            Ok(Ok(token)) => token,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+            Err(_) => {
+                set_error("the session did not answer the refresh token read");
+                return ScStatus::Internal;
+            }
+        };
+        let Some(token) = token else {
+            // Nothing was retained is a reading rather than a failure, the same answer a missing challenge
+            // text gives.
+            return ScStatus::NoEvent;
+        };
+        let bytes = token.expose_secret().as_bytes();
+        if bytes.len() > capacity {
+            unsafe { *out_length = bytes.len() };
+            set_error("refresh token buffer is too small");
+            return ScStatus::BufferTooSmall;
+        }
+        if !bytes.is_empty() {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        }
+        unsafe { *out_length = bytes.len() };
+        ScStatus::Ok
+    })
+}
+
 /// Ends the session.
 ///
 /// # Safety
@@ -1158,6 +1228,56 @@ mod tests {
             }
         }
         panic!("event kind {wanted} did not arrive");
+    }
+
+    /// A session with nothing retained reports a reading, not a failure, and the buffer rules match the rest
+    /// of the family: a null length output, a null buffer with a capacity, and an unknown handle each answer
+    /// their own status without writing a byte.
+    #[test]
+    fn refresh_token_export_validates_its_buffer_and_reports_nothing_retained() {
+        use crate::{sc_engine_release, ScStatus};
+        let provider = Arc::new(FakeSession::new(false, false));
+        let slot = Arc::new(SlotPasswordProvider::new());
+        let engine = ContentEngine::new(options_with(Arc::clone(&provider), Arc::clone(&slot)))
+            .expect("engine");
+        let engine = register_engine_for_test(engine, Arc::clone(&slot)).expect("registered");
+        let mut session = 0_u64;
+        assert_eq!(
+            unsafe { sc_session_create(engine, &mut session) },
+            ScStatus::Ok
+        );
+
+        // Nothing has logged on, so there is no token to export: a zero length and no bytes written.
+        let mut buffer = [0xAA_u8; 32];
+        let mut length = 7_usize;
+        assert_eq!(
+            unsafe {
+                sc_session_refresh_token(session, buffer.as_mut_ptr(), buffer.len(), &mut length)
+            },
+            ScStatus::NoEvent
+        );
+        assert_eq!(length, 0);
+        assert!(buffer.iter().all(|byte| *byte == 0xAA));
+
+        // The buffer rules, and the handle rule, are the family's own.
+        assert_eq!(
+            unsafe {
+                sc_session_refresh_token(session, std::ptr::null_mut(), 0, std::ptr::null_mut())
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_session_refresh_token(session, std::ptr::null_mut(), 8, &mut length) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_session_refresh_token(u64::MAX, buffer.as_mut_ptr(), buffer.len(), &mut length)
+            },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 
     #[test]

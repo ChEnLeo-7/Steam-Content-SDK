@@ -1177,6 +1177,15 @@ pub trait SessionProvider: Send + Sync {
         })
     }
 
+    /// Returns the refresh token this provider retained after a logon, when it has one.
+    ///
+    /// The value is a secret: a host uses it to persist the session in its own store and must never log,
+    /// display, or copy it anywhere else. The default reports none, so a provider without a token model - an
+    /// anonymous session, a test double - is unaffected.
+    fn retained_refresh_token<'a>(&'a self) -> BoxFuture<'a, Option<SecretText>> {
+        Box::pin(async { None })
+    }
+
     /// Performs one host-scheduled maintenance step.
     ///
     /// The default reports an unsupported operation. Scheduling belongs to the host.
@@ -1376,6 +1385,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// Returns the refresh token the session retained after a logon, when there is one.
+    ///
+    /// A host persists this in its own encrypted store so a later start can restore without a password. The
+    /// value is a secret: nothing in this crate logs, formats, or stores it, and the caller is responsible for
+    /// the copy it receives. A session that never logged on, or whose provider has no token model, reports
+    /// `None` rather than an empty secret.
+    pub async fn retained_refresh_token(&self) -> Result<Option<SecretText>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        match self.provider.as_ref() {
+            Some(provider) => Ok(provider.retained_refresh_token().await),
+            None => Ok(None),
+        }
+    }
+
     /// Returns operation-level capabilities from the configured session provider.
     pub fn capabilities(&self) -> Result<SessionCapabilityReport, ContentError> {
         self.lifecycle.ensure_open()?;

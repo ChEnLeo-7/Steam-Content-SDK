@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 13,
+  SC_ABI_MINOR = 14,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -779,6 +779,12 @@ SC_API sc_status sc_session_begin_account_logon(sc_session_handle session, const
 SC_API sc_status sc_session_respond_to_challenge(sc_session_handle session, const uint8_t* challenge_id,
                                                  size_t challenge_id_length, const uint8_t* answer,
                                                  size_t answer_length);
+/* Copies the refresh token the session retained after a logon into a caller-owned buffer, for the host to
+   persist in its own encrypted store. The value is a secret: it is written only into the caller's buffer and
+   never into a diagnostic. A session with nothing retained reports SC_STATUS_NO_EVENT with a zero length, and
+   a short buffer reports the required length without truncating. */
+SC_API sc_status sc_session_refresh_token(sc_session_handle session, uint8_t* out, size_t capacity,
+                                          size_t* out_length);
 SC_API sc_status sc_session_restore(sc_session_handle session, const uint8_t* account_name,
                                     size_t account_name_length, const uint8_t* token,
                                     size_t token_length);
