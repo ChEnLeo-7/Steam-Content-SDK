@@ -26,7 +26,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 15,
+  SC_ABI_MINOR = 16,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -219,6 +219,13 @@ typedef struct sc_engine_settings {
   size_t cm_proxy_length;
   const uint8_t* cm_proxy_authorization;
   size_t cm_proxy_authorization_length;
+  /* Appended next: the host-owned device seed, as raw bytes. ADR 0010 makes the host the owner of device
+     identity and says the core receives it explicitly; the engine derives the `machine_id` Steam's logons
+     carry from this stable seed. It is not a credential and never appears in a status, diagnostic, or log:
+     a seed that cannot form an identity is reported as an argument error, and an absent seed leaves the
+     engine without a device identity, which is what every earlier layout did. */
+  const uint8_t* device_seed;
+  size_t device_seed_length;
 } sc_engine_settings;
 
 /* Versioned download structs: the caller sets struct_size to its own sizeof. */

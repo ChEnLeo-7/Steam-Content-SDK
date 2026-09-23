@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 15;
+const ABI_MINOR: u16 = 16;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -221,6 +221,14 @@ pub struct ScEngineSettings {
     /// diagnostic, or error message; it is not a Steam credential and never leaves the engine.
     pub cm_proxy_authorization: *const u8,
     pub cm_proxy_authorization_length: usize,
+    /// Host-owned device seed, as raw bytes.
+    ///
+    /// Appended after the CM proxy group, so a caller from that layout keeps every field it knew about. The
+    /// seed is not a credential: it is the stable input the `machine_id` Steam's logons carry is derived from
+    /// (ADR 0010 makes the host the owner of device identity), and it never appears in a status, diagnostic, or
+    /// log. An empty seed leaves the engine without a device identity, which is what earlier layouts did.
+    pub device_seed: *const u8,
+    pub device_seed_length: usize,
 }
 
 /// The first release of the settings struct, kept so its prefix can be read for every accepted size.
@@ -245,8 +253,6 @@ struct ScEngineSettingsPrefix {
 
 /// Smallest accepted settings struct: the first release, without the appended candidate list.
 const MIN_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettingsPrefix>() as u32;
-/// The current settings struct, including every appended group.
-const FULL_ENGINE_SETTINGS_SIZE: u32 = std::mem::size_of::<ScEngineSettings>() as u32;
 /// Offset of `cm_candidates` inside the current struct.
 const CM_CANDIDATES_OFFSET: usize = MIN_ENGINE_SETTINGS_SIZE as usize;
 /// Offset of `cm_candidates_length` inside the current struct.
@@ -268,9 +274,20 @@ const CM_PROXY_AUTHORIZATION_OFFSET: usize = CM_PROXY_LENGTH_OFFSET + std::mem::
 /// Offset of `cm_proxy_authorization_length` inside the current struct.
 const CM_PROXY_AUTHORIZATION_LENGTH_OFFSET: usize =
     CM_PROXY_AUTHORIZATION_OFFSET + std::mem::size_of::<*const u8>();
+/// Offset of `device_seed` inside the current struct.
+const DEVICE_SEED_OFFSET: usize =
+    CM_PROXY_AUTHORIZATION_LENGTH_OFFSET + std::mem::size_of::<usize>();
+/// Offset of `device_seed_length` inside the current struct.
+const DEVICE_SEED_LENGTH_OFFSET: usize = DEVICE_SEED_OFFSET + std::mem::size_of::<*const u8>();
 /// Size of the settings struct through the CDN proxy pair: the point where the first appended group ends.
 const SETTINGS_SIZE_THROUGH_CDN_PROXY: u32 =
     (CDN_PROXY_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
+/// Size of the settings struct through the CM proxy pair: the point where that appended group ends.
+const SETTINGS_SIZE_THROUGH_CM_PROXY: u32 =
+    (CM_PROXY_AUTHORIZATION_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
+/// Size of the settings struct through the device seed pair: the point where this appended group ends.
+const SETTINGS_SIZE_THROUGH_DEVICE_SEED: u32 =
+    (DEVICE_SEED_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
 
 /// Reads one UTF-8 text field from caller memory.
 fn read_text(pointer: *const u8, length: usize, label: &str) -> Result<String, ScStatus> {
@@ -469,6 +486,7 @@ fn engine_options_with_session(
     bootstrap: Option<SessionBootstrap>,
     password_slot: &Arc<session::SlotPasswordProvider>,
     data_plane: Option<DataPlaneWiring>,
+    machine_id: Option<Vec<u8>>,
 ) -> Result<(ContentEngineOptions, Option<Arc<StreamPlane>>), ScStatus> {
     let options = ContentEngineOptions {
         runtime: EngineOptions {
@@ -504,7 +522,7 @@ fn engine_options_with_session(
                     AccountSessionConfig {
                         protocol_version,
                         event_capacity: capacity,
-                        machine_id: None,
+                        machine_id: machine_id.clone(),
                         cell_id: None,
                         heartbeat_policy: None,
                     },
@@ -854,6 +872,7 @@ fn create_engine(
     session_mode: u32,
     bootstrap: Option<SessionBootstrap>,
     data_plane: Option<DataPlaneWiring>,
+    machine_id: Option<Vec<u8>>,
     out_engine: *mut u64,
 ) -> ScStatus {
     let password_slot = Arc::new(session::SlotPasswordProvider::new());
@@ -863,6 +882,7 @@ fn create_engine(
         bootstrap,
         &password_slot,
         data_plane,
+        machine_id,
     ) {
         Ok(value) => value,
         Err(status) => return status,
@@ -972,7 +992,9 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
         };
         // The CM proxy pair is its own appended group: a caller from the layout before it keeps every field it
         // knew about, which is the whole point of versioning the struct by size rather than by a flag.
-        let cm_proxy = if declared >= FULL_ENGINE_SETTINGS_SIZE {
+        // Keyed on this group's own end, not on the current struct size: a caller from the CM proxy layout
+        // must keep its proxy now that a later group exists.
+        let cm_proxy = if declared >= SETTINGS_SIZE_THROUGH_CM_PROXY {
             let proxy_pointer: *const u8 =
                 unsafe { std::ptr::read_unaligned(base.add(CM_PROXY_OFFSET).cast::<*const u8>()) };
             let proxy_length: usize = unsafe {
@@ -1007,6 +1029,39 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             }
         } else {
             None
+        };
+        // The device seed is its own appended group, read only when the caller's struct covers it.
+        let device_seed = if declared >= SETTINGS_SIZE_THROUGH_DEVICE_SEED {
+            let seed_pointer: *const u8 = unsafe {
+                std::ptr::read_unaligned(base.add(DEVICE_SEED_OFFSET).cast::<*const u8>())
+            };
+            let seed_length: usize = unsafe {
+                std::ptr::read_unaligned(base.add(DEVICE_SEED_LENGTH_OFFSET).cast::<usize>())
+            };
+            if seed_length == 0 {
+                Vec::new()
+            } else if seed_pointer.is_null() {
+                set_error("device seed is null for a non-zero length");
+                return ScStatus::InvalidArgument;
+            } else {
+                unsafe { std::slice::from_raw_parts(seed_pointer, seed_length) }.to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        // The host owns the device identity (ADR 0010); this derives the `machine_id` Steam's logons carry from
+        // the stable seed it supplied. A seed that cannot form an identity is a caller error rather than a
+        // silently identity-less logon, which is what a remote peer would refuse without saying why.
+        let machine_id = if device_seed.is_empty() {
+            None
+        } else {
+            match sc_content::SeedDeviceIdentity::new(device_seed) {
+                Ok(identity) => Some(identity.machine_id()),
+                Err(_) => {
+                    set_error("the device seed is not usable");
+                    return ScStatus::InvalidArgument;
+                }
+            }
         };
         // The trust bundle is read once and serves the session route, the CDN route, and the chunk fetches.
         let trust_roots_pem = if prefix.trust_roots_length == 0 {
@@ -1048,6 +1103,7 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             prefix.session_mode,
             bootstrap,
             data_plane,
+            machine_id,
             out_engine,
         )
     })
@@ -1075,6 +1131,7 @@ pub unsafe extern "C" fn sc_engine_create(
         create_engine(
             event_capacity,
             sc_session_mode::NONE,
+            None,
             None,
             None,
             out_engine,
@@ -2575,6 +2632,62 @@ mod tests {
         assert!(failed == 0, "a failed creation must not hand out a handle");
     }
 
+    /// The device seed is the appended group that carries the host's device identity (ADR 0010): read only
+    /// when the caller's struct covers it, and refused rather than ignored when it cannot form an identity.
+    #[test]
+    fn a_device_seed_is_read_only_from_a_struct_that_declares_it() {
+        let mut engine = 0_u64;
+        // A caller from the CM proxy layout keeps working: its smaller struct simply has no device seed.
+        let through_cm_proxy = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_CM_PROXY,
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&through_cm_proxy, &mut engine) },
+            ScStatus::Ok
+        );
+        assert_ne!(engine, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A seed with no pointer is a caller error, not an identity-less logon.
+        let null_seed = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            device_seed_length: 8,
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&null_seed, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+
+        // A seed beyond the bounded maximum is refused too, so a host learns instead of logging on without one.
+        let oversized = vec![0x11_u8; 257];
+        let too_long = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            device_seed: oversized.as_ptr(),
+            device_seed_length: oversized.len(),
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&too_long, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+
+        // An accepted seed creates an engine exactly as before.
+        let seed = b"wallhub-device-seed".to_vec();
+        let usable = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            device_seed: seed.as_ptr(),
+            device_seed_length: seed.len(),
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&usable, &mut engine) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
     fn zeroed_settings() -> ScEngineSettings {
         ScEngineSettings {
             struct_size: 0,
@@ -2601,6 +2714,8 @@ mod tests {
             cm_proxy_length: 0,
             cm_proxy_authorization: std::ptr::null(),
             cm_proxy_authorization_length: 0,
+            device_seed: std::ptr::null(),
+            device_seed_length: 0,
         }
     }
 
@@ -2618,7 +2733,7 @@ mod tests {
             cm_proxy_authorization_length: authorization.len(),
             ..zeroed_settings()
         };
-        authorization_only.struct_size = FULL_ENGINE_SETTINGS_SIZE;
+        authorization_only.struct_size = SETTINGS_SIZE_THROUGH_DEVICE_SEED;
         let mut engine = 0_u64;
         assert_eq!(
             unsafe { sc_engine_create_with_settings(&authorization_only, &mut engine) },
@@ -2637,7 +2752,7 @@ mod tests {
             cm_proxy_authorization_length: authorization.len(),
             ..zeroed_settings()
         };
-        usable.struct_size = FULL_ENGINE_SETTINGS_SIZE;
+        usable.struct_size = SETTINGS_SIZE_THROUGH_DEVICE_SEED;
         assert_eq!(
             unsafe { sc_engine_create_with_settings(&usable, &mut engine) },
             ScStatus::Ok
@@ -2693,7 +2808,7 @@ mod tests {
         ];
         for entry in malformed {
             let settings = ScEngineSettings {
-                struct_size: FULL_ENGINE_SETTINGS_SIZE,
+                struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
                 event_capacity: 8,
                 session_mode: sc_session_mode::ANONYMOUS,
                 trust_roots_pem: b"x".as_ptr(),
@@ -2888,7 +3003,7 @@ mod tests {
         // data plane it cannot use.
         let proxy = "not-a-proxy";
         let settings = ScEngineSettings {
-            struct_size: FULL_ENGINE_SETTINGS_SIZE,
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
             event_capacity: 8,
             session_mode: sc_session_mode::ANONYMOUS,
             trust_roots_pem: b"x".as_ptr(),
@@ -2918,7 +3033,7 @@ mod tests {
         // A storage root without an account session is refused rather than silently ignored.
         let root = "/tmp/sc-no-session";
         let settings = ScEngineSettings {
-            struct_size: FULL_ENGINE_SETTINGS_SIZE,
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
             event_capacity: 8,
             session_mode: sc_session_mode::NONE,
             storage_root: root.as_ptr(),
