@@ -32,16 +32,19 @@ classes="${PWD}/target/build/android-aar/verify/classes"
 local_maven="${PWD}/target/build/android-aar/local-maven/org/jetbrains/kotlin"
 project_cache="${PWD}/target/build/android-aar/project-cache"
 
-if [ ! -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" ]; then
+# The NDK ships its target wrappers as `.cmd` files on Windows and cargo runs them through cmd.exe, but
+# MSYS does not report a `.cmd` as executable - so the gate is "the file is there", not "it has the x bit".
+# The Gradle distribution's `gradle` shell wrapper is the same: on Windows the file exists without a mode.
+if [ ! -f "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" ]; then
   printf '%s\n' "SC_ANDROID_TOOLCHAIN_MISSING: no NDK linker at ${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}; install the Android NDK or set ANDROID_NDK_HOME" >&2
   exit 1
 fi
-if [ ! -x "${gradle}" ]; then
-  printf '%s\n' "SC_ANDROID_GRADLE_MISSING: no Gradle executable at ${gradle}; set GRADLE to an installed Gradle 8.x" >&2
+if [ ! -f "${gradle}" ]; then
+  printf '%s\n' "SC_ANDROID_GRADLE_MISSING: no Gradle at ${gradle}; set GRADLE to an installed Gradle 8.x" >&2
   exit 1
 fi
-test -x "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
-test -x "${gradle}"
+test -f "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
+test -f "${gradle}"
 case "$(javac -version 2>&1)" in
   'javac 17.'*) ;;
   *) printf 'JDK 17 is required; found %s\n' "$(javac -version 2>&1)" >&2; exit 1 ;;
