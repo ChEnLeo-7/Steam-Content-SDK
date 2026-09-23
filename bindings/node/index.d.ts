@@ -122,6 +122,121 @@ export interface TaskStatus {
   readonly errorOrdinal: bigint;
 }
 
+/**
+ * One Workshop field's presence, reporting source, and the state's detail (ADR 0029).
+ *
+ * `state` is a `WORKSHOP_FIELD_STATES` ordinal and `source` a `WORKSHOP_SOURCES` ordinal, so a
+ * provider that answered "unknown" stays distinct from one that cannot answer the field and from one
+ * that needs an authorization the caller lacks. `detail` carries a `WORKSHOP_OPERATIONS` ordinal when
+ * the state is `UNSUPPORTED` and a `WORKSHOP_AUTHORIZATIONS` ordinal when it is `DENIED`, and is zero
+ * otherwise. A scalar field reports its number in `value`; a text field reports its byte length in
+ * `length` and is read with `WorkshopResult.text` or `WorkshopPage.text`.
+ */
+export interface WorkshopFieldValue {
+  readonly state: number;
+  readonly source: number;
+  readonly detail: number;
+  readonly value: bigint;
+  readonly length: bigint;
+}
+
+/**
+ * What a resolved Workshop page reports about itself, apart from its items.
+ *
+ * `count` bounds the item index of every `WorkshopPage` read. `nextOffset` is the cursor a caller
+ * passes as the next request's offset and is zero when the provider reported no further page; `total`
+ * is zero when no total was reported. Both are clamped by the native layer rather than wrapped.
+ * `source` is the `WORKSHOP_SOURCES` ordinal that answered.
+ */
+export interface WorkshopPageState {
+  readonly count: number;
+  readonly nextOffset: number;
+  readonly total: number;
+  readonly source: number;
+}
+
+/**
+ * The state a Workshop mutation confirmed, so a host never guesses what a write did.
+ *
+ * `accountId` is the acting account from the request: an identifier, never a credential.
+ */
+export interface WorkshopInteractionState {
+  readonly itemId: bigint;
+  readonly accountId: bigint;
+  readonly enabled: boolean;
+  /** The `WORKSHOP_SOURCES` ordinal that confirmed the state. */
+  readonly source: number;
+}
+
+/** A request for one item's resolved details, the shape behind `openWorkshopItem`. */
+export interface WorkshopDetailsRequest {
+  readonly itemId: U64;
+}
+
+/**
+ * A browse or search request, carrying only what the host knows.
+ *
+ * `appId` scopes the search to one App and zero means every App. `trendWindow` is published vocabulary,
+ * but this release can only express `WORKSHOP_TREND_WINDOWS.DEFAULT`; any other value is refused with
+ * `UNSUPPORTED` rather than answered as a different query. `contentTypes` carries
+ * `WORKSHOP_CONTENT_TYPES` ordinals and `tags` free-form strings; an omitted or empty list is no
+ * filter. `pageSize` is required and non-zero.
+ */
+export interface WorkshopSearchRequest {
+  readonly pageSize: number;
+  /** A `WORKSHOP_SORTS` ordinal. Defaults to `RELEVANCE`. */
+  readonly sort?: number;
+  /** A `WORKSHOP_TREND_WINDOWS` ordinal. Defaults to `DEFAULT`. */
+  readonly trendWindow?: number;
+  readonly pageOffset?: number;
+  /** Application id, 0 through 2^32-1; zero means every App. */
+  readonly appId?: number;
+  readonly queryText?: string | null;
+  readonly contentTypes?: readonly number[];
+  readonly tags?: readonly string[];
+}
+
+/**
+ * A request for one author's published items.
+ *
+ * `authorId` is the account whose profile screen is open - an identifier, never a credential. The
+ * request carries no ordering: the SDK asks the core for its own default. `pageSize` is required.
+ */
+export interface WorkshopAuthorRequest {
+  readonly authorId: U64;
+  readonly pageSize: number;
+  readonly pageOffset?: number;
+  readonly contentTypes?: readonly number[];
+}
+
+/**
+ * A request for the signed-in account's own Workshop items.
+ *
+ * `accountId` is the acting account - an identifier the host already knows, never a credential - and is
+ * both the account the list belongs to and the account the read is authorized as. `list` is a
+ * `WORKSHOP_PERSONAL_LISTS` ordinal. `pageSize` is required.
+ */
+export interface WorkshopPersonalRequest {
+  readonly accountId: U64;
+  readonly list: number;
+  readonly pageSize: number;
+  readonly pageOffset?: number;
+}
+
+/**
+ * A request for one item's comment page; `sort` is a `WORKSHOP_COMMENT_SORTS` ordinal and defaults to
+ * `NEWEST_FIRST`.
+ *
+ * Comments take no authorization of their own, so the request carries no account. `pageSize` is
+ * required.
+ */
+export interface WorkshopCommentsRequest {
+  readonly itemId: U64;
+  readonly pageSize: number;
+  readonly sort?: number;
+  readonly pageOffset?: number;
+}
+
 export const STATUS: Readonly<{
   OK: 0;
   NO_EVENT: 1;
@@ -178,10 +293,10 @@ export const TASK_FAILURES: Readonly<{
 /**
  * Engine capability bits, mirroring `SC_CAPABILITY_*`.
  *
- * The C ABI sets a bit only when the family is implemented, so `DOWNLOAD_CONTROL` and `RANGE_STREAM`
- * stay clear until an engine has a session-backed data plane. This binding does not yet surface the
- * `sc_engine_get_info` call that reports the mask; the download and range-stream entry points report
- * `UNSUPPORTED` while the bit is clear.
+ * The C ABI sets a bit only when the family is implemented and installed, so `SESSION`,
+ * `DOWNLOAD_CONTROL`, `RANGE_STREAM`, and `WORKSHOP` stay clear until the engine actually has the
+ * provider behind them. `SteamContentEngine.info()` reports the mask this engine answered with; the
+ * matching entry points report `UNSUPPORTED` while the bit is clear.
  */
 export const CAPABILITIES: Readonly<{
   TASK_HANDLES: 1;
@@ -192,6 +307,212 @@ export const CAPABILITIES: Readonly<{
   RANGE_STREAM: 32;
   WORKSHOP: 64;
 }>;
+
+/** Feature bits the library's ABI provides, mirroring `SC_FEATURE_*` (ADR 0024). */
+export const FEATURES: Readonly<{
+  CHUNK_PRIMITIVES: 1;
+  STRUCT_SIZE_VALIDATION: 2;
+  CAPABILITY_QUERY: 4;
+}>;
+
+/**
+ * One bit per Workshop operation, mirroring the `SC_WORKSHOP_*` operation constants (ADR 0029).
+ *
+ * The ordinals are append-only and the same mask carries what a provider advertises and what this ABI
+ * release can call; `WorkshopCapabilities.supports` answers the intersection.
+ */
+export const WORKSHOP_OPERATIONS: Readonly<{
+  DETAILS: 1;
+  SEARCH: 2;
+  AUTHOR_ITEMS: 4;
+  PERSONAL_ITEMS: 8;
+  COMMENTS: 16;
+  SET_SUBSCRIBED: 32;
+  SET_FAVORITED: 64;
+}>;
+
+/** The presence state of a Workshop field, mirroring the `SC_WORKSHOP_FIELD_*` ordinals (ADR 0029). */
+export const WORKSHOP_FIELD_STATES: Readonly<{
+  VALUE: 1;
+  UNKNOWN: 2;
+  UNSUPPORTED: 3;
+  DENIED: 4;
+}>;
+
+/** The logical source that reported a Workshop field or response, mirroring `SC_WORKSHOP_SOURCE_*`. */
+export const WORKSHOP_SOURCES: Readonly<{
+  NONE: 0;
+  WEB_API: 1;
+  COMMUNITY: 2;
+  UNIFIED_MESSAGES: 3;
+  SYNTHETIC: 4;
+}>;
+
+/** What a `DENIED` field requires, carried as `detail`, mirroring `SC_WORKSHOP_AUTH_*`. */
+export const WORKSHOP_AUTHORIZATIONS: Readonly<{
+  NONE: 0;
+  SIGNED_IN: 1;
+  ACCOUNT_OWNER: 2;
+  ITEM_AUTHOR: 3;
+}>;
+
+/** One resolved item's field ordinals, the rows of the ADR 0029 details table. */
+export const WORKSHOP_ITEM_FIELDS: Readonly<{
+  ITEM: 1;
+  APP: 2;
+  CONTENT_TYPE: 3;
+  TITLE: 4;
+  AUTHOR: 5;
+  PREVIEW_URL: 6;
+  TAG_COUNT: 7;
+  SUBSCRIPTIONS: 8;
+  FAVOURITES: 9;
+  UPDATED_AT: 10;
+  DESCRIPTION: 11;
+  CREATED_AT: 12;
+  FILE_SIZE: 13;
+  VISIBILITY: 14;
+  SUBSCRIBED: 15;
+  FAVOURITED: 16;
+}>;
+
+/** The text-copy ordinals, a second numbering the ADR fixes alongside `WORKSHOP_ITEM_FIELDS`. */
+export const WORKSHOP_TEXT_FIELDS: Readonly<{
+  TITLE: 1;
+  DESCRIPTION: 2;
+  PREVIEW_URL: 3;
+}>;
+
+/**
+ * A comment's field ordinals, a different vocabulary from `WORKSHOP_ITEM_FIELDS`.
+ *
+ * A comment is not a summary, so the same number names a different row on a comment page than on a
+ * summary page; a comment page and a summary page use different field vocabularies. `BODY` is also the
+ * comment text-copy ordinal.
+ */
+export const WORKSHOP_COMMENT_FIELDS: Readonly<{
+  ID: 1;
+  ITEM: 2;
+  AUTHOR: 3;
+  BODY: 4;
+  CREATED_AT: 5;
+  UPDATED_AT: 6;
+}>;
+
+/** How a browse or search response is ordered, mirroring `SC_WORKSHOP_SORT_*`. */
+export const WORKSHOP_SORTS: Readonly<{
+  RELEVANCE: 1;
+  MOST_RECENT: 2;
+  LAST_UPDATED: 3;
+  MOST_SUBSCRIBED: 4;
+  MOST_FAVORITED: 5;
+  MOST_POPULAR: 6;
+}>;
+
+/**
+ * The trend window a browse or search request asks for, mirroring `SC_WORKSHOP_TREND_*`.
+ *
+ * This release publishes the vocabulary but can only express `DEFAULT`; every other value is refused
+ * with `UNSUPPORTED` rather than answered as a different query.
+ */
+export const WORKSHOP_TREND_WINDOWS: Readonly<{
+  DEFAULT: 0;
+  DAY: 1;
+  WEEK: 2;
+  MONTH: 3;
+  YEAR: 4;
+  ALL_TIME: 5;
+}>;
+
+/** The personal-content collection a personal-items request asks for, mirroring `SC_WORKSHOP_PERSONAL_*`. */
+export const WORKSHOP_PERSONAL_LISTS: Readonly<{
+  PUBLISHED: 1;
+  SUBSCRIBED: 2;
+  FAVORITED: 3;
+}>;
+
+/** The ordering a comments request asks for, a separate space from `WORKSHOP_SORTS`. */
+export const WORKSHOP_COMMENT_SORTS: Readonly<{
+  OLDEST_FIRST: 1;
+  NEWEST_FIRST: 2;
+}>;
+
+/**
+ * What kind of Workshop content an item is, in the same numbering a content-type filter and a field
+ * read share.
+ *
+ * The C header names the content-type field row without printing the space's values; the numbers come
+ * from the Rust FFI's `workshop_content_type` module the header's filter comment points at.
+ */
+export const WORKSHOP_CONTENT_TYPES: Readonly<{
+  ITEM: 1;
+  COLLECTION: 2;
+  ARTWORK: 3;
+  VIDEO: 4;
+  SCREENSHOT: 5;
+  GUIDE: 6;
+  INTEGRATED_GUIDE: 7;
+  CONTROLLER_BINDING: 8;
+  GAME_MANAGED_ITEM: 9;
+}>;
+
+/**
+ * An item's visibility, as a field read reports it.
+ *
+ * Like the content types, the C header's visibility field row names the space without printing its
+ * values; the Rust FFI's `workshop_visibility` module fixes them.
+ */
+export const WORKSHOP_VISIBILITIES: Readonly<{
+  ANY: 1;
+  PUBLIC: 2;
+  FRIENDS_ONLY: 3;
+  PRIVATE: 4;
+  UNLISTED: 5;
+}>;
+
+/**
+ * What the library and this engine negotiated (ADR 0024), read once by `SteamContentEngine.info()`.
+ *
+ * `capabilities` is the reading a host gates on: `supports(CAPABILITIES.WORKSHOP)` answers whether the
+ * Workshop provider is installed, and the same call answers the session, download-control, and
+ * range-stream families. `features` is what the ABI itself provides, independent of engine state.
+ */
+export class EngineInfo {
+  private constructor();
+  /** The ABI major the library was built with; a host compares this against its own expectation. */
+  readonly abiMajor: number;
+  readonly abiMinor: number;
+  /** The lifecycle state ordinal, indexed by `EngineState`. */
+  readonly state: number;
+  readonly features: bigint;
+  readonly capabilities: bigint;
+  /** Whether the library's ABI provides a `FEATURES` bit. */
+  provides(feature: number | bigint): boolean;
+  /** Whether this engine offers a `CAPABILITIES` family. */
+  supports(capability: number | bigint): boolean;
+}
+
+/**
+ * The Workshop negotiation frame (ADR 0029): what the installed provider advertises (`provider`), what
+ * this ABI release can actually call (`abi`), and every operation ordinal the release defines
+ * (`known`).
+ *
+ * A host intersects the two masks, which `supports` does directly: a host that reads the report never
+ * has to guess which half of a screen is served, and a call that is not implemented yet is never
+ * attempted.
+ */
+export class WorkshopCapabilities {
+  constructor(provider: bigint, abi: bigint, known: bigint);
+  readonly provider: bigint;
+  readonly abi: bigint;
+  readonly known: bigint;
+  /** Whether the installed provider advertises the operation. */
+  providerSupports(operation: number | bigint): boolean;
+  /** Whether this ABI release can call the operation. */
+  abiSupports(operation: number | bigint): boolean;
+  /** Whether the operation is callable: the provider advertises it and this ABI release can call it. */
+  supports(operation: number | bigint): boolean;
+}
 
 /** Preview runtime task handle used to exercise lifecycle events. */
 export class PreviewTask {
@@ -249,6 +570,50 @@ export class RangeStream {
   readAt(position: U64, destination: Buffer, destinationOffset?: number, length?: number): number;
   cancel(): void;
   /** Idempotently closes and releases the native stream. */
+  close(): void;
+}
+
+/**
+ * A resolved Workshop item, held until `close()` (ADR 0029).
+ *
+ * The item is read one field at a time rather than flattened into one wide value, so a field the
+ * provider cannot answer keeps its own reading instead of becoming a zero. The ordinal spaces are
+ * append-only and distinct: `field` takes a `WORKSHOP_ITEM_FIELDS` ordinal and `text` takes a
+ * `WORKSHOP_TEXT_FIELDS` ordinal.
+ */
+export class WorkshopResult {
+  private constructor();
+  /** One field's presence, source, and state detail; a scalar field carries its number in `value`. */
+  field(ordinal: number): WorkshopFieldValue;
+  /**
+   * Copies one text field, or null when the field has no bytes. An absent field and an empty present
+   * one both have no bytes, so `field(ordinal)` is what distinguishes them through state and length.
+   */
+  text(ordinal: number): string | null;
+  /** Idempotently releases the native result. */
+  close(): void;
+}
+
+/**
+ * A resolved page of Workshop items, held until `close()` (ADR 0029).
+ *
+ * A page holds either summaries or comments, and a comment page and a summary page use different field
+ * vocabularies: `field` and `text` answer the space that belongs to the page's own kind. A summary page
+ * reads `WORKSHOP_ITEM_FIELDS` through `field` and `WORKSHOP_TEXT_FIELDS` through `text`; a comment page
+ * reads `WORKSHOP_COMMENT_FIELDS` through both, where `BODY` is the only ordinal that carries bytes.
+ * `size` and `state` report the response-level readings both kinds share.
+ */
+export class WorkshopPage {
+  private constructor();
+  /** The page's item count, which bounds the index of every read. */
+  size(): number;
+  /** The page's own readings: the item count, the next cursor, the result total, and the source. */
+  state(): WorkshopPageState;
+  /** One field of the item at `index`, in the page kind's own field space. */
+  field(index: number, ordinal: number): WorkshopFieldValue;
+  /** Copies one text field of the item at `index`, or null when the copy produced no bytes. */
+  text(index: number, ordinal: number): string | null;
+  /** Idempotently releases the native page. */
   close(): void;
 }
 
@@ -325,6 +690,45 @@ export class SteamContentEngine {
     cacheCapacityBytes?: U64,
     retryLimit?: number,
   ): RangeStream;
+  /**
+   * Reports what the library and this engine negotiated (ADR 0024). `capabilities` is the mask to gate
+   * on: a host checks `CAPABILITIES.WORKSHOP` before its first Workshop call and the other family bits
+   * the same way, rather than discovering an absent provider from a failure.
+   */
+  info(): EngineInfo;
+  /**
+   * Reports the Workshop negotiation frame (ADR 0029). Throws `UNSUPPORTED` when this engine has no
+   * Workshop provider, the same rule the session and download families follow.
+   */
+  workshopCapabilities(): WorkshopCapabilities;
+  /**
+   * Sets or clears one item's subscription, answering with the confirmed state.
+   *
+   * `accountId` is the acting account - an identifier the host already knows, never a credential. This
+   * binding only forwards it; it never retains, logs, or stores it.
+   */
+  setSubscribed(itemId: U64, accountId: U64, enabled: boolean): WorkshopInteractionState;
+  /** Sets or clears one item's favourite; the same contract as `setSubscribed`. */
+  setFavorited(itemId: U64, accountId: U64, enabled: boolean): WorkshopInteractionState;
+  /**
+   * Resolves one Workshop item (ADR 0029) into a `WorkshopResult` its fields are read through. Throws
+   * `UNSUPPORTED` when the engine has no Workshop provider.
+   */
+  openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult;
+  /** Resolves one page of browse or search results, read through `WorkshopPage`. */
+  workshopSearch(request: WorkshopSearchRequest): WorkshopPage;
+  /** Resolves one page of an author's published items, read through the same `WorkshopPage`. */
+  workshopAuthorItems(request: WorkshopAuthorRequest): WorkshopPage;
+  /**
+   * Resolves one page of the signed-in account's own items, read through the same `WorkshopPage`.
+   * `accountId` is an identifier, never a credential.
+   */
+  workshopPersonalItems(request: WorkshopPersonalRequest): WorkshopPage;
+  /**
+   * Resolves one item's comment page, read through the same `WorkshopPage` but answering the
+   * `WORKSHOP_COMMENT_FIELDS` vocabulary rather than the summary one.
+   */
+  workshopComments(request: WorkshopCommentsRequest): WorkshopPage;
   /** Performs one native poll. timeoutMs is bounded to 0..1000; null means no event. */
   poll(timeoutMs?: number): ScEvent | null;
   events(options?: EventIteratorOptions): AsyncIterableIterator<ScEvent>;

@@ -76,13 +76,20 @@ const TASK_FAILURES = Object.freeze({
   INTERNAL: 7,
 });
 
+/** Feature bits the library's ABI provides, mirroring `SC_FEATURE_*` (ADR 0024). */
+const FEATURES = Object.freeze({
+  CHUNK_PRIMITIVES: 1 << 0,
+  STRUCT_SIZE_VALIDATION: 1 << 1,
+  CAPABILITY_QUERY: 1 << 2,
+});
+
 /**
  * Engine capability bits, mirroring `SC_CAPABILITY_*`.
  *
- * The C ABI sets a bit only when the family is implemented, so `DOWNLOAD_CONTROL` and `RANGE_STREAM`
- * stay clear until an engine has a session-backed data plane. This binding does not yet surface the
- * `sc_engine_get_info` call that reports the mask; these ordinals are here so a host has one home for
- * them, and the download and range-stream entry points report `UNSUPPORTED` when the bit is clear.
+ * The C ABI sets a bit only when the family is implemented and installed, so `DOWNLOAD_CONTROL`,
+ * `RANGE_STREAM`, `SESSION`, and `WORKSHOP` stay clear until the engine actually has the provider
+ * behind them. `SteamContentEngine.info()` reports the mask this engine answered with, and the entry
+ * points report `UNSUPPORTED` when the matching capability is clear.
  */
 const CAPABILITIES = Object.freeze({
   TASK_HANDLES: 1 << 0,
@@ -92,6 +99,161 @@ const CAPABILITIES = Object.freeze({
   DOWNLOAD_CONTROL: 1 << 4,
   RANGE_STREAM: 1 << 5,
   WORKSHOP: 1 << 6,
+});
+
+/**
+ * One bit per Workshop operation, mirroring the `SC_WORKSHOP_*` operation constants (ADR 0029).
+ *
+ * The ordinals are append-only and the same mask carries what a provider advertises and what this ABI
+ * release can call, so a host gates on the intersection the negotiation report computes.
+ */
+const WORKSHOP_OPERATIONS = Object.freeze({
+  DETAILS: 1 << 0,
+  SEARCH: 1 << 1,
+  AUTHOR_ITEMS: 1 << 2,
+  PERSONAL_ITEMS: 1 << 3,
+  COMMENTS: 1 << 4,
+  SET_SUBSCRIBED: 1 << 5,
+  SET_FAVORITED: 1 << 6,
+});
+
+/** The presence state of a Workshop field, mirroring the `SC_WORKSHOP_FIELD_*` ordinals (ADR 0029). */
+const WORKSHOP_FIELD_STATES = Object.freeze({
+  VALUE: 1,
+  UNKNOWN: 2,
+  UNSUPPORTED: 3,
+  DENIED: 4,
+});
+
+/** The logical source that reported a Workshop field or response, mirroring `SC_WORKSHOP_SOURCE_*`. */
+const WORKSHOP_SOURCES = Object.freeze({
+  NONE: 0,
+  WEB_API: 1,
+  COMMUNITY: 2,
+  UNIFIED_MESSAGES: 3,
+  SYNTHETIC: 4,
+});
+
+/** What a `DENIED` field requires, carried as `detail`, mirroring `SC_WORKSHOP_AUTH_*`. */
+const WORKSHOP_AUTHORIZATIONS = Object.freeze({
+  NONE: 0,
+  SIGNED_IN: 1,
+  ACCOUNT_OWNER: 2,
+  ITEM_AUTHOR: 3,
+});
+
+/** One resolved item's field ordinals, the rows of the ADR 0029 details table. */
+const WORKSHOP_ITEM_FIELDS = Object.freeze({
+  ITEM: 1,
+  APP: 2,
+  CONTENT_TYPE: 3,
+  TITLE: 4,
+  AUTHOR: 5,
+  PREVIEW_URL: 6,
+  TAG_COUNT: 7,
+  SUBSCRIPTIONS: 8,
+  FAVOURITES: 9,
+  UPDATED_AT: 10,
+  DESCRIPTION: 11,
+  CREATED_AT: 12,
+  FILE_SIZE: 13,
+  VISIBILITY: 14,
+  SUBSCRIBED: 15,
+  FAVOURITED: 16,
+});
+
+/** The text-copy ordinals, a second numbering the ADR fixes alongside `WORKSHOP_ITEM_FIELDS`. */
+const WORKSHOP_TEXT_FIELDS = Object.freeze({
+  TITLE: 1,
+  DESCRIPTION: 2,
+  PREVIEW_URL: 3,
+});
+
+/**
+ * A comment's field ordinals, printed by the Rust FFI's `workshop_comment_field` and named in the C
+ * header's `SC_WORKSHOP_COMMENT_*` space.
+ *
+ * This is a different vocabulary from `WORKSHOP_ITEM_FIELDS`: a comment is not a summary, so the same
+ * number means a different row on each page kind. `BODY` is also the comment text-copy ordinal.
+ */
+const WORKSHOP_COMMENT_FIELDS = Object.freeze({
+  ID: 1,
+  ITEM: 2,
+  AUTHOR: 3,
+  BODY: 4,
+  CREATED_AT: 5,
+  UPDATED_AT: 6,
+});
+
+/** How a browse or search response is ordered, append-only, mirroring `SC_WORKSHOP_SORT_*`. */
+const WORKSHOP_SORTS = Object.freeze({
+  RELEVANCE: 1,
+  MOST_RECENT: 2,
+  LAST_UPDATED: 3,
+  MOST_SUBSCRIBED: 4,
+  MOST_FAVORITED: 5,
+  MOST_POPULAR: 6,
+});
+
+/**
+ * The trend window a browse or search request asks for, mirroring `SC_WORKSHOP_TREND_*`.
+ *
+ * This release publishes the vocabulary but can only express `DEFAULT`; every other value is refused
+ * with a typed `UNSUPPORTED` rather than answered as a different query.
+ */
+const WORKSHOP_TREND_WINDOWS = Object.freeze({
+  DEFAULT: 0,
+  DAY: 1,
+  WEEK: 2,
+  MONTH: 3,
+  YEAR: 4,
+  ALL_TIME: 5,
+});
+
+/** The personal-content collection a personal-items request asks for, mirroring `SC_WORKSHOP_PERSONAL_*`. */
+const WORKSHOP_PERSONAL_LISTS = Object.freeze({
+  PUBLISHED: 1,
+  SUBSCRIBED: 2,
+  FAVORITED: 3,
+});
+
+/** The ordering a comments request asks for, a separate space from `WORKSHOP_SORTS`. */
+const WORKSHOP_COMMENT_SORTS = Object.freeze({
+  OLDEST_FIRST: 1,
+  NEWEST_FIRST: 2,
+});
+
+/**
+ * What kind of Workshop content an item is, in the same numbering a content-type filter and a field
+ * read share.
+ *
+ * The C header's content-type field row names this space but does not print its values, so the numbers
+ * come from the Rust FFI's `workshop_content_type` module, which the header's filter comment points at.
+ */
+const WORKSHOP_CONTENT_TYPES = Object.freeze({
+  ITEM: 1,
+  COLLECTION: 2,
+  ARTWORK: 3,
+  VIDEO: 4,
+  SCREENSHOT: 5,
+  GUIDE: 6,
+  INTEGRATED_GUIDE: 7,
+  CONTROLLER_BINDING: 8,
+  GAME_MANAGED_ITEM: 9,
+});
+
+/**
+ * An item's visibility, as a field read reports it.
+ *
+ * Like the content types, the C header's `SC_WORKSHOP_ITEM_VISIBILITY` row names the space without
+ * printing its values; the Rust FFI's `workshop_visibility` module fixes them.
+ */
+const WORKSHOP_VISIBILITIES = Object.freeze({
+  ANY: 1,
+  PUBLIC: 2,
+  FRIENDS_ONLY: 3,
+  PRIVATE: 4,
+  UNLISTED: 5,
 });
 
 const DEFAULT_EVENT_CAPACITY = 64;
@@ -160,6 +322,40 @@ function position(value) {
   return u64(value, "position");
 }
 
+/** Normalizes an operation, feature, or capability mask so a `CAPABILITIES` number can meet a bigint. */
+function operationMask(value, name) {
+  if (typeof value !== "number" && typeof value !== "bigint") {
+    throw new TypeError(`${name} must be a number or bigint`);
+  }
+  const mask = BigInt(value);
+  if (mask < 0n) throw new RangeError(`${name} must be a non-negative integer`);
+  return mask;
+}
+
+/** Requires a Workshop request object, so an absent request is named before a field is read. */
+function requestObject(request, label) {
+  if (request === null || typeof request !== "object") {
+    throw new TypeError(`${label} request must be an object`);
+  }
+  return request;
+}
+
+/** The `enabled` field of a mutation is a boolean, never a truthy number. */
+function enabledBoolean(enabled) {
+  if (typeof enabled !== "boolean") throw new TypeError("enabled must be a boolean");
+  return enabled;
+}
+
+/** Maps the native mutation answer to the confirmed state a host reads, with `enabled` as a boolean. */
+function interactionState(state) {
+  return {
+    itemId: state.itemId,
+    accountId: state.accountId,
+    enabled: state.enabled !== 0,
+    source: state.source,
+  };
+}
+
 /**
  * Copies the settings fields the C ABI knows about out of a host options object, so
  * `nativeAddonPath` and `signal` stay on the JS side. The native marshaller is the authority on field
@@ -219,6 +415,69 @@ function delay(milliseconds, signal) {
     }
     signal?.addEventListener("abort", abort, { once: true });
   });
+}
+
+/**
+ * What the library and this engine negotiated (ADR 0024), read once by `SteamContentEngine.info()`.
+ *
+ * `capabilities` is the reading a host gates on: `supports(CAPABILITIES.WORKSHOP)` answers whether the
+ * Workshop provider is installed, and the same call answers the session, download-control, and
+ * range-stream families. `features` is what the ABI itself provides, independent of engine state.
+ */
+class EngineInfo {
+  constructor(report) {
+    this.abiMajor = report.abiMajor;
+    this.abiMinor = report.abiMinor;
+    this.state = report.state;
+    this.features = report.features;
+    this.capabilities = report.capabilities;
+  }
+
+  /** Whether the library's ABI provides a `FEATURES` bit. */
+  provides(feature) {
+    const mask = operationMask(feature, "feature");
+    return (this.features & mask) === mask;
+  }
+
+  /** Whether this engine offers a `CAPABILITIES` family. */
+  supports(capability) {
+    const mask = operationMask(capability, "capability");
+    return (this.capabilities & mask) === mask;
+  }
+}
+
+/**
+ * The Workshop negotiation frame (ADR 0029): what the installed provider advertises (`provider`), what
+ * this ABI release can actually call (`abi`), and every operation ordinal the release defines
+ * (`known`).
+ *
+ * `supports` answers the question a host actually asks - whether the operation is callable here - by
+ * intersecting the two masks, so a call that neither half serves is never attempted.
+ */
+class WorkshopCapabilities {
+  constructor(provider, abi, known) {
+    this.provider = provider;
+    this.abi = abi;
+    this.known = known;
+  }
+
+  /** Whether the installed provider advertises the operation. */
+  providerSupports(operation) {
+    const mask = operationMask(operation, "operation");
+    return (this.provider & mask) === mask;
+  }
+
+  /** Whether this ABI release can call the operation. */
+  abiSupports(operation) {
+    const mask = operationMask(operation, "operation");
+    return (this.abi & mask) === mask;
+  }
+
+  /** Whether the operation is callable: the provider advertises it and this ABI release can call it. */
+  supports(operation) {
+    const mask = operationMask(operation, "operation");
+    return (this.provider & this.abi & mask) === mask;
+  }
 }
 
 class PreviewTask {
@@ -414,6 +673,137 @@ class RangeStream {
     error.status = STATUS.CLOSED;
     error.code = "CLOSED";
     return error;
+  }
+}
+
+/**
+ * A resolved Workshop item, held until `close()` (ADR 0029).
+ *
+ * The item is read one field at a time rather than flattened into one wide value, so a field the
+ * provider cannot answer keeps its own reading instead of becoming a zero. `field(ordinal)` takes a
+ * `WORKSHOP_ITEM_FIELDS` ordinal; `text(ordinal)` takes a `WORKSHOP_TEXT_FIELDS` ordinal, which is a
+ * second numbering the ABI fixes alongside the item fields.
+ */
+class WorkshopResult {
+  #native;
+  #handle;
+
+  constructor(binding, handle) {
+    this.#native = binding;
+    this.#handle = handle;
+  }
+
+  /** One field's presence, source, and state detail; a scalar field carries its number in `value`. */
+  field(ordinal) {
+    this.#requireOpen();
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#native.workshopFieldRead(this.#handle, ordinal);
+  }
+
+  /**
+   * Copies one text field, or null when the field has no bytes. An absent field and an empty present
+   * one both have no bytes, so `field(ordinal)` is what distinguishes them through state and length.
+   */
+  text(ordinal) {
+    this.#requireOpen();
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#native.workshopTextCopy(this.#handle, ordinal);
+  }
+
+  /** Idempotently releases the native result. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    try {
+      this.#native.workshopResultRelease(handle);
+    } catch (error) {
+      if (error.status !== STATUS.INVALID_HANDLE) throw error;
+    }
+    this.#handle = 0n;
+  }
+
+  #requireOpen() {
+    if (this.#handle !== 0n) return;
+    const error = new Error("workshop result is closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    throw error;
+  }
+}
+
+/**
+ * A resolved page of Workshop items, held until `close()` (ADR 0029).
+ *
+ * A page holds either summaries or comments, and the two item types have different field vocabularies,
+ * so `field(index, ordinal)` and `text(index, ordinal)` answer the space that belongs to the page's own
+ * kind: a summary page reads `WORKSHOP_ITEM_FIELDS` through `field` and `WORKSHOP_TEXT_FIELDS` through
+ * `text`, while a comment page reads `WORKSHOP_COMMENT_FIELDS` through both, where `BODY` is the only
+ * ordinal that carries bytes. `size()` and `state()` report the response-level readings both kinds
+ * share.
+ */
+class WorkshopPage {
+  #native;
+  #handle;
+  #comments;
+
+  constructor(binding, handle, comments) {
+    this.#native = binding;
+    this.#handle = handle;
+    this.#comments = comments;
+  }
+
+  /** The page's item count, which bounds the index of every read. */
+  size() {
+    this.#requireOpen();
+    return this.#native.workshopPageSize(this.#handle);
+  }
+
+  /** The page's own readings: the item count, the next cursor, the result total, and the source. */
+  state() {
+    this.#requireOpen();
+    const count = this.#native.workshopPageSize(this.#handle);
+    const state = this.#native.workshopPageState(this.#handle);
+    return { count, nextOffset: state.nextOffset, total: state.total, source: state.source };
+  }
+
+  /** One field of the item at `index`, in the page kind's own field space. */
+  field(index, ordinal) {
+    this.#requireOpen();
+    integer(index, "index", 0, MAX_U32);
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#comments
+      ? this.#native.workshopPageCommentField(this.#handle, index, ordinal)
+      : this.#native.workshopPageField(this.#handle, index, ordinal);
+  }
+
+  /** Copies one text field of the item at `index`, or null when the copy produced no bytes. */
+  text(index, ordinal) {
+    this.#requireOpen();
+    integer(index, "index", 0, MAX_U32);
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#comments
+      ? this.#native.workshopPageCommentText(this.#handle, index, ordinal)
+      : this.#native.workshopPageText(this.#handle, index, ordinal);
+  }
+
+  /** Idempotently releases the native page. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    try {
+      this.#native.workshopPageRelease(handle);
+    } catch (error) {
+      if (error.status !== STATUS.INVALID_HANDLE) throw error;
+    }
+    this.#handle = 0n;
+  }
+
+  #requireOpen() {
+    if (this.#handle !== 0n) return;
+    const error = new Error("workshop page is closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    throw error;
   }
 }
 
@@ -650,6 +1040,170 @@ class SteamContentEngine {
     );
   }
 
+  /**
+   * Reports what the library and this engine negotiated (ADR 0024).
+   *
+   * `capabilities` is the mask to gate on: a host checks `CAPABILITIES.WORKSHOP` before its first
+   * Workshop call and the other family bits the same way, rather than discovering an absent provider
+   * from a failure. The reading comes from the C ABI each call, so it reflects the engine's providers.
+   */
+  info() {
+    this.#requireOpen();
+    return new EngineInfo(this.#native.engineInfo(this.#handle));
+  }
+
+  /**
+   * Reports the Workshop negotiation frame (ADR 0029), or throws `UNSUPPORTED` when this engine has no
+   * Workshop provider - the same rule the session and download families follow.
+   */
+  workshopCapabilities() {
+    this.#requireOpen();
+    const report = this.#native.workshopCapabilities(this.#handle);
+    return new WorkshopCapabilities(report.provider, report.abi, report.known);
+  }
+
+  /**
+   * Sets or clears one item's subscription, answering with the state the provider confirmed.
+   *
+   * `accountId` is the acting account - an identifier the host already knows, never a credential. This
+   * binding only forwards it; it never retains, logs, or stores it.
+   */
+  setSubscribed(itemId, accountId, enabled) {
+    this.#requireOpen();
+    return interactionState(
+      this.#native.workshopSetSubscribed(
+        this.#handle,
+        u64(itemId, "itemId"),
+        u64(accountId, "accountId"),
+        enabledBoolean(enabled),
+      ),
+    );
+  }
+
+  /** Sets or clears one item's favourite; the same contract as `setSubscribed`. */
+  setFavorited(itemId, accountId, enabled) {
+    this.#requireOpen();
+    return interactionState(
+      this.#native.workshopSetFavorited(
+        this.#handle,
+        u64(itemId, "itemId"),
+        u64(accountId, "accountId"),
+        enabledBoolean(enabled),
+      ),
+    );
+  }
+
+  /**
+   * Resolves one Workshop item (ADR 0029) into a `WorkshopResult` its fields are read through.
+   *
+   * The item is resolved when the result is opened and held until the result is closed. The provider
+   * must be installed, so an engine without one throws `UNSUPPORTED`.
+   */
+  openWorkshopItem(request) {
+    this.#requireOpen();
+    const details = requestObject(request, "workshop details");
+    return new WorkshopResult(
+      this.#native,
+      this.#native.workshopDetails(this.#handle, u64(details.itemId, "itemId")),
+    );
+  }
+
+  /**
+   * Resolves one page of browse or search results (ADR 0029), read through `WorkshopPage`.
+   *
+   * `sort` defaults to `WORKSHOP_SORTS.RELEVANCE`, `trendWindow` to `WORKSHOP_TREND_WINDOWS.DEFAULT`,
+   * and `appId` and `pageOffset` to zero. `pageSize` is required by the C ABI. A trend window this
+   * release cannot express is refused rather than answered as a different query.
+   */
+  workshopSearch(request) {
+    this.#requireOpen();
+    const fields = requestObject(request, "workshop search");
+    return new WorkshopPage(
+      this.#native,
+      this.#native.workshopSearch(this.#handle, {
+        appId: integer(fields.appId ?? 0, "appId", 0, MAX_U32),
+        sort: integer(fields.sort ?? WORKSHOP_SORTS.RELEVANCE, "sort", 0, MAX_U32),
+        trendWindow: integer(
+          fields.trendWindow ?? WORKSHOP_TREND_WINDOWS.DEFAULT,
+          "trendWindow",
+          0,
+          MAX_U32,
+        ),
+        pageSize: integer(fields.pageSize ?? 0, "pageSize", 0, MAX_U32),
+        pageOffset: integer(fields.pageOffset ?? 0, "pageOffset", 0, MAX_U32),
+        contentTypes: fields.contentTypes,
+        queryText: fields.queryText,
+        tags: fields.tags,
+      }),
+      false,
+    );
+  }
+
+  /**
+   * Resolves one page of one author's published items (ADR 0029), read through the same `WorkshopPage`
+   * a search returns. `authorId` is the account whose profile screen is open; the request carries no
+   * ordering, so the SDK asks the core for its own default.
+   */
+  workshopAuthorItems(request) {
+    this.#requireOpen();
+    const fields = requestObject(request, "workshop author");
+    return new WorkshopPage(
+      this.#native,
+      this.#native.workshopAuthorItems(this.#handle, {
+        authorId: u64(fields.authorId, "authorId"),
+        pageSize: integer(fields.pageSize ?? 0, "pageSize", 0, MAX_U32),
+        pageOffset: integer(fields.pageOffset ?? 0, "pageOffset", 0, MAX_U32),
+        contentTypes: fields.contentTypes,
+      }),
+      false,
+    );
+  }
+
+  /**
+   * Resolves one page of the signed-in account's own items (ADR 0029), read through the same
+   * `WorkshopPage` a search returns.
+   *
+   * `accountId` is both the account the list belongs to and the account the read is authorized as - an
+   * identifier the host already knows, never a credential. `list` is a `WORKSHOP_PERSONAL_LISTS`
+   * ordinal.
+   */
+  workshopPersonalItems(request) {
+    this.#requireOpen();
+    const fields = requestObject(request, "workshop personal");
+    return new WorkshopPage(
+      this.#native,
+      this.#native.workshopPersonalItems(this.#handle, {
+        accountId: u64(fields.accountId, "accountId"),
+        list: integer(fields.list ?? 0, "list", 0, MAX_U32),
+        pageSize: integer(fields.pageSize ?? 0, "pageSize", 0, MAX_U32),
+        pageOffset: integer(fields.pageOffset ?? 0, "pageOffset", 0, MAX_U32),
+      }),
+      false,
+    );
+  }
+
+  /**
+   * Resolves one page of an item's comments (ADR 0029), read through the same `WorkshopPage` a search
+   * returns but answering the `WORKSHOP_COMMENT_FIELDS` space rather than the summary one.
+   *
+   * `sort` defaults to `WORKSHOP_COMMENT_SORTS.NEWEST_FIRST`. Comments take no authorization of their
+   * own, so the request carries no account.
+   */
+  workshopComments(request) {
+    this.#requireOpen();
+    const fields = requestObject(request, "workshop comments");
+    return new WorkshopPage(
+      this.#native,
+      this.#native.workshopComments(this.#handle, {
+        itemId: u64(fields.itemId, "itemId"),
+        sort: integer(fields.sort ?? WORKSHOP_COMMENT_SORTS.NEWEST_FIRST, "sort", 0, MAX_U32),
+        pageSize: integer(fields.pageSize ?? 0, "pageSize", 0, MAX_U32),
+        pageOffset: integer(fields.pageOffset ?? 0, "pageOffset", 0, MAX_U32),
+      }),
+      true,
+    );
+  }
+
   poll(timeoutMs = 0) {
     this.#requireOpen();
     integer(timeoutMs, "timeoutMs", 0, MAX_POLL_TIMEOUT_MS);
@@ -687,6 +1241,8 @@ class SteamContentEngine {
 module.exports = {
   CAPABILITIES,
   DownloadTask,
+  EngineInfo,
+  FEATURES,
   PreviewStream,
   PreviewTask,
   RangeStream,
@@ -699,4 +1255,20 @@ module.exports = {
   TASK_EVENT_KINDS,
   TASK_FAILURES,
   TASK_STATES,
+  WORKSHOP_AUTHORIZATIONS,
+  WORKSHOP_COMMENT_FIELDS,
+  WORKSHOP_COMMENT_SORTS,
+  WORKSHOP_CONTENT_TYPES,
+  WORKSHOP_FIELD_STATES,
+  WORKSHOP_ITEM_FIELDS,
+  WORKSHOP_OPERATIONS,
+  WORKSHOP_PERSONAL_LISTS,
+  WORKSHOP_SORTS,
+  WORKSHOP_SOURCES,
+  WORKSHOP_TEXT_FIELDS,
+  WORKSHOP_TREND_WINDOWS,
+  WORKSHOP_VISIBILITIES,
+  WorkshopCapabilities,
+  WorkshopPage,
+  WorkshopResult,
 };

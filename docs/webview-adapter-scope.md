@@ -66,10 +66,22 @@ bytes and are validated there - a safe relative destination, a manifest file nam
 not re-implement either path rule, and a task's diagnostics are redacted like every other diagnostic on
 the frame.
 
+Step 4 landed last and closes the gap step 3 named. `SteamContentEngine.info()` surfaces
+`sc_engine_get_info`, so a host reads the ABI version, lifecycle state, feature mask, and capability
+mask and gates on `CAPABILITIES.WORKSHOP`, `SESSION`, `DOWNLOAD_CONTROL`, or `RANGE_STREAM` before its
+first call instead of inferring an absent provider from `UNSUPPORTED`. `workshopCapabilities()` surfaces
+the ADR 0029 negotiation frame with a `supports` helper that intersects the provider's mask with the
+ABI's, `setSubscribed` and `setFavorited` answer with the confirmed state and its source, and the read
+surface is the item result (`field`, `text`, `close`) and the page (`size`, `state`, `field`, `text`,
+`close`). A comment page and a summary page answer different field vocabularies, so the page routes each
+read to the call that resolved it. An account id in a mutation or a personal-items request is an
+identifier the host already knows, never a credential, and the binding only forwards it.
+
 Two deliberate differences from the Kotlin binding are worth naming. The native session entry point
 reports `SC_STATUS_UNSUPPORTED` rather than substituting a null handle, so a host sees the same status
-the C ABI produces; and the native settings entry point requires a resolved positive event capacity
-instead of re-deriving the library's default, which the JS surface supplies before the call.
+the C ABI produces, and the Workshop negotiation call follows that rule rather than Kotlin's null; and
+the native settings entry point requires a resolved positive event capacity instead of re-deriving the
+library's default, which the JS surface supplies before the call.
 
 ## What parity means here
 
