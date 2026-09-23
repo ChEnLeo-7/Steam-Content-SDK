@@ -48,6 +48,34 @@ app, depot, and manifest, plus the item's in-manifest file name (`rawFileName`) 
 `readAt` clamps to `contentLength` and answers zero at or past the end, which is the same end-of-file
 answer the contract's other implementations give.
 
+## The gap the first device reading found
+
+The first on-device open with the flag on reached the SDK arm and stopped on the adapter's own check:
+`The Steam Content SDK range path needs the item's in-manifest file name; none was read`. The item was a
+Wallpaper Engine video (public item id 3790379688) whose public details carry the tags and a real
+`hcontent_file` manifest id but an **empty `filename`** and **no `file_url`**. So there is no host-side
+source for the in-manifest path on this class of item at all: the old path never needed one, because it
+downloaded the manifest through kSteam and picked the video file from the decoded list
+(`SteamContentDownloader.openVideoStream`: the largest file whose extension is a video extension).
+
+That makes the missing capability a **content-resolution** capability, not an adapter detail: naming a
+file inside a decoded manifest is exactly what the SDK owns, and the depot key never leaves it (worth
+noting because a manifest with encrypted file names cannot be resolved by the host at all). The chosen
+shape, to be built as its own slice:
+
+* `sc-content`: list the decoded manifest's files - `path` (relative, as the manifest states it), `size`,
+  and `flags` - behind the same resolver and trust input the stream family already uses.
+* `sc-content-ffi`: a list handle with the family's usual read contract - open, count, per-file field
+  read, two-pass text copy for the path, release - plus the ABI layout, public-symbol, and capability
+  tests every other family has.
+* Kotlin and Node bindings in the same mechanical sync as the rest of the frame, and an AAR bump.
+* The **product rule stays in the app**: the thin adapter asks for the list and picks the video file
+  (largest video extension, the rule the old path had). The SDK names what is in the manifest; it does
+  not decide what a video is.
+
+Until that slice lands, the SDK range arm can only serve items whose details name the file, so the
+playback parity reading and the deletion of the old path wait on it.
+
 ## Known limits, deliberately not solved here
 
 - **One engine, one session.** The range arm reuses `SteamContentSdkEngineSessionOpener`, so an SDK
@@ -68,9 +96,14 @@ answer the contract's other implementations give.
 
 1. ~~The delegate class and its unit tests (a fake `SteamContentSdkRangeStream`: forwarding, clamping, close propagation).~~ Done.
 2. ~~The flag, the decision point, and the adapter forwarding.~~ Done.
-3. The batched LAN build, device install, and the playback parity reading (a start, a seek, a rebuffer,
-   and a cancel, compared against the same ranges served by the old path).
-4. Only then remove the old transfer and the kSteam imports it needs.
+3. ~~The batched LAN build, device install, and the first open with the flag on.~~ Done: the default and
+   the flag build both compile, install, and cold-start, and the flag build reaches the SDK arm on the
+   device (`depot engine selected=steam-content-sdk`).
+4. The manifest file-list slice in the gap section above: `sc-content` listing, the FFI handle family,
+   the bindings, the AAR bump, and the app's own video-file pick over that list.
+5. The playback parity reading (a start, a seek, a rebuffer, and a cancel, compared against the same
+   ranges served by the old path) on a build carrying step 4.
+6. Only then remove the old transfer and the kSteam imports it needs.
 
 ## Taking the playback reading
 
