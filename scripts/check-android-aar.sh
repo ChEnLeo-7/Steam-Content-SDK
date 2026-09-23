@@ -18,6 +18,21 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_A
 # `CC_<target>`/`CXX_<target>`/`AR_<target>` variables rather than the cargo linker variable,
 # so the NDK tools must also be exported under those names for the cross build to succeed.
 ndk_bin="$(dirname "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}")"
+# The ELF checks need a reader. A Linux host has binutils; the Windows worker only has the NDK's
+# llvm-readelf, which reads the same headers.
+readelf_bin="${READELF:-}"
+if [ -z "${readelf_bin}" ]; then
+  if command -v readelf >/dev/null 2>&1; then
+    readelf_bin="$(command -v readelf)"
+  elif [ -f "${ndk_bin}/llvm-readelf.exe" ]; then
+    readelf_bin="${ndk_bin}/llvm-readelf"
+  elif [ -f "${ndk_bin}/llvm-readelf" ]; then
+    readelf_bin="${ndk_bin}/llvm-readelf"
+  else
+    printf '%s\n' "SC_ANDROID_READELF_MISSING: no readelf and no llvm-readelf under ${ndk_bin}; set READELF" >&2
+    exit 1
+  fi
+fi
 export CC_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
 export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android26-clang++"
 export AR_aarch64_linux_android="${ndk_bin}/llvm-ar"
@@ -45,9 +60,11 @@ if [ ! -f "${gradle}" ]; then
 fi
 test -f "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
 test -f "${gradle}"
+# The AAR project compiles to JVM 17 bytecode; any JDK from 17 to 21 can do that, and a worker that
+# only has 21 (Zulu 21 here) must not be refused.
 case "$(javac -version 2>&1)" in
-  'javac 17.'*) ;;
-  *) printf 'JDK 17 is required; found %s\n' "$(javac -version 2>&1)" >&2; exit 1 ;;
+  'javac 17.'* | 'javac 18.'* | 'javac 19.'* | 'javac 20.'* | 'javac 21.'*) ;;
+  *) printf 'JDK 17-21 is required; found %s\n' "$(javac -version 2>&1)" >&2; exit 1 ;;
 esac
 mkdir -p "${native_dir}" "${classes}" \
   "${local_maven}/kotlin-stdlib/1.9.24" \
@@ -102,10 +119,10 @@ javac -cp "${PWD}/target/build/android-aar/verify/classes.jar" \
   -d "${classes}" \
   "${PWD}/test-sources/android/aar-conformance/src/main/java/io/steamcontent/sdk/conformance/JavaConsumer.java"
 
-readelf -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Class:[[:space:]]+ELF64'
-readelf -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Machine:[[:space:]]+AArch64'
-readelf -h "${native_dir}/libsc_content_jni.so" | grep -E 'Machine:[[:space:]]+AArch64'
-readelf -d "${native_dir}/libsc_content_jni.so" | grep 'libsc_content_ffi.so'
+"${readelf_bin}" -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Class:[[:space:]]+ELF64'
+"${readelf_bin}" -h "${native_dir}/libsc_content_ffi.so" | grep -E 'Machine:[[:space:]]+AArch64'
+"${readelf_bin}" -h "${native_dir}/libsc_content_jni.so" | grep -E 'Machine:[[:space:]]+AArch64'
+"${readelf_bin}" -d "${native_dir}/libsc_content_jni.so" | grep 'libsc_content_ffi.so'
 
 # Stage the AAR in a Maven layout under this repository's own target directory. A consuming
 # repository copies this directory into its local repository; this script never writes into a
