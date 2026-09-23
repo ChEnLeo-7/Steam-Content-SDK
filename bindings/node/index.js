@@ -115,6 +115,37 @@ const WORKSHOP_OPERATIONS = Object.freeze({
   COMMENTS: 1 << 4,
   SET_SUBSCRIBED: 1 << 5,
   SET_FAVORITED: 1 << 6,
+  RESOLVE: 1 << 7,
+});
+
+/**
+ * The stage a Workshop item resolution stopped at, mirroring `SC_WORKSHOP_RESOLVE_STAGE_*` (ADR 0026).
+ *
+ * `RESOLVED` is zero and is not part of the mirrored run: zero is what an unwritten response holds, so a
+ * stage of zero a caller somehow read would not be a claim that a resolution happened. Every other number
+ * mirrors the core's `ContentResolutionStage` in its declaration order.
+ */
+const WORKSHOP_RESOLVE_STAGES = Object.freeze({
+  RESOLVED: 0,
+  NOT_AUTHENTICATED: 1,
+  PRODUCT_INFO: 2,
+  MANIFEST_REQUEST_CODE: 3,
+  CONTENT_SERVERS: 4,
+  DEPOT_KEY: 5,
+  MANIFEST_FETCH: 6,
+  MANIFEST_DECODE: 7,
+  WORKSHOP_DETAILS: 8,
+  SESSION_UNAVAILABLE: 9,
+  WORKSHOP_DEPOT: 10,
+  MANIFEST_IDENTITY: 11,
+  CLOSED: 12,
+});
+
+/** The three identity rows a resolution reports, in the order the response carries them. */
+const WORKSHOP_IDENTITY_FIELDS = Object.freeze({
+  APP: 1,
+  DEPOT: 2,
+  MANIFEST: 3,
 });
 
 /** The presence state of a Workshop field, mirroring the `SC_WORKSHOP_FIELD_*` ordinals (ADR 0029). */
@@ -353,6 +384,33 @@ function interactionState(state) {
     accountId: state.accountId,
     enabled: state.enabled !== 0,
     source: state.source,
+  };
+}
+
+/**
+ * Normalizes one resolution answer.
+ *
+ * The three rows are flattened into `app*`, `depot*`, and `manifest*` readings rather than nested objects, so
+ * a caller renders "the depot is unknown" without reaching into a second shape. `stage` and `source` are the
+ * response-level readings; the identity fields are zero unless the resolution completed.
+ */
+function resolveResponse(response) {
+  return {
+    itemId: response.itemId,
+    appId: response.appId,
+    depotId: response.depotId,
+    manifestId: response.manifestId,
+    appState: response.appState,
+    appSource: response.appSource,
+    appDetail: response.appDetail,
+    depotState: response.depotState,
+    depotSource: response.depotSource,
+    depotDetail: response.depotDetail,
+    manifestState: response.manifestState,
+    manifestSource: response.manifestSource,
+    manifestDetail: response.manifestDetail,
+    stage: response.stage,
+    source: response.source,
   };
 }
 
@@ -1109,6 +1167,19 @@ class SteamContentEngine {
   }
 
   /**
+   * Resolves one Workshop item to the content identity `startDownload` accepts (ADR 0026).
+   *
+   * The item's details name the consumer App and the session's product-info read names the depot and its
+   * manifest, so the call needs both a Workshop provider and a session. A chain that could not establish a
+   * value reports `stage` and that row's state instead of a zero identity, and throws the C ABI's typed
+   * status; the identity itself is not material, so no Depot Key, CDN token, or URL crosses this call.
+   */
+  resolveWorkshop(itemId) {
+    this.#requireOpen();
+    return resolveResponse(this.#native.workshopResolve(this.#handle, u64(itemId, "itemId")));
+  }
+
+  /**
    * Resolves one page of browse or search results (ADR 0029), read through `WorkshopPage`.
    *
    * `sort` defaults to `WORKSHOP_SORTS.RELEVANCE`, `trendWindow` to `WORKSHOP_TREND_WINDOWS.DEFAULT`,
@@ -1260,9 +1331,11 @@ module.exports = {
   WORKSHOP_COMMENT_SORTS,
   WORKSHOP_CONTENT_TYPES,
   WORKSHOP_FIELD_STATES,
+  WORKSHOP_IDENTITY_FIELDS,
   WORKSHOP_ITEM_FIELDS,
   WORKSHOP_OPERATIONS,
   WORKSHOP_PERSONAL_LISTS,
+  WORKSHOP_RESOLVE_STAGES,
   WORKSHOP_SORTS,
   WORKSHOP_SOURCES,
   WORKSHOP_TEXT_FIELDS,

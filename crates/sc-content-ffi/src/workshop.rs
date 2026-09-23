@@ -17,7 +17,8 @@
 //! same identity ordering the details table fixes.
 
 use sc_content::{
-    Field, SourceReport, WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopSummary,
+    ContentResolutionStage, Field, SourceReport, WorkshopCapability, WorkshopComment,
+    WorkshopDetail, WorkshopSummary,
 };
 
 use std::collections::HashMap;
@@ -36,6 +37,14 @@ pub mod workshop_capability {
     pub const COMMENTS: u64 = 1 << 4;
     pub const SET_SUBSCRIBED: u64 = 1 << 5;
     pub const SET_FAVORITED: u64 = 1 << 6;
+    /// Resolves one item to the content identity the download family consumes.
+    ///
+    /// This is the Workshop arm of the resolution family (ADR 0026), and it is the one operation whose work
+    /// spans two providers: the item's details name the App and the session's product-info read names the
+    /// depot and its manifest. The core's Workshop capability matrix has no matching entry, so this bit never
+    /// appears in a provider mask; it appears in `abi` and `known` because it is a call this ABI release can
+    /// make, and a host that gates on `provider & abi` therefore does not read it as an advertisement.
+    pub const RESOLVE: u64 = 1 << 7;
 }
 
 /// Every operation ordinal this ABI release defines.
@@ -45,7 +54,8 @@ const KNOWN: u64 = workshop_capability::DETAILS
     | workshop_capability::PERSONAL_ITEMS
     | workshop_capability::COMMENTS
     | workshop_capability::SET_SUBSCRIBED
-    | workshop_capability::SET_FAVORITED;
+    | workshop_capability::SET_FAVORITED
+    | workshop_capability::RESOLVE;
 
 /// Operations this ABI release can actually call.
 ///
@@ -53,14 +63,16 @@ const KNOWN: u64 = workshop_capability::DETAILS
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
 /// `details`, `search`, `author_items`, `personal_items`, and `comments` join the two mutations here in the
 /// same release that lands each call, so the mask never advertises an operation the library cannot serve.
-/// With `comments` the read surface the scope note names is complete, so this mask now equals [`KNOWN`].
+/// `RESOLVE` joins them in the release that lands `sc_workshop_resolve`, so `abi` and `known` stay equal:
+/// every ordinal this release defines is one it can call.
 const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
     | workshop_capability::SEARCH
     | workshop_capability::AUTHOR_ITEMS
     | workshop_capability::PERSONAL_ITEMS
     | workshop_capability::COMMENTS
     | workshop_capability::SET_SUBSCRIBED
-    | workshop_capability::SET_FAVORITED;
+    | workshop_capability::SET_FAVORITED
+    | workshop_capability::RESOLVE;
 
 /// A versioned report of what the Workshop family can do on one engine.
 #[repr(C)]
@@ -77,6 +89,64 @@ pub struct ScWorkshopCapabilityReport {
     /// Reserved for a source ordinal once operations report one.
     pub reserved2: u32,
     pub reserved3: u32,
+}
+
+/// A versioned request to resolve one Workshop item to a content identity.
+///
+/// The first release of this struct, so the whole size is required: a caller either knows this family or does
+/// not call it. `item_id` is the Workshop item the host already has and must be non-zero; resolution reads the
+/// App from that item's published-file details and the depot and manifest from the session's product-info
+/// read, so the request carries no App, depot, or branch of its own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopResolveRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The Workshop item to resolve; must be non-zero.
+    pub item_id: u64,
+}
+
+/// One Workshop item resolved to the identity the download family consumes.
+///
+/// The three identity values are the App the item's details name, the depot the App's product info declares
+/// for its Workshop content, and that depot's manifest for the default branch. Each also has its own
+/// [`ScWorkshopField`] row, in [`workshop_identity_field`] order, so a chain that could not establish a value
+/// reports *that* rather than a zero standing in for an identity: a row is `VALUE` only when the call built
+/// it, `DENIED` with the authorization requirement in `detail` when an unauthenticated session stopped it,
+/// `UNSUPPORTED` when the read behind it is missing, and `UNKNOWN` with the resolve stage that blocked it in
+/// `detail` otherwise. Nothing here is material: the identity is exactly what `sc_download_start` already
+/// accepts, so no Depot Key, CDN token, signing URL, or credential passes through this call.
+///
+/// `stage` is a [`workshop_resolve_stage`] ordinal, and the call answers `SC_STATUS_OK` only when it is
+/// [`RESOLVED`](workshop_resolve_stage::RESOLVED); every other stage is reported with
+/// `SC_STATUS_UNSUPPORTED`, and a closed engine with `SC_STATUS_CLOSED`. All three identity values stay zero
+/// unless the call completed, because the core's typed failure carries the stage and not a partial identity
+/// and this ABI does not present a value the library did not hand it; the rows are what report which part
+/// resolved. `source` is the [`workshop_source`] ordinal that answered the item's details, and is zero on a
+/// failed call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopResolveResponse {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The Workshop item this resolution was asked about.
+    pub item_id: u64,
+    /// The consumer App the item's details named, written only when the call completed.
+    pub app_id: u64,
+    /// The Workshop depot the App's product info declared, written only when the call completed.
+    pub depot_id: u64,
+    /// The default branch's manifest for that depot, written only when the call completed.
+    pub manifest_id: u64,
+    /// The App row, in [`workshop_identity_field::APP`] order.
+    pub app: ScWorkshopField,
+    /// The depot row, in [`workshop_identity_field::DEPOT`] order.
+    pub depot: ScWorkshopField,
+    /// The manifest row, in [`workshop_identity_field::MANIFEST`] order.
+    pub manifest: ScWorkshopField,
+    /// The stage the resolution stopped at, as a [`workshop_resolve_stage`] ordinal.
+    pub stage: u32,
+    /// The source that answered the item's details, or zero when the call failed.
+    pub source: u32,
 }
 
 /// Reports what the Workshop family can do on this engine.
@@ -159,6 +229,316 @@ pub unsafe extern "C" fn sc_workshop_capabilities(
         };
         ScStatus::Ok
     })
+}
+
+/// Resolves one Workshop item to the content identity the download family consumes (ADR 0026).
+///
+/// This is the Workshop arm of the resolution family on the host-facing ABI: the item's details name the
+/// consumer App, and the session's operational product-info read names the Workshop depot and that depot's
+/// default-branch manifest. Every fact is required, so a call that cannot produce one reports the
+/// [`workshop_resolve_stage`] that stopped it and leaves that row `UNKNOWN`/`UNSUPPORTED`/`DENIED` rather than
+/// returning a zero identity in its place. The identity is written into the response instead of held as a
+/// target, so a host receives no Depot Key, CDN token, signing URL, or credential - those stay inside the
+/// engine between this call and a later download.
+///
+/// The call answers `SC_STATUS_OK` only when the stage is
+/// [`RESOLVED`](workshop_resolve_stage::RESOLVED); a read the chain could not complete is reported with
+/// `SC_STATUS_UNSUPPORTED` and the stage ordinal, a closed engine with `SC_STATUS_CLOSED`, and a caller error
+/// with its own status before any provider is consulted. The response's `item_id` is always the request's own,
+/// so a host that logs a refusal can name what it asked about.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_resolve_request` of at least its declared size, and `out`
+/// must point to a writable `sc_workshop_resolve_response` of at least its declared size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_resolve(
+    engine: u64,
+    request: *const ScWorkshopResolveRequest,
+    out: *mut ScWorkshopResolveResponse,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() || request.is_null() {
+            set_error("workshop resolve needs a request and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopResolveRequest>() as u32;
+        if declared < full {
+            set_error("workshop resolve struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let out_declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        let out_full = std::mem::size_of::<ScWorkshopResolveResponse>() as u32;
+        if out_declared < out_full {
+            set_error("workshop resolve output struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The request is read and validated before the provider is consulted, so a malformed request is a
+        // caller error on every engine rather than a provider answer.
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.item_id == 0 {
+            set_error("a workshop resolution needs a non-zero item");
+            return ScStatus::InvalidArgument;
+        }
+        // Every path below writes a response, including the refusals, so a caller always has the stage and the
+        // row states for the item it asked about instead of whatever its own buffer happened to hold.
+        let mut response = ScWorkshopResolveResponse {
+            struct_size: out_declared,
+            item_id: values.item_id,
+            ..ScWorkshopResolveResponse::default()
+        };
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        // A closed engine refuses before it reads anything, exactly as the core's own lifecycle guard does.
+        if engine_entry
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            response.stage = workshop_resolve_stage::CLOSED;
+            response.app = unknown_identity_row(workshop_resolve_stage::CLOSED);
+            response.depot = unknown_identity_row(workshop_resolve_stage::CLOSED);
+            response.manifest = unknown_identity_row(workshop_resolve_stage::CLOSED);
+            unsafe { std::ptr::write(out, response) };
+            set_error("the engine is closed");
+            return ScStatus::Closed;
+        }
+        let client = engine_entry.engine.workshop();
+        if client.capabilities().is_err() {
+            // An engine with no Workshop provider cannot read the item's details at all, which is the first
+            // stage of this chain and the same refusal the read operations report.
+            response.stage = workshop_resolve_stage::WORKSHOP_DETAILS;
+            response.app = unknown_identity_row(workshop_resolve_stage::WORKSHOP_DETAILS);
+            response.depot = unknown_identity_row(workshop_resolve_stage::WORKSHOP_DETAILS);
+            response.manifest = unknown_identity_row(workshop_resolve_stage::WORKSHOP_DETAILS);
+            unsafe { std::ptr::write(out, response) };
+            set_error("this engine has no Workshop provider");
+            return ScStatus::Unsupported;
+        }
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // Resolution reads a provider, so it runs on the library runtime and the caller waits on a channel,
+        // exactly like the other Workshop operations.
+        let item_id = sc_content::WorkshopId::new(values.item_id);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = engine_entry.engine.resolve_workshop_content(item_id).await;
+            let _ = sender.send(answer);
+        });
+        let answer = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the workshop resolution did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        match answer {
+            Ok(identity) => {
+                response.app_id = identity.app_id.get();
+                response.depot_id = identity.depot_id.get();
+                response.manifest_id = identity.manifest_id.get();
+                response.app = present_identity_row(workshop_source::WEB_API);
+                response.depot = present_identity_row(workshop_source::WEB_API);
+                response.manifest = present_identity_row(workshop_source::WEB_API);
+                response.stage = workshop_resolve_stage::RESOLVED;
+                response.source = workshop_source::WEB_API;
+                unsafe { std::ptr::write(out, response) };
+                ScStatus::Ok
+            }
+            Err(error) => {
+                // The whole chain produced no identity to act on, so all three identity values stay zero and
+                // each row says why: a missing record is `UNKNOWN` with the stage that needed it, a session
+                // that was not authenticated is `DENIED` with the authorization it lacked, and a read the
+                // session cannot perform at all is `UNSUPPORTED`. A value the chain did establish before it
+                // stopped reports `VALUE`, because that reading is true even though the core's typed failure
+                // carries the stage and not the partial identity. The stage is also the response's own
+                // reading, so a caller that switches on one number needs nothing else.
+                let stage = resolve_stage_ordinal(error.stage);
+                response.stage = stage;
+                response.app = identity_row_for(error.stage, workshop_identity_field::APP);
+                response.depot = identity_row_for(error.stage, workshop_identity_field::DEPOT);
+                response.manifest =
+                    identity_row_for(error.stage, workshop_identity_field::MANIFEST);
+                unsafe { std::ptr::write(out, response) };
+                // The diagnostic is the core's own, which names the stage and Steam's result and never an
+                // input: an item id, a credential, or a URL cannot reach it.
+                set_error(error.to_string());
+                ScStatus::Unsupported
+            }
+        }
+    })
+}
+
+/// Maps the core's resolution stage to the ordinal space this ABI mirrors.
+///
+/// The two lists are written out rather than derived by position so a variant added to the core has to be a
+/// deliberate decision about its number, and so a missing arm is a compile error rather than a silent
+/// renumbering of everything after it.
+fn resolve_stage_ordinal(stage: ContentResolutionStage) -> u32 {
+    match stage {
+        ContentResolutionStage::NotAuthenticated => workshop_resolve_stage::NOT_AUTHENTICATED,
+        ContentResolutionStage::ProductInfo => workshop_resolve_stage::PRODUCT_INFO,
+        ContentResolutionStage::ManifestRequestCode => {
+            workshop_resolve_stage::MANIFEST_REQUEST_CODE
+        }
+        ContentResolutionStage::ContentServers => workshop_resolve_stage::CONTENT_SERVERS,
+        ContentResolutionStage::DepotKey => workshop_resolve_stage::DEPOT_KEY,
+        ContentResolutionStage::ManifestFetch => workshop_resolve_stage::MANIFEST_FETCH,
+        ContentResolutionStage::ManifestDecode => workshop_resolve_stage::MANIFEST_DECODE,
+        ContentResolutionStage::WorkshopDetails => workshop_resolve_stage::WORKSHOP_DETAILS,
+        ContentResolutionStage::SessionUnavailable => workshop_resolve_stage::SESSION_UNAVAILABLE,
+        ContentResolutionStage::WorkshopDepot => workshop_resolve_stage::WORKSHOP_DEPOT,
+        ContentResolutionStage::ManifestIdentity => workshop_resolve_stage::MANIFEST_IDENTITY,
+        ContentResolutionStage::Closed => workshop_resolve_stage::CLOSED,
+    }
+}
+
+/// The row a failed resolution reports for one identity value.
+///
+/// The chain is ordered - App, then depot, then manifest - so a stage names the first value it could not
+/// establish and every value after it is unestablished for that same reason. A value the item's own details
+/// were supposed to name reads `UNKNOWN` carrying the stage that needed it, which is what tells a caller
+/// whether the depot was absent from the document or the manifest was. An unauthenticated session is the one
+/// case with a requirement to name, so it is `DENIED`; a product-info read the session cannot perform at all
+/// is `UNSUPPORTED`. A value the chain did establish before it stopped reports `VALUE` with the stage that
+/// stopped everything after it. Every identity value nevertheless stays zero in the response, so a host can
+/// never mistake a refusal for the identity zero.
+fn identity_row_for(stage: ContentResolutionStage, row: u32) -> ScWorkshopField {
+    use ContentResolutionStage as Stage;
+    // A stage names the first value the chain could not settle, and the chain is ordered App, then depot,
+    // then manifest. The row the failure stage belongs to, and every row after it, is the one that could not
+    // be established; a row before it was read successfully and reports that rather than the later refusal.
+    let unestablished = match row {
+        workshop_identity_field::APP => {
+            matches!(stage, Stage::WorkshopDetails | Stage::Closed)
+        }
+        workshop_identity_field::DEPOT => matches!(
+            stage,
+            Stage::WorkshopDetails
+                | Stage::Closed
+                | Stage::SessionUnavailable
+                | Stage::NotAuthenticated
+                | Stage::ProductInfo
+                | Stage::WorkshopDepot
+        ),
+        _ => !matches!(stage, Stage::Closed),
+    };
+    if unestablished {
+        return match stage {
+            Stage::NotAuthenticated => ScWorkshopField {
+                state: workshop_field::DENIED,
+                source: workshop_source::NONE,
+                detail: workshop_authorization::SIGNED_IN,
+                reserved: 0,
+            },
+            Stage::SessionUnavailable | Stage::ProductInfo => ScWorkshopField {
+                state: workshop_field::UNSUPPORTED,
+                source: workshop_source::NONE,
+                detail: 0,
+                reserved: 0,
+            },
+            // Every other stage means the record was read and a fact in it was missing, which is "the provider
+            // could not determine this value", not "the provider cannot answer this value at all".
+            _ => unknown_identity_row(resolve_stage_ordinal(stage)),
+        };
+    }
+    // The value was established before the stage that stopped the resolution, so the row reports it with the
+    // source that stated it and names the stage that stopped everything after it.
+    ScWorkshopField {
+        state: workshop_field::VALUE,
+        source: workshop_source::WEB_API,
+        detail: resolve_stage_ordinal(stage),
+        reserved: 0,
+    }
+}
+
+/// A row for a value the chain did not establish, naming the resolve stage that blocked it in `detail`.
+fn unknown_identity_row(stage: u32) -> ScWorkshopField {
+    ScWorkshopField {
+        state: workshop_field::UNKNOWN,
+        source: workshop_source::NONE,
+        detail: stage,
+        reserved: 0,
+    }
+}
+
+/// A row for a value the chain established.
+///
+/// The value itself travels in the response's own identity field, and the row says where it came from: the
+/// three values are product-info facts on this path, so their source is the Web API read that stated them.
+fn present_identity_row(source: u32) -> ScWorkshopField {
+    ScWorkshopField {
+        state: workshop_field::VALUE,
+        source,
+        detail: 0,
+        reserved: 0,
+    }
+}
+
+///
+/// The core's stage values are what a caller switches on, so the ABI publishes the same stages in the same
+/// declaration order, one-based and contiguous, rather than inventing a second vocabulary. The ordinals are
+/// append-only exactly like every other enumeration on this frame: a later stage takes the next number and a
+/// host that stored one keeps its meaning. [`RESOLVED`](workshop_resolve_stage::RESOLVED) is zero and is not
+/// part of the mirrored space, because zero is "the call did not produce a stage" - a response a caller never
+/// wrote is a zeroed struct, not a claim about resolution.
+///
+/// The stages the Workshop arm cannot currently reach are published anyway. `manifest_request_code`,
+/// `content_servers`, `depot_key`, `manifest_fetch`, and `manifest_decode` belong to the App/Depot
+/// operational path, whose resolution can fail there; a host that reads the stage of one family's resolution
+/// should not have to learn a second numbering when the other family starts reporting through this call.
+pub mod workshop_resolve_stage {
+    /// The item resolved to a complete content identity.
+    ///
+    /// Zero rather than the next ordinal: an unwritten response and a resolved one are different readings, and
+    /// only a call that actually resolved something reports this number.
+    pub const RESOLVED: u32 = 0;
+    pub const NOT_AUTHENTICATED: u32 = 1;
+    pub const PRODUCT_INFO: u32 = 2;
+    pub const MANIFEST_REQUEST_CODE: u32 = 3;
+    pub const CONTENT_SERVERS: u32 = 4;
+    pub const DEPOT_KEY: u32 = 5;
+    pub const MANIFEST_FETCH: u32 = 6;
+    pub const MANIFEST_DECODE: u32 = 7;
+    pub const WORKSHOP_DETAILS: u32 = 8;
+    pub const SESSION_UNAVAILABLE: u32 = 9;
+    pub const WORKSHOP_DEPOT: u32 = 10;
+    pub const MANIFEST_IDENTITY: u32 = 11;
+    pub const CLOSED: u32 = 12;
+}
+
+/// Every stage ordinal this release mirrors, for the module's own contiguity test.
+#[cfg(test)]
+const RESOLVE_STAGE_ORDINALS: [u32; 12] = [
+    workshop_resolve_stage::NOT_AUTHENTICATED,
+    workshop_resolve_stage::PRODUCT_INFO,
+    workshop_resolve_stage::MANIFEST_REQUEST_CODE,
+    workshop_resolve_stage::CONTENT_SERVERS,
+    workshop_resolve_stage::DEPOT_KEY,
+    workshop_resolve_stage::MANIFEST_FETCH,
+    workshop_resolve_stage::MANIFEST_DECODE,
+    workshop_resolve_stage::WORKSHOP_DETAILS,
+    workshop_resolve_stage::SESSION_UNAVAILABLE,
+    workshop_resolve_stage::WORKSHOP_DEPOT,
+    workshop_resolve_stage::MANIFEST_IDENTITY,
+    workshop_resolve_stage::CLOSED,
+];
+
+/// The three identity rows a resolution reports, in the order the response carries them.
+///
+/// A resolution builds exactly three values - the consumer App, the Workshop depot, and the branch manifest -
+/// so their row numbers are a small fixed space rather than an open one. The numbering is append-only in the
+/// same sense as every other ordinal here: it is published as data, not inferred from a struct offset.
+pub mod workshop_identity_field {
+    pub const APP: u32 = 1;
+    pub const DEPOT: u32 = 2;
+    pub const MANIFEST: u32 = 3;
 }
 
 /// The ordinal space every Workshop read operation shares.
@@ -411,11 +791,97 @@ mod tests {
         assert_eq!(workshop_capability::DETAILS, 1);
         assert_eq!(workshop_capability::COMMENTS, 1 << 4);
         assert_eq!(workshop_capability::SET_FAVORITED, 1 << 6);
+        // `RESOLVE` is appended after the read-and-write surface the core's matrix already names, so the
+        // provider mask never carries it while `abi` and `known` do.
+        assert_eq!(workshop_capability::RESOLVE, 1 << 7);
+        // The whole operation mask, so a host reading the device harness line and a host reading this test
+        // agree on one number: the eight ordinals are one byte's worth of bits.
+        assert_eq!(KNOWN, 0xff);
+        assert_eq!(ABI_OPERATIONS, 0xff);
         // The read surface is complete: every operation this release defines is one it can call, so a host
         // gating on `provider & abi` is never refused by a missing read on a provider that advertises it.
         assert_eq!(ABI_OPERATIONS, KNOWN);
+
+        // The resolution stages mirror the core's `ContentResolutionStage` in declaration order, one-based and
+        // contiguous. `RESOLVED` is outside that run: zero is what an unwritten response holds.
+        assert_eq!(workshop_resolve_stage::RESOLVED, 0);
+        for (index, stage) in RESOLVE_STAGE_ORDINALS.iter().enumerate() {
+            assert_eq!(*stage, u32::try_from(index + 1).unwrap());
+        }
+        // Each mirrored ordinal is the core stage of the same name, so a host switching on the number and a
+        // caller reading the core's own `as_str` never disagree about which stage stopped the chain.
+        for (core, ordinal, name) in [
+            (
+                ContentResolutionStage::NotAuthenticated,
+                workshop_resolve_stage::NOT_AUTHENTICATED,
+                "not_authenticated",
+            ),
+            (
+                ContentResolutionStage::ProductInfo,
+                workshop_resolve_stage::PRODUCT_INFO,
+                "product_info",
+            ),
+            (
+                ContentResolutionStage::ManifestRequestCode,
+                workshop_resolve_stage::MANIFEST_REQUEST_CODE,
+                "manifest_request_code",
+            ),
+            (
+                ContentResolutionStage::ContentServers,
+                workshop_resolve_stage::CONTENT_SERVERS,
+                "content_servers",
+            ),
+            (
+                ContentResolutionStage::DepotKey,
+                workshop_resolve_stage::DEPOT_KEY,
+                "depot_key",
+            ),
+            (
+                ContentResolutionStage::ManifestFetch,
+                workshop_resolve_stage::MANIFEST_FETCH,
+                "manifest_fetch",
+            ),
+            (
+                ContentResolutionStage::ManifestDecode,
+                workshop_resolve_stage::MANIFEST_DECODE,
+                "manifest_decode",
+            ),
+            (
+                ContentResolutionStage::WorkshopDetails,
+                workshop_resolve_stage::WORKSHOP_DETAILS,
+                "workshop_details",
+            ),
+            (
+                ContentResolutionStage::SessionUnavailable,
+                workshop_resolve_stage::SESSION_UNAVAILABLE,
+                "session_unavailable",
+            ),
+            (
+                ContentResolutionStage::WorkshopDepot,
+                workshop_resolve_stage::WORKSHOP_DEPOT,
+                "workshop_depot",
+            ),
+            (
+                ContentResolutionStage::ManifestIdentity,
+                workshop_resolve_stage::MANIFEST_IDENTITY,
+                "manifest_identity",
+            ),
+            (
+                ContentResolutionStage::Closed,
+                workshop_resolve_stage::CLOSED,
+                "closed",
+            ),
+        ] {
+            assert_eq!(resolve_stage_ordinal(core), ordinal);
+            assert_eq!(core.as_str(), name);
+        }
+
         // A default field is the "nothing reported yet" value a caller sees before a call writes it.
         assert_eq!(ScWorkshopField::default().state, 0);
+        // The three identity rows are a small fixed space in the order the response carries them.
+        assert_eq!(workshop_identity_field::APP, 1);
+        assert_eq!(workshop_identity_field::DEPOT, 2);
+        assert_eq!(workshop_identity_field::MANIFEST, 3);
     }
 
     /// The `details` field ordinals are published before the first read uses them, so they are data rather
@@ -2630,8 +3096,11 @@ impl FieldValue for sc_types::Utf8Text {
 mod read_tests {
     use super::*;
     use sc_content::{
-        AccountId, AppId, AuthorizationRequirement, CommentId, VisibilityFilter,
-        WorkshopContentType, WorkshopInteraction, WorkshopSummary,
+        AccountId, AppId, AuthorizationRequirement, BoxFuture, CommentId, DataSource, DepotId,
+        ManifestId, SessionCapability, SessionCapabilityDescriptor, SessionError, SessionState,
+        Sourced, VisibilityFilter, WorkshopCapabilityDescriptor, WorkshopCapabilityReport,
+        WorkshopContentType, WorkshopDepotFacts, WorkshopInteraction, WorkshopResult,
+        WorkshopSummary,
     };
     use sc_types::{Utf8Text, WorkshopId};
 
@@ -4351,5 +4820,550 @@ mod read_tests {
         );
         assert_eq!(unsafe { sc_workshop_page_release(summaries) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+    }
+
+    /// A Workshop provider that resolves one fixed item, so the resolution chain can run offline.
+    ///
+    /// It answers `details` for whichever item is asked and reports the App the construction chose; every
+    /// other operation is reported unsupported, because resolution uses none of them. The fixture keeps the
+    /// same shape the core's own tests use, so a provider contract change breaks both.
+    struct ResolveWorkshopProvider {
+        app_id: Field<AppId>,
+    }
+
+    impl sc_content::WorkshopProvider for ResolveWorkshopProvider {
+        fn capabilities(&self) -> WorkshopCapabilityReport {
+            // The details fixture reports fields from two sources, so both have to be advertised: the client
+            // refuses a field whose source the capability report does not name, which is what keeps a provider
+            // from attributing a value to a source it never claimed.
+            WorkshopCapabilityReport {
+                sources: vec![
+                    sc_content::SourceCapabilities {
+                        source: DataSource::WebApi,
+                        capabilities: vec![WorkshopCapabilityDescriptor {
+                            capability: WorkshopCapability::Details,
+                            available: true,
+                            authorization: AuthorizationRequirement::None,
+                        }],
+                    },
+                    sc_content::SourceCapabilities {
+                        source: DataSource::Community,
+                        // The fixture reports one field as `Unsupported` for `Details` from this source, and
+                        // the client refuses a state that contradicts the advertised capability - so this
+                        // source is known without claiming the capability that field says it lacks.
+                        capabilities: vec![WorkshopCapabilityDescriptor {
+                            capability: WorkshopCapability::Subscribe,
+                            available: true,
+                            authorization: AuthorizationRequirement::None,
+                        }],
+                    },
+                ],
+            }
+        }
+
+        fn details<'a>(
+            &'a self,
+            item_id: WorkshopId,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            let app_id = self.app_id.clone();
+            Box::pin(async move {
+                let mut resolved = detail();
+                resolved.summary.id = item_id;
+                resolved.summary.app_id = app_id;
+                Ok(Sourced {
+                    value: resolved,
+                    report: SourceReport {
+                        source: DataSource::WebApi,
+                        // The fixture's fields name a second source, so the report has to say that source
+                        // answered part of the read; a provider that stayed silent about it would be
+                        // attributing those fields to a source that did not report them.
+                        degraded: vec![sc_content::Degradation {
+                            source: DataSource::Community,
+                            reason: sc_content::DegradationReason::FieldUnavailable,
+                        }],
+                    },
+                })
+            })
+        }
+
+        fn search<'a>(
+            &'a self,
+            _query: sc_content::WorkshopQuery,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::WorkshopPage<WorkshopSummary>>>>
+        {
+            resolve_unsupported()
+        }
+
+        fn author_items<'a>(
+            &'a self,
+            _query: sc_content::AuthorQuery,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::WorkshopPage<WorkshopSummary>>>>
+        {
+            resolve_unsupported()
+        }
+
+        fn personal_items<'a>(
+            &'a self,
+            _authorization: sc_content::Authorization,
+            _query: sc_content::PersonalQuery,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::WorkshopPage<WorkshopSummary>>>>
+        {
+            resolve_unsupported()
+        }
+
+        fn comments<'a>(
+            &'a self,
+            _query: sc_content::CommentQuery,
+        ) -> BoxFuture<
+            'a,
+            WorkshopResult<Sourced<sc_content::WorkshopPage<sc_content::WorkshopComment>>>,
+        > {
+            resolve_unsupported()
+        }
+
+        fn set_subscribed<'a>(
+            &'a self,
+            _request: sc_content::InteractionRequest,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::InteractionResult>>> {
+            resolve_unsupported()
+        }
+
+        fn set_favorited<'a>(
+            &'a self,
+            _request: sc_content::InteractionRequest,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::InteractionResult>>> {
+            resolve_unsupported()
+        }
+    }
+
+    fn resolve_unsupported<'a, T>() -> BoxFuture<'a, WorkshopResult<T>> {
+        Box::pin(async {
+            Err(sc_content::WorkshopError::new(
+                sc_content::WorkshopErrorCode::Unsupported,
+                "not used by the resolution fixture",
+                sc_content::RetryAdvice::Never,
+            ))
+        })
+    }
+
+    /// A session whose only operational read is the Workshop product-info seam.
+    ///
+    /// The resolution chain needs exactly two things from a session - its state and those two facts - so this
+    /// fixture supplies both and refuses everything else loudly. A state other than authenticated answers the
+    /// way a real provider does: the read is refused with the state it is in, which is what makes the
+    /// unauthenticated stage reachable without a network.
+    struct ResolveSessionProvider {
+        state: SessionState,
+        /// When false the seam reports the read as one this session cannot perform at all, which is the
+        /// contract the trait's default keeps for a provider that predates the read.
+        supports_product_info: bool,
+        facts: WorkshopDepotFacts,
+    }
+
+    impl sc_content::SessionProvider for ResolveSessionProvider {
+        fn capabilities(&self) -> sc_content::SessionCapabilityReport {
+            sc_content::SessionCapabilityReport {
+                capabilities: vec![SessionCapabilityDescriptor {
+                    capability: SessionCapability::State,
+                    available: true,
+                }],
+            }
+        }
+
+        fn state(&self) -> SessionState {
+            self.state
+        }
+
+        fn events(&self) -> sc_content::EventReceiver<sc_content::SessionEvent> {
+            panic!("the workshop facts seam is the only operation this fixture serves")
+        }
+
+        fn login<'a>(
+            &'a self,
+            _request: sc_content::LoginRequest,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this fixture serves")
+        }
+
+        fn respond_to_challenge<'a>(
+            &'a self,
+            _response: sc_content::ChallengeResponse,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this fixture serves")
+        }
+
+        fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this fixture serves")
+        }
+
+        fn workshop_depot_facts<'a>(
+            &'a self,
+            _app_id: u32,
+            _branch: &'a str,
+        ) -> BoxFuture<'a, Result<WorkshopDepotFacts, SessionError>> {
+            let (state, supports, facts) = (self.state, self.supports_product_info, self.facts);
+            Box::pin(async move {
+                if !supports {
+                    return Err(SessionError::UnsupportedSchema {
+                        capability: sc_content::ServiceCapability(
+                            "workshop_depot_facts".to_owned(),
+                        ),
+                    });
+                }
+                if state != SessionState::Authenticated {
+                    return Err(SessionError::NotConnected { state });
+                }
+                Ok(facts)
+            })
+        }
+    }
+
+    /// Registers an engine whose Workshop details answer `app_id` and whose session reports `facts`.
+    fn engine_for_resolve(
+        app_id: Field<AppId>,
+        session: std::sync::Arc<dyn sc_content::SessionProvider>,
+    ) -> u64 {
+        let engine = sc_content::ContentEngine::new(
+            sc_content::ContentEngineOptions::default()
+                .with_session_provider(session)
+                .with_workshop_provider(std::sync::Arc::new(ResolveWorkshopProvider { app_id })),
+        )
+        .expect("engine");
+        crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered")
+    }
+
+    /// Registers an engine that has no Workshop provider at all, so the first stage of the chain is missing.
+    fn engine_without_workshop_provider() -> u64 {
+        let engine = sc_content::ContentEngine::new(
+            sc_content::ContentEngineOptions::default().with_session_provider(std::sync::Arc::new(
+                ResolveSessionProvider {
+                    state: SessionState::Authenticated,
+                    supports_product_info: true,
+                    facts: WorkshopDepotFacts {
+                        depot_id: Some(DepotId::new(431_961)),
+                        manifest_id: Some(ManifestId::new(7)),
+                    },
+                },
+            )),
+        )
+        .expect("engine");
+        crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered")
+    }
+
+    fn resolve_request(item_id: u64) -> ScWorkshopResolveRequest {
+        ScWorkshopResolveRequest {
+            struct_size: std::mem::size_of::<ScWorkshopResolveRequest>() as u32,
+            reserved: 0,
+            item_id,
+        }
+    }
+
+    fn resolve_response() -> ScWorkshopResolveResponse {
+        ScWorkshopResolveResponse {
+            struct_size: std::mem::size_of::<ScWorkshopResolveResponse>() as u32,
+            ..ScWorkshopResolveResponse::default()
+        }
+    }
+
+    /// The full identity: each row carries its state, its source, and its value, and the stage says the chain
+    /// completed rather than stopping.
+    #[test]
+    fn a_resolved_identity_reports_every_row_as_present() {
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(3_687_007_859_740_550_172)),
+                },
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(1_513_497_429), &mut response) },
+            ScStatus::Ok
+        );
+        assert_eq!(response.item_id, 1_513_497_429);
+        assert_eq!(response.app_id, 431_960);
+        assert_eq!(response.depot_id, 431_961);
+        assert_eq!(response.manifest_id, 3_687_007_859_740_550_172);
+        assert_eq!(response.stage, workshop_resolve_stage::RESOLVED);
+        assert_eq!(response.source, workshop_source::WEB_API);
+        for row in [response.app, response.depot, response.manifest] {
+            assert_eq!(row.state, workshop_field::VALUE);
+            assert_eq!(row.detail, 0);
+        }
+        assert_eq!(response.app.source, workshop_source::WEB_API);
+        assert_eq!(response.depot.source, workshop_source::WEB_API);
+        assert_eq!(response.manifest.source, workshop_source::WEB_API);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// An engine with no Workshop provider cannot read the item at all, so the first stage is the reading and
+    /// the response still names the item that was asked about.
+    #[test]
+    fn resolve_refuses_an_engine_without_a_provider() {
+        let engine = engine_without_workshop_provider();
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(42), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.item_id, 42);
+        assert_eq!(response.stage, workshop_resolve_stage::WORKSHOP_DETAILS);
+        assert_eq!(response.app.state, workshop_field::UNKNOWN);
+        assert_eq!(response.depot.state, workshop_field::UNKNOWN);
+        assert_eq!(response.manifest.state, workshop_field::UNKNOWN);
+        assert_eq!(response.app_id, 0);
+        assert_eq!(response.depot_id, 0);
+        assert_eq!(response.manifest_id, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// A short request or output, a null pointer, and a zero item are caller errors before any provider is
+    /// consulted, so a malformed request cannot become a provider answer.
+    #[test]
+    fn resolve_validates_its_request_and_output() {
+        let engine = engine_without_workshop_provider();
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, std::ptr::null(), &mut response) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(1), std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+
+        let mut short = resolve_request(1);
+        short.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &short, &mut response) },
+            ScStatus::InvalidStructSize
+        );
+
+        let mut short_out = resolve_response();
+        short_out.struct_size = 8;
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(1), &mut short_out) },
+            ScStatus::InvalidStructSize
+        );
+
+        let mut zero = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(0), &mut zero) },
+            ScStatus::InvalidArgument
+        );
+        // A caller error leaves the caller's own bytes alone rather than writing a zero identity into them.
+        assert_eq!(zero, resolve_response());
+
+        // An unknown engine handle is reported, not dereferenced.
+        assert_eq!(
+            unsafe { sc_workshop_resolve(999_999, &resolve_request(1), &mut response) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// Every failure the core can produce offline is a distinct reading: the stage names which fact was
+    /// missing, the row that fact belongs to says the same thing, and no failure ever returns a zero identity
+    /// as if it were one.
+    #[test]
+    fn each_offline_failure_has_its_own_stage_and_row_state() {
+        // An unauthenticated session: the seam answers with the state it is in, which is a denied read.
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Disconnected,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(7)),
+                },
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::NOT_AUTHENTICATED);
+        assert_eq!(response.app.state, workshop_field::VALUE);
+        assert_eq!(response.depot.state, workshop_field::DENIED);
+        assert_eq!(response.depot.detail, workshop_authorization::SIGNED_IN);
+        assert_eq!(response.manifest.state, workshop_field::DENIED);
+        assert_eq!(response.depot_id, 0);
+        assert_eq!(response.manifest_id, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A provider that cannot read product info at all: unsupported, not denied.
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: false,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(7)),
+                },
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::PRODUCT_INFO);
+        assert_eq!(response.depot.state, workshop_field::UNSUPPORTED);
+        assert_eq!(response.manifest.state, workshop_field::UNSUPPORTED);
+        // A capability a host can switch on has no ordinal in this release's vocabulary, so `detail` is zero
+        // here and the response's own stage is what names why the read could not happen.
+        assert_eq!(response.depot.detail, 0);
+        assert_eq!(response.manifest.detail, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // Details that name no App stop at the first stage, so no row is present.
+        let engine = engine_for_resolve(
+            Field::Unknown {
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(7)),
+                },
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::WORKSHOP_DETAILS);
+        assert_eq!(response.app.state, workshop_field::UNKNOWN);
+        assert_eq!(
+            response.app.detail,
+            workshop_resolve_stage::WORKSHOP_DETAILS
+        );
+        assert_eq!(response.app_id, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A document that omits the depot.
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts::default(),
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::WORKSHOP_DEPOT);
+        // The App was established by the details read, so its row says so. The response's own `app_id` stays
+        // zero because the core's typed failure carries the stage and not the partial identity, and this ABI
+        // will not present a value the library did not hand it; the row state is what tells a host the App was
+        // the part that did resolve.
+        assert_eq!(response.app.state, workshop_field::VALUE);
+        assert_eq!(response.app_id, 0);
+        assert_eq!(response.depot.state, workshop_field::UNKNOWN);
+        assert_eq!(
+            response.depot.detail,
+            workshop_resolve_stage::WORKSHOP_DEPOT
+        );
+        // The manifest was never reached, so it names the stage that stopped the chain rather than the depot.
+        assert_eq!(response.manifest.state, workshop_field::UNKNOWN);
+        assert_eq!(response.depot_id, 0);
+        assert_eq!(response.manifest_id, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A document that names the depot but omits the manifest: the same shape one stage later.
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: None,
+                },
+            }),
+        );
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::MANIFEST_IDENTITY);
+        assert_eq!(response.app.state, workshop_field::VALUE);
+        assert_eq!(response.depot.state, workshop_field::VALUE);
+        // Both established rows report their state, and neither carries a value in the response's own identity
+        // fields: the call did not complete, so the identity a host could act on is exactly zero.
+        assert_eq!(response.depot_id, 0);
+        assert_eq!(response.manifest.state, workshop_field::UNKNOWN);
+        assert_eq!(
+            response.manifest.detail,
+            workshop_resolve_stage::MANIFEST_IDENTITY
+        );
+        assert_eq!(response.manifest_id, 0);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        // A closed engine refuses before it reads anything, with its own stage and status.
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(431_960),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(7)),
+                },
+            }),
+        );
+        assert_eq!(unsafe { crate::sc_engine_close(engine) }, ScStatus::Ok);
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(9), &mut response) },
+            ScStatus::Closed
+        );
+        assert_eq!(response.stage, workshop_resolve_stage::CLOSED);
+        assert_eq!(response.app.state, workshop_field::UNKNOWN);
+        assert_eq!(response.depot.state, workshop_field::UNKNOWN);
+        assert_eq!(response.manifest.state, workshop_field::UNKNOWN);
+        assert_eq!(response.item_id, 9, "the refusal still names the item");
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "sc/steam_content.h"
@@ -1108,6 +1109,51 @@ napi_value workshop_details(napi_env env, napi_callback_info info) {
   return status == SC_STATUS_OK ? make_u64(env, result) : throw_status(env, status);
 }
 
+// Resolves one item to the content identity a download accepts (ADR 0026). The three identity rows are
+// flattened into `app*`, `depot*`, and `manifest*` readings, so a host renders "the depot is unknown" without
+// reaching into a nested shape; the values themselves are identities, never material.
+napi_value workshop_resolve(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t engine;
+  std::uint64_t item_id;
+  if (!get_u64(env, args[0], &engine) || !get_u64(env, args[1], &item_id)) return nullptr;
+
+  sc_workshop_resolve_request request{};
+  request.struct_size = sizeof(request);
+  request.item_id = item_id;
+  sc_workshop_resolve_response response{};
+  response.struct_size = sizeof(response);
+  const sc_status status = sc_workshop_resolve(engine, &request, &response);
+  // The C ABI writes the stage and row states for a refusal as well as for a resolution, but a JS caller
+  // reads a refusal as a thrown typed status, so the answer is surfaced the same way here.
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+
+  napi_value output;
+  napi_value value;
+  napi_create_object(env, &output);
+  napi_set_named_property(env, output, "itemId", make_u64(env, response.item_id));
+  napi_set_named_property(env, output, "appId", make_u64(env, response.app_id));
+  napi_set_named_property(env, output, "depotId", make_u64(env, response.depot_id));
+  napi_set_named_property(env, output, "manifestId", make_u64(env, response.manifest_id));
+  const std::pair<const char*, const sc_workshop_field*> rows[] = {
+      {"app", &response.app}, {"depot", &response.depot}, {"manifest", &response.manifest}};
+  for (const auto& row : rows) {
+    const std::string prefix(row.first);
+    napi_create_uint32(env, row.second->state, &value);
+    napi_set_named_property(env, output, (prefix + "State").c_str(), value);
+    napi_create_uint32(env, row.second->source, &value);
+    napi_set_named_property(env, output, (prefix + "Source").c_str(), value);
+    napi_create_uint32(env, row.second->detail, &value);
+    napi_set_named_property(env, output, (prefix + "Detail").c_str(), value);
+  }
+  napi_create_uint32(env, response.stage, &value);
+  napi_set_named_property(env, output, "stage", value);
+  napi_create_uint32(env, response.source, &value);
+  napi_set_named_property(env, output, "source", value);
+  return output;
+}
+
 // Packs one versioned field reading. `state` and `source` are ordinals, `detail` carries the requirement
 // or capability a state names, `value` is a scalar field's number, and `length` a text field's byte count.
 napi_value field_value_object(napi_env env, const sc_workshop_field_value& value) {
@@ -1488,6 +1534,7 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "workshopSetSubscribed", workshop_set_subscribed);
   export_function(env, exports, "workshopSetFavorited", workshop_set_favorited);
   export_function(env, exports, "workshopDetails", workshop_details);
+  export_function(env, exports, "workshopResolve", workshop_resolve);
   export_function(env, exports, "workshopFieldRead", workshop_field_read);
   export_function(env, exports, "workshopTextCopy", workshop_text_copy);
   export_function(env, exports, "workshopResultRelease", handle_call<sc_workshop_result_release>);

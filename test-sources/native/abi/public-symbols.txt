@@ -26,6 +26,7 @@ sc_workshop_page_state
 sc_workshop_page_text_copy
 sc_workshop_personal_items
 sc_workshop_result_release
+sc_workshop_resolve
 sc_workshop_search
 sc_workshop_set_favorited
 sc_workshop_set_subscribed

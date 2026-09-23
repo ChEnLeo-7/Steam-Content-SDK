@@ -168,6 +168,37 @@ export interface WorkshopInteractionState {
   readonly source: number;
 }
 
+/**
+ * One Workshop item resolved to the identity `startDownload` accepts (ADR 0026).
+ *
+ * `appId`, `depotId`, and `manifestId` are the consumer App the item's details named, the Workshop depot
+ * the App's product info declared, and that depot's default-branch manifest. Each also has a row reading -
+ * `app*`, `depot*`, `manifest*` - so a value the chain could not establish is `WORKSHOP_FIELD_STATES.UNKNOWN`
+ * (with the resolve stage that blocked it in `detail`), `DENIED` with the `WORKSHOP_AUTHORIZATIONS`
+ * requirement it lacked, or `UNSUPPORTED`; a row is `VALUE` only when the call built it. A call that throws
+ * leaves all three identity fields zero, and `stage` names where the chain stopped. The reading is not
+ * material, so no Depot Key, CDN token, or URL is present.
+ */
+export interface WorkshopResolveResponse {
+  readonly itemId: bigint;
+  readonly appId: bigint;
+  readonly depotId: bigint;
+  readonly manifestId: bigint;
+  readonly appState: number;
+  readonly appSource: number;
+  readonly appDetail: number;
+  readonly depotState: number;
+  readonly depotSource: number;
+  readonly depotDetail: number;
+  readonly manifestState: number;
+  readonly manifestSource: number;
+  readonly manifestDetail: number;
+  /** A `WORKSHOP_RESOLVE_STAGES` ordinal. */
+  readonly stage: number;
+  /** The `WORKSHOP_SOURCES` ordinal that answered the item's details, or zero on a failed call. */
+  readonly source: number;
+}
+
 /** A request for one item's resolved details, the shape behind `openWorkshopItem`. */
 export interface WorkshopDetailsRequest {
   readonly itemId: U64;
@@ -329,6 +360,37 @@ export const WORKSHOP_OPERATIONS: Readonly<{
   COMMENTS: 16;
   SET_SUBSCRIBED: 32;
   SET_FAVORITED: 64;
+  RESOLVE: 128;
+}>;
+
+/**
+ * The stage a Workshop item resolution stopped at, mirroring `SC_WORKSHOP_RESOLVE_STAGE_*` (ADR 0026).
+ *
+ * `RESOLVED` is zero and outside the mirrored run: zero is what an unwritten response holds, so a zeroed
+ * struct never claims a resolution happened. Every other number mirrors the core's
+ * `ContentResolutionStage` in declaration order.
+ */
+export const WORKSHOP_RESOLVE_STAGES: Readonly<{
+  RESOLVED: 0;
+  NOT_AUTHENTICATED: 1;
+  PRODUCT_INFO: 2;
+  MANIFEST_REQUEST_CODE: 3;
+  CONTENT_SERVERS: 4;
+  DEPOT_KEY: 5;
+  MANIFEST_FETCH: 6;
+  MANIFEST_DECODE: 7;
+  WORKSHOP_DETAILS: 8;
+  SESSION_UNAVAILABLE: 9;
+  WORKSHOP_DEPOT: 10;
+  MANIFEST_IDENTITY: 11;
+  CLOSED: 12;
+}>;
+
+/** The three identity rows a resolution reports, in the order the response carries them. */
+export const WORKSHOP_IDENTITY_FIELDS: Readonly<{
+  APP: 1;
+  DEPOT: 2;
+  MANIFEST: 3;
 }>;
 
 /** The presence state of a Workshop field, mirroring the `SC_WORKSHOP_FIELD_*` ordinals (ADR 0029). */
@@ -715,6 +777,15 @@ export class SteamContentEngine {
    * `UNSUPPORTED` when the engine has no Workshop provider.
    */
   openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult;
+  /**
+   * Resolves one Workshop item to the content identity `startDownload` accepts (ADR 0026).
+   *
+   * The item's details name the consumer App and the session's product-info read names the depot and its
+   * manifest, so the call needs both a Workshop provider and a session. A chain that could not establish a
+   * value reports `stage` and that row's state instead of a zero identity and throws the C ABI's typed
+   * status; the identity is not material, so no Depot Key, CDN token, or URL crosses this call.
+   */
+  resolveWorkshop(itemId: U64): WorkshopResolveResponse;
   /** Resolves one page of browse or search results, read through `WorkshopPage`. */
   workshopSearch(request: WorkshopSearchRequest): WorkshopPage;
   /** Resolves one page of an author's published items, read through the same `WorkshopPage`. */

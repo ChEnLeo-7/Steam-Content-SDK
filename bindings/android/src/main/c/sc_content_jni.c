@@ -460,6 +460,45 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject ins
   return (jlong)result;
 }
 
+/* Resolves one item to the content identity a download accepts (ADR 0026). The three identity rows are
+   flattened into state/source/detail triples in the struct's own order, so the Kotlin layer reads one flat
+   answer and rebuilds the rows. The C ABI writes the stage and rows for a refusal as well as a resolution, but
+   a Kotlin caller reads a refusal as a thrown typed failure, so NULL is answered after the exception. */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResolve(JNIEnv* env, jobject instance, jlong engine,
+                                                        jlong item_id) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0) {
+    throw_argument(env, "a workshop resolution needs a positive engine and item");
+    return NULL;
+  }
+  sc_workshop_resolve_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.item_id = (uint64_t)item_id;
+  sc_workshop_resolve_response response = {0};
+  response.struct_size = (uint32_t)sizeof(response);
+  sc_status status =
+      sc_workshop_resolve((sc_engine_handle)engine, &request, &response);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  const sc_workshop_field* rows[3] = {&response.app, &response.depot, &response.manifest};
+  jlong values[15] = {(jlong)response.item_id, (jlong)response.app_id, (jlong)response.depot_id,
+                      (jlong)response.manifest_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (int index = 0; index < 3; index++) {
+    values[4 + index * 3] = (jlong)rows[index]->state;
+    values[5 + index * 3] = (jlong)rows[index]->source;
+    values[6 + index * 3] = (jlong)rows[index]->detail;
+  }
+  values[13] = (jlong)response.stage;
+  values[14] = (jlong)response.source;
+  jlongArray result = (*env)->NewLongArray(env, 15);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 15, values);
+  return result;
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopResultField(JNIEnv* env, jobject instance,
                                                             jlong result, jint field_ordinal) {

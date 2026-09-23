@@ -1,7 +1,8 @@
 # ADR 0026: Content Resolution Family
 
-Status: accepted (operational target, download control, and the Workshop identity seam landed; the host-facing
-Workshop resolution ABI follows)
+Status: accepted (the operational target, download control, the Workshop identity seam, and the Workshop
+resolution call on the ABI have landed; staging the target inside the engine and starting the download from one
+call remains the follow-up)
 
 ## Context
 
@@ -101,6 +102,43 @@ The host-facing ABI is deliberately not changed by this slice: there is no new `
 The call a host will make - resolve an item and start a download task, with the identity staged inside the
 engine - is the follow-up ABI slice noted in `docs/IMPLEMENTATION_TODO.md`.
 
+## The Workshop Resolution Call On The ABI
+
+The seam is reachable from a host now. `sc_workshop_resolve(engine, request, out)` takes one versioned request -
+the Workshop item id, its `struct_size`, and reserved space - and writes one versioned response: the item id
+that was asked about, the three identity values, a row reading for each of them, the stage the chain stopped
+at, and the source that answered the item's details. It resolves, it does not download: the response carries an
+identity, which is exactly what `sc_download_start` already accepts, and the target still does not exist until
+a download resolves it. That is why this slice adds the Workshop family's `RESOLVE` bit rather than a new
+`capability::RESOLUTION` promise, and why the App/Depot staging path §5 describes is still the follow-up.
+
+Three decisions here are measurement, not preference:
+
+- **A value the chain could not establish is a reading, not a zero.** Each identity value has its own
+  `sc_workshop_field` row in the order `workshop_identity_field` fixes (app, depot, manifest). A row is
+  `VALUE` only when the call built the value; a fact the document did not state is `UNKNOWN` with the resolve
+  stage that blocked it in `detail`; an unauthenticated session is `DENIED` with `SC_WORKSHOP_AUTH_SIGNED_IN`;
+  and a product-info read the session cannot perform at all is `UNSUPPORTED`. The identity fields themselves
+  are zero whenever the call does not complete, including the values that did resolve, because the core's typed
+  failure carries the stage and not a partial identity and this ABI will not present a value the library did
+  not hand it. A host reads which part resolved from the rows, and a download cannot act on a partial identity
+  by accident.
+- **The stage space mirrors the core's, one-based and contiguous, with the success zero outside the run.**
+  `SC_WORKSHOP_RESOLVE_STAGE_RESOLVED` is `0` and the twelve `ContentResolutionStage` values are `1` through
+  `12` in declaration order, so a response a caller never wrote holds a zero rather than a claim. Every core
+  stage is published, including the five the Workshop arm cannot currently reach: they belong to the App/Depot
+  operational path, and a host should not learn a second numbering when that path reports through this call.
+- **A call answers `SC_STATUS_OK` only when the stage is `RESOLVED`.** Every other stage is reported with
+  `SC_STATUS_UNSUPPORTED`, a closed engine with `SC_STATUS_CLOSED`, and a caller error with its own status
+  before any provider is consulted. The status is the coarse half and the stage ordinal the precise half; the
+  diagnostic copied by `sc_last_error_message` is the core's own, which names the stage and Steam's result and
+  never an input.
+
+The operation bit is `workshop_capability::RESOLVE` (`1 << 7`), added to both `known` and `abi` and
+deliberately absent from the provider mask: the core's Workshop capability matrix has no entry for a
+resolution, so a host that gates on `provider & abi` cannot read the bit as something the provider advertised.
+The ABI minor became 13 and the preview AAR 0.1.15 with this slice.
+
 ## The Download Provider Landed
 
 `SessionDownloadProvider` is the Rust-owned data plane ADR 0023 asks for. It composes a resolved target, a chunk
@@ -184,3 +222,14 @@ process death work.
    stage. The live half is the harness mode `workshop-content --account <name> --item <id>`, which prints
    `SC_WORKSHOP_CONTENT_OK app=... depot=... manifest=...` or `SC_WORKSHOP_CONTENT_FAILED stage=...` and
    nothing else (prepared; operator-run).
+6. The Workshop resolution call on the ABI (done): FFI tests cover an engine without a Workshop provider, the
+   argument refusals (a short request, a short output, a null pointer, a zero item, an unknown engine), a
+   resolved identity whose three rows are all `VALUE` with the Web API source, and each offline failure the core
+   can produce - details that name no App, an unauthenticated session, a provider without the product-info read,
+   a document that omits the depot, a document that omits the manifest, and a closed engine - as its own stage
+   and row state with no zero standing in for an identity. C conformance covers both structs' layouts, the
+   stage ordinal space pinned one number at a time, and the new symbol in the allowlist. Node tests cover the
+   ordinal spaces, the marshalled answer and its refusals, and the handle mapping; the Kotlin/JNI half is
+   compile evidence from the AAR build. The device harness reads
+   `SC_ANDROID_WORKSHOP_RESOLVE outcome=refused stage=...` from the same offline data-plane engine the other
+   Workshop probes use, which needs no network and no credential.

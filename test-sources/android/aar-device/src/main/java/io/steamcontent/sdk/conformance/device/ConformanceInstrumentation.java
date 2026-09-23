@@ -618,6 +618,41 @@ public final class ConformanceInstrumentation extends Instrumentation {
                     );
                 }
             }
+            // Item resolution needs no credential of its own to be observed: it reads the item's details and
+            // the session's product-info facts, so on this engine without a signed-in account it must report a
+            // typed refusal that names a resolution stage rather than throw something opaque, return a zero
+            // identity, or answer a success. Any named stage is a reading, so the probe reports whichever one
+            // arrived rather than asserting which stage this device's session reaches.
+            try {
+                engine.resolveWorkshop(9_000_000_001L);
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_RESOLVE outcome=resolved");
+            } catch (IllegalStateException refusal) {
+                String detail = refusal.getMessage() == null ? "" : refusal.getMessage();
+                String prefix = "content resolution failed at ";
+                if (detail.startsWith(prefix)) {
+                    Log.i(
+                        TAG,
+                        "SC_ANDROID_WORKSHOP_RESOLVE outcome=refused stage=" +
+                        detail.substring(prefix.length()).split(" ", 2)[0]
+                    );
+                } else {
+                    Log.i(TAG, "SC_ANDROID_WORKSHOP_RESOLVE outcome=refused reason=untyped");
+                }
+            } catch (Throwable failure) {
+                Log.i(
+                    TAG,
+                    "SC_ANDROID_WORKSHOP_RESOLVE outcome=refused reason=" +
+                    failure.getClass().getSimpleName()
+                );
+            }
+            // The Kotlin guard rejects a nonsensical request before any native call, which is the cheap half
+            // of the same contract the other Workshop probes read.
+            try {
+                engine.resolveWorkshop(0L);
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_RESOLVE_VALIDATION outcome=accepted");
+            } catch (IllegalArgumentException expected) {
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_RESOLVE_VALIDATION outcome=rejected");
+            }
             SteamDownloadTask task = engine.startDownload(7L, 8L, 0L);
             long deadline = System.currentTimeMillis() + 20_000L;
             while (System.currentTimeMillis() < deadline) {

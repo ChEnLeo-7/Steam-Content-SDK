@@ -16,9 +16,11 @@ const {
   WORKSHOP_COMMENT_SORTS,
   WORKSHOP_CONTENT_TYPES,
   WORKSHOP_FIELD_STATES,
+  WORKSHOP_IDENTITY_FIELDS,
   WORKSHOP_ITEM_FIELDS,
   WORKSHOP_OPERATIONS,
   WORKSHOP_PERSONAL_LISTS,
+  WORKSHOP_RESOLVE_STAGES,
   WORKSHOP_SORTS,
   WORKSHOP_SOURCES,
   WORKSHOP_TEXT_FIELDS,
@@ -62,10 +64,20 @@ test("the Workshop ordinal spaces are contiguous, append-only, and frozen", () =
   contiguous(WORKSHOP_COMMENT_SORTS, 1, 2);
   contiguous(WORKSHOP_CONTENT_TYPES, 1, 9);
   contiguous(WORKSHOP_VISIBILITIES, 1, 5);
+  // The resolution stages mirror the core's `ContentResolutionStage` from one, with `RESOLVED` as the zero
+  // outside that run: zero is what an unwritten response holds, not a claim that a resolution happened.
+  assert.equal(WORKSHOP_RESOLVE_STAGES.RESOLVED, 0);
+  contiguous(
+    Object.fromEntries(Object.entries(WORKSHOP_RESOLVE_STAGES).filter(([key]) => key !== "RESOLVED")),
+    1,
+    12,
+  );
+  contiguous(WORKSHOP_IDENTITY_FIELDS, 1, 3);
 
   // The operation and capability spaces are one bit each, in declaration order.
   Object.values(WORKSHOP_OPERATIONS).forEach((bit, index) => assert.equal(bit, 1 << index));
-  assert.equal(Object.values(WORKSHOP_OPERATIONS).length, 7);
+  assert.equal(Object.values(WORKSHOP_OPERATIONS).length, 8);
+  assert.equal(WORKSHOP_OPERATIONS.RESOLVE, 1 << 7);
   Object.values(CAPABILITIES).forEach((bit, index) => assert.equal(bit, 1 << index));
   assert.equal(Object.values(CAPABILITIES).length, 7);
   Object.values(FEATURES).forEach((bit, index) => assert.equal(bit, 1 << index));
@@ -91,6 +103,8 @@ test("the Workshop ordinal spaces are contiguous, append-only, and frozen", () =
     WORKSHOP_COMMENT_SORTS,
     WORKSHOP_CONTENT_TYPES,
     WORKSHOP_VISIBILITIES,
+    WORKSHOP_RESOLVE_STAGES,
+    WORKSHOP_IDENTITY_FIELDS,
     WORKSHOP_OPERATIONS,
     CAPABILITIES,
     FEATURES,
@@ -174,6 +188,9 @@ test("an engine without a Workshop provider reports UNSUPPORTED for every entry 
     unsupported,
   );
   assert.throws(() => engine.workshopComments({ itemId: 1, pageSize: 10 }), unsupported);
+  // Resolution needs the item's details and the session's product-info read, so an engine with no Workshop
+  // provider refuses at the first stage rather than answering with a zero identity.
+  assert.throws(() => engine.resolveWorkshop(1), unsupported);
 
   // The JS defaults for sort, trend window, and offset must reach the ABI as valid vocabulary; if the
   // surface sent a zero sort the ABI would answer INVALID_ARGUMENT instead of UNSUPPORTED.
@@ -183,6 +200,7 @@ test("an engine without a Workshop provider reports UNSUPPORTED for every entry 
   engine.close();
   assert.throws(() => engine.workshopCapabilities(), { code: "CLOSED", status: STATUS.CLOSED });
   assert.throws(() => engine.workshopSearch({ pageSize: 10 }), { code: "CLOSED" });
+  assert.throws(() => engine.resolveWorkshop(1), { code: "CLOSED" });
 });
 
 test("the JS request shapes validate types and required fields before the native call", async () => {
@@ -197,6 +215,12 @@ test("the JS request shapes validate types and required fields before the native
   assert.throws(() => engine.setSubscribed(1, 2, "yes"), TypeError);
   assert.throws(() => engine.setFavorited(1, 2, 1), TypeError);
   assert.throws(() => engine.setSubscribed(-1, 2, true), RangeError);
+  // The resolution takes an item id and nothing else, so a missing, negative, or non-integer one is named
+  // before the native call rather than becoming a zero item the ABI would refuse.
+  assert.throws(() => engine.resolveWorkshop(undefined), RangeError);
+  assert.throws(() => engine.resolveWorkshop(-1), RangeError);
+  assert.throws(() => engine.resolveWorkshop(1.5), RangeError);
+  assert.throws(() => engine.resolveWorkshop("1"), RangeError);
   // An explicit zero sort is a caller error rather than a substituted ordering.
   assert.throws(() => engine.workshopSearch({ pageSize: 10, sort: 0 }), {
     code: "INVALID_ARGUMENT",
@@ -237,6 +261,7 @@ test("the native Workshop entry points map an unknown handle to INVALID_HANDLE",
   assert.throws(() => native.workshopSetSubscribed(UNKNOWN_HANDLE, 1n, 2n, true), invalid);
   assert.throws(() => native.workshopSetFavorited(UNKNOWN_HANDLE, 1n, 2n, true), invalid);
   assert.throws(() => native.workshopDetails(UNKNOWN_HANDLE, 1n), invalid);
+  assert.throws(() => native.workshopResolve(UNKNOWN_HANDLE, 1n), invalid);
   assert.throws(() => native.workshopFieldRead(UNKNOWN_HANDLE, WORKSHOP_ITEM_FIELDS.ITEM), invalid);
   assert.throws(() => native.workshopTextCopy(UNKNOWN_HANDLE, WORKSHOP_TEXT_FIELDS.TITLE), invalid);
   assert.throws(() => native.workshopSearch(UNKNOWN_HANDLE, { pageSize: 1, sort: 1 }), invalid);
@@ -349,6 +374,11 @@ test("the native Workshop request marshalling reaches the ABI's own validation",
     assert.throws(() => native.workshopDetails(engine, 1n), unsupported);
     assert.throws(() => native.workshopSetSubscribed(engine, 1n, 2n, true), unsupported);
     assert.throws(() => native.workshopSetFavorited(engine, 1n, 2n, false), unsupported);
+
+    // Resolution validates the item before the provider, then refuses without one rather than answering a
+    // zero identity.
+    assert.throws(() => native.workshopResolve(engine, 0n), invalid);
+    assert.throws(() => native.workshopResolve(engine, 1n), unsupported);
   } finally {
     assert.equal(native.engineRelease(engine), undefined);
   }
@@ -368,11 +398,13 @@ test("the native Workshop marshaller rejects wrong types and short arguments", (
     assert.throws(() => native.workshopPersonalItems(engine, { accountId: 1, list: 1, pageSize: 1 }), TypeError);
     assert.throws(() => native.workshopComments(engine, { itemId: 1, sort: 1, pageSize: 1 }), TypeError);
     assert.throws(() => native.workshopSetSubscribed(engine, 1n, 2n, 1), TypeError);
+    assert.throws(() => native.workshopResolve(engine, 1), TypeError);
 
     // Short and empty argument lists never reach the C ABI.
     assert.throws(() => native.engineInfo(), TypeError);
     assert.throws(() => native.workshopCapabilities(), TypeError);
     assert.throws(() => native.workshopDetails(engine), TypeError);
+    assert.throws(() => native.workshopResolve(engine), TypeError);
     assert.throws(() => native.workshopFieldRead(engine), TypeError);
     assert.throws(() => native.workshopTextCopy(engine), TypeError);
     assert.throws(() => native.workshopSetSubscribed(engine, 1n, 2n), TypeError);

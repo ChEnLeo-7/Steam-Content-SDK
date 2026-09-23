@@ -80,6 +80,12 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         const val DEFAULT_EVENT_CAPACITY: Int = 64
         const val MAX_POLL_TIMEOUT_MS: Int = 60_000
 
+        /**
+         * The slots a native resolution answer carries: item, app, depot, manifest, then state/source/detail
+         * for each of the three identity rows, then the stage and the response source.
+         */
+        private const val WORKSHOP_RESOLVE_SLOTS: Int = 15
+
         @JvmStatic
         @JvmOverloads
         fun create(options: Options = Options()): SteamContentEngine {
@@ -286,6 +292,50 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     data class WorkshopDetailsRequest(val itemId: Long)
 
     /**
+     * One identity row of a resolution: its state, the source that reported it, and the state's detail.
+     *
+     * [state] is a [WorkshopField] ordinal and [source] a [WorkshopSource] ordinal, so a value the chain
+     * could not establish stays distinct from one the provider cannot answer and from one the caller is not
+     * authorized for. [detail] carries the resolve stage that blocked the row for [WorkshopField.UNKNOWN],
+     * the [WorkshopAuthorization] ordinal for [WorkshopField.DENIED], and is zero for a present row.
+     */
+    data class WorkshopResolveRow(
+        val state: Int,
+        val source: Int,
+        val detail: Int,
+    ) {
+        /** Whether the resolution built this value. */
+        val isPresent: Boolean get() = state == WorkshopField.VALUE
+    }
+
+    /**
+     * One Workshop item resolved to the identity a download accepts (ADR 0026).
+     *
+     * [appId], [depotId], and [manifestId] are the consumer App the item's details named, the Workshop depot
+     * the App's product info declared, and that depot's default-branch manifest; each also has a row reading,
+     * so a value the chain could not establish is reported rather than replaced by a zero. [stage] is a
+     * [WorkshopResolveStage] ordinal: a call that does not complete leaves all three identity values zero and
+     * the rows and stage are what say which part resolved. [source] is the [WorkshopSource] ordinal that
+     * answered the item's details.
+     *
+     * The identity is not material: no Depot Key, CDN token, signing URL, or credential crosses this call.
+     */
+    data class WorkshopResolveResponse(
+        val itemId: Long,
+        val appId: Long,
+        val depotId: Long,
+        val manifestId: Long,
+        val app: WorkshopResolveRow,
+        val depot: WorkshopResolveRow,
+        val manifest: WorkshopResolveRow,
+        val stage: Int,
+        val source: Int,
+    ) {
+        /** Whether the chain built the whole identity, which is the only reading a download can use. */
+        val isResolved: Boolean get() = stage == WorkshopResolveStage.RESOLVED
+    }
+
+    /**
      * A browse or search request, carrying only what a caller knows.
      *
      * [appId] scopes the search to one App and zero means every App. [trendWindow] is published vocabulary, but
@@ -363,6 +413,33 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     /** Resolves the item a [WorkshopDetailsRequest] names. */
     @Synchronized
     fun openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult = openWorkshopItem(request.itemId)
+
+    /**
+     * Resolves one Workshop item to the content identity a download accepts (ADR 0026).
+     *
+     * The item's details name the consumer App and the session's product-info read names the depot and its
+     * manifest, so the call needs both a Workshop provider and a session. A chain that could not establish a
+     * value throws the native typed failure: the caller reads the refusal from the exception, which never
+     * carries material. The identity itself is not material, so no Depot Key, CDN token, or URL crosses this
+     * call.
+     */
+    @Synchronized
+    fun resolveWorkshop(itemId: Long): WorkshopResolveResponse {
+        require(itemId > 0) { "a workshop resolution needs a positive item" }
+        val values = NativeBindings.workshopResolve(requireOpen(), itemId)
+        check(values.size == WORKSHOP_RESOLVE_SLOTS) { "the native workshop resolution answer is malformed" }
+        return WorkshopResolveResponse(
+            itemId = values[0],
+            appId = values[1],
+            depotId = values[2],
+            manifestId = values[3],
+            app = WorkshopResolveRow(values[4].toInt(), values[5].toInt(), values[6].toInt()),
+            depot = WorkshopResolveRow(values[7].toInt(), values[8].toInt(), values[9].toInt()),
+            manifest = WorkshopResolveRow(values[10].toInt(), values[11].toInt(), values[12].toInt()),
+            stage = values[13].toInt(),
+            source = values[14].toInt(),
+        )
+    }
 
     /** Resolves one page of browse or search results, read through [WorkshopPage]. */
     @Synchronized
@@ -961,7 +1038,46 @@ object WorkshopOperation {
     const val COMMENTS: Long = 1L shl 4
     const val SET_SUBSCRIBED: Long = 1L shl 5
     const val SET_FAVORITED: Long = 1L shl 6
+
+    /**
+     * Resolves one item to the content identity a download accepts (ADR 0026).
+     *
+     * The core's Workshop capability matrix has no matching entry, so this bit never appears in a provider
+     * mask; it appears in `abi` and `known` because it is a call this release can make.
+     */
+    const val RESOLVE: Long = 1L shl 7
 }
+
+/**
+ * The stage a Workshop item resolution stopped at, mirroring the C ordinals (ADR 0026).
+ *
+ * [RESOLVED] is zero and is not part of the mirrored run: zero is what an unwritten response holds, so a
+ * stage of zero would not be a claim that a resolution happened. Every other number mirrors the core's
+ * `ContentResolutionStage` in declaration order, one-based and contiguous and append-only.
+ */
+object WorkshopResolveStage {
+    const val RESOLVED: Int = 0
+    const val NOT_AUTHENTICATED: Int = 1
+    const val PRODUCT_INFO: Int = 2
+    const val MANIFEST_REQUEST_CODE: Int = 3
+    const val CONTENT_SERVERS: Int = 4
+    const val DEPOT_KEY: Int = 5
+    const val MANIFEST_FETCH: Int = 6
+    const val MANIFEST_DECODE: Int = 7
+    const val WORKSHOP_DETAILS: Int = 8
+    const val SESSION_UNAVAILABLE: Int = 9
+    const val WORKSHOP_DEPOT: Int = 10
+    const val MANIFEST_IDENTITY: Int = 11
+    const val CLOSED: Int = 12
+}
+
+/** The three identity rows a resolution reports, in the order the response carries them. */
+object WorkshopIdentityField {
+    const val APP: Int = 1
+    const val DEPOT: Int = 2
+    const val MANIFEST: Int = 3
+}
+
 
 /** The presence state of a Workshop field, mirroring the C ordinals (ADR 0029). */
 object WorkshopField {
@@ -1263,6 +1379,7 @@ internal object NativeBindings {
         enabled: Boolean,
     ): LongArray
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
+    @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long): LongArray
     @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
     @JvmSynthetic external fun workshopResultRelease(result: Long)

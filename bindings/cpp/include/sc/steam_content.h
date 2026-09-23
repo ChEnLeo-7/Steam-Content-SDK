@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 12,
+  SC_ABI_MINOR = 13,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -317,6 +317,40 @@ enum {
   SC_WORKSHOP_COMMENTS = 1u << 4,
   SC_WORKSHOP_SET_SUBSCRIBED = 1u << 5,
   SC_WORKSHOP_SET_FAVORITED = 1u << 6,
+  /* Resolves one item to the content identity a download accepts (ADR 0026). The core's Workshop capability
+     matrix has no matching entry, so this bit never appears in a provider mask; it appears in `abi` and
+     `known` because it is a call this release can make. */
+  SC_WORKSHOP_RESOLVE = 1u << 7,
+};
+
+/* The stage a Workshop item resolution stopped at, mirroring the core's `ContentResolutionStage` in its
+   declaration order. These numbers cross the ABI, so they are append-only from the first release that
+   publishes them. SC_WORKSHOP_RESOLVE_STAGE_RESOLVED is zero and is not part of the mirrored run: zero is what
+   an unwritten response holds, so a zeroed struct never claims a resolution happened. The stages the Workshop
+   arm cannot reach yet are published anyway, because they are the App/Depot path's own stages and a host should
+   not have to learn a second numbering when that path reports through this call. */
+enum {
+  SC_WORKSHOP_RESOLVE_STAGE_RESOLVED = 0,
+  SC_WORKSHOP_RESOLVE_STAGE_NOT_AUTHENTICATED = 1,
+  SC_WORKSHOP_RESOLVE_STAGE_PRODUCT_INFO = 2,
+  SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_REQUEST_CODE = 3,
+  SC_WORKSHOP_RESOLVE_STAGE_CONTENT_SERVERS = 4,
+  SC_WORKSHOP_RESOLVE_STAGE_DEPOT_KEY = 5,
+  SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_FETCH = 6,
+  SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_DECODE = 7,
+  SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DETAILS = 8,
+  SC_WORKSHOP_RESOLVE_STAGE_SESSION_UNAVAILABLE = 9,
+  SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DEPOT = 10,
+  SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_IDENTITY = 11,
+  SC_WORKSHOP_RESOLVE_STAGE_CLOSED = 12,
+};
+
+/* The three identity rows every resolution reports, in the order the response carries them: the app field, the
+   depot field, then the manifest field. The numbering is data, not a struct offset. */
+enum {
+  SC_WORKSHOP_IDENTITY_APP = 1,
+  SC_WORKSHOP_IDENTITY_DEPOT = 2,
+  SC_WORKSHOP_IDENTITY_MANIFEST = 3,
 };
 
 /* The ordinal space every Workshop read shares. These numbers cross the ABI, so they are append-only from the
@@ -578,7 +612,51 @@ typedef struct sc_workshop_comments_request {
   uint32_t reserved2;
 } sc_workshop_comments_request;
 
+/* Versioned request to resolve one Workshop item to a content identity. This is the first release of the
+   struct, so the whole size is required. `item_id` is the item the host already has and must be non-zero;
+   resolution reads the App from that item's published-file details and the depot and manifest from the
+   session's product-info read, so the request carries no App, depot, or branch of its own. */
+typedef struct sc_workshop_resolve_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t item_id;
+} sc_workshop_resolve_request;
+
+/* One Workshop item resolved to the identity a download accepts. `app_id`, `depot_id`, and `manifest_id` are
+   the consumer App the item's details named, the Workshop depot the App's product info declared, and that
+   depot's default-branch manifest. Each also has a field row - `app`, `depot`, `manifest`, in the order of the
+   SC_WORKSHOP_IDENTITY_* ordinals - so a value the chain could not establish is SC_WORKSHOP_FIELD_UNKNOWN, or
+   SC_WORKSHOP_FIELD_DENIED with the SC_WORKSHOP_AUTH_* requirement it lacked, or SC_WORKSHOP_FIELD_UNSUPPORTED
+   when the read behind it is missing, with the resolve stage that blocked it in `detail`; a row is
+   SC_WORKSHOP_FIELD_VALUE only when the call built it. A call that does not complete leaves all three identity
+   values zero, and the row states and `stage` are what say which part resolved. `stage` is an
+   SC_WORKSHOP_RESOLVE_STAGE_* ordinal: SC_STATUS_OK is answered only for
+   SC_WORKSHOP_RESOLVE_STAGE_RESOLVED, every other stage with SC_STATUS_UNSUPPORTED, and a closed engine with
+   SC_STATUS_CLOSED. `source` is the SC_WORKSHOP_SOURCE_* ordinal that answered the item's details, or zero on
+   a failed call. Nothing here is material: the identity is exactly what sc_download_start accepts, so no Depot
+   Key, CDN token, signing URL, or credential passes through this call. */
+typedef struct sc_workshop_resolve_response {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t item_id;
+  uint64_t app_id;
+  uint64_t depot_id;
+  uint64_t manifest_id;
+  sc_workshop_field app;
+  sc_workshop_field depot;
+  sc_workshop_field manifest;
+  uint32_t stage;
+  uint32_t source;
+} sc_workshop_resolve_response;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
+/* Resolves one item into the content identity the download family consumes (ADR 0026). Reports
+   SC_STATUS_UNSUPPORTED without a Workshop provider, and a stage other than
+   SC_WORKSHOP_RESOLVE_STAGE_RESOLVED - with that stage's row state - when a fact the chain needed was not
+   stated. The identity is written into the response rather than held as a target, so a host receives no Depot
+   Key, CDN token, or URL. */
+SC_API sc_status sc_workshop_resolve(sc_engine_handle engine, const sc_workshop_resolve_request* request,
+                                     sc_workshop_resolve_response* out);
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
 SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, uint64_t* out_result);

@@ -201,6 +201,61 @@ _Static_assert(SC_WORKSHOP_COMMENT_ID == 1 && SC_WORKSHOP_COMMENT_ITEM == 2 &&
                    SC_WORKSHOP_COMMENT_CREATED_AT == 5 && SC_WORKSHOP_COMMENT_UPDATED_AT == 6,
                "comment field ordinals changed");
 
+/* The resolution stage ordinal space mirrors the core's `ContentResolutionStage`, one-based and contiguous from
+   NOT_AUTHENTICATED, with RESOLVED as the zero outside that run. The order is part of the contract, so it is
+   pinned here one number at a time: a reordering or a gap has to be a deliberate change to this assertion. */
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_RESOLVED == 0,
+               "the resolved stage must stay zero so an unwritten response claims nothing");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_NOT_AUTHENTICATED == 1,
+               "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_PRODUCT_INFO == 2, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_REQUEST_CODE == 3,
+               "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_CONTENT_SERVERS == 4, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_DEPOT_KEY == 5, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_FETCH == 6, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_DECODE == 7, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DETAILS == 8, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_SESSION_UNAVAILABLE == 9,
+               "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DEPOT == 10, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_IDENTITY == 11,
+               "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_CLOSED == 12, "resolution stage ordinals changed");
+
+/* The identity rows are three numbers in the order the response carries them. */
+_Static_assert(SC_WORKSHOP_IDENTITY_APP == 1 && SC_WORKSHOP_IDENTITY_DEPOT == 2 &&
+                   SC_WORKSHOP_IDENTITY_MANIFEST == 3,
+               "identity row ordinals changed");
+
+/* The resolution operation is the eighth bit of the same append-only operation space. */
+_Static_assert(SC_WORKSHOP_RESOLVE == (1u << 7), "workshop resolve operation bit changed");
+
+_Static_assert(sizeof(sc_workshop_resolve_request) == 16, "sc_workshop_resolve_request layout changed");
+_Static_assert(offsetof(sc_workshop_resolve_request, item_id) == 8,
+               "sc_workshop_resolve_request.item_id offset changed");
+
+_Static_assert(sizeof(sc_workshop_resolve_response) == 96,
+               "sc_workshop_resolve_response layout changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, item_id) == 8,
+               "sc_workshop_resolve_response.item_id offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, app_id) == 16,
+               "sc_workshop_resolve_response.app_id offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, depot_id) == 24,
+               "sc_workshop_resolve_response.depot_id offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, manifest_id) == 32,
+               "sc_workshop_resolve_response.manifest_id offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, app) == 40,
+               "sc_workshop_resolve_response.app offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, depot) == 56,
+               "sc_workshop_resolve_response.depot offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, manifest) == 72,
+               "sc_workshop_resolve_response.manifest offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, stage) == 88,
+               "sc_workshop_resolve_response.stage offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_response, source) == 92,
+               "sc_workshop_resolve_response.source offset changed");
+
 _Static_assert(sizeof(sc_stream_request) == 64, "sc_stream_request layout changed");
 _Static_assert(offsetof(sc_stream_request, app_id) == 8, "sc_stream_request.app_id offset changed");
 _Static_assert(offsetof(sc_stream_request, file_path) == 32,
