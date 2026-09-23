@@ -9,7 +9,11 @@ mod download;
 mod session;
 mod workshop;
 
-pub use workshop::{sc_workshop_capabilities, workshop_capability, ScWorkshopCapabilityReport};
+pub use workshop::{
+    sc_workshop_capabilities, workshop_authorization, workshop_capability, workshop_content_type,
+    workshop_field, workshop_source, workshop_text_field, workshop_visibility,
+    ScWorkshopCapabilityReport, ScWorkshopField,
+};
 
 pub use download::{
     sc_download_start, sc_task_get_status, sc_task_last_error, sc_task_poll_event, task_event_kind,

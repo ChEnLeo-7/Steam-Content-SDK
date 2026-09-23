@@ -88,6 +88,10 @@ _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization) == 128,
 _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization_length) == 136,
                "sc_engine_settings.cm_proxy_authorization_length offset changed");
 
+_Static_assert(sizeof(sc_workshop_field) == 16, "sc_workshop_field layout changed");
+_Static_assert(offsetof(sc_workshop_field, source) == 4, "sc_workshop_field.source offset changed");
+_Static_assert(offsetof(sc_workshop_field, detail) == 8, "sc_workshop_field.detail offset changed");
+
 _Static_assert(sizeof(sc_workshop_capability_report) == 40, "sc_workshop_capabilities layout changed");
 _Static_assert(offsetof(sc_workshop_capability_report, provider) == 8,
                "sc_workshop_capabilities.provider offset changed");

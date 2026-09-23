@@ -319,6 +319,46 @@ enum {
   SC_WORKSHOP_SET_FAVORITED = 1u << 6,
 };
 
+/* The ordinal space every Workshop read shares. These numbers cross the ABI, so they are append-only from the
+   first release that publishes them: a host that stored one keeps its meaning. */
+enum {
+  SC_WORKSHOP_FIELD_VALUE = 1,
+  SC_WORKSHOP_FIELD_UNKNOWN = 2,
+  SC_WORKSHOP_FIELD_UNSUPPORTED = 3,
+  SC_WORKSHOP_FIELD_DENIED = 4,
+};
+
+enum {
+  SC_WORKSHOP_SOURCE_NONE = 0,
+  SC_WORKSHOP_SOURCE_WEB_API = 1,
+  SC_WORKSHOP_SOURCE_COMMUNITY = 2,
+  SC_WORKSHOP_SOURCE_UNIFIED_MESSAGES = 3,
+  SC_WORKSHOP_SOURCE_SYNTHETIC = 4,
+};
+
+enum {
+  SC_WORKSHOP_AUTH_NONE = 0,
+  SC_WORKSHOP_AUTH_SIGNED_IN = 1,
+  SC_WORKSHOP_AUTH_ACCOUNT_OWNER = 2,
+  SC_WORKSHOP_AUTH_ITEM_AUTHOR = 3,
+};
+
+enum {
+  SC_WORKSHOP_TEXT_TITLE = 1,
+  SC_WORKSHOP_TEXT_DESCRIPTION = 2,
+  SC_WORKSHOP_TEXT_PREVIEW_URL = 3,
+};
+
+/* One field's presence, its reporting source, and the state's detail: the capability ordinal for
+   SC_WORKSHOP_FIELD_UNSUPPORTED, the authorization ordinal for SC_WORKSHOP_FIELD_DENIED, zero otherwise. A
+   host renders those three cases differently, which is why they are separate numbers rather than "absent". */
+typedef struct sc_workshop_field {
+  uint32_t state;
+  uint32_t source;
+  uint32_t detail;
+  uint32_t reserved;
+} sc_workshop_field;
+
 /* Versioned Workshop negotiation report. `provider` is what the installed provider advertises, `abi` is what
    this release can actually call, and `known` lists every ordinal the release defines. */
 typedef struct sc_workshop_capability_report {

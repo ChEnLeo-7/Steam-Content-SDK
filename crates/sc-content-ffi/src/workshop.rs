@@ -135,3 +135,114 @@ pub unsafe extern "C" fn sc_workshop_capabilities(
         ScStatus::Ok
     })
 }
+
+/// The ordinal space every Workshop read operation shares.
+///
+/// These numbers cross the ABI, so they are published before the first operation uses them and are
+/// append-only from here: a host that stored an ordinal from an earlier release keeps its meaning, and a
+/// provider that starts reporting a new source or content type only ever adds a number.
+pub mod workshop_field {
+    /// The field is present and `value`/text carries it.
+    pub const VALUE: u32 = 1;
+    /// The provider could not determine the field for this item.
+    pub const UNKNOWN: u32 = 2;
+    /// The provider cannot answer this field at all; `detail` carries the capability ordinal.
+    pub const UNSUPPORTED: u32 = 3;
+    /// The field needs an authorization the caller lacks; `detail` carries the requirement ordinal.
+    pub const DENIED: u32 = 4;
+}
+
+/// Which logical source reported a field or a response.
+pub mod workshop_source {
+    pub const NONE: u32 = 0;
+    pub const WEB_API: u32 = 1;
+    pub const COMMUNITY: u32 = 2;
+    pub const UNIFIED_MESSAGES: u32 = 3;
+    pub const SYNTHETIC: u32 = 4;
+}
+
+/// What a `Denied` field requires.
+pub mod workshop_authorization {
+    pub const NONE: u32 = 0;
+    pub const SIGNED_IN: u32 = 1;
+    pub const ACCOUNT_OWNER: u32 = 2;
+    pub const ITEM_AUTHOR: u32 = 3;
+}
+
+/// What kind of Workshop content an item is.
+pub mod workshop_content_type {
+    pub const ITEM: u32 = 1;
+    pub const COLLECTION: u32 = 2;
+    pub const ARTWORK: u32 = 3;
+    pub const VIDEO: u32 = 4;
+    pub const SCREENSHOT: u32 = 5;
+    pub const GUIDE: u32 = 6;
+    pub const INTEGRATED_GUIDE: u32 = 7;
+    pub const CONTROLLER_BINDING: u32 = 8;
+    pub const GAME_MANAGED_ITEM: u32 = 9;
+}
+
+/// An item's visibility, as the provider reports it.
+pub mod workshop_visibility {
+    pub const ANY: u32 = 1;
+    pub const PUBLIC: u32 = 2;
+    pub const FRIENDS_ONLY: u32 = 3;
+    pub const PRIVATE: u32 = 4;
+    pub const UNLISTED: u32 = 5;
+}
+
+/// One field's presence, its reporting source, and the state's detail.
+///
+/// `detail` carries the capability ordinal for [`workshop_field::UNSUPPORTED`] and the authorization
+/// ordinal for [`workshop_field::DENIED`], and is zero otherwise. A host renders those three cases
+/// differently - unknown, cannot answer, not signed in - which is why they are separate numbers rather
+/// than one "absent".
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopField {
+    pub state: u32,
+    pub source: u32,
+    pub detail: u32,
+    pub reserved: u32,
+}
+
+/// Text fields a read result can copy out, append-only.
+pub mod workshop_text_field {
+    pub const TITLE: u32 = 1;
+    pub const DESCRIPTION: u32 = 2;
+    pub const PREVIEW_URL: u32 = 3;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shared ordinal space is contiguous from one: a host switches on these numbers, so a gap would be a
+    /// silently unreachable case.
+    #[test]
+    fn the_ordinal_space_is_contiguous_and_one_based() {
+        let states = [
+            workshop_field::VALUE,
+            workshop_field::UNKNOWN,
+            workshop_field::UNSUPPORTED,
+            workshop_field::DENIED,
+        ];
+        for (index, state) in states.iter().enumerate() {
+            assert_eq!(*state, u32::try_from(index + 1).unwrap());
+        }
+        let sources = [
+            workshop_source::WEB_API,
+            workshop_source::COMMUNITY,
+            workshop_source::UNIFIED_MESSAGES,
+            workshop_source::SYNTHETIC,
+        ];
+        for (index, source) in sources.iter().enumerate() {
+            assert_eq!(*source, u32::try_from(index + 1).unwrap());
+        }
+        // The vocabulary covers every capability the negotiation call reports, in the same order.
+        assert_eq!(workshop_capability::DETAILS, 1);
+        assert_eq!(workshop_capability::SET_FAVORITED, 1 << 6);
+        // A default field is the "nothing reported yet" value a caller sees before a call writes it.
+        assert_eq!(ScWorkshopField::default().state, 0);
+    }
+}
