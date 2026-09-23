@@ -91,6 +91,12 @@ endpoint to name in the proxy's CONNECT. The platform does know CM endpoints - i
 picks accelerated routes - so the fix is to pass that candidate set into
 `SteamContentSdkEngine.Route.cmCandidates`, not to widen any timeout.
 
+Addressed in the Android repository: `SteamCmEndpointSource` reads the CM directory cache-first (the
+directory the kSteam transport already caches), fetches it over the same bridged client when the cache is
+cold, keeps only hosts and ports `SteamDomainPolicy` can accelerate, and puts WebSocket-port endpoints
+first; `throughPlatformBridge` now suspends and passes them as `cmCandidates`. Nothing about the timeout
+was loosened, and a directory that yields nothing leaves the engine to its own discovery.
+
 **2. The range arm has no in-manifest file path for manifest-only video items.** Playing one with the
 flags on stopped on the adapter's own check (`... needs the item's in-manifest file name`). That item's
 public details carry a manifest id but an empty `filename` and no `file_url`, so no host-side source for
