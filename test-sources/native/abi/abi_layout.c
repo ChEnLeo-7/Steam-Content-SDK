@@ -161,6 +161,28 @@ _Static_assert(offsetof(sc_workshop_search_page, total) == 12,
 _Static_assert(offsetof(sc_workshop_search_page, source) == 16,
                "sc_workshop_search_page.source offset changed");
 
+_Static_assert(sizeof(sc_workshop_author_request) == 40, "sc_workshop_author_request layout changed");
+_Static_assert(offsetof(sc_workshop_author_request, author_id) == 8,
+               "sc_workshop_author_request.author_id offset changed");
+_Static_assert(offsetof(sc_workshop_author_request, page_size) == 16,
+               "sc_workshop_author_request.page_size offset changed");
+_Static_assert(offsetof(sc_workshop_author_request, page_offset) == 20,
+               "sc_workshop_author_request.page_offset offset changed");
+_Static_assert(offsetof(sc_workshop_author_request, content_types) == 24,
+               "sc_workshop_author_request.content_types offset changed");
+_Static_assert(offsetof(sc_workshop_author_request, content_type_count) == 32,
+               "sc_workshop_author_request.content_type_count offset changed");
+
+_Static_assert(sizeof(sc_workshop_personal_request) == 32, "sc_workshop_personal_request layout changed");
+_Static_assert(offsetof(sc_workshop_personal_request, account_id) == 8,
+               "sc_workshop_personal_request.account_id offset changed");
+_Static_assert(offsetof(sc_workshop_personal_request, list) == 16,
+               "sc_workshop_personal_request.list offset changed");
+_Static_assert(offsetof(sc_workshop_personal_request, page_size) == 20,
+               "sc_workshop_personal_request.page_size offset changed");
+_Static_assert(offsetof(sc_workshop_personal_request, page_offset) == 24,
+               "sc_workshop_personal_request.page_offset offset changed");
+
 _Static_assert(sizeof(sc_stream_request) == 64, "sc_stream_request layout changed");
 _Static_assert(offsetof(sc_stream_request, app_id) == 8, "sc_stream_request.app_id offset changed");
 _Static_assert(offsetof(sc_stream_request, file_path) == 32,

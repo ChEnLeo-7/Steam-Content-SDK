@@ -10,14 +10,16 @@ mod session;
 mod workshop;
 
 pub use workshop::{
-    sc_workshop_capabilities, sc_workshop_details, sc_workshop_field_read,
-    sc_workshop_page_field_read, sc_workshop_page_release, sc_workshop_page_size,
-    sc_workshop_page_state, sc_workshop_page_text_copy, sc_workshop_result_release,
-    sc_workshop_search, sc_workshop_set_favorited, sc_workshop_set_subscribed,
-    sc_workshop_text_copy, workshop_authorization, workshop_capability, workshop_content_type,
-    workshop_field, workshop_item_field, workshop_sort, workshop_source, workshop_text_field,
-    workshop_trend_window, workshop_visibility, ScWorkshopCapabilityReport, ScWorkshopField,
-    ScWorkshopFieldValue, ScWorkshopInteractionRequest, ScWorkshopInteractionState,
+    sc_workshop_author_items, sc_workshop_capabilities, sc_workshop_details,
+    sc_workshop_field_read, sc_workshop_page_field_read, sc_workshop_page_release,
+    sc_workshop_page_size, sc_workshop_page_state, sc_workshop_page_text_copy,
+    sc_workshop_personal_items, sc_workshop_result_release, sc_workshop_search,
+    sc_workshop_set_favorited, sc_workshop_set_subscribed, sc_workshop_text_copy,
+    workshop_authorization, workshop_capability, workshop_content_type, workshop_field,
+    workshop_item_field, workshop_personal_list, workshop_sort, workshop_source,
+    workshop_text_field, workshop_trend_window, workshop_visibility, ScWorkshopAuthorRequest,
+    ScWorkshopCapabilityReport, ScWorkshopField, ScWorkshopFieldValue,
+    ScWorkshopInteractionRequest, ScWorkshopInteractionState, ScWorkshopPersonalRequest,
     ScWorkshopSearchPage, ScWorkshopSearchRequest, ScWorkshopSearchTag,
 };
 
@@ -46,7 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 10;
+const ABI_MINOR: u16 = 11;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 10,
+  SC_ABI_MINOR = 11,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -504,6 +504,45 @@ typedef struct sc_workshop_search_page {
   uint32_t reserved2;
 } sc_workshop_search_page;
 
+/* The personal-content collection a personal-items request asks for, append-only: the signed-in account's
+   published items, its subscriptions, or its favourites. */
+enum {
+  SC_WORKSHOP_PERSONAL_PUBLISHED = 1,
+  SC_WORKSHOP_PERSONAL_SUBSCRIBED = 2,
+  SC_WORKSHOP_PERSONAL_FAVORITED = 3,
+};
+
+/* Versioned request for one author's published items. `author_id` is the account whose profile screen is
+   open and must be non-zero. `content_types` is an array of content-type ordinals (the values the content-type
+   field reads report); zero of them means no content-type restriction. `page_offset` and `page_size` are the
+   cursor the response starts at and the hard ceiling on its item count. The request carries no ordering: the
+   SDK asks the core for its own default. The whole struct is required. */
+typedef struct sc_workshop_author_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t author_id;
+  uint32_t page_size;
+  uint32_t page_offset;
+  const uint32_t* content_types;
+  uint32_t content_type_count;
+  uint32_t reserved2;
+} sc_workshop_author_request;
+
+/* Versioned request for the signed-in account's own Workshop items. `account_id` is the acting account - an
+   identifier the host already knows, never a credential - and is both the account the list belongs to and the
+   account the read is authorized as. `list` is an SC_WORKSHOP_PERSONAL_* ordinal. `page_offset` and
+   `page_size` are the cursor the response starts at and the hard ceiling on its item count. The request
+   carries no ordering: the SDK asks the core for its own default. The whole struct is required. */
+typedef struct sc_workshop_personal_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t account_id;
+  uint32_t list;
+  uint32_t page_size;
+  uint32_t page_offset;
+  uint32_t reserved2;
+} sc_workshop_personal_request;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
@@ -513,6 +552,18 @@ SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, 
    Reports SC_STATUS_UNSUPPORTED without a Workshop provider. */
 SC_API sc_status sc_workshop_search(sc_engine_handle engine, const sc_workshop_search_request* request,
                                     uint64_t* out_page);
+/* Resolves one page of one author's published items into a page handle, read through the same
+   sc_workshop_page_* calls sc_workshop_search uses. Reports SC_STATUS_UNSUPPORTED without a Workshop
+   provider. */
+SC_API sc_status sc_workshop_author_items(sc_engine_handle engine,
+                                          const sc_workshop_author_request* request,
+                                          uint64_t* out_page);
+/* Resolves one page of the signed-in account's own Workshop items into a page handle, read through the same
+   sc_workshop_page_* calls sc_workshop_search uses. Reports SC_STATUS_UNSUPPORTED without a Workshop
+   provider. */
+SC_API sc_status sc_workshop_personal_items(sc_engine_handle engine,
+                                            const sc_workshop_personal_request* request,
+                                            uint64_t* out_page);
 /* Reports a resolved page's item count, which bounds the item index of the two page reads. */
 SC_API sc_status sc_workshop_page_size(uint64_t page, uint32_t* out_count);
 /* Reports the page's own readings: the cursor for the next page, the result set's total, and the

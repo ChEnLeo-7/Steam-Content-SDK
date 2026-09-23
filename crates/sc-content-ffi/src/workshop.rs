@@ -47,10 +47,12 @@ const KNOWN: u64 = workshop_capability::DETAILS
 ///
 /// This is deliberately separate from what the provider supports: the family bit stays unset and a host sees
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
-/// `details` and `search` join the two mutations here in the same release that lands each call, so the mask
-/// never advertises an operation the library cannot serve.
+/// `details`, `search`, `author_items`, and `personal_items` join the two mutations here in the same release
+/// that lands each call, so the mask never advertises an operation the library cannot serve.
 const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
     | workshop_capability::SEARCH
+    | workshop_capability::AUTHOR_ITEMS
+    | workshop_capability::PERSONAL_ITEMS
     | workshop_capability::SET_SUBSCRIBED
     | workshop_capability::SET_FAVORITED;
 
@@ -238,6 +240,17 @@ pub mod workshop_trend_window {
     pub const ALL_TIME: u32 = 5;
 }
 
+/// The personal-content collection a `personal_items` request asks for.
+///
+/// The product's library and "my items" views each show one of these for the signed-in account, and the
+/// account that owns them is the account the request is authorized as. This is request vocabulary, so the
+/// numbering is one-based and append-only: a later collection takes the next number.
+pub mod workshop_personal_list {
+    pub const PUBLISHED: u32 = 1;
+    pub const SUBSCRIBED: u32 = 2;
+    pub const FAVORITED: u32 = 3;
+}
+
 /// One field's presence, its reporting source, and the state's detail.
 ///
 /// `detail` carries the capability ordinal for [`workshop_field::UNSUPPORTED`] and the authorization
@@ -416,6 +429,16 @@ mod tests {
             assert_eq!(*window, u32::try_from(index + 1).unwrap());
         }
         assert_eq!(workshop_trend_window::DEFAULT, 0);
+        // The personal-list space is request vocabulary too: one-based and contiguous, so a host switches on
+        // these numbers rather than translating them.
+        let personal_lists = [
+            workshop_personal_list::PUBLISHED,
+            workshop_personal_list::SUBSCRIBED,
+            workshop_personal_list::FAVORITED,
+        ];
+        for (index, list) in personal_lists.iter().enumerate() {
+            assert_eq!(*list, u32::try_from(index + 1).unwrap());
+        }
         // The content-type filter and the content-type field read are one numbering, so a host that filters
         // by a content type and a host that reads one back speak the same numbers.
         assert_eq!(workshop_content_type::ITEM, 1);
@@ -1100,6 +1123,54 @@ pub struct ScWorkshopSearchPage {
     pub reserved2: u32,
 }
 
+/// A versioned request for one author's published items, carrying only what a host knows.
+///
+/// `author_id` is the account whose profile screen is open and must be non-zero. `content_types` is an array of
+/// `workshop_content_type` ordinals - the same numbering a content-type field read reports - and zero of them
+/// means "no content-type restriction". `page_offset` and `page_size` are the cursor the response starts at and
+/// the hard ceiling on its item count, exactly as [`ScWorkshopSearchRequest`] defines them. The ABI request
+/// carries no ordering: the product's profile screen shows one author's items in the provider's own default
+/// order, so the SDK asks the core for its default rather than inventing a ranking the host did not send. The
+/// whole struct is required, so a caller either knows this family or does not call it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopAuthorRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The account whose published items are listed; must be non-zero.
+    pub author_id: u64,
+    pub page_size: u32,
+    /// The zero-based item cursor this page starts at.
+    pub page_offset: u32,
+    /// Array of `workshop_content_type` ordinals, or null when `content_type_count` is zero.
+    pub content_types: *const u32,
+    pub content_type_count: u32,
+    pub reserved2: u32,
+}
+
+/// A versioned request for the signed-in account's own Workshop items.
+///
+/// `account_id` is the acting account - an identifier the host already knows, never a credential - and is both
+/// the account the query targets and the account it is authorized as, which is the one pair the core accepts.
+/// `list` is a [`workshop_personal_list`] ordinal naming the collection; a number this release does not define
+/// is a caller error rather than a silent fallback to published items. `page_offset` and `page_size` are the
+/// cursor the response starts at and the hard ceiling on its item count. As with the author request, the
+/// request carries no ordering and the SDK asks the core for its default. The whole struct is required.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopPersonalRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The acting account, and the account the list belongs to; must be non-zero.
+    pub account_id: u64,
+    /// A [`workshop_personal_list`] ordinal.
+    pub list: u32,
+    pub page_size: u32,
+    /// The zero-based item cursor this page starts at.
+    pub page_offset: u32,
+    pub reserved2: u32,
+}
+
 /// One resolved page of Workshop summaries, held until the host retires the handle.
 ///
 /// The page's own source travels with the items because `sc_workshop_page_field_read` reports each field's
@@ -1234,11 +1305,16 @@ unsafe fn request_tags(
     Ok(tags)
 }
 
-/// Reads one request's content-type ordinals into the core's vocabulary.
-unsafe fn request_content_types(
-    request: &ScWorkshopSearchRequest,
+/// Reads a content-type filter's pointer pair into the core's vocabulary.
+///
+/// Both the search request and the author request carry this array, so the ordinal check is written once: the
+/// content-type ordinals a host filters by and the ones a field read reports are one numbering, and an ordinal
+/// this release does not define is a caller error rather than an empty filter that would answer a wider query.
+unsafe fn content_types_from(
+    pointer: *const u32,
+    count: u32,
 ) -> Result<Vec<sc_content::WorkshopContentType>, ScStatus> {
-    let count = usize::try_from(request.content_type_count).map_err(|_| {
+    let count = usize::try_from(count).map_err(|_| {
         set_error("workshop content-type count is too large");
         ScStatus::InvalidArgument
     })?;
@@ -1249,8 +1325,7 @@ unsafe fn request_content_types(
         set_error("workshop content-type list is longer than the vocabulary");
         return Err(ScStatus::InvalidArgument);
     }
-    let ordinals =
-        unsafe { caller_slice(request.content_types, count, "workshop content-type list")? };
+    let ordinals = unsafe { caller_slice(pointer, count, "workshop content-type list")? };
     let mut content_types = Vec::with_capacity(ordinals.len());
     for ordinal in ordinals {
         match content_type_from_ordinal(*ordinal) {
@@ -1284,7 +1359,8 @@ unsafe fn search_query(
     }
     let text = unsafe { request_text(request) }?.map(sc_types::Utf8Text::new);
     let tags = unsafe { request_tags(request) }?;
-    let content_types = unsafe { request_content_types(request) }?;
+    let content_types =
+        unsafe { content_types_from(request.content_types, request.content_type_count) }?;
     let app_id = if request.app_id == 0 {
         None
     } else {
@@ -1307,6 +1383,168 @@ unsafe fn search_query(
         },
         page,
     })
+}
+
+/// Builds the core's author query from a validated request.
+///
+/// The ABI request carries only what the profile screen knows, so the ordering is the core's own default
+/// (`Relevance`) rather than a ranking the host never sent, and the filter carries the content-type list and
+/// nothing else. The author identity is the request's own, which the core validates as non-zero.
+unsafe fn author_query(
+    request: &ScWorkshopAuthorRequest,
+) -> Result<sc_content::AuthorQuery, ScStatus> {
+    let content_types =
+        unsafe { content_types_from(request.content_types, request.content_type_count) }?;
+    let page =
+        sc_content::PageRequest::new(u64::from(request.page_offset), u64::from(request.page_size))
+            .map_err(|error| {
+                set_error(error.to_string());
+                ScStatus::InvalidArgument
+            })?;
+    Ok(sc_content::AuthorQuery {
+        author_id: sc_content::AccountId::new(request.author_id),
+        sort: sc_content::WorkshopSort::Relevance,
+        filter: sc_content::WorkshopFilter {
+            content_types,
+            ..sc_content::WorkshopFilter::default()
+        },
+        page,
+    })
+}
+
+/// Builds the core's personal query and its authorization from a validated request.
+///
+/// The core takes the account twice - once as the acting authorization and once as the target of the query -
+/// and refuses the pair when they differ, so the ABI's single `account_id` becomes both. Reporting the same
+/// number on both sides is what keeps this ABI from answering for an account the host did not authorize.
+/// Because one field fills both roles, this builder takes no raw pointers and needs no caller contract.
+fn personal_query(
+    request: &ScWorkshopPersonalRequest,
+) -> Result<(sc_content::Authorization, sc_content::PersonalQuery), ScStatus> {
+    let list = match personal_list_from_ordinal(request.list) {
+        Some(list) => list,
+        None => {
+            set_error("workshop personal-list ordinal is not defined by this release");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    let page =
+        sc_content::PageRequest::new(u64::from(request.page_offset), u64::from(request.page_size))
+            .map_err(|error| {
+                set_error(error.to_string());
+                ScStatus::InvalidArgument
+            })?;
+    let account_id = sc_content::AccountId::new(request.account_id);
+    Ok((
+        sc_content::Authorization { account_id },
+        sc_content::PersonalQuery {
+            account_id,
+            list,
+            sort: sc_content::WorkshopSort::Relevance,
+            filter: sc_content::WorkshopFilter::default(),
+            page,
+        },
+    ))
+}
+
+/// Maps a `workshop_personal_list` ordinal to the core's collection, written out rather than derived by
+/// position because the numbering is a contract, not an enum position.
+fn personal_list_from_ordinal(ordinal: u32) -> Option<sc_content::PersonalList> {
+    use sc_content::PersonalList;
+    Some(match ordinal {
+        workshop_personal_list::PUBLISHED => PersonalList::Published,
+        workshop_personal_list::SUBSCRIBED => PersonalList::Subscribed,
+        workshop_personal_list::FAVORITED => PersonalList::Favorited,
+        _ => return None,
+    })
+}
+
+/// One page of summaries as the Workshop client answers it.
+type PageAnswer = Result<
+    sc_content::Sourced<sc_content::WorkshopPage<WorkshopSummary>>,
+    sc_content::ContentError,
+>;
+
+/// Resolves one page of summaries on an engine's Workshop provider into a page handle.
+///
+/// This is the tail every paged read shares: the engine's provider is checked, the operation runs once on the
+/// library runtime, the response's own source and response-level cursor and total travel with the items, and
+/// the handle is issued only after the page exists. `read` is the one operation-specific part - which client
+/// method the query goes to - so `search`, `author_items`, and `personal_items` cannot drift in how they
+/// resolve or register a page.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the read or the runtime cannot run it - never a silent zero handle.
+fn resolve_summary_page<F>(engine: u64, out_page: *mut u64, read: F) -> ScStatus
+where
+    F: FnOnce(sc_content::WorkshopClient) -> sc_content::BoxFuture<'static, PageAnswer>
+        + Send
+        + 'static,
+{
+    let entry = match lock(engines(), "engine") {
+        Ok(registry) => registry.get(&engine).cloned(),
+        Err(status) => return status,
+    };
+    let Some(engine_entry) = entry else {
+        return invalid_handle("engine");
+    };
+    let client = engine_entry.engine.workshop();
+    if client.capabilities().is_err() {
+        set_error("this engine has no Workshop provider");
+        return ScStatus::Unsupported;
+    }
+    let token = match next_handle() {
+        Ok(token) => token,
+        Err(status) => return status,
+    };
+    let runtime = match crate::session::runtime() {
+        Ok(runtime) => runtime,
+        Err(status) => return status,
+    };
+    // A read is network work, so it runs on the library runtime and the caller waits on a channel, exactly
+    // like `details` and the two mutations.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let answer = read(client).await;
+        let _ = sender.send(answer);
+    });
+    let answer = match receiver.recv() {
+        Ok(value) => value,
+        Err(_) => {
+            set_error("the workshop read did not answer");
+            return ScStatus::Internal;
+        }
+    };
+    let sourced = match answer {
+        Ok(value) => value,
+        Err(error) => {
+            set_error(error.to_string());
+            return ScStatus::Internal;
+        }
+    };
+    let response_source = source_ordinal_of_report(&sourced.report);
+    // The page's response-level fields travel with the items so `sc_workshop_page_state` can report them;
+    // the core keeps each as a `Field`, and only a present value is a number the host can use.
+    let total = match sourced.value.total {
+        Field::Value { value, .. } => Some(value),
+        _ => None,
+    };
+    let next = sourced.value.next.map(|page| page.offset);
+    match lock(workshop_pages(), "workshop page") {
+        Ok(mut registry) => registry.insert(
+            token,
+            WorkshopPageEntry {
+                items: sourced.value.items,
+                response_source,
+                total,
+                next,
+                owner: engine,
+            },
+        ),
+        Err(status) => return status,
+    };
+    unsafe { *out_page = token };
+    ScStatus::Ok
 }
 
 /// Resolves one page of Workshop summaries into a page handle (ADR 0029).
@@ -1352,70 +1590,114 @@ pub unsafe extern "C" fn sc_workshop_search(
             Ok(query) => query,
             Err(status) => return status,
         };
-        let entry = match lock(engines(), "engine") {
-            Ok(registry) => registry.get(&engine).cloned(),
-            Err(status) => return status,
-        };
-        let Some(engine_entry) = entry else {
-            return invalid_handle("engine");
-        };
-        let client = engine_entry.engine.workshop();
-        if client.capabilities().is_err() {
-            set_error("this engine has no Workshop provider");
-            return ScStatus::Unsupported;
+        resolve_summary_page(engine, out_page, move |client| {
+            Box::pin(async move { client.search(query).await })
+        })
+    })
+}
+
+/// Resolves one page of one author's published items into a page handle (ADR 0029).
+///
+/// This is the same paged read `sc_workshop_search` performs, with the request that a profile screen carries:
+/// the page is held until [`sc_workshop_page_release`] retires it, and its summaries are read item by item and
+/// field by field through [`sc_workshop_page_size`] / [`sc_workshop_page_field_read`] /
+/// [`sc_workshop_page_text_copy`] / [`sc_workshop_page_state`], exactly as a search page is. The request is
+/// validated before the provider is consulted, and the author identity, page bounds, page size, and
+/// content-type ordinals are all caller errors rather than values the SDK substitutes.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the read or the runtime cannot run it - never a silent zero handle.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_author_request` of at least its declared size, including
+/// every pointer it names, and `out_page` must point to writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_author_items(
+    engine: u64,
+    request: *const ScWorkshopAuthorRequest,
+    out_page: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_page.is_null() || request.is_null() {
+            set_error("workshop author items needs a request and an output");
+            return ScStatus::InvalidArgument;
         }
-        let token = match next_handle() {
-            Ok(token) => token,
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopAuthorRequest>() as u32;
+        if declared < full {
+            set_error("workshop author items struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The request is read and validated before the provider is consulted, so a malformed request is a
+        // caller error on every engine rather than a provider answer.
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.author_id == 0 {
+            set_error("a workshop author read needs a non-zero author");
+            return ScStatus::InvalidArgument;
+        }
+        if values.page_size == 0 {
+            set_error("a workshop author read needs a non-zero page size");
+            return ScStatus::InvalidArgument;
+        }
+        let query = match unsafe { author_query(&values) } {
+            Ok(query) => query,
             Err(status) => return status,
         };
-        let runtime = match crate::session::runtime() {
-            Ok(runtime) => runtime,
+        resolve_summary_page(engine, out_page, move |client| {
+            Box::pin(async move { client.author_items(query).await })
+        })
+    })
+}
+
+/// Resolves one page of the signed-in account's own Workshop items into a page handle (ADR 0029).
+///
+/// This is the same paged read `sc_workshop_search` performs, with the personal request that the library and
+/// "my items" screens carry. `account_id` is both the account the list belongs to and the account the read is
+/// authorized as, so the SDK cannot answer for an account the host did not authorize. The request is validated
+/// before the provider is consulted, including the personal-list ordinal, the page bounds, and the page size.
+/// The page is read through the same shared page calls as any other paged read.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the read or the runtime cannot run it - never a silent zero handle.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_personal_request` of at least its declared size, and
+/// `out_page` must point to writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_personal_items(
+    engine: u64,
+    request: *const ScWorkshopPersonalRequest,
+    out_page: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_page.is_null() || request.is_null() {
+            set_error("workshop personal items needs a request and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopPersonalRequest>() as u32;
+        if declared < full {
+            set_error("workshop personal items struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The request is read and validated before the provider is consulted, so a malformed request is a
+        // caller error on every engine rather than a provider answer.
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.account_id == 0 {
+            set_error("a workshop personal read needs a non-zero account");
+            return ScStatus::InvalidArgument;
+        }
+        if values.page_size == 0 {
+            set_error("a workshop personal read needs a non-zero page size");
+            return ScStatus::InvalidArgument;
+        }
+        let (authorization, query) = match personal_query(&values) {
+            Ok(query) => query,
             Err(status) => return status,
         };
-        // A read is network work, so it runs on the library runtime and the caller waits on a channel,
-        // exactly like `details` and the two mutations.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        runtime.spawn(async move {
-            let answer = client.search(query).await;
-            let _ = sender.send(answer);
-        });
-        let answer = match receiver.recv() {
-            Ok(value) => value,
-            Err(_) => {
-                set_error("the workshop search did not answer");
-                return ScStatus::Internal;
-            }
-        };
-        let sourced = match answer {
-            Ok(value) => value,
-            Err(error) => {
-                set_error(error.to_string());
-                return ScStatus::Internal;
-            }
-        };
-        let response_source = source_ordinal_of_report(&sourced.report);
-        // The page's response-level fields travel with the items so `sc_workshop_page_state` can report
-        // them; the core keeps each as a `Field`, and only a present value is a number the host can use.
-        let total = match sourced.value.total {
-            Field::Value { value, .. } => Some(value),
-            _ => None,
-        };
-        let next = sourced.value.next.map(|page| page.offset);
-        match lock(workshop_pages(), "workshop page") {
-            Ok(mut registry) => registry.insert(
-                token,
-                WorkshopPageEntry {
-                    items: sourced.value.items,
-                    response_source,
-                    total,
-                    next,
-                    owner: engine,
-                },
-            ),
-            Err(status) => return status,
-        };
-        unsafe { *out_page = token };
-        ScStatus::Ok
+        resolve_summary_page(engine, out_page, move |client| {
+            Box::pin(async move { client.personal_items(authorization, query).await })
+        })
     })
 }
 
@@ -2885,5 +3167,241 @@ mod read_tests {
             ScStatus::InvalidHandle,
             "a page cannot outlive the engine that resolved it"
         );
+    }
+
+    fn author_request() -> ScWorkshopAuthorRequest {
+        ScWorkshopAuthorRequest {
+            struct_size: std::mem::size_of::<ScWorkshopAuthorRequest>() as u32,
+            author_id: 11,
+            page_size: 20,
+            ..ScWorkshopAuthorRequest::default()
+        }
+    }
+
+    fn personal_request() -> ScWorkshopPersonalRequest {
+        ScWorkshopPersonalRequest {
+            struct_size: std::mem::size_of::<ScWorkshopPersonalRequest>() as u32,
+            account_id: 11,
+            list: workshop_personal_list::PUBLISHED,
+            page_size: 20,
+            ..ScWorkshopPersonalRequest::default()
+        }
+    }
+
+    /// Both new reads refuse an engine with no Workshop provider, and the refusal happens before a handle is
+    /// issued so a caller never sees a page it cannot read.
+    #[test]
+    fn author_and_personal_items_refuse_an_engine_without_a_provider() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let request = author_request();
+        let mut page = u64::MAX;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(page, u64::MAX, "a refused author read writes no handle");
+        let request = personal_request();
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(page, u64::MAX, "a refused personal read writes no handle");
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// The author request is validated before the provider is consulted: a short struct, a zero author, a zero
+    /// page size, an unknown content-type ordinal, and a null output or request are all caller errors on a
+    /// provider-less engine, which could not otherwise tell them apart from "no provider".
+    #[test]
+    fn author_items_validates_its_request_and_output() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 0_u64;
+        let mut request = author_request();
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::InvalidStructSize
+        );
+        // A zero author and a zero page size are both refused rather than defaulted, so a host cannot ask for
+        // an author nobody authored as, or for an unbounded page.
+        let mut request = author_request();
+        request.author_id = 0;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = author_request();
+        request.page_size = 0;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // The content-type filter is the same ordinal space a field read reports, so an undefined number is a
+        // caller error rather than an ignored filter that would answer a wider query.
+        let mut request = author_request();
+        let kinds = [99_u32];
+        request.content_types = kinds.as_ptr();
+        request.content_type_count = 1;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // An ordinal in range passes validation, so the refusal above is the ordinal and not the list.
+        let mut request = author_request();
+        let kinds = [workshop_content_type::ITEM];
+        request.content_types = kinds.as_ptr();
+        request.content_type_count = 1;
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        // Null request and null output are caller errors rather than crashes, and an unknown engine handle is
+        // reported rather than dereferenced.
+        let request = author_request();
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, &request, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_author_items(token, std::ptr::null(), &mut page) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_author_items(999_999, &request, &mut page) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// The personal request is validated before the provider is consulted, including the personal-list
+    /// ordinal: a number this release does not define is a caller error rather than a silent fallback to the
+    /// published list.
+    #[test]
+    fn personal_items_validates_its_request_and_output() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 0_u64;
+        let mut request = personal_request();
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidStructSize
+        );
+        // A zero account is refused: the request names both the list's owner and the acting account, and
+        // neither can be the anonymous identity.
+        let mut request = personal_request();
+        request.account_id = 0;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = personal_request();
+        request.page_size = 0;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // The zero list ordinal and one past the vocabulary are both undefined.
+        let mut request = personal_request();
+        request.list = 0;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = personal_request();
+        request.list = 99;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // Every defined ordinal passes validation, so the refusals above are the ordinal and not the list.
+        for list in [
+            workshop_personal_list::PUBLISHED,
+            workshop_personal_list::SUBSCRIBED,
+            workshop_personal_list::FAVORITED,
+        ] {
+            let mut request = personal_request();
+            request.list = list;
+            assert_eq!(
+                unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+                ScStatus::Unsupported
+            );
+        }
+        // Null request and null output are caller errors rather than crashes, and an unknown engine handle is
+        // reported rather than dereferenced.
+        let request = personal_request();
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, std::ptr::null(), &mut page) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(999_999, &request, &mut page) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// Both new operations resolve into the same page registry `search` uses and are read through the same
+    /// calls, so a page of synthetic summaries is registered here with the same fixture the search page tests
+    /// use and read item by item, field by field, through the shared readers.
+    #[test]
+    fn author_and_personal_pages_share_the_page_readers() {
+        let page = register_page_for_test_for_owner(
+            summary_page(),
+            workshop_source::COMMUNITY,
+            Some(2),
+            Some(2),
+            0,
+        );
+        let mut count = 0_u32;
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(count, 2);
+        // The item index selects the summary, and the field ordinals are the summary rows of the item table.
+        assert_eq!(read_page(page, 1, workshop_item_field::ITEM).value, 4343);
+        assert_eq!(
+            read_page(page, 1, workshop_item_field::TITLE).length,
+            "another title".len() as u64
+        );
+        assert_eq!(
+            copy_page_text(page, 0, workshop_text_field::TITLE),
+            "a title".to_owned()
+        );
+        // The page's own readings are the same response-level source, cursor, and total a search page reports.
+        let mut state = ScWorkshopSearchPage {
+            struct_size: std::mem::size_of::<ScWorkshopSearchPage>() as u32,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(page, &mut state) },
+            ScStatus::Ok
+        );
+        assert_eq!(state.source, workshop_source::COMMUNITY);
+        assert_eq!(state.next_offset, 2);
+        assert_eq!(state.total, 2);
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
     }
 }

@@ -134,6 +134,19 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
     one back must not have to translate between two numberings. An empty array means "no restriction".
   Operation ordinals stay where the negotiation call put them, and the page field ordinals are the item
   table's own numbers; no new field numbering is opened for a page.
+- **`author_items` and `personal_items` are the same page with a different request**, and they add one more
+  request space. `author_items` carries the author's account id, a page cursor and size, and the same
+  content-type filter array `search` publishes; `personal_items` carries the acting account (which is both the
+  list's owner and the account the read is authorized as, so the ABI cannot answer for an account the host did
+  not authorize), a page cursor and size, and a **personal list** ordinal:
+  `SC_WORKSHOP_PERSONAL_PUBLISHED` `1`, `SUBSCRIBED` `2`, `FAVORITED` `3` (`workshop_personal_list`). This
+  space is one-based, contiguous, and append-only, and it is request vocabulary like the sort and
+  content-type spaces, so a later collection takes the next number. Neither request carries an ordering: the
+  product's profile and library screens show the provider's own default order, and the core's default
+  (`Relevance`) is what the SDK asks for rather than a ranking the host never sent. A page resolved by either
+  read is read through the same calls `search` established - `sc_workshop_page_size`,
+  `sc_workshop_page_field_read`, `sc_workshop_page_text_copy`, `sc_workshop_page_state`,
+  `sc_workshop_page_release` - so there is no second page shape and no second set of field ordinals.
 - **Order of landing**, amended: the two mutations landed first, because they are the smallest honest
   operation on this surface - one request struct, one confirmed state back, no paging, no `Field<T>`
   vocabulary, no text buffer - and they let the negotiation call advertise a non-empty `abi` while the
@@ -153,7 +166,8 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   calls, and `provider` is whatever the session actually reports (which on a degraded provider may be
   less than everything).
 - The ABI minor became 7 and the preview AAR 0.1.10 when the first slice landed, because a symbol and the
-  engine's provider wiring changed; each operation has bumped it once since. `search` takes it to 10.
+  engine's provider wiring changed; each operation has bumped it once since. `search` takes it to 10, and the
+  two paged reads after it take it to 11.
 - The scope note's order of work still holds: reads first (details, search, author, personal, comments),
   writes second, Android adapter per screen after that.
 
@@ -203,4 +217,17 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    new structs' layouts and the six new symbols. ABI minor 10. Offline coverage is 50 FFI
    tests: the request vocabulary and every validation refusal, and a synthetic page of two summaries read
    field by field, including a text copy and the page's own state.
-8. Live parity per screen family against the current backend, as the goal requires.
+8. `author_items` and `personal_items` are landed (done): `sc_workshop_author_items` and
+   `sc_workshop_personal_items` each resolve one page into a page handle through the same resolver `search`
+   uses, and the four shared page reads are unchanged, so a page from either new request is read item by item
+   and field by field exactly as a search page is. `abi` now advertises
+   `DETAILS | SEARCH | AUTHOR_ITEMS | PERSONAL_ITEMS | SET_SUBSCRIBED | SET_FAVORITED`. Four things are
+   decided here and must not drift: the personal-list ordinal space is the three numbers above and an
+   undefined one is a caller error rather than a fallback to published items; `personal_items` fills the
+   account on both the authorization and the query from the request's single `account_id`, so it cannot answer
+   for an account the host did not authorize; neither request carries an ordering and both ask the core for
+   its default; and the author request's content-type filter is the same ordinal space a field read reports.
+   C conformance covers the two new structs' layouts and the two new symbols. ABI minor 11. Offline coverage
+   is 54 FFI tests: the request validation and refusals for both operations, and a synthetic page read
+   through the shared page readers.
+9. Live parity per screen family against the current backend, as the goal requires.

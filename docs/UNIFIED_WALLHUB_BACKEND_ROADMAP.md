@@ -11,12 +11,12 @@ the dependency order the goal fixed:
 | Session | live through the ABI; anonymous logon measured at 1.9 s, account logon pending an operator-entered run | ADR 0025 |
 | Resolution, manifest, download control | complete, including a host-chosen destination, pause/resume, and a resume that reuses the durable journal | ADR 0026 |
 | Range streaming | complete: one manifest file of one authorized depot, read through the same chunk source and cache as downloads | ADR 0028 |
-| Workshop | scope fixed; the negotiation call, the two mutations, and two read operations (`details` and the paged `search`) landed; author/personal/comments reads are next | ADR 0029, `docs/workshop-family-scope.md` |
+| Workshop | scope fixed; the negotiation call, the two mutations, and four read operations (`details`, the paged `search`, and the paged `author_items` and `personal_items`) landed; the comments read is next | ADR 0029, `docs/workshop-family-scope.md` |
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
 
-ABI minor is 10 (the Workshop negotiation, its two mutations, `details`, and the first paged read,
-`search`), and the preview AAR is 0.1.13 (0.1.14 is the next publication). Verified by: the repository's own checks (15 pass, 2 with an
-environment skip, 0 fail), 50 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
+ABI minor is 11 (the Workshop negotiation, its two mutations, `details`, `search`, and the other two paged
+reads, `author_items` and `personal_items`), and the preview AAR is 0.1.13 (0.1.14 is the next publication). Verified by: the repository's own checks (15 pass, 2 with an
+environment skip, 0 fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
 device harness on real hardware - which reports, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent
 readings rather than constants.
@@ -25,7 +25,7 @@ Not yet verified: an app-level signed release install and the download A/B. Both
 worker, which is currently failing for an environmental reason recorded with its fix in
 `docs/build-and-device-notes.md`.
 
-Next, in order: the remaining Workshop read operations (author items, personal items, comments) moving
+Next, in order: the remaining Workshop read operation (comments) moving
 one bit at a time into `abi`; the app-level device verification and the download A/B once the worker is
 reset; then the
 Webview adapter, whose starting point is recorded in `docs/webview-adapter-scope.md` and whose first
