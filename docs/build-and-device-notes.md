@@ -102,3 +102,34 @@ flags on stopped on the adapter's own check (`... needs the item's in-manifest f
 public details carry a manifest id but an empty `filename` and no `file_url`, so no host-side source for
 the path exists; the old path decoded the manifest through kSteam and picked the video file from the file
 list. `docs/android-range-adapter-spec.md` records the capability this needs.
+
+Addressed by ABI 15 and AAR 0.1.17: `sc_manifest_files_open` and its four companions list the decoded
+manifest, and the app's own `selectStreamableVideoFile` applies the old backend's rule (largest file that
+is neither a directory nor a symlink with a video extension). The release that carries it (`4a8f6e6`)
+builds, installs, and cold-starts on the device with the default flags.
+
+**3. The bridge has no warm accelerated route for the CM endpoint the platform hands over.** With flags on
+(`10d257d`) the engine is created and the new endpoint source works exactly as designed -
+
+    WallHubSdkRoute: cm candidates=4 source=cache
+
+- and then the engine's CM connection through the platform bridge fails:
+
+    WallHubSteamAccess: Loopback TLS bridge failed
+    java.io.IOException: No accelerated route for cmp2-hkg1.steamserver.net
+    (then) The Steam Content SDK could not restore the stored account: protocol adapter failed
+
+This is not app-specific: the isolated AAR device harness with the same candidate reports
+`SC_ANDROID_SESSION_FAILED stage=logon ordinal=3 diagnostic=protocol adapter failed` and
+`SC_ANDROID_CM_TCP_RESULT index=0 port=443 ok=false reason=SecurityException`.
+
+`SteamAccessManager.acceleratedRoute` throws when a route is cold and only *starts* the refresh, so a
+client that does not retry sees a failure; kSteam retries and therefore works. The candidate source can
+only hand over an endpoint whose route is already warm, and no code path warms a CM route on demand
+(`isAcceleratedRouteExpected` and `shouldAccelerate` both require `SteamDomainPolicy.accelerates`, which
+covers only the Web API and community hosts, while `probePath` already knows how to probe a CM endpoint at
+`/cmsocket/`). Either the platform warms the CM endpoint it is about to name, or the bridge waits out a
+route that is being discovered instead of failing the CONNECT. Until that is settled the session, download,
+and range arms cannot reach the network through the SDK on this device, which is what the parity readings
+still wait on.
+
