@@ -1196,6 +1196,37 @@ Java_io_steamcontent_sdk_NativeBindings_sessionRestore(JNIEnv* env, jobject inst
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionRefreshToken(JNIEnv* env, jobject instance,
+                                                            jlong session) {
+  (void)instance;
+  size_t length = 0;
+  /* The first pass asks for the length only: a null buffer with zero capacity is the measure pass. */
+  sc_status status = sc_session_refresh_token((sc_session_handle)session, NULL, 0, &length);
+  if (status == SC_STATUS_NO_EVENT) {
+    /* Nothing was retained, which is a reading rather than a failure: the caller gets null, not an empty
+       array, so "no token" and "an empty token" can never be confused. */
+    return NULL;
+  }
+  if (status != SC_STATUS_BUFFER_TOO_SMALL || length == 0) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  jbyte* bytes = (*env)->GetByteArrayElements(env, result, NULL);
+  if (bytes == NULL) return NULL;
+  status = sc_session_refresh_token((sc_session_handle)session, (uint8_t*)bytes, length, &length);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, bytes, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  /* The token is copied into the caller's array and never logged by this bridge. */
+  (*env)->ReleaseByteArrayElements(env, result, bytes, 0);
+  return result;
+}
+
 JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_sessionLogout(JNIEnv* env, jobject instance, jlong session) {
   (void)instance;

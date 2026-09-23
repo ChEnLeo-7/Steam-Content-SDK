@@ -960,6 +960,16 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
         NativeBindings.sessionLogout(requireOpen())
     }
 
+    /**
+     * Returns the refresh token this session retained after a logon, or null when it has none.
+     *
+     * A host persists this in its own encrypted store so a later start restores without a password. The value
+     * is a secret: it is never logged, formatted, or kept by this binding, and the caller owns the copy it
+     * receives. A session that has not logged on answers null rather than an empty array.
+     */
+    @Synchronized
+    fun refreshToken(): ByteArray? = NativeBindings.sessionRefreshToken(requireOpen())
+
     /** Returns the last redacted session diagnostic, or null when there is none. */
     fun lastError(): String? =
         NativeBindings.sessionLastError(requireOpen())?.toString(Charsets.UTF_8)
@@ -1479,6 +1489,7 @@ internal object NativeBindings {
     @JvmSynthetic external fun sessionRespondToChallenge(session: Long, challengeId: ByteArray, answer: ByteArray)
     @JvmSynthetic external fun sessionRestore(session: Long, accountName: ByteArray, token: ByteArray)
     @JvmSynthetic external fun sessionLogout(session: Long)
+    @JvmSynthetic external fun sessionRefreshToken(session: Long): ByteArray?
     @JvmSynthetic external fun sessionLastError(session: Long): ByteArray?
     @JvmSynthetic external fun sessionRelease(session: Long)
     @JvmSynthetic external fun chunkDecode(
