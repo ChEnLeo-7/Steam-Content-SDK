@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "sc/steam_content.h"
 
@@ -258,6 +259,492 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSetFavorited(JNIEnv* env, jobjec
                                                              jlong account_id, jboolean enabled) {
   (void)instance;
   return workshop_interaction(env, engine, item_id, account_id, enabled, 1);
+}
+
+/* The Workshop reads (ADR 0029). Every call validates its own handles and ordinals, maps a typed status to the
+   same IllegalArgumentException/IllegalStateException split the rest of the frame uses, and answers NULL (or
+   zero) only after the exception is pending. */
+
+/* Copies a caller-supplied ordinal array into native memory. A null or empty array is "no filter", and a
+   present one that cannot be read throws and answers zero so the caller's cleanup path runs. */
+static int copy_ordinals(JNIEnv* env, jintArray values, uint32_t** out_values, uint32_t* out_count) {
+  *out_values = NULL;
+  *out_count = 0;
+  if (values == NULL) return 1;
+  jsize length = (*env)->GetArrayLength(env, values);
+  if (length <= 0) return 1;
+  uint32_t* buffer = malloc((size_t)length * sizeof(uint32_t));
+  if (buffer == NULL) {
+    throw_exception(env, "java/lang/OutOfMemoryError", "workshop content-type list");
+    return 0;
+  }
+  (*env)->GetIntArrayRegion(env, values, 0, length, (jint*)buffer);
+  if ((*env)->ExceptionCheck(env)) {
+    free(buffer);
+    return 0;
+  }
+  *out_values = buffer;
+  *out_count = (uint32_t)length;
+  return 1;
+}
+
+/* Copies a caller-supplied byte array into native memory, so the SDK borrows it only for the call. */
+static int copy_borrowed_bytes(JNIEnv* env, jbyteArray bytes, jbyte** out_bytes, size_t* out_length,
+                               const char* label) {
+  *out_bytes = NULL;
+  *out_length = 0;
+  if (bytes == NULL) return 1;
+  jsize length = (*env)->GetArrayLength(env, bytes);
+  if (length <= 0) return 1;
+  jbyte* buffer = malloc((size_t)length);
+  if (buffer == NULL) {
+    throw_exception(env, "java/lang/OutOfMemoryError", label);
+    return 0;
+  }
+  (*env)->GetByteArrayRegion(env, bytes, 0, length, buffer);
+  if ((*env)->ExceptionCheck(env)) {
+    free(buffer);
+    return 0;
+  }
+  *out_bytes = buffer;
+  *out_length = (size_t)length;
+  return 1;
+}
+
+/* Builds the tag table a search request borrows. Each tag is copied out of its Java array, so no array stays
+   pinned across the native call. A null tag entry is a caller error rather than an empty tag. */
+static int copy_tags(JNIEnv* env, jobjectArray tags, sc_workshop_search_tag** out_table,
+                     uint8_t*** out_values, uint32_t* out_count) {
+  *out_table = NULL;
+  *out_values = NULL;
+  *out_count = 0;
+  if (tags == NULL) return 1;
+  jsize count = (*env)->GetArrayLength(env, tags);
+  if (count <= 0) return 1;
+  sc_workshop_search_tag* table = calloc((size_t)count, sizeof(*table));
+  uint8_t** values = calloc((size_t)count, sizeof(*values));
+  if (table == NULL || values == NULL) {
+    free(table);
+    free(values);
+    throw_exception(env, "java/lang/OutOfMemoryError", "workshop tag list");
+    return 0;
+  }
+  *out_table = table;
+  *out_values = values;
+  *out_count = (uint32_t)count;
+  for (jsize index = 0; index < count; index++) {
+    jbyteArray tag = (jbyteArray)(*env)->GetObjectArrayElement(env, tags, index);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    if (tag == NULL) {
+      throw_argument(env, "a workshop tag must not be null");
+      return 0;
+    }
+    jsize length = (*env)->GetArrayLength(env, tag);
+    uint8_t* value = NULL;
+    if (length > 0) {
+      value = malloc((size_t)length);
+      if (value == NULL) {
+        (*env)->DeleteLocalRef(env, tag);
+        throw_exception(env, "java/lang/OutOfMemoryError", "workshop tag value");
+        return 0;
+      }
+      (*env)->GetByteArrayRegion(env, tag, 0, length, (jbyte*)value);
+      if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, tag);
+        return 0;
+      }
+    }
+    values[index] = value;
+    table[index].struct_size = (uint32_t)sizeof(sc_workshop_search_tag);
+    table[index].value = value;
+    table[index].value_length = (size_t)length;
+    (*env)->DeleteLocalRef(env, tag);
+  }
+  return 1;
+}
+
+/* Releases everything the search inputs allocated, including a partially built request: every output is
+   initialised before the loop that can fail, so one call covers the success and the failure path. */
+static void release_search_inputs(uint32_t* ordinals, jbyte* text, sc_workshop_search_tag* table,
+                                  uint8_t** tag_values, uint32_t tag_count) {
+  if (tag_values != NULL) {
+    for (uint32_t index = 0; index < tag_count; index++) free(tag_values[index]);
+    free(tag_values);
+  }
+  free(table);
+  free(text);
+  free(ordinals);
+}
+
+/* The five slots every Workshop field read answers with. */
+static jlongArray field_value_array(JNIEnv* env, const sc_workshop_field_value* value) {
+  jlong values[5] = {(jlong)value->state,  (jlong)value->source, (jlong)value->detail,
+                     (jlong)value->value,  (jlong)value->length};
+  jlongArray result = (*env)->NewLongArray(env, 5);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+  return result;
+}
+
+/* Which Workshop text copy a measured read goes through. The three calls share the frame's two-pass rule, so
+   the measure/allocate/copy path is written once. */
+enum text_copy_kind { TEXT_COPY_RESULT, TEXT_COPY_PAGE_SUMMARY, TEXT_COPY_PAGE_COMMENT };
+
+static sc_status text_copy_call(enum text_copy_kind kind, uint64_t handle, uint32_t index,
+                                uint32_t field_ordinal, uint8_t* buffer, size_t capacity,
+                                uint64_t* out_length) {
+  switch (kind) {
+    case TEXT_COPY_RESULT:
+      return sc_workshop_text_copy(handle, field_ordinal, buffer, capacity, out_length);
+    case TEXT_COPY_PAGE_SUMMARY:
+      return sc_workshop_page_text_copy(handle, index, field_ordinal, buffer, capacity, out_length);
+    default:
+      return sc_workshop_page_comment_text_copy(handle, index, field_ordinal, buffer, capacity,
+                                                out_length);
+  }
+}
+
+/* Copies one Workshop text field through the ABI's two-pass rule. The measure pass answers
+   SC_STATUS_INVALID_ARGUMENT with the byte length for a present field, SC_STATUS_OK with a zero length for an
+   absent or empty one, and SC_STATUS_INVALID_ARGUMENT with a zero length for a caller error - the caller's
+   ordinal or index rather than a length - so that last case is thrown instead of copied as empty. */
+static jbyteArray copy_text(JNIEnv* env, enum text_copy_kind kind, uint64_t handle, uint32_t index,
+                            uint32_t field_ordinal) {
+  uint64_t length = 0;
+  sc_status status = text_copy_call(kind, handle, index, field_ordinal, NULL, 0, &length);
+  if (status == SC_STATUS_OK) {
+    return (*env)->NewByteArray(env, 0);
+  }
+  if (status != SC_STATUS_INVALID_ARGUMENT) {
+    throw_status(env, status);
+    return NULL;
+  }
+  if (length == 0) {
+    throw_status(env, status);
+    return NULL;
+  }
+  if (length > (uint64_t)INT32_MAX) {
+    throw_exception(env, "java/lang/IllegalStateException", "workshop text field is too large");
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  jbyte* buffer = (*env)->GetByteArrayElements(env, result, NULL);
+  if (buffer == NULL) return NULL;
+  uint64_t written = 0;
+  status =
+      text_copy_call(kind, handle, index, field_ordinal, (uint8_t*)buffer, (size_t)length, &written);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, buffer, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  (*env)->ReleaseByteArrayElements(env, result, buffer, 0);
+  return result;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject instance, jlong engine,
+                                                        jlong item_id) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0) {
+    throw_argument(env, "a workshop details read needs a positive engine and item");
+    return 0;
+  }
+  uint64_t result = 0;
+  sc_status status = sc_workshop_details((sc_engine_handle)engine, (uint64_t)item_id, &result);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultField(JNIEnv* env, jobject instance,
+                                                            jlong result, jint field_ordinal) {
+  (void)instance;
+  if (result <= 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop field read needs a positive result and ordinal");
+    return NULL;
+  }
+  sc_workshop_field_value value = {0};
+  value.struct_size = (uint32_t)sizeof(value);
+  sc_status status = sc_workshop_field_read((uint64_t)result, (uint32_t)field_ordinal, &value);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  return field_value_array(env, &value);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultTextCopy(JNIEnv* env, jobject instance,
+                                                               jlong result, jint field_ordinal) {
+  (void)instance;
+  if (result <= 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop text copy needs a positive result and ordinal");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_RESULT, (uint64_t)result, 0, (uint32_t)field_ordinal);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultRelease(JNIEnv* env, jobject instance,
+                                                              jlong result) {
+  (void)instance;
+  if (result <= 0) {
+    throw_argument(env, "workshop result handle must be positive");
+    return;
+  }
+  sc_status status = sc_workshop_result_release((uint64_t)result);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
+    JNIEnv* env, jobject instance, jlong engine, jlong app_id, jint sort, jint trend_window,
+    jint page_size, jint page_offset, jintArray content_types, jbyteArray query_text,
+    jobjectArray tags) {
+  (void)instance;
+  if (engine <= 0 || app_id < 0 || app_id > (jlong)UINT32_MAX || page_size <= 0 ||
+      page_offset < 0) {
+    throw_argument(env, "invalid workshop search arguments");
+    return 0;
+  }
+  uint32_t* ordinals = NULL;
+  uint32_t ordinal_count = 0;
+  jbyte* text = NULL;
+  size_t text_length = 0;
+  sc_workshop_search_tag* tag_table = NULL;
+  uint8_t** tag_values = NULL;
+  uint32_t tag_count = 0;
+  jlong page = 0;
+  if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) goto cleanup;
+  if (!copy_borrowed_bytes(env, query_text, &text, &text_length, "workshop query text")) goto cleanup;
+  if (!copy_tags(env, tags, &tag_table, &tag_values, &tag_count)) goto cleanup;
+  {
+    sc_workshop_search_request request = {0};
+    request.struct_size = (uint32_t)sizeof(request);
+    request.app_id = (uint32_t)app_id;
+    request.sort = (uint32_t)sort;
+    request.trend_window = (uint32_t)trend_window;
+    request.page_size = (uint32_t)page_size;
+    request.page_offset = (uint32_t)page_offset;
+    request.content_types = ordinals;
+    request.content_type_count = ordinal_count;
+    request.query_text = (const uint8_t*)text;
+    request.query_text_length = text_length;
+    request.tags = tag_table;
+    request.tag_count = tag_count;
+    uint64_t handle = 0;
+    sc_status status = sc_workshop_search((sc_engine_handle)engine, &request, &handle);
+    if (status != SC_STATUS_OK) {
+      throw_status(env, status);
+      goto cleanup;
+    }
+    page = (jlong)handle;
+  }
+cleanup:
+  release_search_inputs(ordinals, text, tag_table, tag_values, tag_count);
+  return page;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopAuthorItems(JNIEnv* env, jobject instance,
+                                                            jlong engine, jlong author_id,
+                                                            jint page_size, jint page_offset,
+                                                            jintArray content_types) {
+  (void)instance;
+  if (engine <= 0 || author_id <= 0 || page_size <= 0 || page_offset < 0) {
+    throw_argument(env, "invalid workshop author read arguments");
+    return 0;
+  }
+  uint32_t* ordinals = NULL;
+  uint32_t ordinal_count = 0;
+  if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) {
+    release_search_inputs(ordinals, NULL, NULL, NULL, 0);
+    return 0;
+  }
+  sc_workshop_author_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.author_id = (uint64_t)author_id;
+  request.page_size = (uint32_t)page_size;
+  request.page_offset = (uint32_t)page_offset;
+  request.content_types = ordinals;
+  request.content_type_count = ordinal_count;
+  uint64_t handle = 0;
+  sc_status status = sc_workshop_author_items((sc_engine_handle)engine, &request, &handle);
+  release_search_inputs(ordinals, NULL, NULL, NULL, 0);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)handle;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPersonalItems(JNIEnv* env, jobject instance,
+                                                              jlong engine, jlong account_id,
+                                                              jint list, jint page_size,
+                                                              jint page_offset) {
+  (void)instance;
+  if (engine <= 0 || account_id <= 0 || page_size <= 0 || page_offset < 0) {
+    throw_argument(env, "invalid workshop personal read arguments");
+    return 0;
+  }
+  sc_workshop_personal_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.account_id = (uint64_t)account_id;
+  request.list = (uint32_t)list;
+  request.page_size = (uint32_t)page_size;
+  request.page_offset = (uint32_t)page_offset;
+  uint64_t handle = 0;
+  sc_status status = sc_workshop_personal_items((sc_engine_handle)engine, &request, &handle);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)handle;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopComments(JNIEnv* env, jobject instance,
+                                                         jlong engine, jlong item_id, jint sort,
+                                                         jint page_size, jint page_offset) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0 || page_size <= 0 || page_offset < 0) {
+    throw_argument(env, "invalid workshop comments read arguments");
+    return 0;
+  }
+  sc_workshop_comments_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.item_id = (uint64_t)item_id;
+  request.sort = (uint32_t)sort;
+  request.page_size = (uint32_t)page_size;
+  request.page_offset = (uint32_t)page_offset;
+  uint64_t handle = 0;
+  sc_status status = sc_workshop_comments((sc_engine_handle)engine, &request, &handle);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)handle;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageSize(JNIEnv* env, jobject instance, jlong page) {
+  (void)instance;
+  if (page <= 0) {
+    throw_argument(env, "workshop page handle must be positive");
+    return -1;
+  }
+  uint32_t count = 0;
+  sc_status status = sc_workshop_page_size((uint64_t)page, &count);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return -1;
+  }
+  return (jint)count;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageState(JNIEnv* env, jobject instance,
+                                                          jlong page) {
+  (void)instance;
+  if (page <= 0) {
+    throw_argument(env, "workshop page handle must be positive");
+    return NULL;
+  }
+  sc_workshop_search_page state = {0};
+  state.struct_size = (uint32_t)sizeof(state);
+  sc_status status = sc_workshop_page_state((uint64_t)page, &state);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[3] = {(jlong)state.next_offset, (jlong)state.total, (jlong)state.source};
+  jlongArray result = (*env)->NewLongArray(env, 3);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 3, values);
+  return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageField(JNIEnv* env, jobject instance, jlong page,
+                                                          jint index, jint field_ordinal) {
+  (void)instance;
+  if (page <= 0 || index < 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop page field read needs a positive page and ordinal");
+    return NULL;
+  }
+  sc_workshop_field_value value = {0};
+  value.struct_size = (uint32_t)sizeof(value);
+  sc_status status =
+      sc_workshop_page_field_read((uint64_t)page, (uint32_t)index, (uint32_t)field_ordinal, &value);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  return field_value_array(env, &value);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageTextCopy(JNIEnv* env, jobject instance,
+                                                             jlong page, jint index,
+                                                             jint field_ordinal) {
+  (void)instance;
+  if (page <= 0 || index < 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop page text copy needs a positive page and ordinal");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_PAGE_SUMMARY, (uint64_t)page, (uint32_t)index,
+                   (uint32_t)field_ordinal);
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageCommentField(JNIEnv* env, jobject instance,
+                                                                 jlong page, jint index,
+                                                                 jint field_ordinal) {
+  (void)instance;
+  if (page <= 0 || index < 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop comment field read needs a positive page and ordinal");
+    return NULL;
+  }
+  sc_workshop_field_value value = {0};
+  value.struct_size = (uint32_t)sizeof(value);
+  sc_status status = sc_workshop_page_comment_field_read((uint64_t)page, (uint32_t)index,
+                                                         (uint32_t)field_ordinal, &value);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  return field_value_array(env, &value);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageCommentTextCopy(JNIEnv* env, jobject instance,
+                                                                    jlong page, jint index,
+                                                                    jint field_ordinal) {
+  (void)instance;
+  if (page <= 0 || index < 0 || field_ordinal <= 0) {
+    throw_argument(env, "a workshop comment text copy needs a positive page and ordinal");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_PAGE_COMMENT, (uint64_t)page, (uint32_t)index,
+                   (uint32_t)field_ordinal);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageRelease(JNIEnv* env, jobject instance,
+                                                            jlong page) {
+  (void)instance;
+  if (page <= 0) {
+    throw_argument(env, "workshop page handle must be positive");
+    return;
+  }
+  sc_status status = sc_workshop_page_release((uint64_t)page);
+  if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
 JNIEXPORT jlong JNICALL

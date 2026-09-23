@@ -250,6 +250,205 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     }
 
     /**
+     * One Workshop field's presence, reporting source, and the state's detail (ADR 0029).
+     *
+     * [state] is a [WorkshopField] ordinal and [source] a [WorkshopSource] ordinal, so a provider that
+     * answered "unknown" stays distinct from one that cannot answer the field and from one that needs an
+     * authorization the caller lacks. [detail] carries the capability bit as a [WorkshopOperation] ordinal for
+     * [WorkshopField.UNSUPPORTED] and the requirement as a [WorkshopAuthorization] ordinal for
+     * [WorkshopField.DENIED], and is zero otherwise. A scalar field reports its number in [value]; a text
+     * field reports its byte length in [length] and is read with [WorkshopResult.text].
+     */
+    data class WorkshopFieldValue(
+        val state: Int,
+        val source: Int,
+        val detail: Int,
+        val value: Long,
+        val length: Long,
+    )
+
+    /**
+     * What a resolved Workshop page reports about itself, apart from its items.
+     *
+     * [count] bounds the item index of every [WorkshopPage] read. [nextOffset] is the cursor a caller passes as
+     * the next request's offset and is zero when the provider reported no further page; [total] is zero when no
+     * total was reported. Both are clamped by the native layer rather than wrapped. [source] is the
+     * [WorkshopSource] ordinal that answered.
+     */
+    data class WorkshopPageState(
+        val count: Int,
+        val nextOffset: Int,
+        val total: Int,
+        val source: Int,
+    )
+
+    /** A request for one item's resolved details, the shape behind [openWorkshopItem]. */
+    data class WorkshopDetailsRequest(val itemId: Long)
+
+    /**
+     * A browse or search request, carrying only what a caller knows.
+     *
+     * [appId] scopes the search to one App and zero means every App. [trendWindow] is published vocabulary, but
+     * this release can only express [WorkshopTrendWindow.DEFAULT]; any other value is refused rather than
+     * answered as a different query. [contentTypes] and [tags] are optional filters, and an empty list is the
+     * same as no filter.
+     */
+    data class WorkshopSearchRequest
+    @JvmOverloads
+    constructor(
+        val pageSize: Int,
+        val sort: Int = WorkshopSort.RELEVANCE,
+        val trendWindow: Int = WorkshopTrendWindow.DEFAULT,
+        val pageOffset: Int = 0,
+        val appId: Long = 0L,
+        val queryText: String? = null,
+        val contentTypes: List<Int> = emptyList(),
+        val tags: List<String> = emptyList(),
+    )
+
+    /** A request for one author's published items; [authorId] is the account whose profile is open. */
+    data class WorkshopAuthorRequest
+    @JvmOverloads
+    constructor(
+        val authorId: Long,
+        val pageSize: Int,
+        val pageOffset: Int = 0,
+        val contentTypes: List<Int> = emptyList(),
+    )
+
+    /**
+     * A request for the signed-in account's own Workshop items.
+     *
+     * [accountId] is both the account the list belongs to and the account the read is authorized as - an
+     * identifier the caller already holds, never a credential. [list] is a [WorkshopPersonalList] ordinal.
+     */
+    data class WorkshopPersonalRequest
+    @JvmOverloads
+    constructor(
+        val accountId: Long,
+        val list: Int,
+        val pageSize: Int,
+        val pageOffset: Int = 0,
+    )
+
+    /**
+     * A request for one item's comment page; [sort] is a [WorkshopCommentSort] ordinal.
+     *
+     * Comments take no authorization of their own, so the request carries no account.
+     */
+    data class WorkshopCommentsRequest
+    @JvmOverloads
+    constructor(
+        val itemId: Long,
+        val pageSize: Int,
+        val sort: Int = WorkshopCommentSort.NEWEST_FIRST,
+        val pageOffset: Int = 0,
+    )
+
+    /**
+     * Resolves one Workshop item (ADR 0029), returning a handle its fields are read through.
+     *
+     * The item is resolved once and held by the library until the result is closed. The provider must be
+     * installed, so an engine without one throws [IllegalStateException]; a provider that refuses the read is a
+     * typed failure, never a partial result.
+     */
+    @Synchronized
+    fun openWorkshopItem(itemId: Long): WorkshopResult {
+        require(itemId > 0) { "a workshop item needs a positive item" }
+        val handle = NativeBindings.workshopDetails(requireOpen(), itemId)
+        check(handle > 0L) { "the native workshop details read produced no handle" }
+        return WorkshopResult(handle)
+    }
+
+    /** Resolves the item a [WorkshopDetailsRequest] names. */
+    @Synchronized
+    fun openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult = openWorkshopItem(request.itemId)
+
+    /** Resolves one page of browse or search results, read through [WorkshopPage]. */
+    @Synchronized
+    fun workshopSearch(request: WorkshopSearchRequest): WorkshopPage {
+        require(request.pageSize > 0) { "a workshop search needs a positive page size" }
+        require(request.pageOffset >= 0 && request.appId >= 0) {
+            "a workshop search needs a non-negative offset and app"
+        }
+        val handle =
+            NativeBindings.workshopSearch(
+                requireOpen(),
+                request.appId,
+                request.sort,
+                request.trendWindow,
+                request.pageSize,
+                request.pageOffset,
+                request.contentTypes.toIntArray().takeIf { it.isNotEmpty() },
+                request.queryText?.toByteArray(Charsets.UTF_8),
+                request.tags.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray().takeIf { it.isNotEmpty() },
+            )
+        check(handle > 0L) { "the native workshop search produced no handle" }
+        return WorkshopPage(handle, comments = false)
+    }
+
+    /** Resolves one page of an author's published items, read through [WorkshopPage]. */
+    @Synchronized
+    fun workshopAuthorItems(request: WorkshopAuthorRequest): WorkshopPage {
+        require(request.authorId > 0) { "a workshop author read needs a positive author" }
+        require(request.pageSize > 0) { "a workshop author read needs a positive page size" }
+        require(request.pageOffset >= 0) { "a workshop author read needs a non-negative offset" }
+        val handle =
+            NativeBindings.workshopAuthorItems(
+                requireOpen(),
+                request.authorId,
+                request.pageSize,
+                request.pageOffset,
+                request.contentTypes.toIntArray().takeIf { it.isNotEmpty() },
+            )
+        check(handle > 0L) { "the native workshop author read produced no handle" }
+        return WorkshopPage(handle, comments = false)
+    }
+
+    /** Resolves one page of the signed-in account's own items, read through [WorkshopPage]. */
+    @Synchronized
+    fun workshopPersonalItems(request: WorkshopPersonalRequest): WorkshopPage {
+        require(request.accountId > 0) { "a workshop personal read needs a positive account" }
+        require(request.list > 0) { "a workshop personal read needs a defined list ordinal" }
+        require(request.pageSize > 0) { "a workshop personal read needs a positive page size" }
+        require(request.pageOffset >= 0) { "a workshop personal read needs a non-negative offset" }
+        val handle =
+            NativeBindings.workshopPersonalItems(
+                requireOpen(),
+                request.accountId,
+                request.list,
+                request.pageSize,
+                request.pageOffset,
+            )
+        check(handle > 0L) { "the native workshop personal read produced no handle" }
+        return WorkshopPage(handle, comments = false)
+    }
+
+    /**
+     * Resolves one page of an item's comments, read through [WorkshopPage].
+     *
+     * A comment page answers the [WorkshopCommentField] space, where a summary page answers
+     * [WorkshopItemField]; [WorkshopPage] routes each read to the page's own native call.
+     */
+    @Synchronized
+    fun workshopComments(request: WorkshopCommentsRequest): WorkshopPage {
+        require(request.itemId > 0) { "a workshop comments read needs a positive item" }
+        require(request.sort > 0) { "a workshop comments read needs a defined sort ordinal" }
+        require(request.pageSize > 0) { "a workshop comments read needs a positive page size" }
+        require(request.pageOffset >= 0) { "a workshop comments read needs a non-negative offset" }
+        val handle =
+            NativeBindings.workshopComments(
+                requireOpen(),
+                request.itemId,
+                request.sort,
+                request.pageSize,
+                request.pageOffset,
+            )
+        check(handle > 0L) { "the native workshop comments read produced no handle" }
+        return WorkshopPage(handle, comments = true)
+    }
+
+    /**
      * Opens a range stream over one manifest file of one depot (ADR 0028).
      *
      * The SDK resolves and authorizes the content through the open session, so the engine must report
@@ -406,6 +605,136 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
 
     private fun requireOpen(): Long =
         nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("stream is closed")
+}
+
+/**
+ * A resolved Workshop item, held until [close] (ADR 0029).
+ *
+ * The item is read one field at a time rather than flattened into one wide value, so a field the provider
+ * cannot answer keeps its own reading instead of becoming a zero. The copy ordinals [text] takes are a second
+ * numbering the ABI fixes alongside the field ordinals [field] takes.
+ */
+class WorkshopResult internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    /** Reads one item field; [ordinal] is a [WorkshopItemField] value. */
+    @Synchronized
+    fun field(ordinal: Int): SteamContentEngine.WorkshopFieldValue {
+        val values = NativeBindings.workshopResultField(requireOpen(), ordinal)
+        return SteamContentEngine.WorkshopFieldValue(
+            state = values[0].toInt(),
+            source = values[1].toInt(),
+            detail = values[2].toInt(),
+            value = values[3],
+            length = values[4],
+        )
+    }
+
+    /**
+     * Copies one text field; [ordinal] is a [WorkshopTextField] value.
+     *
+     * Returns null when the copy produced no bytes, which is the reading for a field that is absent or
+     * unavailable. An empty present value also has no bytes, so [field] is what distinguishes the two through
+     * the field's own state and length.
+     */
+    @Synchronized
+    fun text(ordinal: Int): String? {
+        val bytes = NativeBindings.workshopResultTextCopy(requireOpen(), ordinal) ?: return null
+        return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+    }
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.workshopResultRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long =
+        nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("workshop result is closed")
+}
+
+/**
+ * A resolved page of Workshop items, held until [close] (ADR 0029).
+ *
+ * A page holds either summaries or comments; the two item types have separate field spaces, so [field] and
+ * [text] answer the space that belongs to the page's own kind. [size] and [state] report the response-level
+ * readings both kinds share.
+ */
+class WorkshopPage internal constructor(
+    @Volatile private var nativeHandle: Long,
+    private val comments: Boolean,
+) : Closeable {
+    /** The page's item count, which bounds the index of every read. */
+    @Synchronized
+    fun size(): Int = NativeBindings.workshopPageSize(requireOpen())
+
+    /** The page's own readings, including the item count. */
+    @Synchronized
+    fun state(): SteamContentEngine.WorkshopPageState {
+        val handle = requireOpen()
+        val count = NativeBindings.workshopPageSize(handle)
+        val values = NativeBindings.workshopPageState(handle)
+        return SteamContentEngine.WorkshopPageState(
+            count = count,
+            nextOffset = values[0].toInt(),
+            total = values[1].toInt(),
+            source = values[2].toInt(),
+        )
+    }
+
+    /**
+     * Reads one field of the item at [index].
+     *
+     * [ordinal] is a [WorkshopItemField] value on a summary page and a [WorkshopCommentField] value on a
+     * comment page, matching the call that resolved the page.
+     */
+    @Synchronized
+    fun field(index: Int, ordinal: Int): SteamContentEngine.WorkshopFieldValue {
+        val handle = requireOpen()
+        val values =
+            if (comments) {
+                NativeBindings.workshopPageCommentField(handle, index, ordinal)
+            } else {
+                NativeBindings.workshopPageField(handle, index, ordinal)
+            }
+        return SteamContentEngine.WorkshopFieldValue(
+            state = values[0].toInt(),
+            source = values[1].toInt(),
+            detail = values[2].toInt(),
+            value = values[3],
+            length = values[4],
+        )
+    }
+
+    /**
+     * Copies one text field of the item at [index].
+     *
+     * [ordinal] is a [WorkshopTextField] value on a summary page and a [WorkshopCommentField] value on a
+     * comment page; [WorkshopCommentField.BODY] is the only comment field that carries bytes. Returns null when
+     * the copy produced no bytes, exactly as [WorkshopResult.text] does.
+     */
+    @Synchronized
+    fun text(index: Int, ordinal: Int): String? {
+        val handle = requireOpen()
+        val bytes =
+            if (comments) {
+                NativeBindings.workshopPageCommentTextCopy(handle, index, ordinal)
+            } else {
+                NativeBindings.workshopPageTextCopy(handle, index, ordinal)
+            } ?: return null
+        return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+    }
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.workshopPageRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long =
+        nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("workshop page is closed")
 }
 
 /**
@@ -616,6 +945,146 @@ object EngineCapability {
     const val WORKSHOP: Long = 1L shl 6
 }
 
+/**
+ * One bit per Workshop operation, mirroring the C constants (ADR 0029).
+ *
+ * The ordinals are append-only and the same mask is used for what a provider advertises and what this ABI can
+ * call, so a host gates on the intersection through
+ * [SteamContentEngine.WorkshopCapabilities.providerSupports] and
+ * [SteamContentEngine.WorkshopCapabilities.abiSupports].
+ */
+object WorkshopOperation {
+    const val DETAILS: Long = 1L shl 0
+    const val SEARCH: Long = 1L shl 1
+    const val AUTHOR_ITEMS: Long = 1L shl 2
+    const val PERSONAL_ITEMS: Long = 1L shl 3
+    const val COMMENTS: Long = 1L shl 4
+    const val SET_SUBSCRIBED: Long = 1L shl 5
+    const val SET_FAVORITED: Long = 1L shl 6
+}
+
+/** The presence state of a Workshop field, mirroring the C ordinals (ADR 0029). */
+object WorkshopField {
+    const val VALUE: Int = 1
+    const val UNKNOWN: Int = 2
+    const val UNSUPPORTED: Int = 3
+    const val DENIED: Int = 4
+}
+
+/** The logical source that reported a Workshop field or response. */
+object WorkshopSource {
+    const val NONE: Int = 0
+    const val WEB_API: Int = 1
+    const val COMMUNITY: Int = 2
+    const val UNIFIED_MESSAGES: Int = 3
+    const val SYNTHETIC: Int = 4
+}
+
+/** What a [WorkshopField.DENIED] field requires, carried as `detail`. */
+object WorkshopAuthorization {
+    const val NONE: Int = 0
+    const val SIGNED_IN: Int = 1
+    const val ACCOUNT_OWNER: Int = 2
+    const val ITEM_AUTHOR: Int = 3
+}
+
+/** One resolved item's field ordinals, the rows of the ADR 0029 details table. */
+object WorkshopItemField {
+    const val ITEM: Int = 1
+    const val APP: Int = 2
+    const val CONTENT_TYPE: Int = 3
+    const val TITLE: Int = 4
+    const val AUTHOR: Int = 5
+    const val PREVIEW_URL: Int = 6
+    const val TAG_COUNT: Int = 7
+    const val SUBSCRIPTIONS: Int = 8
+    const val FAVOURITES: Int = 9
+    const val UPDATED_AT: Int = 10
+    const val DESCRIPTION: Int = 11
+    const val CREATED_AT: Int = 12
+    const val FILE_SIZE: Int = 13
+    const val VISIBILITY: Int = 14
+    const val SUBSCRIBED: Int = 15
+    const val FAVOURITED: Int = 16
+}
+
+/** The text-copy ordinals, a second numbering the ADR fixes alongside [WorkshopItemField]. */
+object WorkshopTextField {
+    const val TITLE: Int = 1
+    const val DESCRIPTION: Int = 2
+    const val PREVIEW_URL: Int = 3
+}
+
+/** A comment's field ordinals; [BODY] is also the comment text-copy ordinal. */
+object WorkshopCommentField {
+    const val ID: Int = 1
+    const val ITEM: Int = 2
+    const val AUTHOR: Int = 3
+    const val BODY: Int = 4
+    const val CREATED_AT: Int = 5
+    const val UPDATED_AT: Int = 6
+}
+
+/** How a browse or search response is ordered, append-only. */
+object WorkshopSort {
+    const val RELEVANCE: Int = 1
+    const val MOST_RECENT: Int = 2
+    const val LAST_UPDATED: Int = 3
+    const val MOST_SUBSCRIBED: Int = 4
+    const val MOST_FAVORITED: Int = 5
+    const val MOST_POPULAR: Int = 6
+}
+
+/**
+ * The trend window a browse or search request asks for.
+ *
+ * This release publishes the vocabulary but can only express [DEFAULT]; every other value is refused with a
+ * typed failure rather than answered as a different query.
+ */
+object WorkshopTrendWindow {
+    const val DEFAULT: Int = 0
+    const val DAY: Int = 1
+    const val WEEK: Int = 2
+    const val MONTH: Int = 3
+    const val YEAR: Int = 4
+    const val ALL_TIME: Int = 5
+}
+
+/** The personal-content collection a personal-items request asks for, append-only. */
+object WorkshopPersonalList {
+    const val PUBLISHED: Int = 1
+    const val SUBSCRIBED: Int = 2
+    const val FAVORITED: Int = 3
+}
+
+/** The ordering a comments request asks for, a separate space from [WorkshopSort]. */
+object WorkshopCommentSort {
+    const val OLDEST_FIRST: Int = 1
+    const val NEWEST_FIRST: Int = 2
+}
+
+/** What kind of Workshop content an item is, in the same numbering a content-type filter and read share. */
+object WorkshopContentType {
+    const val ITEM: Int = 1
+    const val COLLECTION: Int = 2
+    const val ARTWORK: Int = 3
+    const val VIDEO: Int = 4
+    const val SCREENSHOT: Int = 5
+    const val GUIDE: Int = 6
+    const val INTEGRATED_GUIDE: Int = 7
+    const val CONTROLLER_BINDING: Int = 8
+    const val GAME_MANAGED_ITEM: Int = 9
+}
+
+/** An item's visibility, as a field read reports it. */
+object WorkshopVisibility {
+    const val ANY: Int = 1
+    const val PUBLIC: Int = 2
+    const val FRIENDS_ONLY: Int = 3
+    const val PRIVATE: Int = 4
+    const val UNLISTED: Int = 5
+}
+
 /** Session operation bits, mirroring the C constants (ADR 0025). */
 object SessionCapabilityBits {
     const val STATE: Long = 1L shl 0
@@ -793,6 +1262,49 @@ internal object NativeBindings {
         accountId: Long,
         enabled: Boolean,
     ): LongArray
+    @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
+    @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
+    @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
+    @JvmSynthetic external fun workshopResultRelease(result: Long)
+    @JvmSynthetic external fun workshopSearch(
+        engine: Long,
+        appId: Long,
+        sort: Int,
+        trendWindow: Int,
+        pageSize: Int,
+        pageOffset: Int,
+        contentTypes: IntArray?,
+        queryText: ByteArray?,
+        tags: Array<ByteArray>?,
+    ): Long
+    @JvmSynthetic external fun workshopAuthorItems(
+        engine: Long,
+        authorId: Long,
+        pageSize: Int,
+        pageOffset: Int,
+        contentTypes: IntArray?,
+    ): Long
+    @JvmSynthetic external fun workshopPersonalItems(
+        engine: Long,
+        accountId: Long,
+        list: Int,
+        pageSize: Int,
+        pageOffset: Int,
+    ): Long
+    @JvmSynthetic external fun workshopComments(
+        engine: Long,
+        itemId: Long,
+        sort: Int,
+        pageSize: Int,
+        pageOffset: Int,
+    ): Long
+    @JvmSynthetic external fun workshopPageSize(page: Long): Int
+    @JvmSynthetic external fun workshopPageState(page: Long): LongArray
+    @JvmSynthetic external fun workshopPageField(page: Long, index: Int, fieldOrdinal: Int): LongArray
+    @JvmSynthetic external fun workshopPageTextCopy(page: Long, index: Int, fieldOrdinal: Int): ByteArray?
+    @JvmSynthetic external fun workshopPageCommentField(page: Long, index: Int, fieldOrdinal: Int): LongArray
+    @JvmSynthetic external fun workshopPageCommentTextCopy(page: Long, index: Int, fieldOrdinal: Int): ByteArray?
+    @JvmSynthetic external fun workshopPageRelease(page: Long)
     @JvmSynthetic external fun streamCreate(bytes: ByteArray): Long
     @JvmSynthetic external fun streamOpen(
         engine: Long,

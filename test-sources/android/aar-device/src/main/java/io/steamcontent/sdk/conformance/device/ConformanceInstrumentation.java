@@ -17,6 +17,8 @@ import io.steamcontent.sdk.TaskEventKind;
 import io.steamcontent.sdk.SteamChunkCodec;
 import io.steamcontent.sdk.SteamDownloadTask;
 import io.steamcontent.sdk.SteamContentEngine;
+import io.steamcontent.sdk.WorkshopItemField;
+import io.steamcontent.sdk.WorkshopResult;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -547,10 +549,12 @@ public final class ConformanceInstrumentation extends Instrumentation {
                 return "SC_ANDROID_DATA_PLANE_FAILED stage=open";
             }
             // The Workshop family reports a provider mask and the ABI's own implemented mask; a session-backed
-            // engine must answer both, and a host gates on their intersection.
+            // engine must answer both, and a host gates on their intersection. The report is kept for the read
+            // section below, which the same gate decides whether to attempt.
+            SteamContentEngine.WorkshopCapabilities capabilities = null;
             StringBuilder workshop = new StringBuilder();
             try {
-                SteamContentEngine.WorkshopCapabilities capabilities = engine.workshopCapabilities();
+                capabilities = engine.workshopCapabilities();
                 workshop.append(
                     "SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x" +
                     Long.toHexString(capabilities.getProvider()) +
@@ -587,6 +591,32 @@ public final class ConformanceInstrumentation extends Instrumentation {
                 Log.i(TAG, "SC_ANDROID_WORKSHOP_VALIDATION outcome=accepted");
             } catch (IllegalArgumentException expected) {
                 Log.i(TAG, "SC_ANDROID_WORKSHOP_VALIDATION outcome=rejected");
+            }
+            // The read surface: the capability report above gates it, details resolves one fixed synthetic item
+            // into a result handle, and each field is then read one at a time. Without live credentials the
+            // provider refuses before any network work, so a typed refusal is the expected reading on this
+            // loopback route; a provider that can serve the read reports how many fields the table answered.
+            if (capabilities == null) {
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_READ outcome=unavailable");
+            } else {
+                try (WorkshopResult item = engine.openWorkshopItem(9_000_000_001L)) {
+                    int fields = 0;
+                    for (
+                        int ordinal = WorkshopItemField.ITEM;
+                        ordinal <= WorkshopItemField.FAVOURITED;
+                        ordinal++
+                    ) {
+                        item.field(ordinal);
+                        fields++;
+                    }
+                    Log.i(TAG, "SC_ANDROID_WORKSHOP_READ outcome=read fields=" + fields);
+                } catch (Throwable failure) {
+                    Log.i(
+                        TAG,
+                        "SC_ANDROID_WORKSHOP_READ outcome=refused reason=" +
+                        failure.getClass().getSimpleName()
+                    );
+                }
             }
             SteamDownloadTask task = engine.startDownload(7L, 8L, 0L);
             long deadline = System.currentTimeMillis() + 20_000L;

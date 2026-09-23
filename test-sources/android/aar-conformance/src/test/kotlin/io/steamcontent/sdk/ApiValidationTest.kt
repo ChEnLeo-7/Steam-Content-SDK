@@ -62,4 +62,32 @@ class ApiValidationTest {
         assertEquals(1L shl 2, EngineCapability.SESSION)
         assertEquals(1L shl 6, EngineCapability.WORKSHOP)
     }
+
+    @Test
+    fun workshopConstantsMatchTheCAbi() {
+        assertEquals(1L shl 0, WorkshopOperation.DETAILS)
+        assertEquals(1L shl 4, WorkshopOperation.COMMENTS)
+        assertEquals(1L shl 6, WorkshopOperation.SET_FAVORITED)
+        assertEquals(1, WorkshopField.VALUE)
+        assertEquals(4, WorkshopField.DENIED)
+        assertEquals(3, WorkshopAuthorization.ITEM_AUTHOR)
+        assertEquals(4, WorkshopSource.SYNTHETIC)
+        // The item table and the text-copy table are separate numberings on the same fields.
+        assertEquals(1, WorkshopItemField.ITEM)
+        assertEquals(16, WorkshopItemField.FAVOURITED)
+        assertEquals(4, WorkshopItemField.TITLE)
+        assertEquals(1, WorkshopTextField.TITLE)
+        assertEquals(11, WorkshopItemField.DESCRIPTION)
+        assertEquals(2, WorkshopTextField.DESCRIPTION)
+        assertEquals(6, WorkshopItemField.PREVIEW_URL)
+        assertEquals(3, WorkshopTextField.PREVIEW_URL)
+        assertEquals(4, WorkshopCommentField.BODY)
+        assertEquals(6, WorkshopCommentField.UPDATED_AT)
+        assertEquals(1, WorkshopSort.RELEVANCE)
+        assertEquals(0, WorkshopTrendWindow.DEFAULT)
+        assertEquals(3, WorkshopPersonalList.FAVORITED)
+        assertEquals(2, WorkshopCommentSort.NEWEST_FIRST)
+        assertEquals(9, WorkshopContentType.GAME_MANAGED_ITEM)
+        assertEquals(4, WorkshopVisibility.PRIVATE)
+    }
 }
