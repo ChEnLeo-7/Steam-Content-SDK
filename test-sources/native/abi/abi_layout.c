@@ -123,6 +123,44 @@ _Static_assert(offsetof(sc_workshop_capability_report, abi) == 16,
 _Static_assert(offsetof(sc_workshop_capability_report, known) == 24,
                "sc_workshop_capabilities.known offset changed");
 
+_Static_assert(sizeof(sc_workshop_search_tag) == 24, "sc_workshop_search_tag layout changed");
+_Static_assert(offsetof(sc_workshop_search_tag, value) == 8,
+               "sc_workshop_search_tag.value offset changed");
+_Static_assert(offsetof(sc_workshop_search_tag, value_length) == 16,
+               "sc_workshop_search_tag.value_length offset changed");
+
+_Static_assert(sizeof(sc_workshop_search_request) == 80, "sc_workshop_search_request layout changed");
+_Static_assert(offsetof(sc_workshop_search_request, app_id) == 8,
+               "sc_workshop_search_request.app_id offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, sort) == 12,
+               "sc_workshop_search_request.sort offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, trend_window) == 16,
+               "sc_workshop_search_request.trend_window offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, page_size) == 20,
+               "sc_workshop_search_request.page_size offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, page_offset) == 24,
+               "sc_workshop_search_request.page_offset offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, content_types) == 32,
+               "sc_workshop_search_request.content_types offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, content_type_count) == 40,
+               "sc_workshop_search_request.content_type_count offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, query_text) == 48,
+               "sc_workshop_search_request.query_text offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, query_text_length) == 56,
+               "sc_workshop_search_request.query_text_length offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, tags) == 64,
+               "sc_workshop_search_request.tags offset changed");
+_Static_assert(offsetof(sc_workshop_search_request, tag_count) == 72,
+               "sc_workshop_search_request.tag_count offset changed");
+
+_Static_assert(sizeof(sc_workshop_search_page) == 24, "sc_workshop_search_page layout changed");
+_Static_assert(offsetof(sc_workshop_search_page, next_offset) == 8,
+               "sc_workshop_search_page.next_offset offset changed");
+_Static_assert(offsetof(sc_workshop_search_page, total) == 12,
+               "sc_workshop_search_page.total offset changed");
+_Static_assert(offsetof(sc_workshop_search_page, source) == 16,
+               "sc_workshop_search_page.source offset changed");
+
 _Static_assert(sizeof(sc_stream_request) == 64, "sc_stream_request layout changed");
 _Static_assert(offsetof(sc_stream_request, app_id) == 8, "sc_stream_request.app_id offset changed");
 _Static_assert(offsetof(sc_stream_request, file_path) == 32,

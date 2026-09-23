@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 9,
+  SC_ABI_MINOR = 10,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -371,6 +371,32 @@ enum {
   SC_WORKSHOP_ITEM_FAVOURITED = 16,
 };
 
+/* One resolved item's summary rows, which are also a page item's field space: `sc_workshop_page_field_read`
+   reads SC_WORKSHOP_ITEM_ITEM through SC_WORKSHOP_ITEM_UPDATED_AT on a page item, and the same four-state
+   SC_WORKSHOP_FIELD_* mapping. The detail-only rows (11 through 16) have no meaning for a summary. */
+
+/* How a browse or search response is ordered, append-only. A host sends one of these in a search request. */
+enum {
+  SC_WORKSHOP_SORT_RELEVANCE = 1,
+  SC_WORKSHOP_SORT_MOST_RECENT = 2,
+  SC_WORKSHOP_SORT_LAST_UPDATED = 3,
+  SC_WORKSHOP_SORT_MOST_SUBSCRIBED = 4,
+  SC_WORKSHOP_SORT_MOST_FAVORITED = 5,
+  SC_WORKSHOP_SORT_MOST_POPULAR = 6,
+};
+
+/* The trend window a browse or search request asks for. Zero is the provider's own default for the requested
+   ranking; every other number is reserved vocabulary this release defines but cannot express, so a request
+   carrying one is refused with SC_STATUS_UNSUPPORTED rather than answered by a different query. */
+enum {
+  SC_WORKSHOP_TREND_DEFAULT = 0,
+  SC_WORKSHOP_TREND_DAY = 1,
+  SC_WORKSHOP_TREND_WEEK = 2,
+  SC_WORKSHOP_TREND_MONTH = 3,
+  SC_WORKSHOP_TREND_YEAR = 4,
+  SC_WORKSHOP_TREND_ALL_TIME = 5,
+};
+
 /* One field's presence, its reporting source, and the state's detail: the capability ordinal for
    SC_WORKSHOP_FIELD_UNSUPPORTED, the authorization ordinal for SC_WORKSHOP_FIELD_DENIED, zero otherwise. A
    host renders those three cases differently, which is why they are separate numbers rather than "absent". */
@@ -431,10 +457,76 @@ typedef struct sc_workshop_field_value {
   uint64_t length;
 } sc_workshop_field_value;
 
+/* One tag in a search request: a pointer into caller memory and its byte length. The list is an array of
+   these rather than one packed blob, so the SDK never guesses at a separator a tag could contain. */
+typedef struct sc_workshop_search_tag {
+  uint32_t struct_size;
+  uint32_t reserved;
+  const uint8_t* value;
+  size_t value_length;
+} sc_workshop_search_tag;
+
+/* Versioned Workshop browse/search request, carrying only what a host knows. `app_id` is the App to filter
+   by and zero means every App. `sort` is an SC_WORKSHOP_SORT_* ordinal, `trend_window` an
+   SC_WORKSHOP_TREND_* ordinal, and `content_types` an array of content-type ordinals (the values the
+   content-type field reads report); zero of them means no content-type restriction. `query_text` is absent
+   when its length is zero. `page_offset` and `page_size` are the cursor the response starts at and the hard
+   ceiling on its item count, so the provider may answer with fewer items at the end of a result set. The
+   whole struct is required. */
+typedef struct sc_workshop_search_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t app_id;
+  uint32_t sort;
+  uint32_t trend_window;
+  uint32_t page_size;
+  uint32_t page_offset;
+  const uint32_t* content_types;
+  uint32_t content_type_count;
+  uint32_t reserved2;
+  const uint8_t* query_text;
+  size_t query_text_length;
+  const sc_workshop_search_tag* tags;
+  uint32_t tag_count;
+  uint32_t reserved3;
+} sc_workshop_search_request;
+
+/* One resolved page of summaries, reported after the page has already been read. `next_offset` is the cursor
+   a host passes as the next request's `page_offset`, and is zero when the provider reported no further page;
+   `total` is the result set's total item count, zero when the provider reported none; `source` is the
+   SC_WORKSHOP_SOURCE_* ordinal that answered the search. */
+typedef struct sc_workshop_search_page {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t next_offset;
+  uint32_t total;
+  uint32_t source;
+  uint32_t reserved2;
+} sc_workshop_search_page;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
 SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, uint64_t* out_result);
+/* Resolves one page of summaries into a page handle, read item by item with sc_workshop_page_field_read. The
+   handle is retired with sc_workshop_page_release, and releasing the engine that produced it retires it too.
+   Reports SC_STATUS_UNSUPPORTED without a Workshop provider. */
+SC_API sc_status sc_workshop_search(sc_engine_handle engine, const sc_workshop_search_request* request,
+                                    uint64_t* out_page);
+/* Reports a resolved page's item count, which bounds the item index of the two page reads. */
+SC_API sc_status sc_workshop_page_size(uint64_t page, uint32_t* out_count);
+/* Reports the page's own readings: the cursor for the next page, the result set's total, and the
+   SC_WORKSHOP_SOURCE_* ordinal that answered. Zero means "no further page", "no total", or "unavailable". */
+SC_API sc_status sc_workshop_page_state(uint64_t page, sc_workshop_search_page* out);
+/* Reads one SC_WORKSHOP_ITEM_* summary field of one item in a resolved page. Only the summary rows a page
+   carries are defined, and an item index outside the page's count is a caller error. */
+SC_API sc_status sc_workshop_page_field_read(uint64_t page, uint32_t index, uint32_t field_ordinal,
+                                             sc_workshop_field_value* out);
+/* Copies one SC_WORKSHOP_TEXT_* field of one item in a resolved page, through the same two-pass rule
+   sc_workshop_text_copy follows. */
+SC_API sc_status sc_workshop_page_text_copy(uint64_t page, uint32_t index, uint32_t field_ordinal,
+                                            uint8_t* buffer, size_t capacity, uint64_t* out_length);
+SC_API sc_status sc_workshop_page_release(uint64_t page);
 SC_API sc_status sc_workshop_field_read(uint64_t result,
                                         uint32_t field_ordinal,
                                         sc_workshop_field_value* out);

@@ -1,18 +1,20 @@
-//! The Workshop family's negotiation surface and first read operation (ADR 0029).
+//! The Workshop family's negotiation surface and its read operations (ADR 0029).
 //!
 //! The Workshop scope note fixes what the product actually calls, and the Rust half of every one of those
 //! operations already exists in `sc-workshop`. The host-facing ABI grows one operation at a time, so this
 //! release lands the call a host needs *first* - what the installed provider can serve and what this ABI can
-//! actually call today - and then `details`, the one read that fixes the shape every later read follows. A
-//! host gates on the intersection instead of discovering a gap when a screen opens.
+//! actually call today - and then the reads: `details` (one item), and `search` (the first paged one). A host
+//! gates on the intersection instead of discovering a gap when a screen opens.
 //!
-//! `details` resolves one item into a process-local result handle. The host then reads one field at a time
-//! through `sc_workshop_field_read`, which is what lets a field be added later as one ordinal plus one match
-//! arm rather than as growth in every caller's struct, and copies a text field through the frame's existing
+//! `details` resolves one item into a process-local result handle, and `search` resolves one page of
+//! summaries into a page handle. The host then reads one field at a time through `sc_workshop_field_read` or
+//! `sc_workshop_page_field_read`, which is what lets a field be added later as one ordinal plus one match arm
+//! rather than as growth in every caller's struct, and copies a text field through the frame's existing
 //! two-pass convention. A field the provider cannot answer is a reading, not a missing value, so the ABI
-//! keeps the core's four `Field<T>` states instead of flattening them.
+//! keeps the core's four `Field<T>` states instead of flattening them, and a page's item ordinal is the same
+//! identity ordering the details table fixes.
 
-use sc_content::{Field, SourceReport, WorkshopCapability, WorkshopDetail};
+use sc_content::{Field, SourceReport, WorkshopCapability, WorkshopDetail, WorkshopSummary};
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -45,9 +47,10 @@ const KNOWN: u64 = workshop_capability::DETAILS
 ///
 /// This is deliberately separate from what the provider supports: the family bit stays unset and a host sees
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
-/// `details` joins the two mutations here in the same release that lands its call, so the mask never
-/// advertises an operation the library cannot serve.
+/// `details` and `search` join the two mutations here in the same release that lands each call, so the mask
+/// never advertises an operation the library cannot serve.
 const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
+    | workshop_capability::SEARCH
     | workshop_capability::SET_SUBSCRIBED
     | workshop_capability::SET_FAVORITED;
 
@@ -205,6 +208,36 @@ pub mod workshop_visibility {
     pub const UNLISTED: u32 = 5;
 }
 
+/// How a browse or search response is ordered, in the core enum's declared order.
+///
+/// These numbers are request vocabulary rather than readings: a host sends one and the SDK maps it to the
+/// ranking the provider can express. They are append-only, so a new ranking takes the next number.
+pub mod workshop_sort {
+    pub const RELEVANCE: u32 = 1;
+    pub const MOST_RECENT: u32 = 2;
+    pub const LAST_UPDATED: u32 = 3;
+    pub const MOST_SUBSCRIBED: u32 = 4;
+    pub const MOST_FAVORITED: u32 = 5;
+    pub const MOST_POPULAR: u32 = 6;
+}
+
+/// The trend window a browse or search request asks for, as an interval before now.
+///
+/// The product's browse surface carries a trend window alongside the sort, and `sc_workshop_sort::MOST_POPULAR`
+/// is the core's trend ranking. This release publishes the vocabulary, but the core's `WorkshopQuery` has no
+/// window field yet, so only [`workshop_trend_window::DEFAULT`] is accepted: a window the SDK cannot still be
+/// holding would make the response a different query than the one the host asked for. The numbering is
+/// one-based and append-only, so a later release that can express a window keeps these meanings.
+pub mod workshop_trend_window {
+    /// No window restriction: the provider's own default for the requested ranking.
+    pub const DEFAULT: u32 = 0;
+    pub const DAY: u32 = 1;
+    pub const WEEK: u32 = 2;
+    pub const MONTH: u32 = 3;
+    pub const YEAR: u32 = 4;
+    pub const ALL_TIME: u32 = 5;
+}
+
 /// One field's presence, its reporting source, and the state's detail.
 ///
 /// `detail` carries the capability ordinal for [`workshop_field::UNSUPPORTED`] and the authorization
@@ -340,6 +373,53 @@ mod tests {
         assert_eq!(workshop_text_field::DESCRIPTION, 2);
         assert_eq!(workshop_item_field::PREVIEW_URL, 6);
         assert_eq!(workshop_text_field::PREVIEW_URL, 3);
+    }
+
+    /// The request vocabulary a host sends is append-only too, so the numbers an earlier host stored keep
+    /// their meaning. Sort and the content-type filter are one-based; the trend window is the one space
+    /// whose first number is zero, because zero is itself a meaning.
+    #[test]
+    fn the_request_vocabulary_is_contiguous_and_one_based() {
+        let sorts = [
+            workshop_sort::RELEVANCE,
+            workshop_sort::MOST_RECENT,
+            workshop_sort::LAST_UPDATED,
+            workshop_sort::MOST_SUBSCRIBED,
+            workshop_sort::MOST_FAVORITED,
+            workshop_sort::MOST_POPULAR,
+        ];
+        for (index, sort) in sorts.iter().enumerate() {
+            assert_eq!(*sort, u32::try_from(index + 1).unwrap());
+        }
+        let content_types = [
+            workshop_content_type::ITEM,
+            workshop_content_type::COLLECTION,
+            workshop_content_type::ARTWORK,
+            workshop_content_type::VIDEO,
+            workshop_content_type::SCREENSHOT,
+            workshop_content_type::GUIDE,
+            workshop_content_type::INTEGRATED_GUIDE,
+            workshop_content_type::CONTROLLER_BINDING,
+            workshop_content_type::GAME_MANAGED_ITEM,
+        ];
+        for (index, kind) in content_types.iter().enumerate() {
+            assert_eq!(*kind, u32::try_from(index + 1).unwrap());
+        }
+        let windows = [
+            workshop_trend_window::DAY,
+            workshop_trend_window::WEEK,
+            workshop_trend_window::MONTH,
+            workshop_trend_window::YEAR,
+            workshop_trend_window::ALL_TIME,
+        ];
+        for (index, window) in windows.iter().enumerate() {
+            assert_eq!(*window, u32::try_from(index + 1).unwrap());
+        }
+        assert_eq!(workshop_trend_window::DEFAULT, 0);
+        // The content-type filter and the content-type field read are one numbering, so a host that filters
+        // by a content type and a host that reads one back speak the same numbers.
+        assert_eq!(workshop_content_type::ITEM, 1);
+        assert_eq!(workshop_item_field::CONTENT_TYPE, 3);
     }
 }
 
@@ -690,6 +770,21 @@ pub unsafe extern "C" fn sc_workshop_field_read(
 struct FieldReading(ScWorkshopFieldValue);
 
 impl FieldReading {
+    /// The "nothing reported yet" reading a field arm starts from.
+    fn new() -> Self {
+        Self(ScWorkshopFieldValue::default())
+    }
+
+    /// The identity a resolution already matched. The core wraps no `Field` around it, so it is present
+    /// whenever the handle exists and its source is the source that answered the resolution.
+    fn identity(value: u64, response_source: u32) -> Self {
+        let mut reading = Self::new();
+        reading.0.state = workshop_field::VALUE;
+        reading.0.source = response_source;
+        reading.0.value = value;
+        reading
+    }
+
     fn into_value(self) -> ScWorkshopFieldValue {
         self.0
     }
@@ -726,7 +821,7 @@ impl FieldReading {
     }
 
     /// Reads a text field, which has a byte length instead of a value and is copied with
-    /// [`sc_workshop_text_copy`].
+    /// [`sc_workshop_text_copy`] or [`sc_workshop_page_text_copy`].
     fn set_text<T>(&mut self, field: &Field<T>, fallback: u32)
     where
         T: AsRef<str>,
@@ -743,89 +838,132 @@ impl FieldReading {
     }
 }
 
-/// The whole of the `details` field table: one ordinal in, one versioned reading out.
+/// The summary rows of the field table: one ordinal in, one versioned reading out.
 ///
-/// Every arm goes through [`FieldReading`], so the four presence states, the source that reported them, and
-/// the state's detail are mapped in exactly one place and a new field is one ordinal plus one arm.
-fn field_of(
-    detail: &WorkshopDetail,
+/// This is the half of the table that a page's [`WorkshopSummary`] actually carries, and both reads share it:
+/// `details` reaches it through [`field_of`] and a page item through [`sc_workshop_page_field_read`]. Every
+/// arm goes through [`FieldReading`], so the four presence states, the source that reported them, and the
+/// state's detail are mapped in exactly one place and a new field is one ordinal plus one arm.
+fn summary_field(
+    summary: &WorkshopSummary,
     response_source: u32,
     field_ordinal: u32,
 ) -> Result<ScWorkshopFieldValue, ScStatus> {
-    let summary = &detail.summary;
-    let mut reading = FieldReading(ScWorkshopFieldValue::default());
-    match field_ordinal {
-        workshop_item_field::ITEM => {
-            // The item's identity is the one field the core does not wrap in a `Field`, because the
-            // resolution already matched it; it is present whenever the handle exists, and its source is the
-            // source that answered the resolution.
-            reading.0.state = workshop_field::VALUE;
-            reading.0.source = response_source;
-            reading.0.value = summary.id.get();
-        }
+    let reading = match field_ordinal {
+        workshop_item_field::ITEM => FieldReading::identity(summary.id.get(), response_source),
         workshop_item_field::APP => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.app_id, response_source, |app| Some(app.get()));
+            reading
         }
         workshop_item_field::CONTENT_TYPE => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.content_type, response_source, |kind| {
                 Some(content_type_ordinal(*kind))
             });
+            reading
         }
-        workshop_item_field::TITLE => reading.set_text(&summary.title, response_source),
+        workshop_item_field::TITLE => {
+            let mut reading = FieldReading::new();
+            reading.set_text(&summary.title, response_source);
+            reading
+        }
         workshop_item_field::AUTHOR => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.author_id, response_source, |id| Some(id.get()));
+            reading
         }
-        workshop_item_field::PREVIEW_URL => reading.set_text(&summary.preview_url, response_source),
+        workshop_item_field::PREVIEW_URL => {
+            let mut reading = FieldReading::new();
+            reading.set_text(&summary.preview_url, response_source);
+            reading
+        }
         workshop_item_field::TAG_COUNT => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.tags, response_source, |tags| {
                 Some(tags.len() as u64)
             });
+            reading
         }
         workshop_item_field::SUBSCRIPTIONS => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.subscriptions, response_source, |count| {
                 Some(*count)
             });
+            reading
         }
         workshop_item_field::FAVOURITES => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.favorites, response_source, |count| Some(*count));
+            reading
         }
         workshop_item_field::UPDATED_AT => {
+            let mut reading = FieldReading::new();
             reading.set(&summary.updated_at_unix_ms, response_source, |stamp| {
                 Some(*stamp)
             });
-        }
-        workshop_item_field::DESCRIPTION => reading.set_text(&detail.description, response_source),
-        workshop_item_field::CREATED_AT => {
-            reading.set(&detail.created_at_unix_ms, response_source, |stamp| {
-                Some(*stamp)
-            });
-        }
-        workshop_item_field::FILE_SIZE => {
-            reading.set(&detail.file_size, response_source, |size| Some(*size));
-        }
-        workshop_item_field::VISIBILITY => {
-            // The core's filter vocabulary covers one case the ABI's does not (any visibility), so a value
-            // that has no ordinal is reported as unknown rather than as an invented number.
-            reading.set(&detail.visibility, response_source, |visibility| {
-                visibility_ordinal(*visibility)
-            });
-        }
-        workshop_item_field::SUBSCRIBED => {
-            reading.set(&detail.interaction.subscribed, response_source, |value| {
-                Some(u64::from(*value))
-            });
-        }
-        workshop_item_field::FAVOURITED => {
-            reading.set(&detail.interaction.favorited, response_source, |value| {
-                Some(u64::from(*value))
-            });
+            reading
         }
         _ => {
             set_error("workshop field ordinal is not defined by this release");
             return Err(ScStatus::InvalidArgument);
         }
-    }
+    };
     Ok(reading.into_value())
+}
+
+/// The whole `details` field table: the summary rows, then the rows only a resolved item carries.
+///
+/// The summary half is [`summary_field`], so the ordinals a page item shares with an item are read through
+/// exactly the same arm as the details operation reads them.
+fn field_of(
+    detail: &WorkshopDetail,
+    response_source: u32,
+    field_ordinal: u32,
+) -> Result<ScWorkshopFieldValue, ScStatus> {
+    match field_ordinal {
+        workshop_item_field::DESCRIPTION => {
+            let mut reading = FieldReading::new();
+            reading.set_text(&detail.description, response_source);
+            Ok(reading.into_value())
+        }
+        workshop_item_field::CREATED_AT => {
+            let mut reading = FieldReading::new();
+            reading.set(&detail.created_at_unix_ms, response_source, |stamp| {
+                Some(*stamp)
+            });
+            Ok(reading.into_value())
+        }
+        workshop_item_field::FILE_SIZE => {
+            let mut reading = FieldReading::new();
+            reading.set(&detail.file_size, response_source, |size| Some(*size));
+            Ok(reading.into_value())
+        }
+        workshop_item_field::VISIBILITY => {
+            let mut reading = FieldReading::new();
+            // The core's filter vocabulary covers one case the ABI's does not (any visibility), so a value
+            // that has no ordinal is reported as unknown rather than as an invented number.
+            reading.set(&detail.visibility, response_source, |visibility| {
+                visibility_ordinal(*visibility)
+            });
+            Ok(reading.into_value())
+        }
+        workshop_item_field::SUBSCRIBED => {
+            let mut reading = FieldReading::new();
+            reading.set(&detail.interaction.subscribed, response_source, |value| {
+                Some(u64::from(*value))
+            });
+            Ok(reading.into_value())
+        }
+        workshop_item_field::FAVOURITED => {
+            let mut reading = FieldReading::new();
+            reading.set(&detail.interaction.favorited, response_source, |value| {
+                Some(u64::from(*value))
+            });
+            Ok(reading.into_value())
+        }
+        other => summary_field(&detail.summary, response_source, other),
+    }
 }
 
 /// Copies one text field of a resolved item into caller-owned memory.
@@ -876,22 +1014,7 @@ pub unsafe extern "C" fn sc_workshop_text_copy(
             return invalid_handle("workshop result");
         };
         let text = field_text_for(&entry.detail, field_ordinal);
-        let bytes = text.map_or(&[][..], str::as_bytes);
-        let count = bytes.len().min(capacity);
-        if count != 0 {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count) };
-        }
-        unsafe { *out_length = bytes.len() as u64 };
-        // The status mirrors `sc_last_error_message`: a field that is not present has nothing to copy and
-        // succeeds with a zero length, while a present field whose bytes did not fit - including the
-        // zero-capacity measure pass - reports the length and answers `INVALID_ARGUMENT` so a caller knows
-        // to pass a buffer of the reported size.
-        let complete = text.is_none() || count == bytes.len();
-        if complete {
-            ScStatus::Ok
-        } else {
-            ScStatus::InvalidArgument
-        }
+        copy_text(text, buffer, capacity, out_length)
     })
 }
 
@@ -910,18 +1033,655 @@ pub unsafe extern "C" fn sc_workshop_result_release(result: u64) -> ScStatus {
     })
 }
 
+/// One tag in a search request: a pointer into caller memory and its byte length.
+///
+/// The tag list is an array of these rather than one packed blob, so a host that already holds its tags
+/// separately passes them without joining and re-splitting them, and the SDK never has to guess at a
+/// separator that a tag could legitimately contain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopSearchTag {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The tag's UTF-8 bytes, borrowed for the duration of the call.
+    pub value: *const u8,
+    pub value_length: usize,
+}
+
+/// A versioned Workshop browse/search request, carrying only what a host knows.
+///
+/// `app_id` is the App to filter by and zero means every App the provider can serve. `sort` is a
+/// `workshop_sort` ordinal, `trend_window` a `workshop_trend_window` ordinal, and `content_types` an array of
+/// `workshop_content_type` ordinals; zero of them means the SDK's default of "no content-type restriction".
+/// `query_text` is absent when its length is zero. `page_offset` and `page_size` are the cursor the response
+/// starts at and the hard ceiling on its item count; the provider may answer with fewer items at the end of a
+/// result set. The whole struct is required, so a caller either knows this family or does not call it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopSearchRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The App the browse or search is scoped to; zero means every App.
+    pub app_id: u32,
+    pub sort: u32,
+    pub trend_window: u32,
+    pub page_size: u32,
+    /// The zero-based item cursor this page starts at.
+    pub page_offset: u32,
+    /// Array of `workshop_content_type` ordinals, or null when `content_type_count` is zero.
+    pub content_types: *const u32,
+    pub content_type_count: u32,
+    pub reserved2: u32,
+    /// The query text's UTF-8 bytes, or null when `query_text_length` is zero.
+    pub query_text: *const u8,
+    pub query_text_length: usize,
+    /// Array of [`ScWorkshopSearchTag`], or null when `tag_count` is zero.
+    pub tags: *const ScWorkshopSearchTag,
+    pub tag_count: u32,
+    pub reserved3: u32,
+}
+
+/// What one resolved page reports about itself, apart from its items.
+///
+/// `next_offset` is the cursor a host passes as the next request's `page_offset`, and is zero when the
+/// provider reported no further page. `total` is the result set's total item count as the provider reported
+/// it, and is zero when the provider reported none or could not say. `source` is the `workshop_source`
+/// ordinal that answered the search, so a host can show that a page came from a fallback. Both numbers are
+/// clamped to `u32::MAX` rather than wrapping when a provider reports one this frame cannot hold, because a
+/// host paginates on them and a wrapped cursor would silently revisit or skip items.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopSearchPage {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub next_offset: u32,
+    pub total: u32,
+    pub source: u32,
+    pub reserved2: u32,
+}
+
+/// One resolved page of Workshop summaries, held until the host retires the handle.
+///
+/// The page's own source travels with the items because `sc_workshop_page_field_read` reports each field's
+/// source on its own; the search's source is what a field falls back to when the core gave the field no
+/// source of its own. `total` and `next` are the page's response-level fields, reported through
+/// [`sc_workshop_page_state`]. `owner` is the engine the page was resolved from, so releasing an engine also
+/// retires the pages it produced, exactly like the result handles.
+struct WorkshopPageEntry {
+    items: Vec<WorkshopSummary>,
+    response_source: u32,
+    total: Option<u64>,
+    next: Option<u64>,
+    owner: u64,
+}
+
+/// The process-local handle table for resolved pages.
+type PageRegistry = Mutex<HashMap<u64, WorkshopPageEntry>>;
+
+static WORKSHOP_PAGES: OnceLock<PageRegistry> = OnceLock::new();
+
+fn workshop_pages() -> &'static PageRegistry {
+    WORKSHOP_PAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Retires every resolved page an engine produced. Called when the engine is released.
+///
+/// A page is a reading of one engine's provider, so it cannot outlive that engine: leaving it readable
+/// would let a host keep rendering an answer after the provider that gave it is gone.
+pub(crate) fn release_engine_pages(owner: u64) {
+    if let Ok(mut registry) = lock(workshop_pages(), "workshop page") {
+        registry.retain(|_, entry| entry.owner != owner);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_page_for_test(items: Vec<WorkshopSummary>, response_source: u32) -> u64 {
+    register_page_for_test_for_owner(items, response_source, None, None, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn register_page_for_test_for_owner(
+    items: Vec<WorkshopSummary>,
+    response_source: u32,
+    total: Option<u64>,
+    next: Option<u64>,
+    owner: u64,
+) -> u64 {
+    let token = next_handle().expect("test handle");
+    lock(workshop_pages(), "workshop page")
+        .expect("workshop page registry")
+        .insert(
+            token,
+            WorkshopPageEntry {
+                items,
+                response_source,
+                total,
+                next,
+                owner,
+            },
+        );
+    token
+}
+
+/// Borrows a caller-supplied slice, checking the one pair rule every pointer-and-length field follows: a
+/// zero length means "absent" whatever the pointer holds, and a non-zero length with a null pointer is a
+/// caller error rather than a dereference.
+unsafe fn caller_slice<'a, T>(
+    pointer: *const T,
+    length: usize,
+    label: &str,
+) -> Result<&'a [T], ScStatus> {
+    if length == 0 {
+        return Ok(&[]);
+    }
+    if pointer.is_null() {
+        set_error(format!("{label} is null for a non-zero length"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
+}
+
+/// Reads one request's query text, which is absent when it has no bytes.
+unsafe fn request_text(request: &ScWorkshopSearchRequest) -> Result<Option<String>, ScStatus> {
+    let bytes = unsafe {
+        caller_slice(
+            request.query_text,
+            request.query_text_length,
+            "workshop query text",
+        )?
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        set_error("the workshop query text is not valid UTF-8");
+        ScStatus::InvalidArgument
+    })?;
+    Ok(Some(text.to_owned()))
+}
+
+/// Reads one request into the core's tag vocabulary, in the order the host supplied.
+unsafe fn request_tags(
+    request: &ScWorkshopSearchRequest,
+) -> Result<Vec<sc_content::WorkshopTag>, ScStatus> {
+    let entries = usize::try_from(request.tag_count).map_err(|_| {
+        set_error("workshop tag count is too large");
+        ScStatus::InvalidArgument
+    })?;
+    let entries = unsafe { caller_slice(request.tags, entries, "workshop tag list")? };
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let declared = entry.struct_size;
+        let full = std::mem::size_of::<ScWorkshopSearchTag>() as u32;
+        if declared < full {
+            set_error("workshop tag struct size is below the supported size");
+            return Err(ScStatus::InvalidStructSize);
+        }
+        let bytes = unsafe { caller_slice(entry.value, entry.value_length, "workshop tag value")? };
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            set_error("a workshop tag is not valid UTF-8");
+            ScStatus::InvalidArgument
+        })?;
+        // The core's own tag constructor is the one validator: an empty tag, one over the byte ceiling, or
+        // one with a control character is the same refusal whether it arrived through this ABI or the Rust
+        // API, rather than a second set of rules that could drift.
+        let tag = sc_content::WorkshopTag::new(text).map_err(|error| {
+            set_error(error.to_string());
+            ScStatus::InvalidArgument
+        })?;
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+/// Reads one request's content-type ordinals into the core's vocabulary.
+unsafe fn request_content_types(
+    request: &ScWorkshopSearchRequest,
+) -> Result<Vec<sc_content::WorkshopContentType>, ScStatus> {
+    let count = usize::try_from(request.content_type_count).map_err(|_| {
+        set_error("workshop content-type count is too large");
+        ScStatus::InvalidArgument
+    })?;
+    // The vocabulary is nine numbers, so a longer list can only repeat or overrun it; the count is bounded
+    // before anything is allocated for it.
+    let distinct = workshop_content_type::GAME_MANAGED_ITEM as usize;
+    if count > distinct {
+        set_error("workshop content-type list is longer than the vocabulary");
+        return Err(ScStatus::InvalidArgument);
+    }
+    let ordinals =
+        unsafe { caller_slice(request.content_types, count, "workshop content-type list")? };
+    let mut content_types = Vec::with_capacity(ordinals.len());
+    for ordinal in ordinals {
+        match content_type_from_ordinal(*ordinal) {
+            Some(kind) => content_types.push(kind),
+            None => {
+                set_error("workshop content-type ordinal is not defined by this release");
+                return Err(ScStatus::InvalidArgument);
+            }
+        }
+    }
+    Ok(content_types)
+}
+
+/// Builds the core's query from a validated request, mirroring what the ABI can express one-to-one.
+unsafe fn search_query(
+    request: &ScWorkshopSearchRequest,
+) -> Result<sc_content::WorkshopQuery, ScStatus> {
+    let sort = match sort_from_ordinal(request.sort) {
+        Some(sort) => sort,
+        None => {
+            set_error("workshop sort ordinal is not defined by this release");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    // The trend-window vocabulary is published, but the core's `WorkshopQuery` has no window field, so a
+    // window this release cannot still be holding is refused rather than quietly answered without it. That
+    // is the same rule the mutations and the details read follow for an input the SDK cannot honour.
+    if request.trend_window != workshop_trend_window::DEFAULT {
+        set_error("this release cannot express a workshop trend window");
+        return Err(ScStatus::Unsupported);
+    }
+    let text = unsafe { request_text(request) }?.map(sc_types::Utf8Text::new);
+    let tags = unsafe { request_tags(request) }?;
+    let content_types = unsafe { request_content_types(request) }?;
+    let app_id = if request.app_id == 0 {
+        None
+    } else {
+        Some(sc_types::AppId::new(u64::from(request.app_id)))
+    };
+    let page =
+        sc_content::PageRequest::new(u64::from(request.page_offset), u64::from(request.page_size))
+            .map_err(|error| {
+                set_error(error.to_string());
+                ScStatus::InvalidArgument
+            })?;
+    Ok(sc_content::WorkshopQuery {
+        text,
+        sort,
+        filter: sc_content::WorkshopFilter {
+            app_id,
+            content_types,
+            tags,
+            ..sc_content::WorkshopFilter::default()
+        },
+        page,
+    })
+}
+
+/// Resolves one page of Workshop summaries into a page handle (ADR 0029).
+///
+/// The page is resolved once, on the library runtime, and its summaries are held until
+/// [`sc_workshop_page_release`] retires it. The response's own source travels with the page, and the page's
+/// summary - including which item the provider put in each slot - is read one field at a time with
+/// [`sc_workshop_page_field_read`] / [`sc_workshop_page_text_copy`], so a page never has to flatten the
+/// core's per-field presence states into a wide struct.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider or the request asks for
+/// vocabulary this release cannot express, and a typed failure when the provider refuses the read or the
+/// runtime cannot run it - never a silent zero handle.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_search_request` of at least its declared size, including
+/// every pointer it names, and `out_page` must point to writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_search(
+    engine: u64,
+    request: *const ScWorkshopSearchRequest,
+    out_page: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_page.is_null() || request.is_null() {
+            set_error("workshop search needs a request and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopSearchRequest>() as u32;
+        if declared < full {
+            set_error("workshop search struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The request is read and validated before the provider is consulted, so a malformed request is a
+        // caller error on every engine rather than a provider answer.
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.page_size == 0 {
+            set_error("a workshop search needs a non-zero page size");
+            return ScStatus::InvalidArgument;
+        }
+        let query = match unsafe { search_query(&values) } {
+            Ok(query) => query,
+            Err(status) => return status,
+        };
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let client = engine_entry.engine.workshop();
+        if client.capabilities().is_err() {
+            set_error("this engine has no Workshop provider");
+            return ScStatus::Unsupported;
+        }
+        let token = match next_handle() {
+            Ok(token) => token,
+            Err(status) => return status,
+        };
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // A read is network work, so it runs on the library runtime and the caller waits on a channel,
+        // exactly like `details` and the two mutations.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = client.search(query).await;
+            let _ = sender.send(answer);
+        });
+        let answer = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the workshop search did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        let sourced = match answer {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+        };
+        let response_source = source_ordinal_of_report(&sourced.report);
+        // The page's response-level fields travel with the items so `sc_workshop_page_state` can report
+        // them; the core keeps each as a `Field`, and only a present value is a number the host can use.
+        let total = match sourced.value.total {
+            Field::Value { value, .. } => Some(value),
+            _ => None,
+        };
+        let next = sourced.value.next.map(|page| page.offset);
+        match lock(workshop_pages(), "workshop page") {
+            Ok(mut registry) => registry.insert(
+                token,
+                WorkshopPageEntry {
+                    items: sourced.value.items,
+                    response_source,
+                    total,
+                    next,
+                    owner: engine,
+                },
+            ),
+            Err(status) => return status,
+        };
+        unsafe { *out_page = token };
+        ScStatus::Ok
+    })
+}
+
+/// Reports a resolved page's item count, so a host can size a read loop without allocating anything.
+///
+/// A host that only needs the count never reads a field at all; the count is what bounds the item index of
+/// [`sc_workshop_page_field_read`] and [`sc_workshop_page_text_copy`].
+///
+/// # Safety
+/// `out_count` must point to writable storage for one `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_size(page: u64, out_count: *mut u32) -> ScStatus {
+    catch_abi(|| {
+        if out_count.is_null() {
+            set_error("workshop page size output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let guard = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&page) else {
+            return invalid_handle("workshop page");
+        };
+        let count = match u32::try_from(entry.items.len()) {
+            Ok(count) => count,
+            Err(_) => {
+                set_error("workshop page item count cannot be represented");
+                return ScStatus::Internal;
+            }
+        };
+        unsafe { *out_count = count };
+        ScStatus::Ok
+    })
+}
+
+/// Reports what a resolved page says about itself: the cursor for the next page, the result set's total,
+/// and the source that answered.
+///
+/// This is the read's whole-response reading, which the field accessor deliberately does not carry: a host
+/// uses `next_offset` to keep paging and `total` to size a result count, and `source` to show that a page
+/// came from a fallback rather than the preferred source. A provider that reported no further page, no
+/// total, or an unavailable total leaves the matching field zero.
+///
+/// # Safety
+/// `out` must point to a writable `sc_workshop_search_page` of at least its declared size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_state(
+    page: u64,
+    out: *mut ScWorkshopSearchPage,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("workshop page state output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopSearchPage>() as u32;
+        if declared < full {
+            set_error("workshop page state struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let guard = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&page) else {
+            return invalid_handle("workshop page");
+        };
+        unsafe {
+            std::ptr::write(
+                out,
+                ScWorkshopSearchPage {
+                    struct_size: declared,
+                    reserved: 0,
+                    next_offset: clamp_to_u32(entry.next),
+                    total: clamp_to_u32(entry.total),
+                    source: entry.response_source,
+                    reserved2: 0,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Narrows a provider-reported count or cursor to the `u32` this frame publishes.
+///
+/// The core models both as `u64`, so a provider can report a number this frame cannot hold. A host
+/// paginates on `next_offset` and renders `total`, so a wrapped value would silently revisit or skip items;
+/// the value is clamped to the largest representable one instead, which a host treats as "at least this
+/// many" and "no further page is representable".
+fn clamp_to_u32(value: Option<u64>) -> u32 {
+    match value {
+        Some(value) => u32::try_from(value).unwrap_or(u32::MAX),
+        None => 0,
+    }
+}
+
+/// Reads one field of one item in a resolved page.
+///
+/// The ordinal is the same `workshop_item_field` space the details table fixes, because a page item is a
+/// `WorkshopSummary` and the details read reports the same summary: the summary rows a page can answer are
+/// the identity, app, content type, title, author, preview URL, tag count, subscriptions, favourites, and
+/// updated at. An ordinal that names a detail-only row is refused as a caller error rather than answered
+/// with a zero, and the four presence states are the same readings [`sc_workshop_field_read`] returns.
+///
+/// # Safety
+/// `out` must point to a writable `sc_workshop_field_value` of at least its declared size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_field_read(
+    page: u64,
+    index: u32,
+    field_ordinal: u32,
+    out: *mut ScWorkshopFieldValue,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("workshop page field output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopFieldValue>() as u32;
+        if declared < full {
+            set_error("workshop page field struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The guard is held for the whole mapping so a release cannot free the page mid-read; the page is
+        // already resolved, so nothing that blocks or calls back into the host runs while it is held.
+        let field = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => match registry.get(&page) {
+                Some(entry) => match entry.items.get(index as usize) {
+                    Some(summary) => summary_field(summary, entry.response_source, field_ordinal),
+                    None => Err(invalid_index(index, entry.items.len())),
+                },
+                None => Err(invalid_handle("workshop page")),
+            },
+            Err(status) => Err(status),
+        };
+        let mut value = match field {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        value.struct_size = declared;
+        unsafe { std::ptr::write(out, value) };
+        ScStatus::Ok
+    })
+}
+
+/// Copies one text field of one item in a resolved page into caller-owned memory.
+///
+/// This is the same two-pass rule [`sc_workshop_text_copy`] follows, and the same copy ordinals: a page item
+/// carries `TITLE` and `PREVIEW_URL`, while `DESCRIPTION` is a detail-only row and reads as an absent field
+/// here. An item index outside the page's count is a caller error, and the page's own count is reported by
+/// [`sc_workshop_page_size`].
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to writable
+/// storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_text_copy(
+    page: u64,
+    index: u32,
+    field_ordinal: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("workshop page text length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if capacity != 0 && buffer.is_null() {
+            set_error("workshop page text buffer is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The guard is held only for the copy, so nothing the host supplied runs while a registry lock is
+        // held. An absent or unavailable field has no bytes: its state is what a host reads, not its length.
+        let guard = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&page) else {
+            return invalid_handle("workshop page");
+        };
+        let Some(summary) = entry.items.get(index as usize) else {
+            return invalid_index(index, entry.items.len());
+        };
+        let text = summary_text_for(summary, field_ordinal);
+        copy_text(text, buffer, capacity, out_length)
+    })
+}
+
+/// Retires a resolved page. Repeating release reports invalid handle and never dereferences it.
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_release(page: u64) -> ScStatus {
+    catch_abi(|| match lock(workshop_pages(), "workshop page") {
+        Ok(mut registry) => match registry.remove(&page) {
+            Some(_) => ScStatus::Ok,
+            None => invalid_handle("workshop page"),
+        },
+        Err(status) => status,
+    })
+}
+
+/// Reports an item index outside a page, naming the count that bounds it.
+fn invalid_index(index: u32, count: usize) -> ScStatus {
+    set_error(format!(
+        "workshop page item index {index} is outside the page's {count} items"
+    ));
+    ScStatus::InvalidArgument
+}
+
+/// The frame's two-pass copy, shared by both text operations so they cannot drift.
+///
+/// Capacity zero with a null buffer writes the byte length and answers `SC_STATUS_INVALID_ARGUMENT`, which is
+/// how a host measures before it allocates; a buffer below that length copies what fits, reports the full
+/// length, and answers the same status rather than truncating silently; a buffer of at least that length
+/// copies the bytes and succeeds. An absent field has no bytes and succeeds with a zero length.
+fn copy_text(
+    text: Option<&str>,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut u64,
+) -> ScStatus {
+    let bytes = text.map_or(&[][..], str::as_bytes);
+    let count = bytes.len().min(capacity);
+    if count != 0 {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, count) };
+    }
+    unsafe { *out_length = bytes.len() as u64 };
+    let complete = text.is_none() || count == bytes.len();
+    if complete {
+        ScStatus::Ok
+    } else {
+        ScStatus::InvalidArgument
+    }
+}
+
 /// One text field of a resolved item, in the copy ordinals' numbering.
 fn field_text_for(detail: &WorkshopDetail, field_ordinal: u32) -> Option<&str> {
     match field_ordinal {
-        workshop_text_field::TITLE => match &detail.summary.title {
-            Field::Value { value, .. } => Some(value.as_str()),
-            _ => None,
-        },
         workshop_text_field::DESCRIPTION => match &detail.description {
             Field::Value { value, .. } => Some(value.as_str()),
             _ => None,
         },
-        workshop_text_field::PREVIEW_URL => match &detail.summary.preview_url {
+        other => summary_text_for(&detail.summary, other),
+    }
+}
+
+/// One text field of a summary, in the copy ordinals' numbering.
+///
+/// This is the half of the copy vocabulary a page item carries, and both copies share it: `sc_workshop_text_copy`
+/// reaches it through [`field_text_for`] and a page item through [`sc_workshop_page_text_copy`]. An ordinal
+/// this release does not define, or one only a resolved item carries, reads as an absent field here.
+fn summary_text_for(summary: &WorkshopSummary, field_ordinal: u32) -> Option<&str> {
+    match field_ordinal {
+        workshop_text_field::TITLE => match &summary.title {
+            Field::Value { value, .. } => Some(value.as_str()),
+            _ => None,
+        },
+        workshop_text_field::PREVIEW_URL => match &summary.preview_url {
             Field::Value { value, .. } => Some(value.as_str()),
             _ => None,
         },
@@ -945,6 +1705,40 @@ fn content_type_ordinal(kind: sc_content::WorkshopContentType) -> u64 {
         WorkshopContentType::IntegratedGuide => workshop_content_type::INTEGRATED_GUIDE,
         WorkshopContentType::ControllerBinding => workshop_content_type::CONTROLLER_BINDING,
         WorkshopContentType::GameManagedItem => workshop_content_type::GAME_MANAGED_ITEM,
+    })
+}
+
+/// Maps a `workshop_content_type` ordinal back to the core's content type, for a request's filter.
+///
+/// This is the inverse of [`content_type_ordinal`] and is written as its own list for the same reason: the
+/// numbering is a contract, not an enum position.
+fn content_type_from_ordinal(ordinal: u32) -> Option<sc_content::WorkshopContentType> {
+    use sc_content::WorkshopContentType;
+    Some(match ordinal {
+        workshop_content_type::ITEM => WorkshopContentType::Item,
+        workshop_content_type::COLLECTION => WorkshopContentType::Collection,
+        workshop_content_type::ARTWORK => WorkshopContentType::Artwork,
+        workshop_content_type::VIDEO => WorkshopContentType::Video,
+        workshop_content_type::SCREENSHOT => WorkshopContentType::Screenshot,
+        workshop_content_type::GUIDE => WorkshopContentType::Guide,
+        workshop_content_type::INTEGRATED_GUIDE => WorkshopContentType::IntegratedGuide,
+        workshop_content_type::CONTROLLER_BINDING => WorkshopContentType::ControllerBinding,
+        workshop_content_type::GAME_MANAGED_ITEM => WorkshopContentType::GameManagedItem,
+        _ => return None,
+    })
+}
+
+/// Maps a `workshop_sort` ordinal to the core's ordering, in the enum's declared order.
+fn sort_from_ordinal(ordinal: u32) -> Option<sc_content::WorkshopSort> {
+    use sc_content::WorkshopSort;
+    Some(match ordinal {
+        workshop_sort::RELEVANCE => WorkshopSort::Relevance,
+        workshop_sort::MOST_RECENT => WorkshopSort::MostRecent,
+        workshop_sort::LAST_UPDATED => WorkshopSort::LastUpdated,
+        workshop_sort::MOST_SUBSCRIBED => WorkshopSort::MostSubscribed,
+        workshop_sort::MOST_FAVORITED => WorkshopSort::MostFavorited,
+        workshop_sort::MOST_POPULAR => WorkshopSort::MostPopular,
+        _ => return None,
     })
 }
 
@@ -1486,5 +2280,610 @@ mod read_tests {
             copy_text(result, workshop_text_field::DESCRIPTION).len() as u64
         );
         assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+    }
+
+    /// An item as a browse or search page reports it: the same summary the details read reports, with its
+    /// own presence state per field. This is the first item of every page fixture below.
+    fn summary(id: u64, title: &str) -> WorkshopSummary {
+        WorkshopSummary {
+            id: WorkshopId::new(id),
+            app_id: Field::Value {
+                value: AppId::new(7),
+                source: sc_content::DataSource::WebApi,
+            },
+            content_type: Field::Value {
+                value: WorkshopContentType::Item,
+                source: sc_content::DataSource::Community,
+            },
+            title: Field::Value {
+                value: Utf8Text::new(title),
+                source: sc_content::DataSource::WebApi,
+            },
+            author_id: Field::Value {
+                value: AccountId::new(11),
+                source: sc_content::DataSource::WebApi,
+            },
+            // A page item can be just as unavailable as a resolved one, so the page reads must keep the four
+            // states distinct rather than flattening them.
+            preview_url: Field::Unknown {
+                source: sc_content::DataSource::Community,
+            },
+            tags: Field::Value {
+                value: vec![],
+                source: sc_content::DataSource::WebApi,
+            },
+            subscriptions: Field::Unsupported {
+                source: sc_content::DataSource::Community,
+                capability: WorkshopCapability::Search,
+            },
+            favorites: Field::Denied {
+                source: sc_content::DataSource::WebApi,
+                authorization: AuthorizationRequirement::SignedIn,
+            },
+            updated_at_unix_ms: Field::Value {
+                value: 1_700_000_000_000,
+                source: sc_content::DataSource::WebApi,
+            },
+        }
+    }
+
+    /// A two-item page, so an item index has something to be wrong about and the second item proves the
+    /// index selects the summary rather than always the first.
+    fn summary_page() -> Vec<WorkshopSummary> {
+        vec![summary(4242, "a title"), summary(4343, "another title")]
+    }
+
+    fn read_page(page: u64, index: u32, field_ordinal: u32) -> ScWorkshopFieldValue {
+        let mut value = ScWorkshopFieldValue {
+            struct_size: std::mem::size_of::<ScWorkshopFieldValue>() as u32,
+            ..ScWorkshopFieldValue::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, index, field_ordinal, &mut value) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            value.struct_size,
+            std::mem::size_of::<ScWorkshopFieldValue>() as u32
+        );
+        value
+    }
+
+    /// The same measure-pass convention as the item copy: capacity zero reports the length and answers
+    /// `INVALID_ARGUMENT`, and a buffer of exactly that length then succeeds.
+    fn copy_page_text(page: u64, index: u32, field_ordinal: u32) -> String {
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    index,
+                    field_ordinal,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        let mut buffer = vec![0_u8; usize::try_from(length).expect("length")];
+        let mut written = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    index,
+                    field_ordinal,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(written, length);
+        String::from_utf8(buffer).expect("utf8")
+    }
+
+    fn search_request() -> ScWorkshopSearchRequest {
+        ScWorkshopSearchRequest {
+            struct_size: std::mem::size_of::<ScWorkshopSearchRequest>() as u32,
+            sort: workshop_sort::RELEVANCE,
+            trend_window: workshop_trend_window::DEFAULT,
+            page_size: 20,
+            ..ScWorkshopSearchRequest::default()
+        }
+    }
+
+    /// The search refuses an engine with no Workshop provider, and the refusal happens before a handle is
+    /// issued so a caller never sees a page it cannot read.
+    #[test]
+    fn search_refuses_an_engine_without_a_provider() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let request = search_request();
+        let mut page = u64::MAX;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(page, u64::MAX, "a refused search writes no handle");
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A request is validated before the provider is consulted: a short struct, a zero page size, an
+    /// unknown sort or content-type ordinal, and a null output are all caller errors on a provider-less
+    /// engine, which could not otherwise tell them apart from "no provider".
+    #[test]
+    fn search_validates_its_request_and_output() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 0_u64;
+        let mut request = search_request();
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidStructSize
+        );
+        // A zero page size is refused rather than defaulted, so a host cannot ask for an unbounded page.
+        let mut request = search_request();
+        request.page_size = 0;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // A sort this release does not define, and a content type it does not define, are both refused.
+        let mut request = search_request();
+        request.sort = 99;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = search_request();
+        let kinds = [99_u32];
+        request.content_types = kinds.as_ptr();
+        request.content_type_count = 1;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // A content-type ordinal in range is accepted by validation, so the refusal above is the ordinal and
+        // not the list.
+        let mut request = search_request();
+        let kinds = [workshop_content_type::ITEM];
+        request.content_types = kinds.as_ptr();
+        request.content_type_count = 1;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        // A window the core cannot express is refused rather than silently answered without it.
+        let mut request = search_request();
+        request.trend_window = workshop_trend_window::WEEK;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        // Null request and null output are caller errors rather than crashes.
+        let request = search_request();
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_search(token, std::ptr::null(), &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // An unknown engine handle is reported, not dereferenced.
+        assert_eq!(
+            unsafe { sc_workshop_search(999_999, &request, &mut page) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A tag entry's own size, and the pointer pairs a request names, are validated the same way every other
+    /// request on this frame validates them.
+    #[test]
+    fn search_validates_its_tag_list() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 0_u64;
+        let tag = b"horror";
+        let mut request = search_request();
+        // A null tag list with a non-zero count is a caller error, not a dereference.
+        request.tag_count = 1;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // A short tag entry is refused before its pointer is read.
+        let mut entry = ScWorkshopSearchTag {
+            struct_size: 4,
+            ..ScWorkshopSearchTag::default()
+        };
+        request.tags = &entry;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidStructSize
+        );
+        // A well-formed entry passes validation, so the refusals above are the entry and not the tags.
+        entry.struct_size = std::mem::size_of::<ScWorkshopSearchTag>() as u32;
+        entry.value = tag.as_ptr();
+        entry.value_length = tag.len();
+        request.tags = &entry;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        // An empty tag is the core's own refusal, mapped to a caller error.
+        let empty = ScWorkshopSearchTag {
+            struct_size: std::mem::size_of::<ScWorkshopSearchTag>() as u32,
+            value: tag.as_ptr(),
+            value_length: 0,
+            ..ScWorkshopSearchTag::default()
+        };
+        request.tags = &empty;
+        assert_eq!(
+            unsafe { sc_workshop_search(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A page reads item by item and field by field, through the same summary rows and the same four
+    /// presence states the details operation reports.
+    #[test]
+    fn page_fields_read_every_item_and_documented_state() {
+        let page = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        let mut count = 0_u32;
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(count, 2);
+
+        // The index selects the item: the identity and the title both follow it.
+        let value = read_page(page, 0, workshop_item_field::ITEM);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::SYNTHETIC);
+        assert_eq!(value.value, 4242);
+        assert_eq!(
+            read_page(page, 0, workshop_item_field::TITLE).length,
+            "a title".len() as u64
+        );
+        assert_eq!(read_page(page, 1, workshop_item_field::ITEM).value, 4343);
+        assert_eq!(
+            read_page(page, 1, workshop_item_field::TITLE).length,
+            "another title".len() as u64
+        );
+
+        let value = read_page(page, 0, workshop_item_field::APP);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.value, 7);
+        let value = read_page(page, 0, workshop_item_field::CONTENT_TYPE);
+        assert_eq!(value.source, workshop_source::COMMUNITY);
+        assert_eq!(value.value, u64::from(workshop_content_type::ITEM));
+        assert_eq!(read_page(page, 0, workshop_item_field::AUTHOR).value, 11);
+        assert_eq!(read_page(page, 0, workshop_item_field::TAG_COUNT).value, 0);
+        assert_eq!(
+            read_page(page, 0, workshop_item_field::UPDATED_AT).value,
+            1_700_000_000_000
+        );
+
+        // The three unavailable states stay distinct readings, exactly as they are for a resolved item.
+        let value = read_page(page, 0, workshop_item_field::SUBSCRIPTIONS);
+        assert_eq!(value.state, workshop_field::UNSUPPORTED);
+        assert_eq!(value.detail, workshop_capability::SEARCH as u32);
+        let value = read_page(page, 0, workshop_item_field::FAVOURITES);
+        assert_eq!(value.state, workshop_field::DENIED);
+        assert_eq!(value.detail, workshop_authorization::SIGNED_IN);
+        let value = read_page(page, 0, workshop_item_field::PREVIEW_URL);
+        assert_eq!(value.state, workshop_field::UNKNOWN);
+        assert_eq!(value.source, workshop_source::COMMUNITY);
+        assert_eq!(value.length, 0);
+
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_workshop_page_release(page) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    /// A page reports its own source and cursor as well as its items, so a host can keep paging and show
+    /// that an answer came from a fallback.
+    #[test]
+    fn page_state_reports_the_source_cursor_and_total() {
+        let page = register_page_for_test_for_owner(
+            summary_page(),
+            workshop_source::COMMUNITY,
+            Some(57),
+            Some(2),
+            0,
+        );
+        let mut state = ScWorkshopSearchPage {
+            struct_size: std::mem::size_of::<ScWorkshopSearchPage>() as u32,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(page, &mut state) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            state.struct_size,
+            std::mem::size_of::<ScWorkshopSearchPage>() as u32
+        );
+        assert_eq!(state.source, workshop_source::COMMUNITY);
+        assert_eq!(state.next_offset, 2);
+        assert_eq!(state.total, 57);
+
+        // A page the provider gave no cursor or total for reports zero in both, which is the same reading
+        // as "no further page" and "no total".
+        let bare = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        let mut state = ScWorkshopSearchPage {
+            struct_size: std::mem::size_of::<ScWorkshopSearchPage>() as u32,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(bare, &mut state) },
+            ScStatus::Ok
+        );
+        assert_eq!(state.next_offset, 0);
+        assert_eq!(state.total, 0);
+        assert_eq!(state.source, workshop_source::SYNTHETIC);
+
+        // A short output struct, a null output, and an unknown handle are each reported.
+        let mut short = ScWorkshopSearchPage {
+            struct_size: 8,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(page, &mut short) },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_state(page, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        // An unknown handle is reported once the output struct's own size is accepted, so the two refusals
+        // stay distinguishable.
+        let mut unknown = ScWorkshopSearchPage {
+            struct_size: std::mem::size_of::<ScWorkshopSearchPage>() as u32,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(999_999, &mut unknown) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_workshop_page_release(bare) }, ScStatus::Ok);
+    }
+
+    /// A page's text copy follows the item copy's two-pass rule and its copy ordinals, and a detail-only
+    /// ordinal reads as an absent field rather than an error.
+    #[test]
+    fn page_text_copy_is_two_pass_and_bound_to_the_page() {
+        let page = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        assert_eq!(
+            copy_page_text(page, 0, workshop_text_field::TITLE),
+            "a title".to_owned()
+        );
+        assert_eq!(
+            copy_page_text(page, 1, workshop_text_field::TITLE),
+            "another title".to_owned()
+        );
+        // An unknown text field has nothing to copy: the call succeeds with a zero length, and the reason it
+        // is empty is the field's state, which the field read reports separately.
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::PREVIEW_URL,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(length, 0);
+        // `DESCRIPTION` is a detail-only row, so a page item has no bytes for it either.
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::DESCRIPTION,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(length, 0);
+        // A buffer that is too small reports the full length and refuses the copy.
+        let mut short = [0_u8; 4];
+        let mut reported = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::TITLE,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    &mut reported,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(reported, 7);
+        // A null buffer with a non-zero capacity, and a null length output, are caller errors.
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::TITLE,
+                    std::ptr::null_mut(),
+                    4,
+                    &mut reported,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::TITLE,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    std::ptr::null_mut(),
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+    }
+
+    /// An ordinal or an item index a page cannot answer is a caller error, and the two reads that carry an
+    /// item index both report it rather than reading off the end.
+    #[test]
+    fn page_reads_refuse_an_unknown_ordinal_or_index() {
+        let page = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        let mut value = ScWorkshopFieldValue {
+            struct_size: std::mem::size_of::<ScWorkshopFieldValue>() as u32,
+            ..ScWorkshopFieldValue::default()
+        };
+        // An ordinal above the item table, and the zero ordinal, are both undefined.
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, 0, 99, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, 0, 0, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        // A detail-only row is an item's row, not a page item's, so a page refuses it too.
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_field_read(page, 0, workshop_item_field::DESCRIPTION, &mut value)
+            },
+            ScStatus::InvalidArgument
+        );
+        // The second item is the last valid index; the one past it is a caller error.
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, 2, workshop_item_field::ITEM, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        let mut length = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    2,
+                    workshop_text_field::TITLE,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        // A short output struct, a null output, and a handle this process never issued are each reported.
+        let mut short = ScWorkshopFieldValue {
+            struct_size: 8,
+            ..ScWorkshopFieldValue::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, 0, workshop_item_field::ITEM, &mut short) },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_field_read(
+                    page,
+                    0,
+                    workshop_item_field::ITEM,
+                    std::ptr::null_mut(),
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_size(999_999, &mut 0_u32) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_field_read(999_999, 0, workshop_item_field::ITEM, &mut value)
+            },
+            ScStatus::InvalidHandle
+        );
+        // A result handle is not a page handle, so it is not accepted by the page reads.
+        let result = register_result_for_test(detail(), workshop_source::SYNTHETIC);
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_field_read(result, 0, workshop_item_field::ITEM, &mut value)
+            },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+    }
+
+    /// Releasing the engine that resolved a page retires it, exactly as it retires a resolved item.
+    #[test]
+    fn releasing_an_engine_retires_its_pages() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let page = register_page_for_test_for_owner(
+            summary_page(),
+            workshop_source::SYNTHETIC,
+            None,
+            None,
+            token,
+        );
+        let mut count = 0_u32;
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::InvalidHandle,
+            "a page cannot outlive the engine that resolved it"
+        );
     }
 }

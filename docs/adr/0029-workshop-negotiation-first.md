@@ -64,9 +64,11 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
 - **Reads are one request struct per operation** carrying only what a host knows (item id, query text,
   tags, sort ordinal, page cursor, page size), versioned by `struct_size`, and they return a source
   ordinal for the response as a whole so a host can show that a page came from a fallback.
-- **Pages are sized, then read.** `sc_workshop_page_size` reports the item count and the byte size a
-  page needs; `sc_workshop_page_read` writes at most that many summaries into caller memory. A host
-  that only needs a count never allocates a page.
+- **Pages are sized, then read.** `sc_workshop_page_size` reports the item count a resolved page holds; each
+  item is then read one field at a time with `sc_workshop_page_field_read` and `sc_workshop_page_text_copy`,
+  through the same `ScWorkshopFieldValue` shape and the same two-pass copy the item accessor uses. That keeps
+  a page from being a second, wider flattening of the core's per-field presence states, and it means a host
+  that only needs a count never allocates a page at all.
 - **Writes return the new state**, so `sc_workshop_set_subscribed` answers with the resulting
   subscribed state rather than a boolean success, and a failure is a typed status rather than a silent
   `false`.
@@ -97,6 +99,11 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   `10` updated at, `11` description, `12` created at, `13` file size, `14` visibility,
   `15` subscribed, `16` favourited. `TITLE`, `DESCRIPTION`, and `PREVIEW_URL` are the ordinals that also
   support text copy, in the same numbering.
+  A page item is a `WorkshopSummary`, so the rows `1` through `10` are also the **page summary field**
+  space: `sc_workshop_page_field_read` and `sc_workshop_page_text_copy` reuse those numbers rather than
+  opening a parallel numbering, and the detail-only rows `11` through `16` have no meaning for a page item
+  and are refused as a caller error. The page copy ordinals are `TITLE` and `PREVIEW_URL`; `DESCRIPTION` is
+  one of the detail-only rows.
   The fields are read through an **accessor**, not through one wide struct:
   `sc_workshop_details(engine, item_id, out_result)` resolves the item once and returns a result handle;
   `sc_workshop_field_read(result, field_ordinal, out)` fills one versioned
@@ -109,6 +116,24 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
 - Tag text is deliberately a count at first: a host renders the count immediately and the strings follow
   the same two-pass copy once a screen asks for them, rather than the family carrying a nested page
   before anything consumes it.
+- **A request carries vocabulary, so the vocabulary is an ordinal space too.** `search` is the first
+  operation whose request is more than an identity, and the numbers a host sends are as much a contract as
+  the numbers it reads. Three request spaces are published here, one-based and contiguous except where a
+  zero is itself a meaning, and append-only from this release:
+  - **Sort** (`SC_WORKSHOP_SORT_*`, `workshop_sort`): `RELEVANCE` `1`, `MOST_RECENT` `2`, `LAST_UPDATED` `3`,
+    `MOST_SUBSCRIBED` `4`, `MOST_FAVORITED` `5`, `MOST_POPULAR` `6`. There is no zero, because a request
+    must name an ordering; a zero sort is a caller error.
+  - **Trend window** (`SC_WORKSHOP_TREND_*`, `workshop_trend_window`): `DEFAULT` `0`, then `DAY` `1`,
+    `WEEK` `2`, `MONTH` `3`, `YEAR` `4`, `ALL_TIME` `5`. Zero is a real meaning - the provider's own default
+    for the requested ranking - which is why this is the one request space whose first number is zero. The
+    product's browse surface carries a window, but the core's `WorkshopQuery` has no window field, so this
+    release accepts only `DEFAULT` and refuses a window it cannot still be holding with
+    `SC_STATUS_UNSUPPORTED` rather than answering a different query.
+  - **Content-type filter**: the request array carries the same content-type ordinals a field read reports
+    (`workshop_content_type`, `1` through `9`), because a host filtering by content type and a host reading
+    one back must not have to translate between two numberings. An empty array means "no restriction".
+  Operation ordinals stay where the negotiation call put them, and the page field ordinals are the item
+  table's own numbers; no new field numbering is opened for a page.
 - **Order of landing**, amended: the two mutations landed first, because they are the smallest honest
   operation on this surface - one request struct, one confirmed state back, no paging, no `Field<T>`
   vocabulary, no text buffer - and they let the negotiation call advertise a non-empty `abi` while the
@@ -127,8 +152,8 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
 - The family cannot be "half promised": `known` grows only with the vocabulary, `abi` only with real
   calls, and `provider` is whatever the session actually reports (which on a degraded provider may be
   less than everything).
-- The ABI minor becomes 7 and the preview AAR 0.1.10, because a symbol and the engine's provider
-  wiring changed.
+- The ABI minor became 7 and the preview AAR 0.1.10 when the first slice landed, because a symbol and the
+  engine's provider wiring changed; each operation has bumped it once since. `search` takes it to 10.
 - The scope note's order of work still holds: reads first (details, search, author, personal, comments),
   writes second, Android adapter per screen after that.
 
@@ -157,9 +182,25 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    call answers `INVALID_ARGUMENT` with the length and a short buffer is never a silent truncation; and
    `VisibilityFilter::Any` is a filter, not a reported visibility, so a present `Any` is `UNKNOWN`
    rather than an invented ordinal. A result handle dies with its engine as well as on release.
-   Offline coverage is 41 FFI tests (all 16 ordinals, the four states, text copy, argument validation);
-   the provider-backed success path is covered where a provider is constructible, in `sc-content`.
+   Offline coverage was 41 FFI tests at that point (all 16 ordinals, the four states, text copy, argument
+   validation); the provider-backed success path is covered where a provider is constructible, in
+   `sc-content`.
 6. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
    the matching bit moved from `known` into `abi`. The first is `details`, whose evidence must include
    the four presence states as distinct readings and a text field read through the two-pass copy.
-4. Live parity per screen family against the current backend, as the goal requires.
+7. `search` is landed (done): `sc_workshop_search` resolves one page into a page handle, and
+   `sc_workshop_page_size` / `sc_workshop_page_field_read` / `sc_workshop_page_text_copy` /
+   `sc_workshop_page_release` read it item by item and field by field, through the same four-state mapping
+   the details operation uses; `sc_workshop_page_state` reads the page's own source, next cursor, and total,
+   which is what the response-source ordinal and the sized-paging rule need and what the field accessor
+   deliberately does not carry. `abi` now advertises
+   `DETAILS | SEARCH | SET_SUBSCRIBED | SET_FAVORITED`. Four things are decided here and must not drift:
+   the three request vocabularies are append-only with the numbers above and a trend window other than
+   `DEFAULT` is refused rather than ignored; an item index outside the page's count and a detail-only field
+   ordinal are both caller errors; page handles die with their engine exactly as result handles do; and a
+   page's own source is the fallback for a field whose core value named no source of its own, while a cursor
+   or total a provider reports beyond `u32` is clamped rather than wrapped. C conformance covers the three
+   new structs' layouts and the six new symbols. ABI minor 10. Offline coverage is 50 FFI
+   tests: the request vocabulary and every validation refusal, and a synthetic page of two summaries read
+   field by field, including a text copy and the page's own state.
+8. Live parity per screen family against the current backend, as the goal requires.
