@@ -238,7 +238,11 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * [destination] is an optional relative directory under the engine's storage root where the published files
      * land, for a host whose consumers already read a fixed layout. When null, the SDK names the directory. A
      * value that is not a safe relative path is rejected before any network work starts.
+     *
+     * `@JvmOverloads` keeps the Java-facing overloads the earlier release had, so a Java consumer that calls the
+     * three-argument form (the conformance harness does) still compiles.
      */
+    @JvmOverloads
     fun startDownload(
         appId: Long,
         depotId: Long,
