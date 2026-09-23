@@ -15,6 +15,7 @@ mod content_target;
 mod device_identity;
 mod events;
 mod host_ports;
+mod manifest_files;
 mod product_info;
 mod published_file_model;
 mod session_bootstrap;
@@ -102,6 +103,8 @@ pub use session_bootstrap::{
 };
 
 pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
+
+pub use manifest_files::{list_manifest_files, ManifestFileSummary, ManifestFilesError};
 
 pub use session_stream::{
     open_content_range_stream, ContentRangeStream, ContentStreamError, SharedOpenedSource,
