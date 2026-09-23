@@ -157,8 +157,17 @@ The SDK's logon body also omits `machine_name` and `qos_level`, both of which th
 shape of the fix is therefore an additive ABI change (minor 16): an appended device seed in the engine
 settings, derived through `SeedDeviceIdentity` into `AccountSessionConfig.machine_id`, with the platform
 persisting one stable seed per install - a machine id that changed per logon would look like a new device
-to Steam Guard. This is the leading cause and not yet proven: `RemoteClosed` carries no `EResult`, so the
-next reading has to come from a build that sends the identity.
+to Steam Guard.
+
+That change landed (ADR 0031, AAR 0.1.18) and the device was read again. **The identity is not enough**: the
+same restore still answers `AccessTokenLogon cause=RemoteClosed`, so a missing `machine_id` is not what the
+peer objects to, or not the only thing. What remains un-excluded is the rest of the logon body
+(`machine_name`, `qos_level`, `client_instance_id`, the `steam_id` header, `should_remember_password`) and
+the token itself - kSteam reads its *live* account's refresh token, so the value is current for its own
+client, and a token the platform's client may have already rotated or bound to its own client identity would
+be refused exactly this way, with no `EResult`. The next reading that can separate those is a harness account
+logon (operator-entered credentials, `session-abi-account --account <name>`), which fails or succeeds
+independently of the app.
 
 **5. The SDK arms borrow a refresh token the kSteam session is already using.** With `wallhub.useSdkSession`
 off (the state of the parity build), `SteamContentCredentialProvider` is `KSteamSessionRepository`, so the

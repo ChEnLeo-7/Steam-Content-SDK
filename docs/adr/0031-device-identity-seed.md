@@ -53,5 +53,8 @@ not silently forgotten.
 - The platform must now own a stable seed. The Android adapter persists 32 random bytes in its files
   directory on first use; a host that loses them will look like a new device, which is the normal consequence
   of losing a device identity.
-- Whether the identity alone is enough for the account logon to succeed is an evidence question, answered by
-  the next device reading rather than by this decision.
+- Whether the identity alone is enough for the account logon to succeed was an evidence question, and the
+  next device reading answered it: it is not. The same restore still reports
+  `AccessTokenLogon cause=RemoteClosed` with the identity present, so the field stays (it is what ADR 0010
+  requires and what Steam's logons carry) while the remaining candidates - the rest of the logon body and the
+  token's own validity for this client - are recorded in `docs/build-and-device-notes.md`.
