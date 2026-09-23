@@ -91,6 +91,12 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   | `subscribed` | `uint32` (0/1) | `WorkshopDetail::interaction::subscribed` |
   | `favorited` | `uint32` (0/1) | `WorkshopDetail::interaction::favorited` |
 
+  The field ordinals are part of the append-only space and are fixed here before the first read uses
+  them, so the module is data rather than a later decision: `1` item, `2` app, `3` content type,
+  `4` title, `5` author, `6` preview URL, `7` tag count, `8` subscriptions, `9` favourites,
+  `10` updated at, `11` description, `12` created at, `13` file size, `14` visibility,
+  `15` subscribed, `16` favourited. `TITLE`, `DESCRIPTION`, and `PREVIEW_URL` are the ordinals that also
+  support text copy, in the same numbering.
   The fields are read through an **accessor**, not through one wide struct:
   `sc_workshop_details(engine, item_id, out_result)` resolves the item once and returns a result handle;
   `sc_workshop_field_read(result, field_ordinal, out)` fills one versioned
