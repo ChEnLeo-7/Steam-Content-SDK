@@ -1,0 +1,42 @@
+# Old-backend deletion checklist
+
+The goal ends with the old Steam/content backends deleted, and ADR 0020 makes parity evidence the
+condition. This note turns that into a file-level checklist per product, derived from the repositories
+as they stand, so the deletion is a checklist rather than a hunt. Nothing here is deleted yet: every
+row still needs its parity reading.
+
+## Android: kSteam and the local Rust depot core
+
+| Row | What it is | Parity needed before deletion |
+| --- | --- | --- |
+| `app/src/main/kotlin/.../data/steam/KSteamSessionRepository.kt` | the session owner (logon, restore, content transport leases) | a session opened and restored through the SDK on the device |
+| `.../data/steam/SteamCredentialStore.kt`, `.../data/steam/KsteamEncryptedPersistenceDriver.kt` | credential persistence in kSteam's shape | the SDK's `restore` path reading the same stored refresh token |
+| `.../data/downloads/KSteamContentAccess.kt`, `.../data/downloads/SteamContentTransfer.kt` | content access and chunk transfer through kSteam | one item resolved and downloaded entirely by the SDK, tree and hashes equal |
+| `wallhub-rust/` (1080 lines of Rust behind `WallHubRust.kt` and `scripts/build-rust.sh`) | the product-local depot core copied into `app/src/main/jniLibs` | the SDK's chunk decode/verify plus the download plane covering the same items |
+| `.../data/downloads/RustDepotDownloader.kt` (80 lines) | the adapter over that local core | the same contract served by `SteamContentSdkDepotDownloader` (79 lines, already present) |
+| the kSteam Maven artifacts and the `wallhub-rust` build step in `scripts/build-rust.sh` | build-time dependencies | nothing left importing either |
+
+Five Kotlin files import kSteam today, all named above.
+
+## Webview: the bundled .NET child process
+
+| Row | What it is | Parity needed before deletion |
+| --- | --- | --- |
+| `SteamKit/DepotDownloader/` (`DepotDownloader.dll`, `SteamKit2.dll`, their native helpers) | the bundled .NET backend | the SDK Node binding serving session, Workshop, download, and range |
+| `src/infrastructure/process/runProcess.js` and the `src/bootstrap/services/steamKit*.js` wiring | the spawn boundary and its stdio protocol | the adapter calling the binding in-process instead of spawning |
+| `src/domains/steamkit/`, `src/domains/steam/` | session and product-info domains over that process | the session family through the binding, compared on the same account |
+| `src/domains/workshop/` | browse, detail, downloads | the Workshop reads and mutations, compared on the same queries and ids |
+| `src/domains/downloads/` (controller, queue, cache items) | download orchestration over the process | the download family, compared on the same item's tree and hashes |
+| `src/domains/video/` | playback reads | the range stream, compared on the same ranges |
+
+Sixty-four JavaScript files mention the child process today; the list above is by domain, and the
+per-file sweep belongs to the domain's own switch rather than to a flag day.
+
+## Order and evidence
+
+1. Switch one domain, keep the other path in the tree, and compare on the same inputs.
+2. Record the comparison (item tree and hashes for downloads, field-by-field for Workshop, range
+   timings for playback) before removing the old path, because ADR 0020 stops the work rather than the
+   evidence.
+3. Delete build-time dependencies last: a file nobody imports is dead code, but a dependency that a
+   build still resolves keeps the old backend alive.
