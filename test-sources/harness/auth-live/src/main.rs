@@ -75,6 +75,7 @@ enum Mode {
         cm_proxy: Option<String>,
         cm_proxy_authorization: bool,
         transport: u32,
+        destination: Option<String>,
     },
 }
 
@@ -167,6 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cm_proxy,
             cm_proxy_authorization,
             transport,
+            destination,
         } => {
             run_session_abi_download(
                 &account,
@@ -178,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cm_proxy.as_deref(),
                 cm_proxy_authorization,
                 transport,
+                destination.as_deref(),
             )
             .await
         }
@@ -242,6 +245,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
             let mut cm_proxy_authorization = false;
             // Default matches the ABI's own default; a host bridge that terminates TLS needs the WebSocket form.
             let mut transport = 0_u32;
+            let mut destination = None;
             while let Some(flag) = arguments.next() {
                 if flag == "--cm-proxy-auth" {
                     cm_proxy_authorization = true;
@@ -257,6 +261,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                     "--candidate" => candidate = Some(value),
                     "--cdn-proxy" => cdn_proxy = Some(value),
                     "--cm-proxy" => cm_proxy = Some(value),
+                    "--destination" => destination = Some(value),
                     "--transport" => {
                         transport = match value.as_str() {
                             "steam3" | "tcp" => 0,
@@ -277,6 +282,7 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 cm_proxy,
                 cm_proxy_authorization,
                 transport,
+                destination,
             }
         }
         Some("session-abi-route") => {
@@ -613,7 +619,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | pics-diagnose --account <name> [--transport tcp|wss] | workshop \
              --app <id> --item <id> | session-abi-download --account <name> --app <id> \
              --depot <id> --out <dir> [--candidate host:port] [--cdn-proxy host:port] \
-             [--cm-proxy host:port [--cm-proxy-auth]] [--transport steam3|websocket])"
+             [--cm-proxy host:port [--cm-proxy-auth]] [--transport steam3|websocket] \
+             [--destination <relative dir>])"
                 .into(),
         ),
     };
@@ -2719,6 +2726,7 @@ async fn run_session_abi_download(
     cm_proxy: Option<&str>,
     prompt_for_authorization: bool,
     transport: u32,
+    destination: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
     let trust_roots_pem = fs::read(&roots_path)?;
@@ -2726,6 +2734,8 @@ async fn run_session_abi_download(
     let candidate_text = candidate.unwrap_or_default();
     let proxy_text = cdn_proxy.unwrap_or_default();
     let cm_proxy_text = cm_proxy.unwrap_or_default();
+    // A host destination is the app's own directory for one item; without one the SDK names the directory.
+    let destination_text = destination.unwrap_or_default();
     // A route credential is read locally with echo disabled and passed straight into settings, exactly like a
     // password: it is never an argument, never printed, and never written into the evidence.
     let cm_proxy_authorization = if cm_proxy_text.is_empty() {
@@ -2749,12 +2759,14 @@ async fn run_session_abi_download(
     settings.cm_proxy_authorization = cm_proxy_authorization.as_ptr();
     settings.cm_proxy_authorization_length = cm_proxy_authorization.len();
     println!(
-        "SC_ROUTE_INPUTS candidate={} cdn_proxy={} cm_proxy={} cm_proxy_authorization={} transport={}",
+        "SC_ROUTE_INPUTS candidate={} cdn_proxy={} cm_proxy={} cm_proxy_authorization={} transport={} \
+         destination={}",
         !candidate_text.is_empty(),
         !proxy_text.is_empty(),
         !cm_proxy_text.is_empty(),
         !cm_proxy_authorization.is_empty(),
-        if transport == 1 { "websocket" } else { "steam3" }
+        if transport == 1 { "websocket" } else { "steam3" },
+        !destination_text.is_empty()
     );
 
     let mut engine = 0_u64;
@@ -2787,6 +2799,8 @@ async fn run_session_abi_download(
         app_id: u64::from(app_id),
         depot_id: u64::from(depot_id),
         manifest_id: 0,
+        destination: destination_text.as_ptr(),
+        destination_length: destination_text.len(),
     };
     let status = unsafe { sc_content_ffi::sc_download_start(engine, &request, &mut task) };
     if status != ScStatus::Ok {

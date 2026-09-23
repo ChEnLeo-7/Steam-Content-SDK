@@ -99,6 +99,13 @@ Two things the implementation settled by measurement:
   progress entirely; the test written against the fake provider failed on exactly that. The state now queues
   mapped events and returns them oldest first.
 
+The destination is a host input, not a frame constant. `sc_download_request` gained an appended
+`destination` pair, so a host whose consumers already read a fixed directory names it per task instead
+of accepting the provider layout's own `{app}-{depot}` convention; a caller from the earlier layout
+keeps that convention. The value is a safe relative directory under the engine's storage root, checked
+before any network work starts, so a caller error can never leave a half-written tree outside the
+intended directory.
+
 Pause and resume are still absent: the engine's task surface exposes cancellation, and a pause needs a
 host-visible paused state and the same durable-boundary guarantee. That is its own slice.
 

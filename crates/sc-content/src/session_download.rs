@@ -238,10 +238,31 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let content = target.identity();
             let manifest = target.manifest().clone();
+            // A host-chosen destination replaces the layout's own naming; an unsafe one is a caller error and is
+            // reported before any chunk is fetched.
+            let destination = match request.destination.as_deref() {
+                Some(value) => {
+                    if sc_types::RelativePath::new(value).is_err() {
+                        let failure = SdkError::new(
+                            ErrorCode::InvalidInput,
+                            "the download destination is not a safe relative path",
+                        );
+                        publish(
+                            &events,
+                            TaskEvent::Failed {
+                                error: failure.clone(),
+                            },
+                        );
+                        return Err(failure);
+                    }
+                    value.to_owned()
+                }
+                None => self.layout.destination(content),
+            };
             let depot_request = DepotDownloadRequest::new(
                 manifest,
                 self.layout.storage_root(content),
-                self.layout.destination(content),
+                destination,
                 self.layout.checkpoint_path(content),
             )
             .with_config(self.config);
@@ -564,9 +585,11 @@ mod tests {
             .cancellation_token();
         let result = provider
             .start(
-                DownloadRequest {
-                    content: ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
-                },
+                DownloadRequest::new(ContentId::new(
+                    AppId::new(7),
+                    DepotId::new(8),
+                    ManifestId::new(9),
+                )),
                 cancellation,
                 bus.clone(),
             )
@@ -602,6 +625,70 @@ mod tests {
         let published = root.join("7-8").join("one.txt");
         let written = std::fs::read(&published).expect("published file");
         assert_eq!(written, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A host-chosen destination replaces the layout's own naming, and an unsafe one is refused before any
+    /// chunk is fetched, so a caller error can never leave a half-written tree outside the intended directory.
+    #[tokio::test]
+    async fn a_host_destination_replaces_the_provider_layout() {
+        let pieces = vec![payload(1, b"only chunk")];
+        let expected: Vec<u8> = pieces.iter().flat_map(|(_, data)| data.clone()).collect();
+        let root = root();
+        let provider = SessionDownloadProvider::new(
+            Arc::new(FixedResolver {
+                target: target(&pieces),
+            }),
+            Arc::new(FixedFactory {
+                payloads: pieces
+                    .iter()
+                    .map(|(chunk, data)| (chunk.id, data.clone()))
+                    .collect(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+        let identity = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+
+        let bus = EventBus::new(32).expect("bus");
+        provider
+            .start(
+                DownloadRequest::new(identity).with_destination("wallpapers/12345"),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                bus,
+            )
+            .await
+            .expect("download");
+        let published = root.join("wallpapers/12345").join("one.txt");
+        let written = std::fs::read(&published).expect("published file");
+        assert_eq!(written, expected);
+        assert!(
+            !root.join("7-8").exists(),
+            "the layout directory must not be used when the host names one"
+        );
+
+        let bus = EventBus::new(32).expect("bus");
+        let failure = provider
+            .start(
+                DownloadRequest::new(identity).with_destination("../escape"),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                bus,
+            )
+            .await
+            .expect_err("an unsafe destination must fail the task");
+        assert_eq!(failure.code, ErrorCode::InvalidInput);
+        assert!(
+            !root.join("../escape").exists(),
+            "an unsafe destination must not be created"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

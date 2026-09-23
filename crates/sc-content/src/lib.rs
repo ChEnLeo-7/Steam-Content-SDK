@@ -558,9 +558,32 @@ impl ContentId {
 
 /// A data-plane download request.  Credentials, keys, URLs, and filesystem paths remain provider
 /// concerns and never enter this high-level model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DownloadRequest {
     pub content: ContentId,
+    /// Host-chosen relative destination directory for this task.
+    ///
+    /// The provider layout names a directory when the host does not, and that naming is the SDK's own
+    /// convention. A host whose consumers already read a fixed directory supplies its own here instead, so the
+    /// published files land where they are expected. The value is a safe relative directory under the provider's
+    /// storage root; an unsafe one is rejected before any network work starts.
+    pub destination: Option<String>,
+}
+
+impl DownloadRequest {
+    /// Creates a request that uses the provider layout's own destination directory.
+    pub fn new(content: ContentId) -> Self {
+        Self {
+            content,
+            destination: None,
+        }
+    }
+
+    /// Uses a host-chosen relative destination directory for this task.
+    pub fn with_destination(mut self, destination: impl Into<String>) -> Self {
+        self.destination = Some(destination.into());
+        self
+    }
 }
 
 /// A summary returned after an injected provider finishes a download.
@@ -2307,9 +2330,11 @@ mod tests {
     }
 
     fn request() -> DownloadRequest {
-        DownloadRequest {
-            content: ContentId::new(AppId::new(1), DepotId::new(2), ManifestId::new(3)),
-        }
+        DownloadRequest::new(ContentId::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+        ))
     }
 
     #[test]

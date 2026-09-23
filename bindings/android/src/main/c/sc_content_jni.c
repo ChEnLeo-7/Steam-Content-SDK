@@ -688,19 +688,35 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
 JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_downloadStart(JNIEnv* env, jobject instance, jlong engine,
                                                        jlong app_id, jlong depot_id,
-                                                       jlong manifest_id) {
+                                                       jlong manifest_id, jbyteArray destination) {
   (void)instance;
   if (engine <= 0 || app_id <= 0 || depot_id <= 0) {
     throw_argument(env, "download start needs a positive engine, app, and depot");
     return 0;
+  }
+  /* The destination is copied into the request and released with JNI_ABORT, so the SDK never observes caller
+     memory after this call returns. */
+  jbyte* pinned = NULL;
+  jsize pinned_length = 0;
+  if (destination != NULL) {
+    pinned_length = (*env)->GetArrayLength(env, destination);
+    if (pinned_length > 0) {
+      pinned = (*env)->GetByteArrayElements(env, destination, NULL);
+      if (pinned == NULL) return 0;
+    }
   }
   sc_download_request request = {0};
   request.struct_size = (uint32_t)sizeof(request);
   request.app_id = (uint64_t)app_id;
   request.depot_id = (uint64_t)depot_id;
   request.manifest_id = (uint64_t)manifest_id;
+  request.destination = (const uint8_t*)pinned;
+  request.destination_length = (size_t)pinned_length;
   sc_task_handle task = 0;
   sc_status status = sc_download_start((sc_engine_handle)engine, &request, &task);
+  if (pinned != NULL) {
+    (*env)->ReleaseByteArrayElements(env, destination, pinned, JNI_ABORT);
+  }
   if (status != SC_STATUS_OK) {
     throw_status(env, status);
     return 0;

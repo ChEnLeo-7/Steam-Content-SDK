@@ -160,6 +160,13 @@ int main(void) {
   if (sc_download_start(data_engine, &download, &download_task) != SC_STATUS_INVALID_ARGUMENT)
     return 58;
   download.app_id = 7;
+  /* An appended host destination is validated before the capability check: a null pointer for a non-zero
+     length is a caller error even on an engine with no data plane. */
+  download.destination = NULL;
+  download.destination_length = 4;
+  if (sc_download_start(data_engine, &download, &download_task) != SC_STATUS_INVALID_ARGUMENT)
+    return 66;
+  download.destination_length = 0;
   sc_task_status snapshot = {0};
   snapshot.struct_size = (uint32_t)sizeof(snapshot);
   if (sc_task_get_status(UINT64_C(0xfeed), &snapshot) != SC_STATUS_INVALID_HANDLE) return 59;

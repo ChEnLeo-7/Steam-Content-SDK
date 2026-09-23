@@ -226,7 +226,13 @@ typedef struct sc_download_request {
   uint32_t reserved;
   uint64_t app_id;
   uint64_t depot_id;
+  /* Appended after the first release: an optional host-chosen relative destination directory under the engine's
+     storage root, as UTF-8. When supplied, the published files land where the host's own consumers already read;
+     the value is a safe relative path, and an unsafe one is rejected before any network work starts. A caller
+     compiled against the earlier layout passes the smaller struct_size and the library names the directory. */
   uint64_t manifest_id;
+  const uint8_t* destination;
+  size_t destination_length;
 } sc_download_request;
 
 typedef struct sc_task_status {

@@ -88,12 +88,16 @@ _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization) == 128,
 _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization_length) == 136,
                "sc_engine_settings.cm_proxy_authorization_length offset changed");
 
-_Static_assert(sizeof(sc_download_request) == 32, "sc_download_request layout changed");
+_Static_assert(sizeof(sc_download_request) == 48, "sc_download_request layout changed");
 _Static_assert(offsetof(sc_download_request, app_id) == 8, "sc_download_request.app_id offset changed");
 _Static_assert(offsetof(sc_download_request, depot_id) == 16,
                "sc_download_request.depot_id offset changed");
 _Static_assert(offsetof(sc_download_request, manifest_id) == 24,
                "sc_download_request.manifest_id offset changed");
+_Static_assert(offsetof(sc_download_request, destination) == 32,
+               "sc_download_request.destination offset changed");
+_Static_assert(offsetof(sc_download_request, destination_length) == 40,
+               "sc_download_request.destination_length offset changed");
 
 _Static_assert(sizeof(sc_task_status) == 72, "sc_task_status layout changed");
 _Static_assert(offsetof(sc_task_status, state) == 4, "sc_task_status.state offset changed");

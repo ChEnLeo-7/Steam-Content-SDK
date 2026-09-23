@@ -199,9 +199,24 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * [EngineCapability.DOWNLOAD_CONTROL] bit instead of assuming one exists.
      */
     @Synchronized
-    fun startDownload(appId: Long, depotId: Long, manifestId: Long = 0L): SteamDownloadTask {
+    /**
+     * Starts a download the SDK resolves and performs itself.
+     *
+     * [destination] is an optional relative directory under the engine's storage root where the published files
+     * land, for a host whose consumers already read a fixed layout. When null, the SDK names the directory. A
+     * value that is not a safe relative path is rejected before any network work starts.
+     */
+    fun startDownload(
+        appId: Long,
+        depotId: Long,
+        manifestId: Long = 0L,
+        destination: String? = null,
+    ): SteamDownloadTask {
         require(appId > 0 && depotId > 0) { "a download needs a positive app and depot" }
-        return SteamDownloadTask(NativeBindings.downloadStart(requireOpen(), appId, depotId, manifestId))
+        val relative = destination?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+        return SteamDownloadTask(
+            NativeBindings.downloadStart(requireOpen(), appId, depotId, manifestId, relative)
+        )
     }
 
     /** Opens a session handle, or returns null when this engine has no session provider. */
@@ -639,7 +654,13 @@ internal object NativeBindings {
         cmProxy: ByteArray?,
         cmProxyAuthorization: ByteArray?,
     ): Long
-    @JvmSynthetic external fun downloadStart(engine: Long, appId: Long, depotId: Long, manifestId: Long): Long
+    @JvmSynthetic external fun downloadStart(
+        engine: Long,
+        appId: Long,
+        depotId: Long,
+        manifestId: Long,
+        destination: ByteArray?,
+    ): Long
     @JvmSynthetic external fun taskGetStatus(task: Long): LongArray
     @JvmSynthetic external fun taskPollEvent(task: Long, timeoutMs: Int): LongArray?
     @JvmSynthetic external fun taskLastError(task: Long): ByteArray?

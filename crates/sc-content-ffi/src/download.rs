@@ -62,6 +62,25 @@ pub struct ScDownloadRequest {
     pub app_id: u64,
     pub depot_id: u64,
     pub manifest_id: u64,
+    /// Optional host-chosen relative destination directory under the engine's storage root, as UTF-8.
+    ///
+    /// Appended after the first release, so a caller compiled against the earlier layout keeps working: its
+    /// smaller `struct_size` means the provider layout names the directory instead. When the host supplies one,
+    /// the published files land where its own consumers already read, and an unsafe relative path is rejected
+    /// before any network work starts.
+    pub destination: *const u8,
+    pub destination_length: usize,
+}
+
+/// The first release of the download request, kept so its prefix can be read for every accepted size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScDownloadRequestPrefix {
+    struct_size: u32,
+    reserved: u32,
+    app_id: u64,
+    depot_id: u64,
+    manifest_id: u64,
 }
 
 /// A versioned task status snapshot.
@@ -80,7 +99,13 @@ pub struct ScTaskStatus {
     pub error_ordinal: u64,
 }
 
-pub(crate) const REQUEST_SIZE: u32 = std::mem::size_of::<ScDownloadRequest>() as u32;
+/// Smallest accepted download request: the first release, without a host destination.
+const MIN_REQUEST_SIZE: u32 = std::mem::size_of::<ScDownloadRequestPrefix>() as u32;
+const FULL_REQUEST_SIZE: u32 = std::mem::size_of::<ScDownloadRequest>() as u32;
+/// Offset of `destination` inside the current request struct.
+const DESTINATION_OFFSET: usize = MIN_REQUEST_SIZE as usize;
+/// Offset of `destination_length` inside the current request struct.
+const DESTINATION_LENGTH_OFFSET: usize = DESTINATION_OFFSET + std::mem::size_of::<*const u8>();
 const STATUS_SIZE: u32 = std::mem::size_of::<ScTaskStatus>() as u32;
 
 /// The part of a registry entry that only a download task has.
@@ -235,15 +260,44 @@ pub unsafe extern "C" fn sc_download_start(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
-        if declared < REQUEST_SIZE {
+        if declared < MIN_REQUEST_SIZE {
             set_error("download request struct size is below the supported minimum");
             return ScStatus::InvalidStructSize;
         }
-        let request_values = unsafe { std::ptr::read_unaligned(request) };
-        if request_values.app_id == 0 || request_values.depot_id == 0 {
+        // Only the prefix is read for every accepted size; the appended destination is read when the caller's
+        // struct covers it, exactly like every other appended group on this frame.
+        let prefix = unsafe { std::ptr::read_unaligned(request.cast::<ScDownloadRequestPrefix>()) };
+        if prefix.app_id == 0 || prefix.depot_id == 0 {
             set_error("a download request needs a non-zero app and depot");
             return ScStatus::InvalidArgument;
         }
+        let destination = if declared >= FULL_REQUEST_SIZE {
+            let base = request.cast::<u8>();
+            let pointer: *const u8 = unsafe {
+                std::ptr::read_unaligned(base.add(DESTINATION_OFFSET).cast::<*const u8>())
+            };
+            let length: usize = unsafe {
+                std::ptr::read_unaligned(base.add(DESTINATION_LENGTH_OFFSET).cast::<usize>())
+            };
+            if length == 0 {
+                None
+            } else {
+                if pointer.is_null() {
+                    set_error("the download destination is null for a non-zero length");
+                    return ScStatus::InvalidArgument;
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => Some(text.to_owned()),
+                    Err(_) => {
+                        set_error("the download destination is not valid UTF-8");
+                        return ScStatus::InvalidArgument;
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let entry = match lock(engines(), "engine") {
             Ok(registry) => registry.get(&engine).cloned(),
             Err(status) => return status,
@@ -259,10 +313,14 @@ pub unsafe extern "C" fn sc_download_start(
         }
         let manager = engine_entry.engine.downloads();
         let content = ContentId::new(
-            sc_types::AppId::new(request_values.app_id),
-            sc_types::DepotId::new(request_values.depot_id),
-            sc_types::ManifestId::new(request_values.manifest_id),
+            sc_types::AppId::new(prefix.app_id),
+            sc_types::DepotId::new(prefix.depot_id),
+            sc_types::ManifestId::new(prefix.manifest_id),
         );
+        let content_request = match destination {
+            Some(destination) => DownloadRequest::new(content).with_destination(destination),
+            None => DownloadRequest::new(content),
+        };
         let runtime = match crate::session::runtime() {
             Ok(runtime) => runtime,
             Err(status) => return status,
@@ -271,7 +329,7 @@ pub unsafe extern "C" fn sc_download_start(
         // task, and the download itself proceeds on the runtime.
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            let started = manager.start(DownloadRequest { content }).await;
+            let started = manager.start(content_request).await;
             let _ = sender.send(started);
         });
         let started = match receiver.recv() {
@@ -564,12 +622,59 @@ mod tests {
 
     fn request() -> ScDownloadRequest {
         ScDownloadRequest {
-            struct_size: REQUEST_SIZE,
+            struct_size: FULL_REQUEST_SIZE,
             reserved: 0,
             app_id: 7,
             depot_id: 8,
             manifest_id: 9,
+            destination: std::ptr::null(),
+            destination_length: 0,
         }
+    }
+
+    /// A host destination travels with the task, is validated before any network work, and an older caller's
+    /// smaller struct keeps the layout's own naming.
+    #[test]
+    fn a_host_destination_is_read_and_validated_by_declared_size() {
+        let engine = engine_with(false);
+        let destination = "wallpapers/12345";
+        let mut request = ScDownloadRequest {
+            destination: destination.as_ptr(),
+            destination_length: destination.len(),
+            ..request()
+        };
+        let mut task = 0_u64;
+        // No provider is installed on a bare engine, so the call stops at the capability check; the size and
+        // destination checks that come first are what this asserts.
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request, &mut task) },
+            ScStatus::Unsupported
+        );
+
+        // An older caller: the fields past its declared size are never read, even though the memory is present.
+        request.struct_size = MIN_REQUEST_SIZE;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request, &mut task) },
+            ScStatus::Unsupported
+        );
+
+        // A destination that is not a safe relative path is rejected by the provider, not silently applied;
+        // here an unsafe value only has to pass the ABI's own UTF-8 and null checks.
+        request.struct_size = FULL_REQUEST_SIZE;
+        request.destination = std::ptr::null();
+        request.destination_length = 4;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request, &mut task) },
+            ScStatus::InvalidArgument
+        );
+
+        // A size below the first release is still a caller error.
+        request.destination_length = 0;
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request, &mut task) },
+            ScStatus::InvalidStructSize
+        );
     }
 
     #[test]
