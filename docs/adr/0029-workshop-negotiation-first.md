@@ -91,7 +91,16 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   | `subscribed` | `uint32` (0/1) | `WorkshopDetail::interaction::subscribed` |
   | `favorited` | `uint32` (0/1) | `WorkshopDetail::interaction::favorited` |
 
-  Tag text is deliberately a count at first: a host renders the count immediately and the strings follow
+  The fields are read through an **accessor**, not through one wide struct:
+  `sc_workshop_details(engine, item_id, out_result)` resolves the item once and returns a result handle;
+  `sc_workshop_field_read(result, field_ordinal, out)` fills one versioned
+  `sc_workshop_field_value { state, source, detail, value, length }`; `sc_workshop_text_copy(result,
+  field_ordinal, buffer, capacity, out_length)` copies one text field, two-pass; and
+  `sc_workshop_result_release(result)` retires the handle. That keeps the struct small, lets a later
+  field be added as one ordinal plus one match arm instead of growing every caller's struct, and gives
+  the pages that follow one place to read a summary from. It also means an unavailable field is a
+  reading a host can make for one field at a time rather than a struct that half-fills.
+- Tag text is deliberately a count at first: a host renders the count immediately and the strings follow
   the same two-pass copy once a screen asks for them, rather than the family carrying a nested page
   before anything consumes it.
 - **Order of landing**, amended: the two mutations landed first, because they are the smallest honest
