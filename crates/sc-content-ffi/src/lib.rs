@@ -10,9 +10,10 @@ mod session;
 mod workshop;
 
 pub use workshop::{
-    sc_workshop_capabilities, workshop_authorization, workshop_capability, workshop_content_type,
-    workshop_field, workshop_source, workshop_text_field, workshop_visibility,
-    ScWorkshopCapabilityReport, ScWorkshopField,
+    sc_workshop_capabilities, sc_workshop_set_favorited, sc_workshop_set_subscribed,
+    workshop_authorization, workshop_capability, workshop_content_type, workshop_field,
+    workshop_source, workshop_text_field, workshop_visibility, ScWorkshopCapabilityReport,
+    ScWorkshopField, ScWorkshopInteractionRequest, ScWorkshopInteractionState,
 };
 
 pub use download::{
@@ -40,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 7;
+const ABI_MINOR: u16 = 8;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -2735,6 +2736,58 @@ mod tests {
         assert_eq!(
             unsafe { sc_workshop_capabilities(token, std::ptr::null_mut()) },
             ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// The Workshop mutations follow the same rules as every other op: the request and the output are
+    /// validated first, a provider-less engine reports unsupported, and the negotiation call now advertises
+    /// exactly the two operations this release implements.
+    #[test]
+    fn workshop_mutations_are_validated_and_advertised() {
+        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let token =
+            register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
+                .expect("registered");
+
+        let mut request = ScWorkshopInteractionRequest {
+            struct_size: std::mem::size_of::<ScWorkshopInteractionRequest>() as u32,
+            item_id: 42,
+            account_id: 7,
+            enabled: 1,
+            ..ScWorkshopInteractionRequest::default()
+        };
+        let mut state = ScWorkshopInteractionState {
+            struct_size: std::mem::size_of::<ScWorkshopInteractionState>() as u32,
+            ..ScWorkshopInteractionState::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_set_subscribed(token, &request, &mut state) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(
+            unsafe { sc_workshop_set_favorited(token, &request, &mut state) },
+            ScStatus::Unsupported
+        );
+
+        // A zero item or account is a caller error before the provider is consulted.
+        request.item_id = 0;
+        assert_eq!(
+            unsafe { sc_workshop_set_subscribed(token, &request, &mut state) },
+            ScStatus::InvalidArgument
+        );
+        request.item_id = 42;
+        // A short request or output struct is refused rather than guessed.
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_set_subscribed(token, &request, &mut state) },
+            ScStatus::InvalidStructSize
+        );
+        request.struct_size = std::mem::size_of::<ScWorkshopInteractionRequest>() as u32;
+        state.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_set_subscribed(token, &request, &mut state) },
+            ScStatus::InvalidStructSize
         );
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }

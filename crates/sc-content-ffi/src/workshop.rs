@@ -35,7 +35,8 @@ const KNOWN: u64 = workshop_capability::DETAILS
 ///
 /// This is deliberately separate from what the provider supports: the family bit stays unset and a host sees
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
-const ABI_OPERATIONS: u64 = 0;
+const ABI_OPERATIONS: u64 =
+    workshop_capability::SET_SUBSCRIBED | workshop_capability::SET_FAVORITED;
 
 /// A versioned report of what the Workshop family can do on one engine.
 #[repr(C)]
@@ -244,5 +245,169 @@ mod tests {
         assert_eq!(workshop_capability::SET_FAVORITED, 1 << 6);
         // A default field is the "nothing reported yet" value a caller sees before a call writes it.
         assert_eq!(ScWorkshopField::default().state, 0);
+    }
+}
+
+/// A versioned request to set one item's subscription or favourite state.
+///
+/// `account_id` is the acting account, which the SDK records as an `Authorization`; it is an identifier the
+/// host already knows, never a credential or a token. `enabled` is one to set the state and zero to clear it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopInteractionRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub item_id: u64,
+    pub account_id: u64,
+    pub enabled: u32,
+    pub reserved2: u32,
+}
+
+/// The state the provider confirms after a mutation, so a host never guesses what happened.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopInteractionState {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub item_id: u64,
+    pub account_id: u64,
+    pub enabled: u32,
+    /// Which source answered, as a `workshop_source` ordinal.
+    pub source: u32,
+}
+
+/// Sets or clears one item's subscription.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the mutation - a write never answers with a bare `false`.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_interaction_request` of at least its declared size, and `out`
+/// must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_set_subscribed(
+    engine: u64,
+    request: *const ScWorkshopInteractionRequest,
+    out: *mut ScWorkshopInteractionState,
+) -> ScStatus {
+    interaction(engine, request, out, WorkshopCapability::Subscribe)
+}
+
+/// Sets or clears one item's favourite. The same contract as [`sc_workshop_set_subscribed`].
+///
+/// # Safety
+/// The same requirements as [`sc_workshop_set_subscribed`].
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_set_favorited(
+    engine: u64,
+    request: *const ScWorkshopInteractionRequest,
+    out: *mut ScWorkshopInteractionState,
+) -> ScStatus {
+    interaction(engine, request, out, WorkshopCapability::Favorite)
+}
+
+/// The shared body of both mutations: validate, call on the runtime, map the confirmed state back.
+unsafe fn interaction(
+    engine: u64,
+    request: *const ScWorkshopInteractionRequest,
+    out: *mut ScWorkshopInteractionState,
+    capability: WorkshopCapability,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() || request.is_null() {
+            set_error("workshop interaction needs a request and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopInteractionRequest>() as u32;
+        if declared < full {
+            set_error("workshop interaction struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.item_id == 0 || values.account_id == 0 {
+            set_error("a workshop interaction needs a non-zero item and account");
+            return ScStatus::InvalidArgument;
+        }
+        let out_declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        let out_full = std::mem::size_of::<ScWorkshopInteractionState>() as u32;
+        if out_declared < out_full {
+            set_error("workshop interaction output struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let client = engine_entry.engine.workshop();
+        if client.capabilities().is_err() {
+            set_error("this engine has no Workshop provider");
+            return ScStatus::Unsupported;
+        }
+        let interaction = sc_content::InteractionRequest {
+            item_id: sc_content::WorkshopId::new(values.item_id),
+            authorization: sc_content::Authorization {
+                account_id: sc_content::AccountId::new(values.account_id),
+            },
+            enabled: values.enabled != 0,
+        };
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // Mutations are network work, so they run on the library runtime and the caller waits on a channel.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = match capability {
+                WorkshopCapability::Subscribe => client.set_subscribed(interaction).await,
+                _ => client.set_favorited(interaction).await,
+            };
+            let _ = sender.send(answer);
+        });
+        let answer = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the workshop task did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        let sourced = match answer {
+            Ok(value) => value,
+            Err(error) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+        };
+        let source = source_ordinal_of_report(&sourced.report);
+        unsafe {
+            std::ptr::write(
+                out,
+                ScWorkshopInteractionState {
+                    struct_size: out_declared,
+                    reserved: 0,
+                    item_id: sourced.value.item_id.get(),
+                    account_id: sourced.value.account_id.get(),
+                    enabled: u32::from(sourced.value.enabled),
+                    source,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Maps a response's own source report to the shared ordinal space.
+///
+/// The report always names the source that answered, so a host can show that a value came from a fallback
+/// instead of the preferred source.
+fn source_ordinal_of_report(report: &sc_content::SourceReport) -> u32 {
+    match report.source {
+        sc_content::DataSource::WebApi => workshop_source::WEB_API,
+        sc_content::DataSource::Community => workshop_source::COMMUNITY,
+        sc_content::DataSource::UnifiedMessages => workshop_source::UNIFIED_MESSAGES,
+        sc_content::DataSource::Synthetic => workshop_source::SYNTHETIC,
     }
 }

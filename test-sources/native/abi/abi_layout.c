@@ -88,6 +88,17 @@ _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization) == 128,
 _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization_length) == 136,
                "sc_engine_settings.cm_proxy_authorization_length offset changed");
 
+_Static_assert(sizeof(sc_workshop_interaction_request) == 32,
+               "sc_workshop_interaction_request layout changed");
+_Static_assert(offsetof(sc_workshop_interaction_request, item_id) == 8,
+               "sc_workshop_interaction_request.item_id offset changed");
+_Static_assert(offsetof(sc_workshop_interaction_request, enabled) == 24,
+               "sc_workshop_interaction_request.enabled offset changed");
+_Static_assert(sizeof(sc_workshop_interaction_state) == 32,
+               "sc_workshop_interaction_state layout changed");
+_Static_assert(offsetof(sc_workshop_interaction_state, source) == 28,
+               "sc_workshop_interaction_state.source offset changed");
+
 _Static_assert(sizeof(sc_workshop_field) == 16, "sc_workshop_field layout changed");
 _Static_assert(offsetof(sc_workshop_field, source) == 4, "sc_workshop_field.source offset changed");
 _Static_assert(offsetof(sc_workshop_field, detail) == 8, "sc_workshop_field.detail offset changed");

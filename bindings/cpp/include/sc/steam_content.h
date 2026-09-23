@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 7,
+  SC_ABI_MINOR = 8,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -371,7 +371,35 @@ typedef struct sc_workshop_capability_report {
   uint32_t reserved3;
 } sc_workshop_capability_report;
 
+/* Versioned request to set one item's subscription or favourite state. `account_id` is the acting account - an
+   identifier the host already knows, never a credential - and `enabled` is one to set the state, zero to clear
+   it. */
+typedef struct sc_workshop_interaction_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t item_id;
+  uint64_t account_id;
+  uint32_t enabled;
+  uint32_t reserved2;
+} sc_workshop_interaction_request;
+
+/* The state the provider confirms, so a host never guesses what a mutation did. */
+typedef struct sc_workshop_interaction_state {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t item_id;
+  uint64_t account_id;
+  uint32_t enabled;
+  uint32_t source;
+} sc_workshop_interaction_state;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
+SC_API sc_status sc_workshop_set_subscribed(sc_engine_handle engine,
+                                            const sc_workshop_interaction_request* request,
+                                            sc_workshop_interaction_state* out);
+SC_API sc_status sc_workshop_set_favorited(sc_engine_handle engine,
+                                           const sc_workshop_interaction_request* request,
+                                           sc_workshop_interaction_state* out);
 
 /* Versioned request for one depot-backed range stream. The whole struct is required: a caller either knows this
    family or does not call it. The named file must be one the decoded manifest describes, and the engine must

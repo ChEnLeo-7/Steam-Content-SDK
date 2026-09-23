@@ -93,10 +93,16 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   Tag text is deliberately a count at first: a host renders the count immediately and the strings follow
   the same two-pass copy once a screen asks for them, rather than the family carrying a nested page
   before anything consumes it.
-- **Order of landing**: `details` first (one item, no paging), then `search` (paging plus the query
-  vocabulary), then `author_items` and `personal_items` (the same page shape with different requests),
-  then `comments`, then the two writes. Each one adds its ordinal to `known`, moves it into `abi`, and
-  adds its row to this ADR's evidence list.
+- **Order of landing**, amended: the two mutations landed first, because they are the smallest honest
+  operation on this surface - one request struct, one confirmed state back, no paging, no `Field<T>`
+  vocabulary, no text buffer - and they let the negotiation call advertise a non-empty `abi` while the
+  read mapping is written against the contract above. `details` follows (one item, no paging), then
+  `search` (paging plus the query vocabulary), then `author_items` and `personal_items` (the same page
+  shape with different requests), then `comments`. Each one adds its ordinal to `known`, moves it into
+  `abi`, and adds its row to this ADR's evidence list.
+- **Mutations answer with the confirmed state**, and `account_id` in the request is the acting account -
+  an identifier the host already knows, never a credential - which keeps the write surface inside the
+  secret boundary.
 
 ## Consequences
 
@@ -117,7 +123,11 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
 2. C ABI conformance (done): the report's layout offsets, the symbol allowlist entry, and the C-name
    rule (a typedef and a function cannot share one identifier, so the struct is
    `sc_workshop_capability_report`).
-3. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
+3. The mutations are landed (done): request and output are validated before the provider is consulted, a
+   provider-less engine reports `SC_STATUS_UNSUPPORTED`, a refused mutation is a typed failure rather than
+   a `false`, and the negotiation call now advertises exactly those two operations in `abi`. C
+   conformance covers both structs' layouts and both new symbols. ABI minor 8, preview AAR 0.1.12.
+4. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
    the matching bit moved from `known` into `abi`. The first is `details`, whose evidence must include
    the four presence states as distinct readings and a text field read through the two-pass copy.
 4. Live parity per screen family against the current backend, as the goal requires.
