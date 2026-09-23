@@ -139,7 +139,28 @@ then works and the failure moves one layer up:
     The Steam Content SDK could not restore the stored account:
     authentication failed during AccessTokenLogon cause=RemoteClosed (result=None)
 
-**4. The SDK arms borrow a refresh token the kSteam session is already using.** With `wallhub.useSdkSession`
+**4. The SDK's account logon sends no device identity, and the host-facing ABI cannot supply one.** The
+token restore reaches Steam and is refused by the protocol:
+
+    authentication failed during AccessTokenLogon cause=RemoteClosed (result=None)
+
+Three pieces of this repository say what a working logon carries on the same device. ADR 0010 makes the
+host the owner of device identity and says "the core receives explicit providers". The core has the
+provider: `SeedDeviceIdentity::machine_id()` derives the bounded `machine_id` MessageObject Steam expects.
+The FFI never lets a host set it - `engine_options_with_session` hard-codes `machine_id: None` - so the
+password path's `device_details` and every token logon go out without one. The platform's own working
+client does the opposite: `KSteamSessionRepository.sendAnonymousLogon` fills
+`configuration.machineId` with 64 random bytes when it is empty and sends it, and kSteam's account logon
+uses the same configuration.
+
+The SDK's logon body also omits `machine_name` and `qos_level`, both of which the working client sends. The
+shape of the fix is therefore an additive ABI change (minor 16): an appended device seed in the engine
+settings, derived through `SeedDeviceIdentity` into `AccountSessionConfig.machine_id`, with the platform
+persisting one stable seed per install - a machine id that changed per logon would look like a new device
+to Steam Guard. This is the leading cause and not yet proven: `RemoteClosed` carries no `EResult`, so the
+next reading has to come from a build that sends the identity.
+
+**5. The SDK arms borrow a refresh token the kSteam session is already using.** With `wallhub.useSdkSession`
 off (the state of the parity build), `SteamContentCredentialProvider` is `KSteamSessionRepository`, so the
 download and range arms restore with kSteam's stored refresh token while kSteam itself holds a live session
 on the same token. Steam rotates a refresh token when it is used, so the second consumer is refused; the
