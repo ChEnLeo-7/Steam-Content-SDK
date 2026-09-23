@@ -937,8 +937,17 @@ mod tests {
     }
 
     fn request(path: String, range: Option<ByteRange>) -> HttpRequest {
+        request_to("localhost", path, range)
+    }
+
+    /// The same request against an explicit host.
+    ///
+    /// A loopback test binds one address family, so the URL has to name that family: on a dual-stack host
+    /// `localhost` resolves to `::1` first and a client that honours its connect deadline never reaches an
+    /// IPv4 listener, which is a property of the test's own setup rather than of the client.
+    fn request_to(host: &str, path: String, range: Option<ByteRange>) -> HttpRequest {
         HttpRequest {
-            url: format!("https://localhost{path}"),
+            url: format!("https://{host}{path}"),
             omit_connection_close: false,
             user_agent_override: None,
             prefer_ipv4: false,
@@ -1008,7 +1017,11 @@ mod tests {
         let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
         let range = ByteRange::new(0, 2).unwrap();
         let response = client
-            .get(&request(format!(":{port}/chunk"), Some(range)))
+            .get(&request_to(
+                "127.0.0.1",
+                format!(":{port}/chunk"),
+                Some(range),
+            ))
             .unwrap();
         assert_eq!(response.status(), 206);
         let mut body = response.into_body();
