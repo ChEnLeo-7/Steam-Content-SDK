@@ -568,6 +568,26 @@ public final class ConformanceInstrumentation extends Instrumentation {
                     failure.getClass().getSimpleName()
                 );
             }
+            // The writes are reachable through the same binding. Without a signed-in account the provider
+            // refuses, and that refusal must arrive as a typed failure rather than a crash or a silent false.
+            try {
+                engine.setSubscribed(9_000_000_001L, 76_561_198_000_000_000L, true);
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_MUTATION outcome=confirmed");
+            } catch (Throwable failure) {
+                Log.i(
+                    TAG,
+                    "SC_ANDROID_WORKSHOP_MUTATION outcome=failed reason=" +
+                    failure.getClass().getSimpleName()
+                );
+            }
+            // The Kotlin guard rejects a nonsensical request before any native call, which is the cheap half of
+            // the same contract.
+            try {
+                engine.setSubscribed(0L, 1L, true);
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_VALIDATION outcome=accepted");
+            } catch (IllegalArgumentException expected) {
+                Log.i(TAG, "SC_ANDROID_WORKSHOP_VALIDATION outcome=rejected");
+            }
             SteamDownloadTask task = engine.startDownload(7L, 8L, 0L);
             long deadline = System.currentTimeMillis() + 20_000L;
             while (System.currentTimeMillis() < deadline) {
