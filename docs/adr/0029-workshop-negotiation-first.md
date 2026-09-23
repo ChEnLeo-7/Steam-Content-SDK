@@ -40,8 +40,9 @@ exactly which state it is in.
   reachable, but no family promise is made until an operation call exists.
 - An engine without a Workshop provider reports `SC_STATUS_UNSUPPORTED` rather than an empty report,
   which is the same rule the session and download families follow.
-- Kotlin binding: deferred to the first operation, because a negotiation call with nothing to negotiate
-  is not usable from a product. This is recorded here so the deferral is a decision, not an omission.
+- Kotlin binding: the negotiation call and both mutations are bound now that there is something to call
+  (`workshopCapabilities`, `setSubscribed`, `setFavorited`), and the isolated device harness reads the
+  report on hardware.
 
 ## The read operations' contract
 
@@ -127,7 +128,12 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    provider-less engine reports `SC_STATUS_UNSUPPORTED`, a refused mutation is a typed failure rather than
    a `false`, and the negotiation call now advertises exactly those two operations in `abi`. C
    conformance covers both structs' layouts and both new symbols. ABI minor 8, preview AAR 0.1.12.
-4. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
+4. Device evidence for the negotiation call (done): the isolated AAR harness, rebuilt from current
+   sources, reports `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f` on the test
+   device - every ordinal defined, exactly the two mutations implemented, and a session-backed provider
+   that advertises details, search, and subscribe, so the three masks are demonstrably independent
+   readings rather than constants.
+5. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
    the matching bit moved from `known` into `abi`. The first is `details`, whose evidence must include
    the four presence states as distinct readings and a text field read through the two-pass copy.
 4. Live parity per screen family against the current backend, as the goal requires.

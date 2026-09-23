@@ -192,6 +192,74 @@ Java_io_steamcontent_sdk_NativeBindings_streamRead(JNIEnv* env, jobject instance
   return (jint)written;
 }
 
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopCapabilities(JNIEnv* env, jobject instance,
+                                                              jlong engine) {
+  (void)instance;
+  if (engine <= 0) {
+    throw_argument(env, "engine handle must be positive");
+    return NULL;
+  }
+  sc_workshop_capability_report report = {0};
+  report.struct_size = (uint32_t)sizeof(report);
+  sc_status status = sc_workshop_capabilities((sc_engine_handle)engine, &report);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[3] = {(jlong)report.provider, (jlong)report.abi, (jlong)report.known};
+  jlongArray result = (*env)->NewLongArray(env, 3);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 3, values);
+  return result;
+}
+
+/* Both mutations share one shape: request in, confirmed state out. */
+static jlongArray workshop_interaction(JNIEnv* env, jlong engine, jlong item_id, jlong account_id,
+                                       jboolean enabled, int favourite) {
+  if (engine <= 0 || item_id <= 0 || account_id <= 0) {
+    throw_argument(env, "a workshop interaction needs a positive engine, item, and account");
+    return NULL;
+  }
+  sc_workshop_interaction_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.item_id = (uint64_t)item_id;
+  request.account_id = (uint64_t)account_id;
+  request.enabled = enabled == JNI_TRUE ? 1u : 0u;
+  sc_workshop_interaction_state state = {0};
+  state.struct_size = (uint32_t)sizeof(state);
+  sc_status status =
+      favourite ? sc_workshop_set_favorited((sc_engine_handle)engine, &request, &state)
+                : sc_workshop_set_subscribed((sc_engine_handle)engine, &request, &state);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[4] = {(jlong)state.item_id, (jlong)state.account_id, (jlong)state.enabled,
+                     (jlong)state.source};
+  jlongArray result = (*env)->NewLongArray(env, 4);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 4, values);
+  return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopSetSubscribed(JNIEnv* env, jobject instance,
+                                                              jlong engine, jlong item_id,
+                                                              jlong account_id,
+                                                              jboolean enabled) {
+  (void)instance;
+  return workshop_interaction(env, engine, item_id, account_id, enabled, 0);
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopSetFavorited(JNIEnv* env, jobject instance,
+                                                             jlong engine, jlong item_id,
+                                                             jlong account_id, jboolean enabled) {
+  (void)instance;
+  return workshop_interaction(env, engine, item_id, account_id, enabled, 1);
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_streamOpen(JNIEnv* env, jobject instance, jlong engine,
                                                    jlong app_id, jlong depot_id, jlong manifest_id,

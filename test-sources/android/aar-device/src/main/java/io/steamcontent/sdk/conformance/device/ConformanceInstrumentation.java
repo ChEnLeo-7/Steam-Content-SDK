@@ -546,6 +546,28 @@ public final class ConformanceInstrumentation extends Instrumentation {
             if (engine.openSession() == null) {
                 return "SC_ANDROID_DATA_PLANE_FAILED stage=open";
             }
+            // The Workshop family reports a provider mask and the ABI's own implemented mask; a session-backed
+            // engine must answer both, and a host gates on their intersection.
+            StringBuilder workshop = new StringBuilder();
+            try {
+                SteamContentEngine.WorkshopCapabilities capabilities = engine.workshopCapabilities();
+                workshop.append(
+                    "SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x" +
+                    Long.toHexString(capabilities.getProvider()) +
+                    " abi=0x" +
+                    Long.toHexString(capabilities.getAbi()) +
+                    " known=0x" +
+                    Long.toHexString(capabilities.getKnown())
+                );
+                Log.i(TAG, workshop.toString());
+            } catch (Throwable failure) {
+                // A provider-less engine answers null, which is a reading rather than a failure of the probe.
+                Log.i(
+                    TAG,
+                    "SC_ANDROID_WORKSHOP_CAPABILITIES unavailable reason=" +
+                    failure.getClass().getSimpleName()
+                );
+            }
             SteamDownloadTask task = engine.startDownload(7L, 8L, 0L);
             long deadline = System.currentTimeMillis() + 20_000L;
             while (System.currentTimeMillis() < deadline) {

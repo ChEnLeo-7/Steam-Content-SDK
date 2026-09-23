@@ -192,6 +192,63 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         return PreviewStream.fromNativeHandle(NativeBindings.streamCreate(bytes))
     }
 
+    /** What the Workshop family can do here: what the provider advertises and what this ABI can call. */
+    data class WorkshopCapabilities(
+        val provider: Long,
+        val abi: Long,
+        val known: Long,
+    ) {
+        fun providerSupports(operation: Long): Boolean = (provider and operation) == operation
+
+        fun abiSupports(operation: Long): Boolean = (abi and operation) == operation
+    }
+
+    /** The state a Workshop mutation confirmed. */
+    data class WorkshopInteractionState(
+        val itemId: Long,
+        val accountId: Long,
+        val enabled: Boolean,
+        val source: Int,
+    )
+
+    /**
+     * Reports the Workshop negotiation report, or null when this engine has no Workshop provider.
+     *
+     * A host gates on [WorkshopCapabilities.abiSupports] intersected with the provider's own answer, so a call
+     * that is not implemented yet is never attempted.
+     */
+    @Synchronized
+    fun workshopCapabilities(): WorkshopCapabilities? {
+        val handle = requireOpen()
+        val values =
+            try {
+                NativeBindings.workshopCapabilities(handle)
+            } catch (error: IllegalStateException) {
+                return null
+            }
+        return WorkshopCapabilities(provider = values[0], abi = values[1], known = values[2])
+    }
+
+    /**
+     * Sets or clears one item's subscription, answering with the confirmed state.
+     *
+     * [accountId] is the acting account - an identifier the caller already holds, never a credential.
+     */
+    @Synchronized
+    fun setSubscribed(itemId: Long, accountId: Long, enabled: Boolean): WorkshopInteractionState {
+        require(itemId > 0 && accountId > 0) { "a subscription needs a positive item and account" }
+        val values = NativeBindings.workshopSetSubscribed(requireOpen(), itemId, accountId, enabled)
+        return WorkshopInteractionState(values[0], values[1], values[2] != 0L, values[3].toInt())
+    }
+
+    /** Sets or clears one item's favourite, answering with the confirmed state. */
+    @Synchronized
+    fun setFavorited(itemId: Long, accountId: Long, enabled: Boolean): WorkshopInteractionState {
+        require(itemId > 0 && accountId > 0) { "a favourite needs a positive item and account" }
+        val values = NativeBindings.workshopSetFavorited(requireOpen(), itemId, accountId, enabled)
+        return WorkshopInteractionState(values[0], values[1], values[2] != 0L, values[3].toInt())
+    }
+
     /**
      * Opens a range stream over one manifest file of one depot (ADR 0028).
      *
@@ -723,6 +780,19 @@ internal object NativeBindings {
     @JvmSynthetic external fun engineStart(handle: Long)
     @JvmSynthetic external fun enginePoll(handle: Long, timeoutMs: Int): SteamContentEngine.Event?
     @JvmSynthetic external fun engineRelease(handle: Long)
+    @JvmSynthetic external fun workshopCapabilities(engine: Long): LongArray
+    @JvmSynthetic external fun workshopSetSubscribed(
+        engine: Long,
+        itemId: Long,
+        accountId: Long,
+        enabled: Boolean,
+    ): LongArray
+    @JvmSynthetic external fun workshopSetFavorited(
+        engine: Long,
+        itemId: Long,
+        accountId: Long,
+        enabled: Boolean,
+    ): LongArray
     @JvmSynthetic external fun streamCreate(bytes: ByteArray): Long
     @JvmSynthetic external fun streamOpen(
         engine: Long,
