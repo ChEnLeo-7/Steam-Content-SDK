@@ -45,7 +45,22 @@ and is a decorator, so the SDK arm is one more `WorkshopVideoStreamSession` impl
   `contentManifestId` is the `manifestId`, `appId` is the app, and the depot comes from
   `resolveWorkshop(publishedFileId)`.
 
-## The DI shape to copy
+## Reuse the download path's opener instead of adding DI
+
+`data/downloads/SteamContentSdkEngineSession.kt` already provides what this step needs:
+
+* `SteamContentSdkEngineSessionOpener` (an `@Inject` class) with `open(credential): SteamContentSdkSession`
+  and its own `awaitAuthenticated`, so the engine, its route, and the session lifecycle are already solved;
+* the session adapter that exposes `resolveWorkshop(itemId): SteamContentSdkResolvedItem`, `startDownload`,
+  and the task controls.
+
+So the smallest correct change is a single forwarded call on that adapter - something like
+`openRangeStream(appId, depotId, filePath, manifestId): DepotRangeStream` delegating to
+`SteamContentSdkEngine.openRangeStream` - and then the video-session delegate and the flag in the
+repository. No new engine instance, no new `@Qualifier`, no new provider: the earlier DI note below is
+superseded by this reuse and is kept only for the pattern it documents.
+
+## The DI shape to copy (if a separate instance is ever needed)
 
 `di/SteamSessionBackendModule.kt` is the worked example: a `@Qualifier`-annotated `@Provides` for a
 **separate** `SteamContentSdkEngine` instance (so enabling two flags cannot have one consumer close the
