@@ -62,3 +62,37 @@ real hardware; it is not a substitute for the app-level run, which is the remain
     adb -s <serial> shell monkey -p com.wallhub.android -c android.intent.category.LAUNCHER 1
     adb -s <serial> shell pidof com.wallhub.android
     adb -s <serial> logcat -d | grep -iE 'WallHubSdkDepot|sc_content_jni|FATAL EXCEPTION|ANR in'
+
+## App-level readings (2026-09-23)
+
+Three signed release APKs were built on the LAN worker and installed in turn; all three cold-start with
+`libsc_content_jni.so` loaded and no FATAL or ANR. The revision is the Android HEAD the worker built.
+
+| Revision | Flags | What it proved |
+| --- | --- | --- |
+| `d08007b` | all off | `depot engine selected=wallhub-rust`, `WallHubSteamSession: session backend selected=ksteam` - the new Range code compiles and the default path is unchanged |
+| `4ce6ed1` | `useSdkDepotCore`, `useSdkRangeStream` | `depot engine selected=steam-content-sdk`: the `gradle.properties` switch reaches Gradle, which a property in the worker's task string did not |
+| `46b585a` | same, plus the serving-path log lines | the same startup line, and the SDK arms are reachable from the product UI |
+
+The first product-level attempt with the flags on reached both SDK arms and stopped inside them, which is
+where the two findings below come from. Neither is an adapter bug: both are inputs the SDK needs and the
+platform does not hand it yet.
+
+**1. The engine has no CM candidate, so session creation times out on this network.** A video download
+through the product with the flags on failed with
+
+    WallHubDownload: ... IllegalStateException: network_timeout: CM discovery did not return a usable endpoint set
+      at io.steamcontent.sdk.NativeBindings.engineCreateWithSettings(Native Method)
+
+This is the same device condition the isolated AAR harness records as `SC_ANDROID_CM_TCP_SKIPPED
+reason=no-candidate` and `SC_ANDROID_SESSION_FAILED stage=create`. `SteamContentSdkRouteFactory` hands the
+SDK a `cmProxy` (the app's loopback bridge) and no `cmCandidates`, and the SDK still has to discover a CM
+endpoint to name in the proxy's CONNECT. The platform does know CM endpoints - its own kSteam transport
+picks accelerated routes - so the fix is to pass that candidate set into
+`SteamContentSdkEngine.Route.cmCandidates`, not to widen any timeout.
+
+**2. The range arm has no in-manifest file path for manifest-only video items.** Playing one with the
+flags on stopped on the adapter's own check (`... needs the item's in-manifest file name`). That item's
+public details carry a manifest id but an empty `filename` and no `file_url`, so no host-side source for
+the path exists; the old path decoded the manifest through kSteam and picked the video file from the file
+list. `docs/android-range-adapter-spec.md` records the capability this needs.
