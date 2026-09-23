@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 5;
+const ABI_MINOR: u16 = 6;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -450,7 +450,7 @@ fn engine_options_with_session(
     bootstrap: Option<SessionBootstrap>,
     password_slot: &Arc<session::SlotPasswordProvider>,
     data_plane: Option<DataPlaneWiring>,
-) -> Result<ContentEngineOptions, ScStatus> {
+) -> Result<(ContentEngineOptions, Option<Arc<StreamPlane>>), ScStatus> {
     let options = ContentEngineOptions {
         runtime: EngineOptions {
             event_capacity: usize::try_from(event_capacity).unwrap_or(64),
@@ -467,7 +467,7 @@ fn engine_options_with_session(
             set_error("a download storage root needs an account session");
             return Err(ScStatus::Unsupported);
         }
-        return Ok(options);
+        return Ok((options, None));
     };
     let runtime = session::runtime()?;
     // The bootstrap runs on the library's own runtime and the caller waits on a channel rather than blocking
@@ -512,16 +512,27 @@ fn engine_options_with_session(
                 if let Some((host, port)) = wiring.cdn_proxy {
                     sources = sources.with_proxy(host, port);
                 }
+                // The same factory and the same trust bundle serve downloads and streams: one route, one trust
+                // input, two consumers.
+                let sources: Arc<dyn sc_content::ContentChunkSourceFactory> = Arc::new(sources);
+                let plane = Arc::new(StreamPlane {
+                    resolver: Arc::clone(&resolver),
+                    sources: Arc::clone(&sources),
+                    trust_roots_pem: wiring.trust_roots_pem.clone(),
+                });
                 let provider = sc_content::SessionDownloadProvider::new(
                     resolver,
-                    Arc::new(sources),
+                    sources,
                     Arc::new(sc_content::DepotDirectoryLayout::new(wiring.storage_root)),
                     wiring.trust_roots_pem,
                 );
-                Ok(options.with_download_provider(Arc::new(provider)))
+                Ok((
+                    options.with_download_provider(Arc::new(provider)),
+                    Some(plane),
+                ))
             }
-            Some(_) => Ok(options),
-            None => Ok(options),
+            Some(_) => Ok((options, None)),
+            None => Ok((options, None)),
         },
         // A host input problem (missing or unusable trust roots) is an argument error; a discovery or channel
         // failure is internal. Both carry only the SDK's own redacted reason text.
@@ -546,6 +557,8 @@ fn engine_options_with_session(
 pub(crate) struct EngineEntry {
     pub(crate) engine: ContentEngine,
     pub(crate) password_slot: Arc<session::SlotPasswordProvider>,
+    /// Present when this engine can authorize content, so `RANGE_STREAM` is a real capability.
+    pub(crate) stream_plane: Option<Arc<StreamPlane>>,
     events: Mutex<EventReceiver<RuntimeEvent>>,
     gate: Mutex<()>,
     pub(crate) closed: std::sync::atomic::AtomicBool,
@@ -558,15 +571,58 @@ pub(crate) struct TaskEntry {
     pub(crate) download: Option<Mutex<download::DownloadState>>,
 }
 
+/// What one stream serves: an in-memory buffer, or a depot-backed range stream over one manifest file.
+enum StreamBody {
+    Preview { bytes: Vec<u8> },
+    Depot(Box<sc_content::ContentRangeStream>),
+}
+
 struct StreamState {
-    bytes: Vec<u8>,
+    body: StreamBody,
     closed: bool,
     cancelled: bool,
+}
+
+/// The pieces a depot-backed range stream needs, kept only when the engine has a session-backed data plane.
+///
+/// The resolver is the same one the download provider uses, so a stream authorizes content through the session
+/// the host already opened; nothing here is reachable from a host except through `sc_stream_open`.
+pub(crate) struct StreamPlane {
+    resolver: Arc<dyn sc_content::ContentResolver>,
+    sources: Arc<dyn sc_content::ContentChunkSourceFactory>,
+    trust_roots_pem: Vec<u8>,
 }
 
 struct StreamEntry {
     state: Mutex<StreamState>,
 }
+
+/// A versioned request for one depot-backed range stream.
+///
+/// This is the first release of the struct, so the whole size is required: a caller either knows this family or
+/// it does not call it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScStreamRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub app_id: u64,
+    pub depot_id: u64,
+    pub manifest_id: u64,
+    /// Safe relative path of the manifest file to stream, as UTF-8.
+    pub file_path: *const u8,
+    pub file_path_length: usize,
+    /// Cache capacity in bytes. Zero uses the library default.
+    pub cache_capacity_bytes: u64,
+    /// Transport retry ceiling per chunk. Zero uses the library default.
+    pub retry_limit: u32,
+    pub reserved2: u32,
+}
+
+/// Default read-through cache for a host that does not size one.
+const DEFAULT_STREAM_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default per-chunk transport retry ceiling for a host that does not set one.
+const DEFAULT_STREAM_RETRY_LIMIT: u32 = 3;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<EngineEntry>>>> = OnceLock::new();
@@ -684,6 +740,7 @@ pub(crate) fn register_engine_for_test(
         closed: std::sync::atomic::AtomicBool::new(false),
         engine,
         password_slot,
+        stream_plane: None,
     });
     lock(engines(), "engine")?.insert(token, entry);
     Ok(token)
@@ -776,7 +833,7 @@ fn create_engine(
     out_engine: *mut u64,
 ) -> ScStatus {
     let password_slot = Arc::new(session::SlotPasswordProvider::new());
-    let options = match engine_options_with_session(
+    let (options, stream_plane) = match engine_options_with_session(
         event_capacity,
         session_mode,
         bootstrap,
@@ -803,6 +860,7 @@ fn create_engine(
         closed: std::sync::atomic::AtomicBool::new(false),
         engine,
         password_slot,
+        stream_plane,
     });
     match lock(engines(), "engine") {
         Ok(mut registry) => {
@@ -1301,7 +1359,7 @@ pub unsafe extern "C" fn sc_stream_preview_create(
         };
         let entry = Arc::new(StreamEntry {
             state: Mutex::new(StreamState {
-                bytes,
+                body: StreamBody::Preview { bytes },
                 closed: false,
                 cancelled: false,
             }),
@@ -1347,7 +1405,7 @@ pub unsafe extern "C" fn sc_stream_read(
             Some(entry) => entry,
             None => return invalid_handle("stream"),
         };
-        let state = match entry.state.lock() {
+        let mut state = match entry.state.lock() {
             Ok(value) => value,
             Err(_) => {
                 set_error("stream state is poisoned");
@@ -1357,24 +1415,201 @@ pub unsafe extern "C" fn sc_stream_read(
         if state.closed || state.cancelled {
             return ScStatus::Closed;
         }
-        let position = match usize::try_from(position) {
-            Ok(position) => position,
+        match &mut state.body {
+            StreamBody::Preview { bytes } => {
+                let position = match usize::try_from(position) {
+                    Ok(position) => position,
+                    Err(_) => {
+                        set_error("stream position is too large");
+                        return ScStatus::InvalidArgument;
+                    }
+                };
+                if position.checked_add(capacity).is_none() {
+                    set_error("stream read range overflowed");
+                    return ScStatus::InvalidArgument;
+                }
+                let count = capacity.min(bytes.len().saturating_sub(position));
+                if count != 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(position), data, count)
+                    };
+                }
+                unsafe { *written = count };
+                ScStatus::Ok
+            }
+            StreamBody::Depot(stream) => {
+                // A range past the end of the file is a zero-length read, exactly like the preview path: a player
+                // asking for the tail of a file learns the file ended rather than receiving an error.
+                let destination = unsafe { std::slice::from_raw_parts_mut(data, capacity) };
+                match sc_content::read_range_into(stream, position, destination, None) {
+                    Ok(count) => {
+                        unsafe { *written = usize::try_from(count).unwrap_or(0) };
+                        ScStatus::Ok
+                    }
+                    Err(sc_content::RangeStreamError::OutOfBounds { .. }) => {
+                        unsafe { *written = 0 };
+                        ScStatus::Ok
+                    }
+                    Err(sc_content::RangeStreamError::Closed) => ScStatus::Closed,
+                    Err(sc_content::RangeStreamError::Cancelled) => {
+                        state.cancelled = true;
+                        ScStatus::Closed
+                    }
+                    Err(_) => {
+                        // The reader's own diagnostic is redacted by construction and never carries a URL or token.
+                        set_error("the range stream could not serve that read");
+                        ScStatus::Internal
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Opens one depot-backed range stream over a single manifest file.
+///
+/// The engine must have a session-backed data plane, which is exactly what the `RANGE_STREAM` capability
+/// reports: the SDK resolves the content, authorizes it through the open session, opens the bounded chunk source,
+/// and returns a handle a host reads ranges from. The named file must be one the decoded manifest describes, so
+/// this cannot be pointed at an arbitrary path, and a stream never exposes a Depot Key, a CDN token, or a URL.
+///
+/// # Safety
+/// `request` must point to a readable `sc_stream_request` of at least its declared size, its path must point to
+/// `file_path_length` readable bytes, and `out_stream` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_open(
+    engine: u64,
+    request: *const ScStreamRequest,
+    out_stream: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_stream.is_null() {
+            set_error("stream output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if request.is_null() {
+            set_error("stream request is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScStreamRequest>() as u32;
+        if declared < full {
+            set_error("stream request struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.app_id == 0 || values.depot_id == 0 {
+            set_error("a stream request needs a non-zero app and depot");
+            return ScStatus::InvalidArgument;
+        }
+        if values.file_path_length == 0 || values.file_path.is_null() {
+            set_error("a stream request needs a file path");
+            return ScStatus::InvalidArgument;
+        }
+        let path_bytes =
+            unsafe { std::slice::from_raw_parts(values.file_path, values.file_path_length) };
+        let file_path = match std::str::from_utf8(path_bytes) {
+            Ok(value) => value.to_owned(),
             Err(_) => {
-                set_error("stream position is too large");
+                set_error("the stream file path is not valid UTF-8");
                 return ScStatus::InvalidArgument;
             }
         };
-        if position.checked_add(capacity).is_none() {
-            set_error("stream read range overflowed");
-            return ScStatus::InvalidArgument;
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        if engine_entry
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return ScStatus::Closed;
         }
-        let count = capacity.min(state.bytes.len().saturating_sub(position));
-        if count != 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(state.bytes.as_ptr().add(position), data, count)
-            };
-        }
-        unsafe { *written = count };
+        let Some(plane) = engine_entry.stream_plane.clone() else {
+            set_error("this engine cannot authorize content for streaming");
+            return ScStatus::Unsupported;
+        };
+        let content = sc_content::ContentId::new(
+            sc_types::AppId::new(values.app_id),
+            sc_types::DepotId::new(values.depot_id),
+            sc_types::ManifestId::new(values.manifest_id),
+        );
+        let config = sc_content::RangeStreamConfig {
+            cache_capacity_bytes: if values.cache_capacity_bytes == 0 {
+                DEFAULT_STREAM_CACHE_BYTES
+            } else {
+                values.cache_capacity_bytes
+            },
+        };
+        let retry_limit = if values.retry_limit == 0 {
+            DEFAULT_STREAM_RETRY_LIMIT
+        } else {
+            values.retry_limit
+        };
+        let runtime = match session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // Resolving and opening are network work, so they run on the library runtime and the caller waits on a
+        // channel; the returned stream is then owned by the stream registry.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let opened = sc_content::open_content_range_stream(
+                plane.resolver.as_ref(),
+                plane.sources.as_ref(),
+                content,
+                &file_path,
+                plane.trust_roots_pem.as_slice(),
+                config,
+                retry_limit,
+            )
+            .await;
+            let _ = sender.send(opened);
+        });
+        let opened = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the stream task did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        let stream = match opened {
+            Ok(stream) => stream,
+            Err(error) => {
+                set_error(error.to_string());
+                return match &error {
+                    sc_content::ContentError::Sdk(inner)
+                        if matches!(
+                            inner.code,
+                            sc_types::ErrorCode::InvalidInput
+                                | sc_types::ErrorCode::ManifestUnavailable
+                        ) =>
+                    {
+                        ScStatus::InvalidArgument
+                    }
+                    _ => ScStatus::Internal,
+                };
+            }
+        };
+        let token = match next_handle() {
+            Ok(token) => token,
+            Err(status) => return status,
+        };
+        let entry = Arc::new(StreamEntry {
+            state: Mutex::new(StreamState {
+                body: StreamBody::Depot(Box::new(stream)),
+                closed: false,
+                cancelled: false,
+            }),
+        });
+        match lock(streams(), "stream") {
+            Ok(mut registry) => registry.insert(token, entry),
+            Err(status) => return status,
+        };
+        unsafe { *out_stream = token };
         ScStatus::Ok
     })
 }
@@ -1688,6 +1923,9 @@ pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo)
         }
         if entry.engine.downloads().is_configured() {
             capabilities |= capability::DOWNLOAD_CONTROL;
+        }
+        if entry.stream_plane.is_some() {
+            capabilities |= capability::RANGE_STREAM;
         }
         let info = ScEngineInfo {
             struct_size: declared,
@@ -2456,6 +2694,75 @@ mod tests {
         assert!(parse_cm_candidates(std::ptr::null(), 0)
             .expect("empty")
             .is_empty());
+    }
+
+    /// A depot-backed range stream is gated on the data plane, and its request is validated first, so a host
+    /// that has no `RANGE_STREAM` capability learns that instead of receiving an unusable handle.
+    #[test]
+    fn a_stream_request_is_validated_and_gated_on_the_data_plane() {
+        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let token =
+            register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
+                .expect("registered");
+
+        let path = "video/a.bin";
+        let mut request = ScStreamRequest {
+            struct_size: std::mem::size_of::<ScStreamRequest>() as u32,
+            app_id: 7,
+            depot_id: 8,
+            manifest_id: 9,
+            file_path: path.as_ptr(),
+            file_path_length: path.len(),
+            ..ScStreamRequest::default()
+        };
+        let mut stream = 0_u64;
+        // No data plane: unsupported, and no handle.
+        assert_eq!(
+            unsafe { sc_stream_open(token, &request, &mut stream) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(stream, 0);
+
+        // A missing file path is a caller error before any capability is consulted.
+        request.file_path_length = 0;
+        assert_eq!(
+            unsafe { sc_stream_open(token, &request, &mut stream) },
+            ScStatus::InvalidArgument
+        );
+        request.file_path_length = path.len();
+
+        // A declared size below this family's struct is refused rather than guessed.
+        request.struct_size = 8;
+        assert_eq!(
+            unsafe { sc_stream_open(token, &request, &mut stream) },
+            ScStatus::InvalidStructSize
+        );
+        request.struct_size = std::mem::size_of::<ScStreamRequest>() as u32;
+
+        // A zero app or depot is refused too.
+        request.depot_id = 0;
+        assert_eq!(
+            unsafe { sc_stream_open(token, &request, &mut stream) },
+            ScStatus::InvalidArgument
+        );
+
+        // The preview family still serves reads, so the two stream bodies share one read path.
+        let payload = b"preview-bytes";
+        assert_eq!(
+            unsafe { sc_stream_preview_create(payload.as_ptr(), payload.len(), &mut stream) },
+            ScStatus::Ok
+        );
+        let mut buffer = [0_u8; 5];
+        let mut written = 0_usize;
+        assert_eq!(
+            unsafe { sc_stream_read(stream, 2, buffer.as_mut_ptr(), buffer.len(), &mut written) },
+            ScStatus::Ok
+        );
+        assert_eq!(written, 5);
+        // "preview-bytes" from offset 2, so the same read path the depot body uses is exercised here.
+        assert_eq!(&buffer, b"eview");
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
     #[test]

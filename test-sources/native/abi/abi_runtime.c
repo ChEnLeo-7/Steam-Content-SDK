@@ -177,6 +177,24 @@ int main(void) {
   /* Pause and resume follow the same handle rules as every other task control. */
   if (sc_task_pause(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 67;
   if (sc_task_resume(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 68;
+  /* Range streaming: the request is validated before the capability check, and an engine with no data plane
+     reports unsupported rather than handing out a handle nothing can serve. */
+  sc_stream_request stream_request = {0};
+  stream_request.struct_size = (uint32_t)sizeof(stream_request);
+  stream_request.app_id = 7;
+  stream_request.depot_id = 8;
+  sc_stream_handle stream_handle = 0;
+  if (sc_stream_open(data_engine, &stream_request, &stream_handle) != SC_STATUS_INVALID_ARGUMENT)
+    return 69;
+  stream_request.file_path = (const uint8_t*)"video/a.bin";
+  stream_request.file_path_length = 11;
+  if (sc_stream_open(data_engine, &stream_request, &stream_handle) != SC_STATUS_UNSUPPORTED)
+    return 70;
+  stream_request.struct_size = 8;
+  if (sc_stream_open(data_engine, &stream_request, &stream_handle) != SC_STATUS_INVALID_STRUCT_SIZE)
+    return 71;
+  stream_request.struct_size = (uint32_t)sizeof(stream_request);
+  if (sc_stream_read(UINT64_C(0xfeed), 0, NULL, 0, NULL) != SC_STATUS_INVALID_ARGUMENT) return 72;
   if (sc_engine_release(data_engine) != SC_STATUS_OK) return 62;
 
   /* A CM proxy is a host route input: an authorization without an endpoint is a caller error rather than a

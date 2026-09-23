@@ -1,0 +1,70 @@
+# 0028. Range streaming family
+
+- Status: Accepted
+- Date: 2026-09-23
+- Supersedes: nothing
+- Related: ADR 0016 (composition root), ADR 0022 (chunk ABI slice), ADR 0024 (host-facing ABI
+  frame), ADR 0025 (session family and bootstrap), ADR 0026 (content resolution and download
+  control), ADR 0027 (host-supplied CM proxy)
+
+## Context
+
+A player does not want a depot downloaded. It wants a byte range of one file, served quickly, from
+the same authorized chunk pipeline the download plane already uses, and it wants to ask again for a
+different range as playback moves. The SDK already had the two halves of that - `sc-stream`'s bounded
+read-through `RangeStream` with its own cache, and the download plane's resolver plus bounded chunk
+source - but the host-facing ABI only exposed a *preview* stream: a caller-owned in-memory buffer
+capped at 16 MiB. The `RANGE_STREAM` capability bit was reserved and never set, because nothing behind
+it existed.
+
+## Decision
+
+The engine can open a **depot-backed range stream over one manifest file**, and the capability bit
+becomes real exactly when the engine can authorize content.
+
+- `sc_stream_open(engine, request, out)` takes a versioned `sc_stream_request`: app, depot, manifest,
+  the file path, an optional cache capacity, and an optional per-chunk retry ceiling. This is the
+  first release of the struct, so the whole declared size is required - a caller either knows this
+  family or does not call it.
+- The engine must have a session-backed data plane (`stream_plane`), which is the same resolver and
+  the same chunk-source factory the download provider holds. `ENGINE_CAPABILITIES` gains
+  `RANGE_STREAM` only when that plane exists, so a host negotiates instead of discovering the gap at
+  the first read.
+- The file must be one the **decoded manifest** describes, matched exactly. There is no path
+  traversal surface and no way to stream a file the depot does not contain.
+- Reads reuse the existing `sc_stream_read(handle, position, buffer, capacity, written)` contract:
+  caller-owned buffer, absolute position, bytes written. A read past the end of the file is a
+  zero-length success, exactly like the preview body, so a player learns the file ended rather than
+  receiving an error. A closed or cancelled stream reports `SC_STATUS_CLOSED`.
+- `sc_content::open_content_range_stream` is the composition root: it resolves the content through the
+  session, finds the file, opens the bounded source, and builds the stream. It never exposes a Depot
+  Key, a CDN token, or a URL, and its failures are typed
+  (`ContentStreamError::{Resolution, UnknownFile, UnsafePath, Source, InvalidConfiguration}`).
+- Because a factory-opened source is an exclusive `ChunkSource` and a range stream is read
+  repeatedly, one `SharedOpenedSource` wraps it behind a lock. Both stream bodies - preview and depot -
+  live in the same registry entry, so one handle family and one read call serve both.
+
+## Consequences
+
+- A host reads video or any large file without downloading a depot, and the reads share the SDK's own
+  cache instead of a second one the host maintains.
+- Android is the first consumer through the Kotlin binding (`openRangeStream` / `DepotRangeStream`),
+  which mirrors the preview stream's shape so the product adapter has one pattern for both.
+- The preview family stays: it is the test and smoke path that needs no network at all.
+- The ABI minor becomes 6 and the preview AAR 0.1.9, because a symbol was added.
+- A host that wants to *write* the streamed bytes to disk still uses the download family; streaming and
+  downloading share the source and the cache but not their publication contracts.
+
+## Evidence Required
+
+1. Unit tests in `sc-content` (done): ranges served from a two-file manifest with a cache hit on a
+   repeated range, a range past the end refused as a typed error, and unknown or unsafe paths typed as
+   failures that carry no host path.
+2. FFI tests (done): the request is validated before the capability check (missing path, short struct,
+   zero app/depot), an engine without a data plane reports `SC_STATUS_UNSUPPORTED` and hands out no
+   handle, and the preview body still reads through the shared path.
+3. C ABI conformance (done): the new struct's layout offsets, the symbol allowlist entry, and runtime
+   checks for the validation order and a missing data plane.
+4. Live device evidence: Android reading a real depot file through this family is the remaining input,
+   and it follows the same pattern as the download A/B - one item, one file, compared against the
+   product's current playback path.

@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 5,
+  SC_ABI_MINOR = 6,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -307,6 +307,26 @@ SC_API sc_status sc_task_pause(sc_task_handle task);
 /* Clears a pause and, when the run already stopped, starts a new run over the same request. */
 SC_API sc_status sc_task_resume(sc_task_handle task);
 SC_API sc_status sc_task_release(sc_task_handle task);
+/* Versioned request for one depot-backed range stream. The whole struct is required: a caller either knows this
+   family or does not call it. The named file must be one the decoded manifest describes, and the engine must
+   advertise SC_CAPABILITY_RANGE_STREAM, which it does exactly when a session-backed data plane is installed. */
+typedef struct sc_stream_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t app_id;
+  uint64_t depot_id;
+  uint64_t manifest_id;
+  const uint8_t* file_path;
+  size_t file_path_length;
+  uint64_t cache_capacity_bytes;
+  uint32_t retry_limit;
+  uint32_t reserved2;
+} sc_stream_request;
+
+/* Opens a range stream over one manifest file. Resolving and authorizing happen inside the SDK; the handle
+   serves any range of that file through the same bounded chunk source and cache the download plane uses. */
+SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request* request,
+                                sc_stream_handle* out);
 SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
 SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
                                 size_t capacity, size_t* written);

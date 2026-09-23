@@ -192,6 +192,47 @@ Java_io_steamcontent_sdk_NativeBindings_streamRead(JNIEnv* env, jobject instance
   return (jint)written;
 }
 
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamOpen(JNIEnv* env, jobject instance, jlong engine,
+                                                   jlong app_id, jlong depot_id, jlong manifest_id,
+                                                   jbyteArray file_path, jlong cache_capacity_bytes,
+                                                   jint retry_limit) {
+  (void)instance;
+  if (engine <= 0 || app_id <= 0 || depot_id <= 0) {
+    throw_argument(env, "range stream needs a positive engine, app, and depot");
+    return 0;
+  }
+  if (file_path == NULL) {
+    throw_argument(env, "range stream needs a file path");
+    return 0;
+  }
+  /* The path is copied into the request and released with JNI_ABORT: the SDK never observes caller memory. */
+  const jsize path_length = (*env)->GetArrayLength(env, file_path);
+  if (path_length <= 0) {
+    throw_argument(env, "range stream needs a non-empty file path");
+    return 0;
+  }
+  jbyte* pinned = (*env)->GetByteArrayElements(env, file_path, NULL);
+  if (pinned == NULL) return 0;
+  sc_stream_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.app_id = (uint64_t)app_id;
+  request.depot_id = (uint64_t)depot_id;
+  request.manifest_id = (uint64_t)manifest_id;
+  request.file_path = (const uint8_t*)pinned;
+  request.file_path_length = (size_t)path_length;
+  request.cache_capacity_bytes = (uint64_t)(cache_capacity_bytes > 0 ? cache_capacity_bytes : 0);
+  request.retry_limit = (uint32_t)(retry_limit > 0 ? retry_limit : 0);
+  sc_stream_handle stream = 0;
+  sc_status status = sc_stream_open((sc_engine_handle)engine, &request, &stream);
+  (*env)->ReleaseByteArrayElements(env, file_path, pinned, JNI_ABORT);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)stream;
+}
+
 JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_streamCancel(JNIEnv* env, jobject instance, jlong handle) {
   (void)instance;

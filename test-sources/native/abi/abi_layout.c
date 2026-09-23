@@ -88,6 +88,15 @@ _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization) == 128,
 _Static_assert(offsetof(sc_engine_settings, cm_proxy_authorization_length) == 136,
                "sc_engine_settings.cm_proxy_authorization_length offset changed");
 
+_Static_assert(sizeof(sc_stream_request) == 64, "sc_stream_request layout changed");
+_Static_assert(offsetof(sc_stream_request, app_id) == 8, "sc_stream_request.app_id offset changed");
+_Static_assert(offsetof(sc_stream_request, file_path) == 32,
+               "sc_stream_request.file_path offset changed");
+_Static_assert(offsetof(sc_stream_request, cache_capacity_bytes) == 48,
+               "sc_stream_request.cache_capacity_bytes offset changed");
+_Static_assert(offsetof(sc_stream_request, retry_limit) == 56,
+               "sc_stream_request.retry_limit offset changed");
+
 _Static_assert(sizeof(sc_download_request) == 48, "sc_download_request layout changed");
 _Static_assert(offsetof(sc_download_request, app_id) == 8, "sc_download_request.app_id offset changed");
 _Static_assert(offsetof(sc_download_request, depot_id) == 16,

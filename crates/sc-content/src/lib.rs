@@ -19,6 +19,7 @@ mod product_info;
 mod published_file_model;
 mod session_bootstrap;
 mod session_download;
+mod session_stream;
 mod wire;
 mod workshop_session;
 
@@ -101,6 +102,10 @@ pub use session_bootstrap::{
 };
 
 pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
+
+pub use session_stream::{
+    open_content_range_stream, ContentRangeStream, ContentStreamError, SharedOpenedSource,
+};
 
 pub use session_download::{
     CdnContentSourceFactory, ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout,

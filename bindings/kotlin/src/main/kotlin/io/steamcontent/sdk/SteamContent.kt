@@ -193,6 +193,39 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     }
 
     /**
+     * Opens a range stream over one manifest file of one depot (ADR 0028).
+     *
+     * The SDK resolves and authorizes the content through the open session, so the engine must report
+     * [EngineCapability.RANGE_STREAM]. [filePath] must be a file the decoded manifest describes; nothing here
+     * exposes a Depot Key, a CDN token, or a URL.
+     */
+    @Synchronized
+    @JvmOverloads
+    fun openRangeStream(
+        appId: Long,
+        depotId: Long,
+        filePath: String,
+        manifestId: Long = 0L,
+        cacheCapacityBytes: Long = 0L,
+        retryLimit: Int = 0,
+    ): DepotRangeStream {
+        require(appId > 0 && depotId > 0) { "a range stream needs a positive app and depot" }
+        require(filePath.isNotEmpty()) { "a range stream needs a file path" }
+        require(cacheCapacityBytes >= 0 && retryLimit >= 0) { "cache capacity and retry limit must not be negative" }
+        val handle =
+            NativeBindings.streamOpen(
+                requireOpen(),
+                appId,
+                depotId,
+                manifestId,
+                filePath.toByteArray(Charsets.UTF_8),
+                cacheCapacityBytes,
+                retryLimit,
+            )
+        return DepotRangeStream(handle)
+    }
+
+    /**
      * Starts a provider-backed download and returns its task handle.
      *
      * Throws [IllegalStateException] when the engine has no data plane, so a caller checks the
@@ -272,6 +305,46 @@ class PreviewStream private constructor(private var nativeHandle: Long) : Closea
 
     private fun requireOpen(): Long = nativeHandle.takeIf { it != 0L }
         ?: throw IllegalStateException("stream is closed")
+}
+
+/**
+ * A depot-backed range stream over one manifest file (ADR 0028).
+ *
+ * The read contract is the preview stream's: a caller-owned buffer, a position, and the bytes written. The
+ * difference is where the bytes come from - the SDK's own authorized chunk source and read-through cache.
+ */
+class DepotRangeStream internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    /** Reads into [destination] and returns the bytes written; zero means EOF. */
+    @Synchronized
+    @JvmOverloads
+    fun readAt(
+        position: Long,
+        destination: ByteArray,
+        offset: Int = 0,
+        length: Int = destination.size - offset,
+    ): Int {
+        require(position >= 0) { "position must not be negative" }
+        require(offset >= 0 && length >= 0 && offset <= destination.size - length) {
+            "offset and length must describe a valid destination range"
+        }
+        return NativeBindings.streamRead(requireOpen(), position, destination, offset, length)
+    }
+
+    @Synchronized
+    fun cancel() {
+        NativeBindings.streamCancel(requireOpen())
+    }
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.streamRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long =
+        nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("stream is closed")
 }
 
 /**
@@ -647,6 +720,15 @@ internal object NativeBindings {
     @JvmSynthetic external fun enginePoll(handle: Long, timeoutMs: Int): SteamContentEngine.Event?
     @JvmSynthetic external fun engineRelease(handle: Long)
     @JvmSynthetic external fun streamCreate(bytes: ByteArray): Long
+    @JvmSynthetic external fun streamOpen(
+        engine: Long,
+        appId: Long,
+        depotId: Long,
+        manifestId: Long,
+        filePath: ByteArray,
+        cacheCapacityBytes: Long,
+        retryLimit: Int,
+    ): Long
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
     @JvmSynthetic external fun streamCancel(handle: Long)
     @JvmSynthetic external fun streamRelease(handle: Long)
