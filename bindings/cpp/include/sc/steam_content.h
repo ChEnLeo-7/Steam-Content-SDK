@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 8,
+  SC_ABI_MINOR = 9,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -349,6 +349,28 @@ enum {
   SC_WORKSHOP_TEXT_PREVIEW_URL = 3,
 };
 
+/* One resolved item's fields, in the order ADR 0029 fixes. The ordinals are append-only, so a field added
+   later takes the next number and a host that stored one keeps its meaning. The three text entries are the
+   ones SC_WORKSHOP_TEXT_* also copies, through a second numbering the ADR fixes alongside this one. */
+enum {
+  SC_WORKSHOP_ITEM_ITEM = 1,
+  SC_WORKSHOP_ITEM_APP = 2,
+  SC_WORKSHOP_ITEM_CONTENT_TYPE = 3,
+  SC_WORKSHOP_ITEM_TITLE = 4,
+  SC_WORKSHOP_ITEM_AUTHOR = 5,
+  SC_WORKSHOP_ITEM_PREVIEW_URL = 6,
+  SC_WORKSHOP_ITEM_TAG_COUNT = 7,
+  SC_WORKSHOP_ITEM_SUBSCRIPTIONS = 8,
+  SC_WORKSHOP_ITEM_FAVOURITES = 9,
+  SC_WORKSHOP_ITEM_UPDATED_AT = 10,
+  SC_WORKSHOP_ITEM_DESCRIPTION = 11,
+  SC_WORKSHOP_ITEM_CREATED_AT = 12,
+  SC_WORKSHOP_ITEM_FILE_SIZE = 13,
+  SC_WORKSHOP_ITEM_VISIBILITY = 14,
+  SC_WORKSHOP_ITEM_SUBSCRIBED = 15,
+  SC_WORKSHOP_ITEM_FAVOURITED = 16,
+};
+
 /* One field's presence, its reporting source, and the state's detail: the capability ordinal for
    SC_WORKSHOP_FIELD_UNSUPPORTED, the authorization ordinal for SC_WORKSHOP_FIELD_DENIED, zero otherwise. A
    host renders those three cases differently, which is why they are separate numbers rather than "absent". */
@@ -393,7 +415,39 @@ typedef struct sc_workshop_interaction_state {
   uint32_t source;
 } sc_workshop_interaction_state;
 
+/* One field of a resolved item: its state, its reporting source, and the state's detail. `state` is a
+   SC_WORKSHOP_FIELD_* ordinal and `source` a SC_WORKSHOP_SOURCE_* ordinal; `detail` is the capability
+   ordinal for SC_WORKSHOP_FIELD_UNSUPPORTED and the authorization ordinal for SC_WORKSHOP_FIELD_DENIED,
+   zero otherwise. `value` carries a scalar field and is zero for a text field, whose byte length is in
+   `length`; a text field is read with sc_workshop_text_copy. */
+typedef struct sc_workshop_field_value {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t state;
+  uint32_t source;
+  uint32_t detail;
+  uint32_t reserved2;
+  uint64_t value;
+  uint64_t length;
+} sc_workshop_field_value;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
+/* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
+   retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
+SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, uint64_t* out_result);
+SC_API sc_status sc_workshop_field_read(uint64_t result,
+                                        uint32_t field_ordinal,
+                                        sc_workshop_field_value* out);
+/* Copies one SC_WORKSHOP_TEXT_* field through the frame's two-pass rule, exactly as sc_last_error_message
+   states it: capacity zero with a null buffer writes the byte length and answers SC_STATUS_INVALID_ARGUMENT,
+   a smaller buffer loses nothing silently, and a buffer of at least the reported length succeeds. A field
+   that is not present copies nothing and succeeds with a zero length. */
+SC_API sc_status sc_workshop_text_copy(uint64_t result,
+                                       uint32_t field_ordinal,
+                                       uint8_t* buffer,
+                                       size_t capacity,
+                                       uint64_t* out_length);
+SC_API sc_status sc_workshop_result_release(uint64_t result);
 SC_API sc_status sc_workshop_set_subscribed(sc_engine_handle engine,
                                             const sc_workshop_interaction_request* request,
                                             sc_workshop_interaction_state* out);

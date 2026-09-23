@@ -148,7 +148,18 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    device - every ordinal defined, exactly the two mutations implemented, and a session-backed provider
    that advertises details, search, and subscribe, so the three masks are demonstrably independent
    readings rather than constants.
-5. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
+5. `details` is landed (done): `sc_workshop_details` resolves one item into a result handle, and
+   `sc_workshop_field_read` / `sc_workshop_text_copy` / `sc_workshop_result_release` read it field by
+   field. `abi` now advertises `DETAILS | SET_SUBSCRIBED | SET_FAVORITED`, so a host gating on
+   `provider & abi` sees the reads begin to arrive. Three interpretations the ADR left open are now
+   decided and must not drift: ordinal 1 is the identity the resolution already matched (not a
+   `Field<T>` in the core); text copy follows the frame's measure-pass convention, so a zero-capacity
+   call answers `INVALID_ARGUMENT` with the length and a short buffer is never a silent truncation; and
+   `VisibilityFilter::Any` is a filter, not a reported visibility, so a present `Any` is `UNKNOWN`
+   rather than an invented ordinal. A result handle dies with its engine as well as on release.
+   Offline coverage is 41 FFI tests (all 16 ordinals, the four states, text copy, argument validation);
+   the provider-backed success path is covered where a provider is constructible, in `sc-content`.
+6. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
    the matching bit moved from `known` into `abi`. The first is `details`, whose evidence must include
    the four presence states as distinct readings and a text field read through the two-pass copy.
 4. Live parity per screen family against the current backend, as the goal requires.

@@ -103,6 +103,18 @@ _Static_assert(sizeof(sc_workshop_field) == 16, "sc_workshop_field layout change
 _Static_assert(offsetof(sc_workshop_field, source) == 4, "sc_workshop_field.source offset changed");
 _Static_assert(offsetof(sc_workshop_field, detail) == 8, "sc_workshop_field.detail offset changed");
 
+_Static_assert(sizeof(sc_workshop_field_value) == 40, "sc_workshop_field_value layout changed");
+_Static_assert(offsetof(sc_workshop_field_value, state) == 8,
+               "sc_workshop_field_value.state offset changed");
+_Static_assert(offsetof(sc_workshop_field_value, source) == 12,
+               "sc_workshop_field_value.source offset changed");
+_Static_assert(offsetof(sc_workshop_field_value, detail) == 16,
+               "sc_workshop_field_value.detail offset changed");
+_Static_assert(offsetof(sc_workshop_field_value, value) == 24,
+               "sc_workshop_field_value.value offset changed");
+_Static_assert(offsetof(sc_workshop_field_value, length) == 32,
+               "sc_workshop_field_value.length offset changed");
+
 _Static_assert(sizeof(sc_workshop_capability_report) == 40, "sc_workshop_capabilities layout changed");
 _Static_assert(offsetof(sc_workshop_capability_report, provider) == 8,
                "sc_workshop_capabilities.provider offset changed");

@@ -11,10 +11,10 @@ the dependency order the goal fixed:
 | Session | live through the ABI; anonymous logon measured at 1.9 s, account logon pending an operator-entered run | ADR 0025 |
 | Resolution, manifest, download control | complete, including a host-chosen destination, pause/resume, and a resume that reuses the durable journal | ADR 0026 |
 | Range streaming | complete: one manifest file of one authorized depot, read through the same chunk source and cache as downloads | ADR 0028 |
-| Workshop | scope fixed; negotiation call, two mutations, and the read ordinal space landed; the read operations are next | ADR 0029, `docs/workshop-family-scope.md` |
+| Workshop | scope fixed; negotiation call, two mutations, and the first read operation (`details`) landed; the paged reads are next | ADR 0029, `docs/workshop-family-scope.md` |
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
 
-ABI minor is 8 and the preview AAR 0.1.13. Verified by: the repository's own checks (15 pass, 2 with an
+ABI minor is 9 (the Workshop negotiation, its two mutations, and `details`), and the preview AAR is 0.1.13 (0.1.14 is the next publication). Verified by: the repository's own checks (15 pass, 2 with an
 environment skip, 0 fail), 33 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
 device harness on real hardware - which reports, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent
