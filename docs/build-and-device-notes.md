@@ -124,12 +124,28 @@ This is not app-specific: the isolated AAR device harness with the same candidat
 `SC_ANDROID_CM_TCP_RESULT index=0 port=443 ok=false reason=SecurityException`.
 
 `SteamAccessManager.acceleratedRoute` throws when a route is cold and only *starts* the refresh, so a
-client that does not retry sees a failure; kSteam retries and therefore works. The candidate source can
-only hand over an endpoint whose route is already warm, and no code path warms a CM route on demand
-(`isAcceleratedRouteExpected` and `shouldAccelerate` both require `SteamDomainPolicy.accelerates`, which
-covers only the Web API and community hosts, while `probePath` already knows how to probe a CM endpoint at
-`/cmsocket/`). Either the platform warms the CM endpoint it is about to name, or the bridge waits out a
-route that is being discovered instead of failing the CONNECT. Until that is settled the session, download,
-and range arms cannot reach the network through the SDK on this device, which is what the parity readings
-still wait on.
+client that does not retry sees a failure; kSteam retries and therefore works. Warming it from the platform
+turned out not to be a small change either: `requestRouteRefresh` refuses any host
+`SteamDomainPolicy.accelerates` does not cover (`cm candidates=4 warmed=0`), so a CM route is never
+discovered at all and the bridge has nothing to tunnel.
+
+Resolved the other way: the SDK route now reaches the channel **directly**, with the endpoint set the
+platform read from Steam's directory through the bridged client - which is how the platform's own
+signed-in transport reaches it (`shouldAccelerate` covers the Web API and community hosts only, so
+kSteam's CM connection is direct). `SteamContentSdkRouteFactory.throughPlatformBridge` became
+`platformRoute`, and the bridge and private CA are no longer route inputs. On the device the transport
+then works and the failure moves one layer up:
+
+    The Steam Content SDK could not restore the stored account:
+    authentication failed during AccessTokenLogon cause=RemoteClosed (result=None)
+
+**4. The SDK arms borrow a refresh token the kSteam session is already using.** With `wallhub.useSdkSession`
+off (the state of the parity build), `SteamContentCredentialProvider` is `KSteamSessionRepository`, so the
+download and range arms restore with kSteam's stored refresh token while kSteam itself holds a live session
+on the same token. Steam rotates a refresh token when it is used, so the second consumer is refused; the
+SDK's own retained token (`SteamContentSdkSessionBackend.persistRetainedToken`) is only written when the SDK
+*is* the session backend. This is the session family's own completion condition showing up as a concrete
+failure: either the SDK becomes the session owner and the content credential comes from its store, or the
+platform re-issues a token for the SDK path from the live session. Until one of those lands, the SDK arms
+can reach Steam but cannot authenticate, and the parity readings still wait on it.
 
