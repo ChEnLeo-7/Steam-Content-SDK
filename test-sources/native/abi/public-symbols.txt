@@ -36,6 +36,11 @@ sc_stream_read
 sc_stream_cancel
 sc_stream_close
 sc_stream_release
+sc_manifest_files_open
+sc_manifest_files_count
+sc_manifest_file_read
+sc_manifest_file_path_copy
+sc_manifest_files_release
 sc_event_poll
 sc_last_error_message
 sc_handle_release

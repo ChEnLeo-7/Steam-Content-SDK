@@ -195,6 +195,27 @@ int main(void) {
     return 71;
   stream_request.struct_size = (uint32_t)sizeof(stream_request);
   if (sc_stream_read(UINT64_C(0xfeed), 0, NULL, 0, NULL) != SC_STATUS_INVALID_ARGUMENT) return 72;
+  /* Manifest file listing is the range family's content-resolution companion: the same data plane gates it,
+     and its reads follow the same handle and struct-size rules. */
+  sc_manifest_files_request files_request = {0};
+  files_request.struct_size = (uint32_t)sizeof(files_request);
+  files_request.app_id = 7;
+  files_request.depot_id = 8;
+  sc_manifest_list_handle manifest_list = 0;
+  if (sc_manifest_files_open(data_engine, &files_request, &manifest_list) != SC_STATUS_UNSUPPORTED)
+    return 73;
+  files_request.depot_id = 0;
+  if (sc_manifest_files_open(data_engine, &files_request, &manifest_list) != SC_STATUS_INVALID_ARGUMENT)
+    return 74;
+  files_request.depot_id = 8;
+  files_request.struct_size = 8;
+  if (sc_manifest_files_open(data_engine, &files_request, &manifest_list) != SC_STATUS_INVALID_STRUCT_SIZE)
+    return 75;
+  if (sc_manifest_files_count(UINT64_C(0xfeed), NULL) != SC_STATUS_INVALID_ARGUMENT) return 76;
+  if (sc_manifest_files_count(UINT64_C(0xfeed), &(uint32_t){0}) != SC_STATUS_INVALID_HANDLE) return 77;
+  if (sc_manifest_file_path_copy(UINT64_C(0xfeed), 0, NULL, 0, NULL) != SC_STATUS_INVALID_ARGUMENT)
+    return 78;
+  if (sc_manifest_files_release(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 79;
   if (sc_engine_release(data_engine) != SC_STATUS_OK) return 62;
 
   /* A CM proxy is a host route input: an authorization without an endpoint is a caller error rather than a

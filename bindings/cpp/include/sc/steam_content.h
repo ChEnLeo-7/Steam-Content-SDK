@@ -20,12 +20,13 @@ typedef uint64_t sc_engine_handle;
 typedef uint64_t sc_session_handle;
 typedef uint64_t sc_task_handle;
 typedef uint64_t sc_stream_handle;
+typedef uint64_t sc_manifest_list_handle;
 
 typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 14,
+  SC_ABI_MINOR = 15,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -755,6 +756,54 @@ SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint
 SC_API sc_status sc_stream_cancel(sc_stream_handle stream);
 SC_API sc_status sc_stream_close(sc_stream_handle stream);
 SC_API sc_status sc_stream_release(sc_stream_handle stream);
+
+/* Versioned request for one decoded manifest's file list. The whole struct is required: a caller either knows
+   this family or does not call it. It takes the same content identity a range stream takes, and the engine must
+   advertise SC_CAPABILITY_RANGE_STREAM, which it does exactly when a session-backed data plane is installed:
+   the manifest is decoded with the Depot Key inside the SDK, so this is part of the same family as streaming,
+   not a capability of its own. */
+typedef struct sc_manifest_files_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t app_id;
+  uint64_t depot_id;
+  uint64_t manifest_id;
+} sc_manifest_files_request;
+
+/* The ordinal space a file row's state uses. Append-only from the first release that publishes it; this
+   release defines one reading, because a row exists exactly when its index is inside the list. */
+enum {
+  SC_MANIFEST_FILE_STATE_PRESENT = 0,
+};
+
+/* One file of a decoded manifest, read by index. `size` is the decoded file's size and `chunk_count` is how
+   many chunks it is made of; `flags` is the manifest's own file flag word, the directory bit included. */
+typedef struct sc_manifest_file_row {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t state;
+  uint32_t flags;
+  uint64_t size;
+  uint32_t chunk_count;
+  uint32_t reserved2;
+} sc_manifest_file_row;
+
+/* Resolves one content identity and lists the decoded manifest's files. The paths it reports are the paths the
+   manifest states, so one can be handed straight to sc_stream_open. */
+SC_API sc_status sc_manifest_files_open(sc_engine_handle engine,
+                                        const sc_manifest_files_request* request,
+                                        sc_manifest_list_handle* out);
+/* Reports how many files a list holds. */
+SC_API sc_status sc_manifest_files_count(sc_manifest_list_handle list, uint32_t* out_count);
+/* Reads one file row by index. An index outside the list is an argument error, not an absent row. */
+SC_API sc_status sc_manifest_file_read(sc_manifest_list_handle list, uint32_t index,
+                                       sc_manifest_file_row* out);
+/* Copies one file's manifest path. `*out_length` always receives the path's full length; a buffer too small
+   reports SC_STATUS_BUFFER_TOO_SMALL and copies nothing. */
+SC_API sc_status sc_manifest_file_path_copy(sc_manifest_list_handle list, uint32_t index,
+                                            uint8_t* buffer, size_t capacity, size_t* out_length);
+SC_API sc_status sc_manifest_files_release(sc_manifest_list_handle list);
+
 SC_API sc_status sc_event_poll(sc_engine_handle engine, sc_event* out, uint32_t timeout_ms);
 SC_API sc_status sc_last_error_message(uint8_t* buffer, size_t capacity, size_t* out_length);
 SC_API sc_status sc_handle_release(uint64_t handle, uint32_t kind);

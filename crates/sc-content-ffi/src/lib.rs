@@ -6,6 +6,7 @@
 //! download state remains in `sc-storage` and is never represented by a native handle.
 
 mod download;
+mod manifest_files;
 mod session;
 mod workshop;
 
@@ -51,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 14;
+const ABI_MINOR: u16 = 15;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -735,6 +736,7 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
     session::release_engine_sessions(owner);
     workshop::release_engine_results(owner);
     workshop::release_engine_pages(owner);
+    manifest_files::release_engine_manifest_lists(owner);
     if let Err(error) = entry.engine.close() {
         set_error(error.to_string());
         return ScStatus::Internal;
@@ -1725,6 +1727,7 @@ pub unsafe extern "C" fn sc_handle_release(handle: u64, kind: u32) -> ScStatus {
         1 => sc_engine_release(handle),
         2 => sc_task_release(handle),
         3 => sc_stream_release(handle),
+        4 => manifest_files::sc_manifest_files_release(handle),
         _ => {
             set_error("unknown handle kind");
             ScStatus::InvalidArgument

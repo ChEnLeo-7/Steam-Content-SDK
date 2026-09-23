@@ -123,6 +123,21 @@ _Static_assert(offsetof(sc_workshop_capability_report, abi) == 16,
 _Static_assert(offsetof(sc_workshop_capability_report, known) == 24,
                "sc_workshop_capabilities.known offset changed");
 
+_Static_assert(sizeof(sc_manifest_files_request) == 32, "sc_manifest_files_request layout changed");
+_Static_assert(offsetof(sc_manifest_files_request, app_id) == 8,
+               "sc_manifest_files_request.app_id offset changed");
+_Static_assert(offsetof(sc_manifest_files_request, depot_id) == 16,
+               "sc_manifest_files_request.depot_id offset changed");
+_Static_assert(offsetof(sc_manifest_files_request, manifest_id) == 24,
+               "sc_manifest_files_request.manifest_id offset changed");
+
+_Static_assert(sizeof(sc_manifest_file_row) == 32, "sc_manifest_file_row layout changed");
+_Static_assert(offsetof(sc_manifest_file_row, state) == 8, "sc_manifest_file_row.state offset changed");
+_Static_assert(offsetof(sc_manifest_file_row, flags) == 12, "sc_manifest_file_row.flags offset changed");
+_Static_assert(offsetof(sc_manifest_file_row, size) == 16, "sc_manifest_file_row.size offset changed");
+_Static_assert(offsetof(sc_manifest_file_row, chunk_count) == 24,
+               "sc_manifest_file_row.chunk_count offset changed");
+
 _Static_assert(sizeof(sc_workshop_search_tag) == 24, "sc_workshop_search_tag layout changed");
 _Static_assert(offsetof(sc_workshop_search_tag, value) == 8,
                "sc_workshop_search_tag.value offset changed");
