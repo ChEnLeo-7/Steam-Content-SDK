@@ -63,6 +63,11 @@ export interface EngineSettings {
    * an argument error.
    */
   readonly cmProxyAuthorization?: string;
+  /**
+   * Host-owned device seed for the `machine_id` Steam's logons carry (ADR 0010). Persist one stable seed per
+   * install; it is not a credential, and an absent seed leaves the engine without a device identity.
+   */
+  readonly deviceSeed?: Buffer;
   /** Explicit path to the locally built Linux x64 `.node` addon. */
   readonly nativeAddonPath?: string;
   /** Cancels creation if already aborted. */

@@ -451,6 +451,7 @@ napi_value engine_create_with_settings(napi_env env, napi_callback_info info) {
   std::vector<std::uint8_t> cdn_proxy;
   std::vector<std::uint8_t> cm_proxy;
   std::vector<std::uint8_t> cm_proxy_authorization;
+  std::vector<std::uint8_t> device_seed;
   napi_value value;
   if (napi_get_named_property(env, args[0], "trustRootsPem", &value) != napi_ok) return nullptr;
   if (!get_byte_field(env, value, "trustRootsPem", &trust_roots)) return nullptr;
@@ -466,6 +467,8 @@ napi_value engine_create_with_settings(napi_env env, napi_callback_info info) {
     return nullptr;
   }
   if (!get_text_field(env, value, "cmProxyAuthorization", &cm_proxy_authorization)) return nullptr;
+  if (napi_get_named_property(env, args[0], "deviceSeed", &value) != napi_ok) return nullptr;
+  if (!get_byte_field(env, value, "deviceSeed", &device_seed)) return nullptr;
 
   std::uint32_t session_mode = 0;
   std::uint32_t transport = 0;
@@ -508,12 +511,17 @@ napi_value engine_create_with_settings(napi_env env, napi_callback_info info) {
   settings.cm_proxy_length = cm_proxy.size();
   settings.cm_proxy_authorization = bytes_or_null(cm_proxy_authorization);
   settings.cm_proxy_authorization_length = cm_proxy_authorization.size();
+  settings.device_seed = bytes_or_null(device_seed);
+  settings.device_seed_length = device_seed.size();
 
   sc_engine_handle engine = 0;
   const sc_status status = sc_engine_create_with_settings(&settings, &engine);
-  // The authorization copy is dropped here. It is never logged, echoed in a diagnostic, or retained.
+  // The authorization copy is dropped here. It is never logged, echoed in a diagnostic, or retained. The
+  // device seed is not a credential, but it is host state and is dropped with the same care.
   std::fill(cm_proxy_authorization.begin(), cm_proxy_authorization.end(), std::uint8_t{0});
   cm_proxy_authorization.clear();
+  std::fill(device_seed.begin(), device_seed.end(), std::uint8_t{0});
+  device_seed.clear();
   return status == SC_STATUS_OK ? make_u64(env, engine) : throw_status(env, status);
 }
 

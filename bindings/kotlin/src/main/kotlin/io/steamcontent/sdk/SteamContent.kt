@@ -60,6 +60,14 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          * keeps it in a durable artifact. A value without [cmProxy] is rejected as an argument error.
          */
         val cmProxyAuthorization: String? = null,
+        /**
+         * Host-owned device seed for the `machine_id` Steam's logons carry (ADR 0010).
+         *
+         * The host owns device identity and persists one stable seed; the engine derives the identity from it.
+         * It is not a credential and never appears in a status or diagnostic. Null or empty leaves the engine
+         * without a device identity, which is what earlier layouts did.
+         */
+        val deviceSeed: ByteArray? = null,
     )
 
     /** What the library and this engine negotiated (ADR 0024). */
@@ -125,6 +133,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     cdnProxy = options.cdnProxy?.toByteArray(Charsets.UTF_8),
                     cmProxy = options.cmProxy?.toByteArray(Charsets.UTF_8),
                     cmProxyAuthorization = options.cmProxyAuthorization?.toByteArray(Charsets.UTF_8),
+                    deviceSeed = options.deviceSeed,
                 )
             return SteamContentEngine(token)
         }
@@ -1558,6 +1567,7 @@ internal object NativeBindings {
         cdnProxy: ByteArray?,
         cmProxy: ByteArray?,
         cmProxyAuthorization: ByteArray?,
+        deviceSeed: ByteArray?,
     ): Long
     @JvmSynthetic external fun downloadStart(
         engine: Long,

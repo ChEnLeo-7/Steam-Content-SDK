@@ -14,9 +14,10 @@ the dependency order the goal fixed:
 | Manifest file listing | complete: one resolved content identity lists its decoded manifest's files (path, size, flags, chunk count) through the same data plane the range family gates on | ADR 0030 |
 | Workshop | scope fixed; the negotiation call, the two mutations, and four read operations (`details`, the paged `search`, and the paged `author_items` and `personal_items`) landed; the comments read is next | ADR 0029, `docs/workshop-family-scope.md` |
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
+| Device identity | the host supplies a stable seed and the engine derives the `machine_id` Steam's logons carry | ADR 0010, ADR 0031 |
 
-ABI minor is 15 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
-15), and the preview AAR is 0.1.17. Verified by: the repository's own checks (15 pass, 2 with an
+ABI minor is 16 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
+15, and the host-supplied device seed to 16), and the preview AAR is 0.1.18. Verified by: the repository's own checks (15 pass, 2 with an
 environment skip, 0 fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
 device harness on real hardware - which reports, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent

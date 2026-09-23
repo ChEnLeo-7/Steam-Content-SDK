@@ -447,6 +447,7 @@ function nativeSettings(settings) {
     cdnProxy: settings.cdnProxy,
     cmProxy: settings.cmProxy,
     cmProxyAuthorization: settings.cmProxyAuthorization,
+    deviceSeed: settings.deviceSeed,
   };
 }
 
