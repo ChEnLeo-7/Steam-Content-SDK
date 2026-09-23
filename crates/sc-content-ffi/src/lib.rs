@@ -7,6 +7,9 @@
 
 mod download;
 mod session;
+mod workshop;
+
+pub use workshop::{sc_workshop_capabilities, workshop_capability, ScWorkshopCapabilityReport};
 
 pub use download::{
     sc_download_start, sc_task_get_status, sc_task_last_error, sc_task_poll_event, task_event_kind,
@@ -33,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 6;
+const ABI_MINOR: u16 = 7;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -496,7 +499,9 @@ fn engine_options_with_session(
                 .with_anonymous_session_from_bootstrap(bootstrap)
                 .await
         };
-        let _ = sender.send(built);
+        // A bootstrapped session can serve the Workshop control plane, so the engine is built with that provider
+        // attached; the ABI still reports the family through `sc_workshop_capabilities`, never implicitly.
+        let _ = sender.send(built.map(ContentEngineOptions::with_session_workshop_provider));
     });
     match receiver.recv() {
         Ok(Ok(options)) => match data_plane {
@@ -2694,6 +2699,40 @@ mod tests {
         assert!(parse_cm_candidates(std::ptr::null(), 0)
             .expect("empty")
             .is_empty());
+    }
+
+    /// The Workshop family reports what the provider can serve and what this ABI can call, and an engine with no
+    /// provider says so instead of answering with an empty report.
+    #[test]
+    fn workshop_capabilities_are_reported_or_refused() {
+        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let token =
+            register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
+                .expect("registered");
+        let mut report = ScWorkshopCapabilityReport {
+            struct_size: std::mem::size_of::<ScWorkshopCapabilityReport>() as u32,
+            ..ScWorkshopCapabilityReport::default()
+        };
+        // No Workshop provider: unsupported, and nothing is written into the report.
+        assert_eq!(
+            unsafe { sc_workshop_capabilities(token, &mut report) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(report.provider, 0);
+
+        // A short struct is refused before the provider is consulted.
+        report.struct_size = 8;
+        assert_eq!(
+            unsafe { sc_workshop_capabilities(token, &mut report) },
+            ScStatus::InvalidStructSize
+        );
+
+        // A null output is a caller error too.
+        assert_eq!(
+            unsafe { sc_workshop_capabilities(token, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
     /// A depot-backed range stream is gated on the data plane, and its request is validated first, so a host

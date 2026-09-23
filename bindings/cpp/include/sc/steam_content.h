@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 6,
+  SC_ABI_MINOR = 7,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -307,6 +307,32 @@ SC_API sc_status sc_task_pause(sc_task_handle task);
 /* Clears a pause and, when the run already stopped, starts a new run over the same request. */
 SC_API sc_status sc_task_resume(sc_task_handle task);
 SC_API sc_status sc_task_release(sc_task_handle task);
+/* One bit per Workshop operation, append-only. The family grows one operation at a time, and a host gates on the
+   intersection of what the provider advertises and what the ABI can call. */
+enum {
+  SC_WORKSHOP_DETAILS = 1u << 0,
+  SC_WORKSHOP_SEARCH = 1u << 1,
+  SC_WORKSHOP_AUTHOR_ITEMS = 1u << 2,
+  SC_WORKSHOP_PERSONAL_ITEMS = 1u << 3,
+  SC_WORKSHOP_COMMENTS = 1u << 4,
+  SC_WORKSHOP_SET_SUBSCRIBED = 1u << 5,
+  SC_WORKSHOP_SET_FAVORITED = 1u << 6,
+};
+
+/* Versioned Workshop negotiation report. `provider` is what the installed provider advertises, `abi` is what
+   this release can actually call, and `known` lists every ordinal the release defines. */
+typedef struct sc_workshop_capability_report {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t provider;
+  uint64_t abi;
+  uint64_t known;
+  uint32_t reserved2;
+  uint32_t reserved3;
+} sc_workshop_capability_report;
+
+SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
+
 /* Versioned request for one depot-backed range stream. The whole struct is required: a caller either knows this
    family or does not call it. The named file must be one the decoded manifest describes, and the engine must
    advertise SC_CAPABILITY_RANGE_STREAM, which it does exactly when a session-backed data plane is installed. */

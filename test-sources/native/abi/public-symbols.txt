@@ -12,6 +12,7 @@ sc_task_pause
 sc_task_release
 sc_task_resume
 sc_stream_open
+sc_workshop_capabilities
 sc_stream_preview_create
 sc_stream_read
 sc_stream_cancel
