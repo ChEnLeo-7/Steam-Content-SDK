@@ -558,7 +558,7 @@ impl ContentId {
 
 /// A data-plane download request.  Credentials, keys, URLs, and filesystem paths remain provider
 /// concerns and never enter this high-level model.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DownloadRequest {
     pub content: ContentId,
     /// Host-chosen relative destination directory for this task.
@@ -568,6 +568,11 @@ pub struct DownloadRequest {
     /// published files land where they are expected. The value is a safe relative directory under the provider's
     /// storage root; an unsafe one is rejected before any network work starts.
     pub destination: Option<String>,
+    /// Host-held control for this task, when the host wants to pause or resume it.
+    ///
+    /// The provider pauses at a durable chunk boundary; a paused run ends with its journal in place, so a
+    /// resume is a new run over the same request rather than a continuation of the old one.
+    pub control: Option<crate::TaskControl>,
 }
 
 impl DownloadRequest {
@@ -576,12 +581,19 @@ impl DownloadRequest {
         Self {
             content,
             destination: None,
+            control: None,
         }
     }
 
     /// Uses a host-chosen relative destination directory for this task.
     pub fn with_destination(mut self, destination: impl Into<String>) -> Self {
         self.destination = Some(destination.into());
+        self
+    }
+
+    /// Attaches the control a host drives to pause and resume this task.
+    pub fn with_control(mut self, control: crate::TaskControl) -> Self {
+        self.control = Some(control);
         self
     }
 }
@@ -591,6 +603,8 @@ impl DownloadRequest {
 pub struct DownloadResult {
     /// Bytes that the provider reports as durably committed.
     pub committed_bytes: u64,
+    /// True when the run stopped at a durable boundary because the host asked it to pause.
+    pub paused: bool,
 }
 
 /// An injected download data-plane implementation.
@@ -732,6 +746,14 @@ impl DownloadManager {
                 return Err(ContentError::Cancelled);
             }
             match result {
+                Ok(result) if result.paused => {
+                    // A paused run is not a completed one. The provider already published the paused phase and
+                    // event, and the durable journal is what a resume continues from, so the manager only closes
+                    // the bus and releases the handle.
+                    completion_events.close();
+                    completion_handle.finish();
+                    Ok(result)
+                }
                 Ok(result) => {
                     let _ = completion_events.publish(TaskEvent::Completed);
                     completion_events.close();
@@ -1885,6 +1907,7 @@ mod tests {
                 }
                 Ok(DownloadResult {
                     committed_bytes: 12,
+                    paused: false,
                 })
             })
         }

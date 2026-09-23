@@ -814,6 +814,20 @@ Java_io_steamcontent_sdk_NativeBindings_taskCancel(JNIEnv* env, jobject instance
 }
 
 JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskPause(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  sc_status status = sc_task_pause((sc_task_handle)task);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_taskResume(JNIEnv* env, jobject instance, jlong task) {
+  (void)instance;
+  sc_status status = sc_task_resume((sc_task_handle)task);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_taskRelease(JNIEnv* env, jobject instance, jlong task) {
   (void)instance;
   if (task <= 0) {

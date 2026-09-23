@@ -269,7 +269,9 @@ impl DownloadProvider for SessionDownloadProvider {
             drop(target);
 
             let mut source = BoxedChunkSource(source);
-            let control = sc_download::TaskControl::default();
+            // A host-held control lets the same task be paused and resumed; without one the provider still owns
+            // the cancellation bridge below.
+            let control = request.control.clone().unwrap_or_default();
             let watcher_control = control.clone();
             let watcher = tokio::spawn(async move {
                 cancellation.cancelled().await;
@@ -289,6 +291,24 @@ impl DownloadProvider for SessionDownloadProvider {
             watcher.abort();
 
             match run {
+                Ok(Ok(result)) if result.paused => {
+                    // The run stopped for the host, not because it finished: the phase is published before the
+                    // event so a polling host reads the paused state from its own status snapshot too.
+                    publish(
+                        &events,
+                        TaskEvent::CheckpointCommitted {
+                            committed_bytes: result.committed_bytes,
+                        },
+                    );
+                    publish(
+                        &events,
+                        TaskEvent::PhaseChanged {
+                            state: TaskState::Paused,
+                        },
+                    );
+                    publish(&events, TaskEvent::Paused);
+                    Ok(result)
+                }
                 Ok(Ok(result)) => {
                     publish(
                         &events,

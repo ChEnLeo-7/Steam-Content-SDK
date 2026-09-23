@@ -110,7 +110,13 @@ const STATUS_SIZE: u32 = std::mem::size_of::<ScTaskStatus>() as u32;
 
 /// The part of a registry entry that only a download task has.
 pub(crate) struct DownloadState {
-    task: DownloadTask,
+    /// The request a resume re-runs. A paused run ends at a durable boundary, so resuming is a new run over
+    /// the same request and the same journal rather than a continuation of the old one.
+    request: DownloadRequest,
+    /// The provider run in flight, if any. It is absent between a pause and the next resume.
+    task: Option<DownloadTask>,
+    /// Shared with the running provider, so a host pause reaches a durable chunk boundary.
+    control: sc_content::TaskControl,
     state: u32,
     progress: TaskProgress,
     error_ordinal: u64,
@@ -120,10 +126,12 @@ pub(crate) struct DownloadState {
 }
 
 impl DownloadState {
-    fn new(task: DownloadTask) -> Self {
+    fn new(request: DownloadRequest, task: DownloadTask, control: sc_content::TaskControl) -> Self {
         // The registry token is separate from the runtime task id, so the ABI keeps its own lifetime rules.
         Self {
-            task,
+            request,
+            task: Some(task),
+            control,
             state: task_state::QUEUED,
             progress: TaskProgress::default(),
             error_ordinal: task_failure::NONE,
@@ -187,7 +195,15 @@ impl DownloadState {
 
     /// Drains everything the task has published so far into the queue the host polls.
     fn drain(&mut self) {
-        while let Ok(event) = self.task.events().try_recv() {
+        let Some(task) = self.task.as_mut() else {
+            return;
+        };
+        let mut drained = Vec::new();
+        while let Ok(event) = task.events().try_recv() {
+            drained.push(event);
+        }
+        // The task borrow ends with the loop above, so applying each event can borrow the snapshot again.
+        for event in drained {
             if let Some(mapped) = self.apply(event) {
                 self.pending.push_back(mapped);
             }
@@ -311,44 +327,30 @@ pub unsafe extern "C" fn sc_download_start(
         {
             return ScStatus::Closed;
         }
-        let manager = engine_entry.engine.downloads();
         let content = ContentId::new(
             sc_types::AppId::new(prefix.app_id),
             sc_types::DepotId::new(prefix.depot_id),
             sc_types::ManifestId::new(prefix.manifest_id),
         );
-        let content_request = match destination {
-            Some(destination) => DownloadRequest::new(content).with_destination(destination),
-            None => DownloadRequest::new(content),
+        // The control is shared with the provider for this task's whole life, including across a resume.
+        let control = sc_content::TaskControl::default();
+        let content_request = {
+            let request = match destination {
+                Some(destination) => DownloadRequest::new(content).with_destination(destination),
+                None => DownloadRequest::new(content),
+            };
+            request.with_control(control.clone())
         };
-        let runtime = match crate::session::runtime() {
-            Ok(runtime) => runtime,
-            Err(status) => return status,
-        };
-        // Starting a task is bookkeeping, not network work: the call waits only for the manager to hand back the
-        // task, and the download itself proceeds on the runtime.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        runtime.spawn(async move {
-            let started = manager.start(content_request).await;
-            let _ = sender.send(started);
-        });
-        let started = match receiver.recv() {
-            Ok(started) => started,
-            Err(_) => {
-                set_error("the download manager did not answer");
-                return ScStatus::Internal;
-            }
-        };
-        let task = match started {
+        let task = match start_provider_run(&engine_entry, content_request.clone()) {
             Ok(task) => task,
-            Err(error) => return status_for_error(&error),
+            Err(status) => return status,
         };
         let token = match next_handle() {
             Ok(value) => value,
             Err(status) => return status,
         };
         let handle = task.task_handle();
-        let state = Mutex::new(DownloadState::new(task));
+        let state = Mutex::new(DownloadState::new(content_request, task, control));
         match lock(tasks(), "task") {
             Ok(mut registry) => {
                 registry.insert(
@@ -364,6 +366,126 @@ pub unsafe extern "C" fn sc_download_start(
             }
             Err(status) => status,
         }
+    })
+}
+
+/// Starts one provider run for a request and waits only for the manager to hand the task back.
+///
+/// Starting is bookkeeping rather than network work, so this returns as soon as the provider task exists; the
+/// download itself proceeds on the library runtime. A resume calls this again with the same request, which is
+/// what makes the paused run's journal the resume's starting point.
+fn start_provider_run(
+    engine_entry: &crate::EngineEntry,
+    request: DownloadRequest,
+) -> Result<DownloadTask, ScStatus> {
+    let manager = engine_entry.engine.downloads();
+    let runtime = crate::session::runtime()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let started = manager.start(request).await;
+        let _ = sender.send(started);
+    });
+    match receiver.recv() {
+        Ok(Ok(task)) => Ok(task),
+        Ok(Err(error)) => Err(status_for_error(&error)),
+        Err(_) => {
+            set_error("the download manager did not answer");
+            Err(ScStatus::Internal)
+        }
+    }
+}
+
+/// Requests a pause at the next durable chunk boundary.
+///
+/// The call itself never blocks on the network: the provider stops when it next reaches a boundary, publishes
+/// the paused phase and event, and ends its run with the journal in place. A host that resumes afterwards gets
+/// a new run over the same request.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_pause(task: u64) -> ScStatus {
+    catch_abi(|| {
+        let registry = match lock(tasks(), "task") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Some(entry) = registry.get(&task) else {
+            return invalid_handle("task");
+        };
+        let Some(state) = entry.download.as_ref() else {
+            set_error("this task has no download work to pause");
+            return ScStatus::Unsupported;
+        };
+        let state = match state.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("task state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if state.task.is_none() {
+            set_error("this task is already paused");
+            return ScStatus::InvalidArgument;
+        }
+        match state.state {
+            task_state::COMPLETED | task_state::FAILED | task_state::CANCELLED => {
+                set_error("this task has already finished");
+                return ScStatus::InvalidArgument;
+            }
+            _ => {}
+        }
+        state.control.pause();
+        ScStatus::Ok
+    })
+}
+
+/// Clears a pause and, when the run had already stopped, starts a new run over the same request.
+///
+/// The new run reuses the durable journal, so no committed byte is fetched twice. A pause that has not taken
+/// effect yet is simply cancelled.
+#[no_mangle]
+pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
+    catch_abi(|| {
+        let registry = match lock(tasks(), "task") {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Some(entry) = registry.get(&task) else {
+            return invalid_handle("task");
+        };
+        let Some(state) = entry.download.as_ref() else {
+            set_error("this task has no download work to resume");
+            return ScStatus::Unsupported;
+        };
+        let owner = entry.owner;
+        let mut state = match state.lock() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("task state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        state.control.resume();
+        if state.state != task_state::PAUSED {
+            // Either the pause had not reached a boundary yet, so clearing it is the whole resume, or the task
+            // already ended on its own and there is nothing to restart.
+            return ScStatus::Ok;
+        }
+        let engine_entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&owner).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = engine_entry else {
+            set_error("the task's engine is no longer registered");
+            return ScStatus::Closed;
+        };
+        let request = state.request.clone();
+        let started = match start_provider_run(&engine_entry, request) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        state.task = Some(started);
+        state.error = None;
+        state.error_ordinal = task_failure::NONE;
+        ScStatus::Ok
     })
 }
 
@@ -597,9 +719,161 @@ mod tests {
                 });
                 Ok(DownloadResult {
                     committed_bytes: 1024,
+                    paused: false,
                 })
             })
         }
+    }
+
+    /// A provider that waits for the host's pause and reports both runs, so the ABI's pause/resume behaviour is
+    /// observable without a network.
+    struct PausableProvider {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DownloadProvider for PausableProvider {
+        fn start<'a>(
+            &'a self,
+            request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            let runs = Arc::clone(&self.runs);
+            Box::pin(async move {
+                runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let control = request.control.clone().unwrap_or_default();
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Downloading,
+                });
+                // Wait for the host to ask for a pause, bounded so a resumed run still finishes promptly and a
+                // broken test cannot hang the suite.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while !control.is_paused() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                if control.is_paused() {
+                    let _ = events.publish(TaskEvent::PhaseChanged {
+                        state: TaskState::Paused,
+                    });
+                    let _ = events.publish(TaskEvent::Paused);
+                    return Ok(DownloadResult {
+                        committed_bytes: 0,
+                        paused: true,
+                    });
+                }
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Completed,
+                });
+                let _ = events.publish(TaskEvent::Completed);
+                Ok(DownloadResult {
+                    committed_bytes: 7,
+                    paused: false,
+                })
+            })
+        }
+    }
+
+    fn engine_with_pausable_provider(runs: Arc<std::sync::atomic::AtomicUsize>) -> u64 {
+        let options = ContentEngineOptions {
+            download_provider: Some(Arc::new(PausableProvider { runs })),
+            ..ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered")
+    }
+
+    /// Pausing ends the run at a durable boundary and resuming starts a new one, which is what makes the
+    /// journal the resume's starting point instead of a second full download.
+    #[test]
+    fn a_paused_task_resumes_with_a_new_run() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = engine_with_pausable_provider(Arc::clone(&runs));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+
+        // Wait until the first run has started, then pause it.
+        let mut saw_downloading = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_downloading && std::time::Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            match unsafe { sc_task_poll_event(task, &mut event, 20) } {
+                ScStatus::Ok => {
+                    if event.kind == task_event_kind::PHASE_CHANGED
+                        && event.value == u64::from(task_state::DOWNLOADING)
+                    {
+                        saw_downloading = true;
+                    }
+                }
+                ScStatus::NoEvent => {}
+                other => panic!("unexpected poll status: {other:?}"),
+            }
+        }
+        assert!(saw_downloading, "the first run must report that it started");
+        assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::Ok);
+
+        // The paused phase and event arrive, and the status snapshot agrees.
+        let mut saw_paused = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_paused && std::time::Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            if unsafe { sc_task_poll_event(task, &mut event, 20) } == ScStatus::Ok
+                && event.kind == task_event_kind::PAUSED
+            {
+                saw_paused = true;
+            }
+        }
+        assert!(saw_paused, "a paused run must publish the paused event");
+        let state = task_state_of(task);
+        assert_eq!(state, task_state::PAUSED);
+
+        // Resuming starts a second run over the same request, which completes.
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_completed = false;
+        let mut seen: Vec<u32> = Vec::new();
+        while !saw_completed && std::time::Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            if unsafe { sc_task_poll_event(task, &mut event, 20) } == ScStatus::Ok {
+                seen.push(event.kind);
+                if event.kind == task_event_kind::COMPLETED {
+                    saw_completed = true;
+                }
+            }
+        }
+        assert!(
+            saw_completed,
+            "the resumed run must complete; saw {seen:?} state={} runs={}",
+            task_state_of(task),
+            runs.load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(task_state_of(task), task_state::COMPLETED);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Acquire), 2);
+
+        // A finished task refuses both controls rather than pretending to act.
+        assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::InvalidArgument);
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+    }
+
+    fn task_state_of(task: u64) -> u32 {
+        let mut snapshot = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut snapshot) },
+            ScStatus::Ok
+        );
+        snapshot.state
     }
 
     fn engine_with(provider: bool) -> u64 {

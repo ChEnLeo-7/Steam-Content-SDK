@@ -106,8 +106,16 @@ keeps that convention. The value is a safe relative directory under the engine's
 before any network work starts, so a caller error can never leave a half-written tree outside the
 intended directory.
 
-Pause and resume are still absent: the engine's task surface exposes cancellation, and a pause needs a
-host-visible paused state and the same durable-boundary guarantee. That is its own slice.
+Pause and resume are on the host surface now. `sc_task_pause` asks the run to stop at its next durable
+chunk boundary; the run then publishes the paused phase and event and ends with its journal in place, and
+`sc_task_resume` clears the pause and, when the run had already stopped, starts a new run over the same
+request so no committed byte is fetched twice. Because a paused run is not a finished one, the manager no
+longer publishes `Completed` for it - the lower layer already returned `Paused`, and the composition
+helper had been dropping that outcome.
+
+The engine's task surface still exposes cancellation unchanged, and a resume is a new run rather than a
+continuation: the durable journal is the contract between the two, which is also what makes a resume after
+process death work.
 
 ## Consequences
 

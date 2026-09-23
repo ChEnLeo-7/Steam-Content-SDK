@@ -174,6 +174,9 @@ int main(void) {
   if (sc_task_get_status(UINT64_C(0xfeed), &snapshot) != SC_STATUS_INVALID_STRUCT_SIZE) return 60;
   sc_event task_event = {0};
   if (sc_task_poll_event(UINT64_C(0xfeed), &task_event, 0) != SC_STATUS_INVALID_HANDLE) return 61;
+  /* Pause and resume follow the same handle rules as every other task control. */
+  if (sc_task_pause(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 67;
+  if (sc_task_resume(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 68;
   if (sc_engine_release(data_engine) != SC_STATUS_OK) return 62;
 
   /* A CM proxy is a host route input: an authorization without an endpoint is a caller error rather than a

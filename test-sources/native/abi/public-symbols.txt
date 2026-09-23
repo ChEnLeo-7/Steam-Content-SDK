@@ -8,7 +8,9 @@ sc_engine_close
 sc_engine_release
 sc_task_create
 sc_task_cancel
+sc_task_pause
 sc_task_release
+sc_task_resume
 sc_stream_preview_create
 sc_stream_read
 sc_stream_cancel

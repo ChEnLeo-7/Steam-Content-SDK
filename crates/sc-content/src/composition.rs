@@ -95,6 +95,7 @@ pub fn download_depot<S: ChunkSource>(
     );
     Ok(DownloadResult {
         committed_bytes: result.telemetry.committed_bytes,
+        paused: matches!(result.outcome, sc_download::DownloadOutcome::Paused),
     })
 }
 

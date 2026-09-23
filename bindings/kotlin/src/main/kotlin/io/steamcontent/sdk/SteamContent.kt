@@ -329,6 +329,21 @@ class SteamDownloadTask internal constructor(@Volatile private var nativeHandle:
         NativeBindings.taskCancel(requireOpen())
     }
 
+    /**
+     * Asks the download to stop at its next durable chunk boundary.
+     *
+     * The call returns immediately; the task reports [TaskState.PAUSED] once the boundary is reached, and the
+     * durable journal is what [resume] continues from.
+     */
+    fun pause() {
+        NativeBindings.taskPause(requireOpen())
+    }
+
+    /** Clears a pause and, when the run already stopped, starts a new run over the same request. */
+    fun resume() {
+        NativeBindings.taskResume(requireOpen())
+    }
+
     @Synchronized
     override fun close() {
         if (nativeHandle != 0L) {
@@ -665,6 +680,8 @@ internal object NativeBindings {
     @JvmSynthetic external fun taskPollEvent(task: Long, timeoutMs: Int): LongArray?
     @JvmSynthetic external fun taskLastError(task: Long): ByteArray?
     @JvmSynthetic external fun taskCancel(task: Long)
+    @JvmSynthetic external fun taskPause(task: Long)
+    @JvmSynthetic external fun taskResume(task: Long)
     @JvmSynthetic external fun taskRelease(task: Long)
     @JvmSynthetic external fun sessionCreate(handle: Long): Long
     @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray

@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 4,
+  SC_ABI_MINOR = 5,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -301,6 +301,11 @@ SC_API sc_status sc_engine_close(sc_engine_handle engine);
 SC_API sc_status sc_engine_release(sc_engine_handle engine);
 SC_API sc_status sc_task_create(sc_engine_handle engine, sc_task_handle* out);
 SC_API sc_status sc_task_cancel(sc_task_handle task);
+/* Pauses at the next durable chunk boundary. The run ends with its journal in place, so a resume is a new run
+   over the same request rather than a continuation of the old one. */
+SC_API sc_status sc_task_pause(sc_task_handle task);
+/* Clears a pause and, when the run already stopped, starts a new run over the same request. */
+SC_API sc_status sc_task_resume(sc_task_handle task);
 SC_API sc_status sc_task_release(sc_task_handle task);
 SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
 SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
@@ -413,6 +418,8 @@ class task {
   sc_task_handle get() const noexcept { return value_; }
   explicit operator bool() const noexcept { return value_ != 0; }
   void cancel() const { check(sc_task_cancel(value_)); }
+  void pause() const { check(sc_task_pause(value_)); }
+  void resume() const { check(sc_task_resume(value_)); }
   void reset() noexcept {
     if (value_ != 0) {
       (void)sc_task_release(value_);
