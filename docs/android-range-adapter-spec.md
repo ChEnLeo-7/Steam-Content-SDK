@@ -76,6 +76,39 @@ shape, to be built as its own slice:
 Until that slice lands, the SDK range arm can only serve items whose details name the file, so the
 playback parity reading and the deletion of the old path wait on it.
 
+### The ABI surface to write (decided, not yet written)
+
+Additive, so it is a minor bump (`SC_ABI_MINOR` 14 -> 15) and needs its ADR, like every family before it.
+
+```c
+typedef struct sc_manifest_files_request {   /* 32 bytes, same shape as sc_stream_request's identity part */
+  uint32_t struct_size; uint32_t reserved;
+  uint64_t app_id; uint64_t depot_id; uint64_t manifest_id;
+} sc_manifest_files_request;
+
+typedef struct sc_manifest_file_row {        /* one file, read by index */
+  uint32_t struct_size; uint32_t reserved;
+  uint32_t state;       /* 0 present, 1 absent - the same reading sc_workshop_field_value uses */
+  uint32_t flags;       /* the manifest's own file flags (the Directory bit included) */
+  uint64_t size;
+  uint32_t chunk_count; uint32_t reserved2;
+} sc_manifest_file_row;
+
+SC_API sc_status sc_manifest_files_open(sc_engine_handle, const sc_manifest_files_request*, uint64_t* out);
+SC_API sc_status sc_manifest_files_count(uint64_t list, uint32_t* out_count);
+SC_API sc_status sc_manifest_file_read(uint64_t list, uint32_t index, sc_manifest_file_row* out);
+SC_API sc_status sc_manifest_file_path_copy(uint64_t list, uint32_t index, uint8_t* buffer, size_t capacity, size_t* out_length);
+SC_API sc_status sc_manifest_files_release(uint64_t list);
+```
+
+* Capability: gated on the same `stream_plane` the range family uses, and documented as part of
+  `SC_CAPABILITY_RANGE_STREAM` rather than given a bit of its own, because it is available exactly when
+  that plane is.
+* Reads follow the frame: a caller-owned buffer, two-pass sizing with `BUFFER_TOO_SMALL` carrying the
+  required length, no host callbacks, and the list handle owned by whichever handle opened it.
+* `sc-content` does the work with the resolver's own manifest (`ContentTarget::manifest().files`), so the
+  depot key and any encrypted file names are decoded inside the SDK and never reach the host.
+
 ## Known limits, deliberately not solved here
 
 - **One engine, one session.** The range arm reuses `SteamContentSdkEngineSessionOpener`, so an SDK
