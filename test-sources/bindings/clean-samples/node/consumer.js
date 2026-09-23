@@ -20,6 +20,19 @@ async function main() {
   assert.equal(stream.readAt(0n, output), 5);
   assert.equal(output.toString(), "clean");
   stream.close();
+
+  // The download family and the range stream are bound, and a settings-less engine has no data plane:
+  // both report UNSUPPORTED rather than handing back a task or a stream. The destination is a host
+  // input, so a non-string value is refused before the native call.
+  assert.throws(() => engine.startDownload(7, 8, 9, "wallpapers/12345"), {
+    code: "UNSUPPORTED",
+    status: STATUS.UNSUPPORTED,
+  });
+  assert.throws(() => engine.startDownload(7, 8, 9, 42), TypeError);
+  assert.throws(() => engine.openRangeStream(7, 8, "movies/clip.bin"), {
+    code: "UNSUPPORTED",
+    status: STATUS.UNSUPPORTED,
+  });
   engine.close();
 
   // The settings path marshals without a network when no session mode is asked for, and its session
@@ -38,6 +51,11 @@ async function main() {
   assert.ok(process.env.SC_CONTENT_NODE_ADDON, "the consumer needs the built addon path");
   const native = require(process.env.SC_CONTENT_NODE_ADDON);
   assert.throws(() => native.sessionState(0xfffffffffffffff0n), {
+    code: "INVALID_HANDLE",
+    status: STATUS.INVALID_HANDLE,
+  });
+  // The download family's controls share that handle rule.
+  assert.throws(() => native.taskPause(0xfffffffffffffff0n), {
     code: "INVALID_HANDLE",
     status: STATUS.INVALID_HANDLE,
   });

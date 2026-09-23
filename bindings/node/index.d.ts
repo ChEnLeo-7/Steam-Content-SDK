@@ -6,6 +6,12 @@ export interface ScEvent {
   readonly value: bigint;
 }
 
+/**
+ * An unsigned 64-bit ABI value: a non-negative safe integer or a bigint. Every id, position, and byte
+ * count on the C ABI is 64-bit, so the binding accepts either and converts before the native call.
+ */
+export type U64 = number | bigint;
+
 export interface EngineOptions {
   readonly eventCapacity?: number;
   /** Explicit path to the locally built Linux x64 `.node` addon. */
@@ -93,6 +99,29 @@ export interface SessionChallenge {
   readonly uriLength: bigint;
 }
 
+/** One task event, mirroring `sc_event` on a download task. */
+export interface TaskEvent {
+  readonly kind: number;
+  /** The task handle the event belongs to. */
+  readonly id: bigint;
+  readonly value: bigint;
+}
+
+/** One task status snapshot, mirroring `sc_task_status`. */
+export interface TaskStatus {
+  /** State ordinal, indexed by `TASK_STATES`. */
+  readonly state: number;
+  readonly networkBytes: bigint;
+  readonly decodedBytes: bigint;
+  readonly writtenBytes: bigint;
+  readonly committedBytes: bigint;
+  readonly cacheBytes: bigint;
+  readonly duplicateBytes: bigint;
+  readonly totalDecodedBytes: bigint;
+  /** A `TASK_FAILURES` ordinal; `NONE` until the task fails. */
+  readonly errorOrdinal: bigint;
+}
+
 export const STATUS: Readonly<{
   OK: 0;
   NO_EVENT: 1;
@@ -116,6 +145,54 @@ export const SESSION_TRANSPORT: Readonly<{ STEAM3: 0; WEBSOCKET: 1 }>;
 /** Session lifecycle state names, indexed by the C ABI's own ordinal. */
 export const SESSION_STATES: readonly string[];
 
+/** Download task state names, indexed by the C ABI's own ordinal. */
+export const TASK_STATES: readonly string[];
+
+/** Task event kinds, mirroring `SC_TASK_EVENT_*`. */
+export const TASK_EVENT_KINDS: Readonly<{
+  PHASE_CHANGED: 8;
+  MANIFEST_RESOLVED: 9;
+  CHUNK_PROGRESS: 10;
+  CHECKPOINT_COMMITTED: 11;
+  RETRY_SCHEDULED: 12;
+  THROUGHPUT_UPDATED: 13;
+  COMPLETED: 14;
+  FAILED: 15;
+  CANCELLED: 16;
+  PAUSED: 17;
+  RESUMED: 18;
+}>;
+
+/** Stable task failure ordinals carried by a `FAILED` task event, mirroring `SC_TASK_FAILURE_*`. */
+export const TASK_FAILURES: Readonly<{
+  NONE: 0;
+  CANCELLED: 1;
+  NETWORK: 2;
+  STORAGE: 3;
+  CONTENT_CORRUPTED: 4;
+  AUTHORIZATION: 5;
+  INVALID_INPUT: 6;
+  INTERNAL: 7;
+}>;
+
+/**
+ * Engine capability bits, mirroring `SC_CAPABILITY_*`.
+ *
+ * The C ABI sets a bit only when the family is implemented, so `DOWNLOAD_CONTROL` and `RANGE_STREAM`
+ * stay clear until an engine has a session-backed data plane. This binding does not yet surface the
+ * `sc_engine_get_info` call that reports the mask; the download and range-stream entry points report
+ * `UNSUPPORTED` while the bit is clear.
+ */
+export const CAPABILITIES: Readonly<{
+  TASK_HANDLES: 1;
+  PREVIEW_STREAM: 2;
+  SESSION: 4;
+  RESOLUTION: 8;
+  DOWNLOAD_CONTROL: 16;
+  RANGE_STREAM: 32;
+  WORKSHOP: 64;
+}>;
+
 /** Preview runtime task handle used to exercise lifecycle events. */
 export class PreviewTask {
   private constructor();
@@ -129,6 +206,47 @@ export class PreviewStream {
   private constructor();
   /** Reads into the caller-owned Buffer and returns the number of bytes written. */
   readAt(position: number | bigint, destination: Buffer, destinationOffset?: number, length?: number): number;
+  cancel(): void;
+  /** Idempotently closes and releases the native stream. */
+  close(): void;
+}
+
+/**
+ * A provider-backed download task (ADR 0026).
+ *
+ * Status and events are pulled from the handle. A task's diagnostics are redacted by construction:
+ * `lastError()` carries the SDK's own summary and never a Depot Key, a CDN token, a signed URL, or a
+ * path outside the engine's storage root. The destination named when the task started is a safe
+ * relative directory under that root, checked before any network work begins.
+ */
+export class DownloadTask {
+  private constructor();
+  /** One status snapshot; reading it also drains the events published so far. */
+  status(): TaskStatus;
+  /** The oldest unpolled task event; null means the queue was empty. `timeoutMs` is bounded to 0..1000. */
+  pollEvent(timeoutMs?: number): TaskEvent | null;
+  /** The last redacted task diagnostic, or null when there is none. */
+  lastError(): string | null;
+  /** Requests cancellation; a released task is a no-op. */
+  cancel(): void;
+  /** Pauses at the next durable chunk boundary; `resume()` starts a new run over the same request. */
+  pause(): void;
+  /** Clears a pause and, when the run already stopped, starts a new run over the same request. */
+  resume(): void;
+  /** Idempotently releases the native task. */
+  close(): void;
+}
+
+/**
+ * A depot-backed range stream over one manifest file (ADR 0028).
+ *
+ * The read contract is the preview stream's; the file path named when the stream opened must be one
+ * the decoded manifest describes, and nothing here exposes a Depot Key, a CDN token, or a URL.
+ */
+export class RangeStream {
+  private constructor();
+  /** Reads into the caller-owned Buffer and returns the number of bytes written; zero means EOF. */
+  readAt(position: U64, destination: Buffer, destinationOffset?: number, length?: number): number;
   cancel(): void;
   /** Idempotently closes and releases the native stream. */
   close(): void;
@@ -189,6 +307,24 @@ export class SteamContentEngine {
   openSession(): Session;
   createTask(): PreviewTask;
   createPreviewStream(data: Buffer): PreviewStream;
+  /**
+   * Starts a provider-backed download (ADR 0026). `destination` is an optional safe relative directory
+   * under the engine's storage root where the published files land; null lets the SDK name it. Throws
+   * `UNSUPPORTED` when the engine has no data plane.
+   */
+  startDownload(appId: U64, depotId: U64, manifestId?: U64, destination?: string | null): DownloadTask;
+  /**
+   * Opens a depot-backed range stream over one manifest file (ADR 0028). `filePath` must be one the
+   * decoded manifest describes. Throws `UNSUPPORTED` when the engine cannot authorize content.
+   */
+  openRangeStream(
+    appId: U64,
+    depotId: U64,
+    filePath: string,
+    manifestId?: U64,
+    cacheCapacityBytes?: U64,
+    retryLimit?: number,
+  ): RangeStream;
   /** Performs one native poll. timeoutMs is bounded to 0..1000; null means no event. */
   poll(timeoutMs?: number): ScEvent | null;
   events(options?: EventIteratorOptions): AsyncIterableIterator<ScEvent>;

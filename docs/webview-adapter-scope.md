@@ -55,6 +55,17 @@ opens a session handle; and the `Session` class exposes the session family one c
 binding copies every byte span for the duration of its native call and drops it afterwards, so the CM
 proxy authorization and a logon password are never retained, logged, or echoed.
 
+Step 3 landed next. `SteamContentEngine.startDownload` marshals the download request, including the
+appended optional destination, and `DownloadTask` exposes status, events, last error, cancel, pause,
+resume, and release. `SteamContentEngine.openRangeStream` marshals the range-stream request and
+`RangeStream` reads through the same native call the preview stream already used, because the C ABI
+keeps both stream bodies behind one handle family. Both families are gated by the engine's capability
+mask and report `UNSUPPORTED` when an engine has no data plane, so a Node host meets the same negotiation
+boundary a Kotlin host does. The destination and the file path are host inputs that reach the ABI as
+bytes and are validated there - a safe relative destination, a manifest file name - so the binding does
+not re-implement either path rule, and a task's diagnostics are redacted like every other diagnostic on
+the frame.
+
 Two deliberate differences from the Kotlin binding are worth naming. The native session entry point
 reports `SC_STATUS_UNSUPPORTED` rather than substituting a null handle, so a host sees the same status
 the C ABI produces; and the native settings entry point requires a resolved positive event capacity

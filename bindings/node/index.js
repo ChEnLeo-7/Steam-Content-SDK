@@ -35,6 +35,65 @@ const SESSION_MODE = Object.freeze({ NONE: 0, ANONYMOUS: 1, ACCOUNT: 2 });
 /** CM transport for a bootstrapped session, mirroring `SC_SESSION_TRANSPORT_*`. */
 const SESSION_TRANSPORT = Object.freeze({ STEAM3: 0, WEBSOCKET: 1 });
 
+/** Download task states, in the C ABI's own ordinal order, mirroring `SC_TASK_STATE_*`. */
+const TASK_STATES = Object.freeze([
+  "queued",
+  "resolving",
+  "authenticating",
+  "downloading",
+  "paused",
+  "verifying",
+  "committing",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/** Task event kinds, mirroring `SC_TASK_EVENT_*`. */
+const TASK_EVENT_KINDS = Object.freeze({
+  PHASE_CHANGED: 8,
+  MANIFEST_RESOLVED: 9,
+  CHUNK_PROGRESS: 10,
+  CHECKPOINT_COMMITTED: 11,
+  RETRY_SCHEDULED: 12,
+  THROUGHPUT_UPDATED: 13,
+  COMPLETED: 14,
+  FAILED: 15,
+  CANCELLED: 16,
+  PAUSED: 17,
+  RESUMED: 18,
+});
+
+/** Stable task failure ordinals carried by a `FAILED` task event, mirroring `SC_TASK_FAILURE_*`. */
+const TASK_FAILURES = Object.freeze({
+  NONE: 0,
+  CANCELLED: 1,
+  NETWORK: 2,
+  STORAGE: 3,
+  CONTENT_CORRUPTED: 4,
+  AUTHORIZATION: 5,
+  INVALID_INPUT: 6,
+  INTERNAL: 7,
+});
+
+/**
+ * Engine capability bits, mirroring `SC_CAPABILITY_*`.
+ *
+ * The C ABI sets a bit only when the family is implemented, so `DOWNLOAD_CONTROL` and `RANGE_STREAM`
+ * stay clear until an engine has a session-backed data plane. This binding does not yet surface the
+ * `sc_engine_get_info` call that reports the mask; these ordinals are here so a host has one home for
+ * them, and the download and range-stream entry points report `UNSUPPORTED` when the bit is clear.
+ */
+const CAPABILITIES = Object.freeze({
+  TASK_HANDLES: 1 << 0,
+  PREVIEW_STREAM: 1 << 1,
+  SESSION: 1 << 2,
+  RESOLUTION: 1 << 3,
+  DOWNLOAD_CONTROL: 1 << 4,
+  RANGE_STREAM: 1 << 5,
+  WORKSHOP: 1 << 6,
+});
+
 const DEFAULT_EVENT_CAPACITY = 64;
 const MAX_U32 = 0xffffffff;
 const MAX_POLL_TIMEOUT_MS = 1000;
@@ -80,17 +139,25 @@ function integer(value, name, minimum, maximum) {
   return value;
 }
 
-function position(value) {
+/**
+ * Normalizes an unsigned 64-bit ABI value. Every native entry point takes an id, a position, or a byte
+ * count as a bigint, so a safe non-negative number is converted here and a bigint must fit the range.
+ */
+function u64(value, name) {
   if (typeof value === "number") {
     if (!Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError("position must be a non-negative safe integer or bigint");
+      throw new RangeError(`${name} must be a non-negative safe integer or bigint`);
     }
     return BigInt(value);
   }
   if (typeof value !== "bigint" || value < 0n || value > 0xffffffffffffffffn) {
-    throw new RangeError("position must be an unsigned 64-bit bigint");
+    throw new RangeError(`${name} must be an unsigned 64-bit bigint`);
   }
   return value;
+}
+
+function position(value) {
+  return u64(value, "position");
 }
 
 /**
@@ -179,6 +246,80 @@ class PreviewTask {
   }
 }
 
+/**
+ * A provider-backed download task (ADR 0026).
+ *
+ * Status and events are pulled from the handle. A task's diagnostics are redacted by construction:
+ * `lastError()` carries the SDK's own summary and never a Depot Key, a CDN token, a signed URL, or a
+ * path outside the engine's storage root. The destination named when the task started is a safe
+ * relative directory under that root, checked before any network work begins.
+ *
+ * Pausing ends the run at its next durable chunk boundary with its journal in place, so `resume()`
+ * starts a new run over the same request rather than continuing the old one.
+ */
+class DownloadTask {
+  #native;
+  #handle;
+
+  constructor(binding, handle) {
+    this.#native = binding;
+    this.#handle = handle;
+  }
+
+  /** One status snapshot; reading it also drains the events published so far. */
+  status() {
+    this.#requireOpen();
+    return this.#native.taskStatus(this.#handle);
+  }
+
+  /** The oldest unpolled task event, or null when the queue was empty. */
+  pollEvent(timeoutMs = 0) {
+    this.#requireOpen();
+    integer(timeoutMs, "timeoutMs", 0, MAX_POLL_TIMEOUT_MS);
+    return this.#native.taskPollEvent(this.#handle, timeoutMs);
+  }
+
+  /** The last redacted task diagnostic, or null when there is none. */
+  lastError() {
+    this.#requireOpen();
+    return this.#native.taskLastError(this.#handle);
+  }
+
+  cancel() {
+    if (this.#handle !== 0n) this.#native.taskCancel(this.#handle);
+  }
+
+  pause() {
+    this.#requireOpen();
+    this.#native.taskPause(this.#handle);
+  }
+
+  resume() {
+    this.#requireOpen();
+    this.#native.taskResume(this.#handle);
+  }
+
+  /** Idempotently releases the native task. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    try {
+      this.#native.taskRelease(handle);
+    } catch (error) {
+      if (error.status !== STATUS.INVALID_HANDLE) throw error;
+    }
+    this.#handle = 0n;
+  }
+
+  #requireOpen() {
+    if (this.#handle !== 0n) return;
+    const error = new Error("download task is closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    throw error;
+  }
+}
+
 class PreviewStream {
   #native;
   #handle;
@@ -217,6 +358,59 @@ class PreviewStream {
 
   #closedError() {
     const error = new Error("preview stream is closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    return error;
+  }
+}
+
+/**
+ * A depot-backed range stream over one manifest file (ADR 0028).
+ *
+ * The read contract is the preview stream's - a caller-owned buffer, an absolute position, and the
+ * bytes written - and it is the same native call, so this class needs no read of its own. The bytes
+ * come from the SDK's authorized chunk source and read-through cache, and the file path named when
+ * the stream opened must be one the decoded manifest describes. Nothing here exposes a Depot Key, a
+ * CDN token, or a URL.
+ */
+class RangeStream {
+  #native;
+  #handle;
+
+  constructor(binding, handle) {
+    this.#native = binding;
+    this.#handle = handle;
+  }
+
+  readAt(positionValue, destination, destinationOffset = 0, length = destination?.length - destinationOffset) {
+    if (this.#handle === 0n) throw this.#closedError();
+    if (!Buffer.isBuffer(destination)) throw new TypeError("destination must be a caller-owned Buffer");
+    integer(destinationOffset, "destinationOffset", 0, destination.length);
+    integer(length, "length", 0, destination.length - destinationOffset);
+    return this.#native.streamRead(
+      this.#handle,
+      position(positionValue),
+      destination,
+      destinationOffset,
+      length,
+    );
+  }
+
+  cancel() {
+    if (this.#handle !== 0n) this.#native.streamCancel(this.#handle);
+  }
+
+  /** Idempotently closes and releases the native stream. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    this.#native.streamClose(handle);
+    this.#native.streamRelease(handle);
+    this.#handle = 0n;
+  }
+
+  #closedError() {
+    const error = new Error("range stream is closed");
     error.status = STATUS.CLOSED;
     error.code = "CLOSED";
     return error;
@@ -406,6 +600,56 @@ class SteamContentEngine {
     return new PreviewStream(this.#native, data);
   }
 
+  /**
+   * Starts a provider-backed download and returns its task handle (ADR 0026).
+   *
+   * `destination` is an optional relative directory under the engine's storage root where the published
+   * files land, for a host whose consumers already read a fixed layout; when it is null the SDK names
+   * the directory. A value that is not a safe relative path is rejected before any network work starts,
+   * which is why it is a host input this binding passes through rather than interprets.
+   *
+   * A task's diagnostics are redacted by construction: `lastError()` carries the SDK's own summary and
+   * never a Depot Key, a CDN token, a signed URL, or a path outside the storage root. Throws
+   * `UNSUPPORTED` when the engine has no data plane, which is the C ABI's answer for an engine created
+   * without a storage root and session.
+   */
+  startDownload(appId, depotId, manifestId = 0, destination = null) {
+    this.#requireOpen();
+    return new DownloadTask(
+      this.#native,
+      this.#native.downloadStart(
+        this.#handle,
+        u64(appId, "appId"),
+        u64(depotId, "depotId"),
+        u64(manifestId, "manifestId"),
+        destination,
+      ),
+    );
+  }
+
+  /**
+   * Opens a depot-backed range stream over one manifest file (ADR 0028).
+   *
+   * `filePath` must name a file the decoded manifest describes; the SDK resolves and authorizes the
+   * content through the open session, so a zero `cacheCapacityBytes` or `retryLimit` takes the
+   * library's own default. Throws `UNSUPPORTED` when the engine cannot authorize content, which is the
+   * C ABI's answer for an engine without a session-backed data plane.
+   */
+  openRangeStream(appId, depotId, filePath, manifestId = 0, cacheCapacityBytes = 0, retryLimit = 0) {
+    this.#requireOpen();
+    return new RangeStream(
+      this.#native,
+      this.#native.streamOpen(this.#handle, {
+        appId: u64(appId, "appId"),
+        depotId: u64(depotId, "depotId"),
+        manifestId: u64(manifestId, "manifestId"),
+        filePath,
+        cacheCapacityBytes: u64(cacheCapacityBytes, "cacheCapacityBytes"),
+        retryLimit: integer(retryLimit, "retryLimit", 0, MAX_U32),
+      }),
+    );
+  }
+
   poll(timeoutMs = 0) {
     this.#requireOpen();
     integer(timeoutMs, "timeoutMs", 0, MAX_POLL_TIMEOUT_MS);
@@ -441,12 +685,18 @@ class SteamContentEngine {
 }
 
 module.exports = {
+  CAPABILITIES,
+  DownloadTask,
   PreviewStream,
   PreviewTask,
+  RangeStream,
   SESSION_MODE,
   SESSION_STATES,
   SESSION_TRANSPORT,
   STATUS,
   Session,
   SteamContentEngine,
+  TASK_EVENT_KINDS,
+  TASK_FAILURES,
+  TASK_STATES,
 };
