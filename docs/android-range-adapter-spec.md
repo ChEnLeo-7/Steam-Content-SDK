@@ -1,8 +1,9 @@
-# Android range-stream adapter: the exact remaining step
+# Android range-stream adapter
 
-This note records everything the last Android adapter step needs, so it is a transcription rather than
-a design. It exists because the working session that prepared it ran out of budget before writing the
-code; nothing here is speculation.
+This note records the Step 5 of the Android migration: playback served by the SDK's depot range stream
+(ADR 0028) instead of the direct-link fast path and the kSteam + `wallhub-rust` depot chunks. It started
+as a transcription of the exact remaining step and is now the record of what was wired and what is
+still owed.
 
 ## What the product's playback contract requires
 
@@ -24,60 +25,49 @@ interface WorkshopVideoStreamSession : Closeable {
 }
 ```
 
-Only `title`, `fileName`, `contentLength`, and `readAt` need implementations: every other member has a
-default, so the app's buffer/cache state machine and Media3 gating keep working around an SDK-backed
-source.
+Only `title`, `fileName`, `contentLength`, and `readAt` are implemented by the SDK arm: every other
+member keeps its default, so the app's buffer and full-cache state machine is bypassed rather than fed
+by a second source of truth while the SDK serves the ranges.
 
-The SDK's `DepotRangeStream.readAt(position, destination, offset, length): Int` matches the read
-signature parameter for parameter.
+## The shape that was implemented
 
-## The seam
+| Piece | Where |
+| --- | --- |
+| `SteamContentSdkRangeStream` - the app-side read contract (`readAt`, `Closeable`) | `data/downloads/SteamContentSdkWorkshopTransfer.kt` |
+| `SteamContentSdkSession.openRangeStream(appId, depotId, filePath, manifestId)` | same file, implemented in `SteamContentSdkEngineSession.kt` |
+| `openRangeStream(...)` on the engine wrapper, returning the SDK's `DepotRangeStream` | `data/steam/SteamContentSdkEngine.kt` |
+| `SteamContentSdkVideoStreamSession` - `WorkshopVideoStreamSession` over the SDK stream, owning the stream **and** the session that authorized it | `data/downloads/SteamContentSdkVideoStreamSession.kt` |
+| the decision point `selectWorkshopVideoStreamPath(BuildConfig.USE_SDK_RANGE_STREAM)` and the SDK arm in `open()` | `data/downloads/SteamWorkshopVideoStreamRepository.kt` |
+| `wallhub.useSdkRangeStream` -> `BuildConfig.USE_SDK_RANGE_STREAM`, default false | `app/build.gradle.kts` |
 
-`SteamWorkshopVideoStreamRepository.open(workshopId)` builds a session from a `WorkshopContentTarget`
-and is a decorator, so the SDK arm is one more `WorkshopVideoStreamSession` implementation:
+The SDK arm sits **before** the direct-link fast path, and it never falls through: with the flag on, a
+failure is a failure rather than a silent return to the old backend. Inputs are `resolveWorkshop`'s own
+app, depot, and manifest, plus the item's in-manifest file name (`rawFileName`) and the product's own
+`expectedSize` as the read ceiling. No Depot Key, CDN token, or URL crosses the adapter.
 
-* new `SteamContentSdkVideoStreamSession(stream, title, fileName, contentLength)` forwarding `readAt`
-  and `close()`;
-* a decision point in the repository, behind a new opt-in flag (suggested
-  `wallhub.useSdkRangeStream`, default false, surfaced as `BuildConfig.USE_SDK_RANGE_STREAM` the way the
-  other two flags are);
-* the SDK arm's inputs already exist on the target: `rawFileName` is the in-manifest `filePath`,
-  `contentManifestId` is the `manifestId`, `appId` is the app, and the depot comes from
-  `resolveWorkshop(publishedFileId)`.
+`readAt` clamps to `contentLength` and answers zero at or past the end, which is the same end-of-file
+answer the contract's other implementations give.
 
-## Reuse the download path's opener instead of adding DI
+## Known limits, deliberately not solved here
 
-`data/downloads/SteamContentSdkEngineSession.kt` already provides what this step needs:
-
-* `SteamContentSdkEngineSessionOpener` (an `@Inject` class) with `open(credential): SteamContentSdkSession`
-  and its own `awaitAuthenticated`, so the engine, its route, and the session lifecycle are already solved;
-* the session adapter that exposes `resolveWorkshop(itemId): SteamContentSdkResolvedItem`, `startDownload`,
-  and the task controls.
-
-So the smallest correct change is a single forwarded call on that adapter - something like
-`openRangeStream(appId, depotId, filePath, manifestId): DepotRangeStream` delegating to
-`SteamContentSdkEngine.openRangeStream` - and then the video-session delegate and the flag in the
-repository. No new engine instance, no new `@Qualifier`, no new provider: the earlier DI note below is
-superseded by this reuse and is kept only for the pattern it documents.
-
-## The DI shape to copy (if a separate instance is ever needed)
-
-`di/SteamSessionBackendModule.kt` is the worked example: a `@Qualifier`-annotated `@Provides` for a
-**separate** `SteamContentSdkEngine` instance (so enabling two flags cannot have one consumer close the
-other's session), the SDK-side object injected as `Lazy` so a flag that is off never constructs it or
-loads the native library, and one router chosen from the `BuildConfig` flag. The video repository is
-`@Binds`-bound in `RepositoryModule`, so its constructor gains the lazy SDK opener and nothing else
-changes.
-
-## Why the old path stays
-
-Per ADR 0020 and `old-backend-deletion-checklist.md`, the direct-`fileUrl` fast path, the HTTP/range
-transfer, and kSteam all stay in the tree until a parity reading is recorded for playback - a start, a
-seek, a rebuffer, and a cancel - compared against the same ranges served by the SDK.
+- **One engine, one session.** The range arm reuses `SteamContentSdkEngineSessionOpener`, so an SDK
+  download and SDK playback share one engine and `open` replaces the session. The product already
+  serializes those: the legacy download path waits on `PlaybackDownloadCoordinator`, and SDK downloads
+  serialize on their own mutex. Enabling `useSdkDepotCore` **and** `useSdkRangeStream` together with a
+  concurrent download and playback is the case a separate qualified engine instance exists for; see the
+  DI note in `di/SteamSessionBackendModule.kt` for the pattern.
+- **Cancel semantics.** The Kotlin `DepotRangeStream` guards `readAt` and `cancel` with one lock, so a
+  `cancel()` cannot interrupt a read that is already parked in the native fetch; Media3 closes the data
+  source on its own loader thread, so the cancel reading is "the stream is released after the in-flight
+  read returns" rather than "the in-flight fetch is aborted".
+- **Buffer state.** `playbackBufferState` and `fullCacheState` keep their empty defaults, so the app's
+  secondary-progress and full-cache UI show nothing on the SDK path. Feeding them from the SDK's cache
+  is a later, separate step.
 
 ## Order of work
 
-1. The delegate class and its unit tests (a fake `DepotRangeStream`: forwarding, close propagation).
-2. The flag, the decision point, and the DI provider.
-3. The batched LAN build, device install, and the playback parity reading.
+1. ~~The delegate class and its unit tests (a fake `SteamContentSdkRangeStream`: forwarding, clamping, close propagation).~~ Done.
+2. ~~The flag, the decision point, and the adapter forwarding.~~ Done.
+3. The batched LAN build, device install, and the playback parity reading (a start, a seek, a rebuffer,
+   and a cancel, compared against the same ranges served by the old path).
 4. Only then remove the old transfer and the kSteam imports it needs.

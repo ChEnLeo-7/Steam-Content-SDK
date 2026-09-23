@@ -1168,7 +1168,10 @@ being pushed.
   the switch on reported `available=true capabilities=[CHUNK_VERIFICATION, CHUNK_DECODE]` and
   `selected=steam-content-sdk`, and a 43.8 MB permitted Workshop item downloaded through the app with 887
   chunks decoded by `sc_depot` on the device and no failures. `wallhub-rust` remains the default and the
-  rollback. Session, resolution, Range, and Workshop adapters are the next slice.
+  rollback. The session, resolution, download-control, and Range adapters are now all in the Android
+  repository behind the opt-in flags (`wallhub.useSdkSession`, `wallhub.useSdkDepotCore`,
+  `wallhub.useSdkRangeStream`, all default off) with the Workshop family already served by the SDK; what
+  they still owe is the A/B parity reading on one build, which is why nothing old is deleted yet.
 - [ ] Add Android SDK adapters for the existing session, Workshop, content gateway, download, and
   stream repository contracts without changing Compose UI behavior.
 - [ ] Remove Android download-layer references to concrete `KSteamSessionRepository`, kSteam
