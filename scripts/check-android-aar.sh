@@ -5,7 +5,15 @@ export PATH="/root/.cargo/bin:/opt/android-sdk/platform-tools:${PATH}"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/27.0.12077973}"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang}"
+# The NDK ships one prebuilt toolchain per host, so the default has to name this host's tag; a worker
+# on another host sets CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER itself and the tag only matters for the
+# derived CC/CXX/AR names below.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) ndk_host_tag="windows-x86_64" ;;
+  Darwin) ndk_host_tag="darwin-x86_64" ;;
+  *) ndk_host_tag="linux-x86_64" ;;
+esac
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${ndk_host_tag}/bin/aarch64-linux-android26-clang}"
 # `ring` and other build-script crates compile C/assembly through cc-rs, which reads the
 # `CC_<target>`/`CXX_<target>`/`AR_<target>` variables rather than the cargo linker variable,
 # so the NDK tools must also be exported under those names for the cross build to succeed.
@@ -42,13 +50,21 @@ mkdir -p "${native_dir}" "${classes}" \
   "${local_maven}/kotlin-stdlib/1.9.24" \
   "${local_maven}/kotlin-reflect/1.9.24"
 
-cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.jar \
+# The Kotlin jars the offline Gradle build resolves from the local Maven layout are taken from the
+# host's own Gradle dependency cache. It is the same directory GRADLE_RO_DEP_CACHE names above, so a
+# worker on another host only has to point that variable at its own cache: no install path is assumed.
+dep_cache="${GRADLE_RO_DEP_CACHE}"
+if [ ! -d "${dep_cache}/modules-2/files-2.1/org.jetbrains.kotlin" ]; then
+  printf '%s\n' "SC_ANDROID_JAR_CACHE_MISSING: no Kotlin jars under ${dep_cache}/modules-2; set GRADLE_RO_DEP_CACHE to a Gradle cache that holds them" >&2
+  exit 1
+fi
+cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.jar \
   "${local_maven}/kotlin-stdlib/1.9.24/"
-cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.pom \
+cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.pom \
   "${local_maven}/kotlin-stdlib/1.9.24/"
-cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.jar \
+cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.jar \
   "${local_maven}/kotlin-reflect/1.9.24/"
-cp /root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.pom \
+cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.pom \
   "${local_maven}/kotlin-reflect/1.9.24/"
 
 cargo build -p sc-content-ffi --target aarch64-linux-android --offline --locked
@@ -56,7 +72,7 @@ cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${nat
 
 "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" \
   -shared -fPIC -O2 -Wall -Wextra -Werror \
-  -I"${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" \
+  -I"${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${ndk_host_tag}/sysroot/usr/include" \
   -I"${PWD}/bindings/cpp/include" \
   "${PWD}/bindings/android/src/main/c/sc_content_jni.c" \
   -L"${native_dir}" -lsc_content_ffi \
