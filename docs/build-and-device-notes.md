@@ -40,9 +40,19 @@ One signed release APK has been verified on the test device so far:
 | --- | --- | --- |
 | `60cbd4f` | 0.1.7 (ABI 4) | install, cold start, `libsc_content_jni.so` loaded by the app's class loader, `WallHubSdkDepot: available=true capabilities=[CHUNK_VERIFICATION, CHUNK_DECODE]`, default engine still `wallhub-rust`, no FATAL or ANR |
 
-Revisions 0.1.8/0.1.9/0.1.10 (ABI 5/6/7: pause/resume, depot range streams, Workshop negotiation)
-are committed and their artifacts are published into the sibling Android repository, but their APKs
-are still waiting on a worker run.
+Revisions 0.1.8 through 0.1.12 (ABI 5-8: pause/resume, depot range streams, Workshop negotiation and
+its two mutations) are committed and their artifacts are published into the sibling Android
+repository. Their signed release APKs are still waiting on a worker run; what *is* verified for them is
+the isolated AAR device harness, which builds from the current sources and installs its own APK:
+
+    SC_ANDROID_AAR_DEVICE_RUNTIME_OK abi=0 candidate=false
+    SC_ANDROID_CM_TCP_SKIPPED reason=no-candidate
+    SC_ANDROID_SESSION_FAILED stage=create ... network_timeout: CM discovery ...
+    SC_ANDROID_ROUTE_EXERCISED stage=logon ordinal=3
+    SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true failure_ordinal=5
+
+That proves the current native library loads and drives the engine, the session, and the data plane on
+real hardware; it is not a substitute for the app-level run, which is the remaining gap.
 
 ## Installing without opening the app
 
