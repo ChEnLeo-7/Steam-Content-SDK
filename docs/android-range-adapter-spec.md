@@ -71,3 +71,29 @@ answer the contract's other implementations give.
 3. The batched LAN build, device install, and the playback parity reading (a start, a seek, a rebuffer,
    and a cancel, compared against the same ranges served by the old path).
 4. Only then remove the old transfer and the kSteam imports it needs.
+
+## Taking the playback reading
+
+The two sides are two APKs of the same item on the same device: the default build (every flag off) is
+side A, and a build with `wallhub.useSdkDepotCore=true` and `wallhub.useSdkRangeStream=true` in
+`gradle.properties` is side B - the flag values are read at build time, so the switch is the APK, not a
+setting. Each side is installed with `adb install -r`, and the reading is taken on the same item.
+
+```sh
+export ANDROID_SERIAL=<device>:<port>
+adb install -r <side>.apk
+adb shell am force-stop com.wallhub.android
+adb logcat -c
+adb shell am start -n com.wallhub.android/.MainActivity
+# play the item: start, seek, let it rebuffer, and leave the player
+adb logcat -d | grep -E "SteamVideoStream|WallHubSdkTransfer|WallHubSdkDepot"
+```
+
+* Side B names itself: `SteamVideoStream: playback served by=steam-content-sdk app=... depot=...`, and a
+  download served by the SDK adds `WallHubSdkTransfer: download served by=steam-content-sdk ...`.
+* Side A names the engine choice at startup (`WallHubSdkDepot: depot engine selected=wallhub-rust`) and,
+  for a download, the old path's own progress lines.
+* What must match across the two sides is the user-visible result: the same item plays, a seek to the
+  same position resumes, a rebuffer recovers, and leaving the player releases the stream. What must not
+  appear on side B is a `FATAL`, an `ANR`, or a Media3 `Steam video chunk read failed`.
+
