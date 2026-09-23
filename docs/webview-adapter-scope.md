@@ -35,8 +35,8 @@ existing interface changes no product semantics, which is what ADR 0020 asks of 
 
 ## What the Node binding needs
 
-`bindings/node` currently binds the runtime lifecycle, task cancel/release, and the preview stream. The
-goal requires it to stay mechanically in sync, which now means adding, in step with each family:
+`bindings/node` began with the runtime lifecycle, task cancel/release, and the preview stream. The goal
+requires it to stay mechanically in sync, which now means adding, in step with each family:
 
 1. the engine settings the C ABI already has (trust roots, session mode, candidates, proxy, CM proxy
    and its authorization, storage root) - `napi` already knows how to marshal byte arrays;
@@ -46,6 +46,19 @@ goal requires it to stay mechanically in sync, which now means adding, in step w
 
 Each addition is mechanical because the C ABI is already versioned by `struct_size` and the Kotlin
 binding is the worked example for how a host-facing family is surfaced.
+
+## Status
+
+Steps 1 and 2 landed together, because a session needs the settings that create its engine.
+`SteamContentEngine.createWithSettings` marshals the settings object; `SteamContentEngine.openSession`
+opens a session handle; and the `Session` class exposes the session family one call at a time. The
+binding copies every byte span for the duration of its native call and drops it afterwards, so the CM
+proxy authorization and a logon password are never retained, logged, or echoed.
+
+Two deliberate differences from the Kotlin binding are worth naming. The native session entry point
+reports `SC_STATUS_UNSUPPORTED` rather than substituting a null handle, so a host sees the same status
+the C ABI produces; and the native settings entry point requires a resolved positive event capacity
+instead of re-deriving the library's default, which the JS surface supplies before the call.
 
 ## What parity means here
 
