@@ -69,6 +69,30 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
 - **Writes return the new state**, so `sc_workshop_set_subscribed` answers with the resulting
   subscribed state rather than a boolean success, and a failure is a typed status rather than a silent
   `false`.
+- **`details`' field table**, so the first implementation is mechanical. Every row becomes one
+  `sc_workshop_field` plus its value, in this order, and the order is append-only:
+
+  | Field | Value type | Core source |
+  | --- | --- | --- |
+  | `app_id` | `uint64` | `WorkshopSummary::app_id` |
+  | `content_type` | `uint32` (content-type ordinal) | `WorkshopSummary::content_type` |
+  | `title` | text (copy ordinal `TITLE`) | `WorkshopSummary::title` |
+  | `author_id` | `uint64` | `WorkshopSummary::author_id` |
+  | `preview_url` | text (copy ordinal `PREVIEW_URL`) | `WorkshopSummary::preview_url` |
+  | `tags` | `uint32` count | `WorkshopSummary::tags` |
+  | `subscriptions` | `uint64` | `WorkshopSummary::subscriptions` |
+  | `favorites` | `uint64` | `WorkshopSummary::favorites` |
+  | `updated_at_unix_ms` | `uint64` | `WorkshopSummary::updated_at_unix_ms` |
+  | `description` | text (copy ordinal `DESCRIPTION`) | `WorkshopDetail::description` |
+  | `created_at_unix_ms` | `uint64` | `WorkshopDetail::created_at_unix_ms` |
+  | `file_size` | `uint64` | `WorkshopDetail::file_size` |
+  | `visibility` | `uint32` (visibility ordinal) | `WorkshopDetail::visibility` |
+  | `subscribed` | `uint32` (0/1) | `WorkshopDetail::interaction::subscribed` |
+  | `favorited` | `uint32` (0/1) | `WorkshopDetail::interaction::favorited` |
+
+  Tag text is deliberately a count at first: a host renders the count immediately and the strings follow
+  the same two-pass copy once a screen asks for them, rather than the family carrying a nested page
+  before anything consumes it.
 - **Order of landing**: `details` first (one item, no paging), then `search` (paging plus the query
   vocabulary), then `author_items` and `personal_items` (the same page shape with different requests),
   then `comments`, then the two writes. Each one adds its ordinal to `known`, moves it into `abi`, and
