@@ -132,6 +132,21 @@ export interface TaskStatus {
  * otherwise. A scalar field reports its number in `value`; a text field reports its byte length in
  * `length` and is read with `WorkshopResult.text` or `WorkshopPage.text`.
  */
+/** One file of a decoded manifest, as `ManifestFileList.file(index)` reports it. */
+export interface ManifestFile {
+  /** The one reading this release publishes, `MANIFEST_FILE_STATES.PRESENT`. */
+  readonly state: number;
+  /** The manifest's own file flags, the directory bit included. */
+  readonly flags: number;
+  /** The decoded file's size in bytes. */
+  readonly size: bigint;
+  /** How many chunks the file is made of. */
+  readonly chunkCount: number;
+}
+
+/** The one reading this release publishes for a manifest file row. */
+export declare const MANIFEST_FILE_STATES: Readonly<{ PRESENT: number }>;
+
 export interface WorkshopFieldValue {
   readonly state: number;
   readonly source: number;
@@ -636,6 +651,28 @@ export class RangeStream {
 }
 
 /**
+ * One decoded manifest's file list, held until `close()` (ADR 0030).
+ *
+ * A row exists exactly when its index is inside `size()`; anything else is the SDK's own argument
+ * failure rather than a row that reads as empty.
+ */
+export class ManifestFileList {
+  private constructor();
+  /** How many files the manifest describes. */
+  size(): number;
+  /** One file row. */
+  file(index: number): ManifestFile;
+  /**
+   * Copies one file's manifest path, which is also a valid `openRangeStream` file path.
+   *
+   * Returns null when the copy produced no bytes, which cannot happen for a row inside `size()`.
+   */
+  path(index: number): string | null;
+  /** Idempotently releases the native list. */
+  close(): void;
+}
+
+/**
  * A resolved Workshop item, held until `close()` (ADR 0029).
  *
  * The item is read one field at a time rather than flattened into one wide value, so a field the
@@ -752,6 +789,15 @@ export class SteamContentEngine {
     cacheCapacityBytes?: U64,
     retryLimit?: number,
   ): RangeStream;
+
+  /**
+   * Resolves one content identity and lists the decoded manifest's files (ADR 0030).
+   *
+   * The paths a list reports are the paths the manifest states, so one can be passed straight to
+   * `openRangeStream`. Throws `UNSUPPORTED` when the engine has no session-backed data plane, the same
+   * gate the range family has, rather than answering with an empty list.
+   */
+  openManifestFiles(appId: U64, depotId: U64, manifestId?: U64): ManifestFileList;
   /**
    * Reports what the library and this engine negotiated (ADR 0024). `capabilities` is the mask to gate
    * on: a host checks `CAPABILITIES.WORKSHOP` before its first Workshop call and the other family bits

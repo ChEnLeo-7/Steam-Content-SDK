@@ -559,6 +559,29 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     }
 
     /**
+     * Resolves one content identity and lists the decoded manifest's files (ADR 0030).
+     *
+     * A host that must name one file inside a depot cannot read the manifest itself: it is decoded with the
+     * Depot Key inside the SDK and its names may be encrypted on the wire. The list reports the paths exactly as
+     * the manifest states them, so one can be handed straight to [openRangeStream].
+     *
+     * The engine must report [EngineCapability.RANGE_STREAM]; without a data plane the call throws rather than
+     * answering with an empty list, because "this engine cannot read a manifest" is a different answer.
+     */
+    @Synchronized
+    @JvmOverloads
+    fun openManifestFiles(
+        appId: Long,
+        depotId: Long,
+        manifestId: Long = 0L,
+    ): ManifestFileList {
+        require(appId > 0 && depotId > 0) { "a manifest file list needs a positive app and depot" }
+        val handle = NativeBindings.manifestFilesOpen(requireOpen(), appId, depotId, manifestId)
+        check(handle > 0L) { "the native manifest file list produced no handle" }
+        return ManifestFileList(handle)
+    }
+
+    /**
      * Starts a provider-backed download and returns its task handle.
      *
      * Throws [IllegalStateException] when the engine has no data plane, so a caller checks the
@@ -682,6 +705,68 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
 
     private fun requireOpen(): Long =
         nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("stream is closed")
+}
+
+/**
+ * One decoded manifest's file list, held until [close] (ADR 0030).
+ *
+ * The rows are read one at a time and the paths are copied on request, so a host sees only what it asks for.
+ * A row exists exactly when its index is inside [size]; anything else is the SDK's own argument failure rather
+ * than a row that reads as empty.
+ */
+class ManifestFileList internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    /** One file of a decoded manifest. */
+    data class ManifestFile(
+        /** [STATE_PRESENT] for every row this release answers with. */
+        val state: Int,
+        /** The manifest's own file flags, the directory bit included. */
+        val flags: Int,
+        /** The decoded file's size in bytes. */
+        val size: Long,
+        /** How many chunks the file is made of. */
+        val chunkCount: Int,
+    )
+
+    /** How many files the manifest describes. */
+    @Synchronized
+    fun size(): Int = NativeBindings.manifestFilesCount(requireOpen())
+
+    /** Reads one file row by index. */
+    @Synchronized
+    fun file(index: Int): ManifestFile {
+        val values = NativeBindings.manifestFileRead(requireOpen(), index)
+        return ManifestFile(
+            state = values[0].toInt(),
+            flags = values[1].toInt(),
+            size = values[2],
+            chunkCount = values[3].toInt(),
+        )
+    }
+
+    /**
+     * Copies one file's manifest path.
+     *
+     * The path is what the manifest states, so it is exactly what [SteamContentEngine.openRangeStream] takes.
+     */
+    @Synchronized
+    fun path(index: Int): String =
+        NativeBindings.manifestFilePathCopy(requireOpen(), index)?.toString(Charsets.UTF_8).orEmpty()
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.manifestFilesRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long =
+        nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("manifest file list is closed")
+
+    companion object {
+        /** The one reading this release publishes for a row's state. */
+        const val STATE_PRESENT: Int = 0
+    }
 }
 
 /**
@@ -1445,6 +1530,16 @@ internal object NativeBindings {
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
     @JvmSynthetic external fun streamCancel(handle: Long)
     @JvmSynthetic external fun streamRelease(handle: Long)
+    @JvmSynthetic external fun manifestFilesOpen(
+        engine: Long,
+        appId: Long,
+        depotId: Long,
+        manifestId: Long,
+    ): Long
+    @JvmSynthetic external fun manifestFilesCount(list: Long): Int
+    @JvmSynthetic external fun manifestFileRead(list: Long, index: Int): LongArray
+    @JvmSynthetic external fun manifestFilePathCopy(list: Long, index: Int): ByteArray?
+    @JvmSynthetic external fun manifestFilesRelease(list: Long)
     @JvmSynthetic external fun chunkChecksum(data: ByteArray): Int
     @JvmSynthetic external fun chunkVerify(data: ByteArray, expectedChecksum: Int): Boolean
     @JvmSynthetic external fun engineCreateWithSettings(

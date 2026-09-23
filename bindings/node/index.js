@@ -149,6 +149,11 @@ const WORKSHOP_IDENTITY_FIELDS = Object.freeze({
 });
 
 /** The presence state of a Workshop field, mirroring the `SC_WORKSHOP_FIELD_*` ordinals (ADR 0029). */
+/** The one reading this release publishes for a manifest file row, mirroring `SC_MANIFEST_FILE_STATE_*`. */
+const MANIFEST_FILE_STATES = Object.freeze({
+  PRESENT: 0,
+});
+
 const WORKSHOP_FIELD_STATES = Object.freeze({
   VALUE: 1,
   UNKNOWN: 2,
@@ -735,6 +740,57 @@ class RangeStream {
 }
 
 /**
+ * One decoded manifest's file list, held until `close()` (ADR 0030).
+ *
+ * Rows are read one at a time and paths are copied on request, so a host sees only what it asks for.
+ * A row exists exactly when its index is inside `size()`; anything else is the SDK's own argument
+ * failure rather than a row that reads as empty.
+ */
+class ManifestFileList {
+  #native;
+  #handle;
+
+  constructor(binding, handle) {
+    this.#native = binding;
+    this.#handle = handle;
+  }
+
+  /** How many files the manifest describes. */
+  size() {
+    this.#requireOpen();
+    return this.#native.manifestFilesCount(this.#handle);
+  }
+
+  /** One file row: `state`, `flags`, `size`, and `chunkCount`. */
+  file(index) {
+    this.#requireOpen();
+    return this.#native.manifestFileRead(this.#handle, integer(index, "index", 0, MAX_U32));
+  }
+
+  /** One file's manifest path, which is also a valid `openRangeStream` file path. */
+  path(index) {
+    this.#requireOpen();
+    return this.#native.manifestFilePathCopy(this.#handle, integer(index, "index", 0, MAX_U32));
+  }
+
+  /** Idempotently releases the native list. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    this.#native.manifestFilesRelease(handle);
+    this.#handle = 0n;
+  }
+
+  #requireOpen() {
+    if (this.#handle !== 0n) return;
+    const error = new Error("manifest file list is closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    throw error;
+  }
+}
+
+/**
  * A resolved Workshop item, held until `close()` (ADR 0029).
  *
  * The item is read one field at a time rather than flattened into one wide value, so a field the
@@ -1099,6 +1155,27 @@ class SteamContentEngine {
   }
 
   /**
+   * Resolves one content identity and lists the decoded manifest's files (ADR 0030).
+   *
+   * A host that must name one file inside a depot cannot read the manifest itself: it is decoded with
+   * the Depot Key inside the SDK and its names may be encrypted on the wire. The paths this list
+   * reports are the paths the manifest states, so one can be passed straight to `openRangeStream`.
+   * Throws `UNSUPPORTED` when the engine has no session-backed data plane, the same gate the range
+   * family has, rather than answering with an empty list.
+   */
+  openManifestFiles(appId, depotId, manifestId = 0) {
+    this.#requireOpen();
+    return new ManifestFileList(
+      this.#native,
+      this.#native.manifestFilesOpen(this.#handle, {
+        appId: u64(appId, "appId"),
+        depotId: u64(depotId, "depotId"),
+        manifestId: u64(manifestId, "manifestId"),
+      }),
+    );
+  }
+
+  /**
    * Reports what the library and this engine negotiated (ADR 0024).
    *
    * `capabilities` is the mask to gate on: a host checks `CAPABILITIES.WORKSHOP` before its first
@@ -1313,6 +1390,8 @@ module.exports = {
   CAPABILITIES,
   DownloadTask,
   EngineInfo,
+  MANIFEST_FILE_STATES,
+  ManifestFileList,
   FEATURES,
   PreviewStream,
   PreviewTask,

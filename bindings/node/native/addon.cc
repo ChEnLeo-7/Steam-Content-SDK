@@ -1199,6 +1199,109 @@ napi_value copy_workshop_text(napi_env env, Call call) {
   return output;
 }
 
+// Copies one manifest file path through the ABI's two-pass rule. This family's measure pass answers
+// SC_STATUS_BUFFER_TOO_SMALL with the required length, and an index outside the list is a caller error.
+template <typename Call>
+napi_value copy_manifest_path(napi_env env, Call call) {
+  std::uint64_t length = 0;
+  sc_status status = call(nullptr, 0, &length);
+  if (status == SC_STATUS_OK) {
+    napi_value output;
+    napi_get_null(env, &output);
+    return output;
+  }
+  if (status != SC_STATUS_BUFFER_TOO_SMALL) return throw_status(env, status);
+  if (length == 0) return throw_status(env, status);
+
+  std::string path(length, '\0');
+  std::uint64_t written = 0;
+  status = call(reinterpret_cast<std::uint8_t*>(path.data()), path.size(), &written);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  path.resize(written);
+  napi_value output;
+  napi_create_string_utf8(env, path.c_str(), path.size(), &output);
+  return output;
+}
+
+napi_value manifest_files_open(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t engine;
+  if (!get_u64(env, args[0], &engine)) return nullptr;
+
+  napi_valuetype request_type = napi_undefined;
+  if (napi_typeof(env, args[1], &request_type) != napi_ok || request_type != napi_object) {
+    napi_throw_type_error(env, nullptr, "manifest files request must be an object");
+    return nullptr;
+  }
+  std::uint64_t app_id = 0;
+  std::uint64_t depot_id = 0;
+  std::uint64_t manifest_id = 0;
+  if (!get_optional_u64(env, args[1], "appId", &app_id)) return nullptr;
+  if (!get_optional_u64(env, args[1], "depotId", &depot_id)) return nullptr;
+  if (!get_optional_u64(env, args[1], "manifestId", &manifest_id)) return nullptr;
+
+  sc_manifest_files_request request{};
+  request.struct_size = sizeof(request);
+  request.app_id = app_id;
+  request.depot_id = depot_id;
+  request.manifest_id = manifest_id;
+
+  sc_manifest_list_handle list = 0;
+  const sc_status status = sc_manifest_files_open(engine, &request, &list);
+  return status == SC_STATUS_OK ? make_u64(env, list) : throw_status(env, status);
+}
+
+napi_value manifest_files_count(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!get_args(env, info, 1, args)) return nullptr;
+  std::uint64_t list;
+  if (!get_u64(env, args[0], &list)) return nullptr;
+  std::uint32_t count = 0;
+  const sc_status status = sc_manifest_files_count(list, &count);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  napi_value output;
+  napi_create_uint32(env, count, &output);
+  return output;
+}
+
+napi_value manifest_file_read(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t list;
+  std::uint32_t index;
+  if (!get_u64(env, args[0], &list) || !get_u32(env, args[1], &index)) return nullptr;
+  sc_manifest_file_row row{};
+  row.struct_size = sizeof(row);
+  const sc_status status = sc_manifest_file_read(list, index, &row);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  napi_value output;
+  napi_create_object(env, &output);
+  napi_value state_value;
+  napi_create_uint32(env, row.state, &state_value);
+  napi_set_named_property(env, output, "state", state_value);
+  napi_value flags_value;
+  napi_create_uint32(env, row.flags, &flags_value);
+  napi_set_named_property(env, output, "flags", flags_value);
+  napi_set_named_property(env, output, "size", make_u64(env, row.size));
+  napi_value chunks_value;
+  napi_create_uint32(env, row.chunk_count, &chunks_value);
+  napi_set_named_property(env, output, "chunkCount", chunks_value);
+  return output;
+}
+
+napi_value manifest_file_path_copy(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t list;
+  std::uint32_t index;
+  if (!get_u64(env, args[0], &list) || !get_u32(env, args[1], &index)) return nullptr;
+  return copy_manifest_path(env, [&](std::uint8_t* buffer, std::size_t capacity,
+                                     std::uint64_t* out_length) {
+    return sc_manifest_file_path_copy(list, index, buffer, capacity, out_length);
+  });
+}
+
 napi_value workshop_field_read(napi_env env, napi_callback_info info) {
   napi_value args[2];
   if (!get_args(env, info, 2, args)) return nullptr;
@@ -1517,6 +1620,11 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "streamCancel", handle_call<sc_stream_cancel>);
   export_function(env, exports, "streamClose", handle_call<sc_stream_close>);
   export_function(env, exports, "streamRelease", handle_call<sc_stream_release>);
+  export_function(env, exports, "manifestFilesOpen", manifest_files_open);
+  export_function(env, exports, "manifestFilesCount", manifest_files_count);
+  export_function(env, exports, "manifestFileRead", manifest_file_read);
+  export_function(env, exports, "manifestFilePathCopy", manifest_file_path_copy);
+  export_function(env, exports, "manifestFilesRelease", handle_call<sc_manifest_files_release>);
   export_function(env, exports, "sessionCreate", session_create);
   export_function(env, exports, "sessionCapabilities", session_capabilities);
   export_function(env, exports, "sessionState", session_state);

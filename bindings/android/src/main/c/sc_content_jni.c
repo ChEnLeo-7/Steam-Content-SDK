@@ -849,6 +849,128 @@ Java_io_steamcontent_sdk_NativeBindings_streamRelease(JNIEnv* env, jobject insta
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
+/* The five slots one manifest file row carries, in the order the Kotlin binding reads them. */
+static jlongArray manifest_file_row_array(JNIEnv* env, const sc_manifest_file_row* row) {
+  jlong values[5] = {(jlong)row->state, (jlong)row->flags, (jlong)row->size,
+                     (jlong)row->chunk_count, (jlong)row->struct_size};
+  jlongArray result = (*env)->NewLongArray(env, 5);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+  return result;
+}
+
+/* Copies one manifest file path through the ABI's two-pass rule. This family's measure pass answers
+   SC_STATUS_BUFFER_TOO_SMALL with the required length, so a zero-length measure means the caller's index was
+   outside the list and is thrown rather than copied as empty. */
+static jbyteArray manifest_path_copy(JNIEnv* env, uint64_t list, uint32_t index) {
+  uint64_t length = 0;
+  sc_status status = sc_manifest_file_path_copy(list, index, NULL, 0, &length);
+  if (status == SC_STATUS_OK) {
+    return (*env)->NewByteArray(env, 0);
+  }
+  if (status != SC_STATUS_BUFFER_TOO_SMALL) {
+    throw_status(env, status);
+    return NULL;
+  }
+  if (length == 0 || length > (uint64_t)INT32_MAX) {
+    throw_exception(env, "java/lang/IllegalStateException", "manifest file path is unusable");
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) return NULL;
+  jbyte* buffer = (*env)->GetByteArrayElements(env, result, NULL);
+  if (buffer == NULL) return NULL;
+  uint64_t written = 0;
+  status = sc_manifest_file_path_copy(list, index, (uint8_t*)buffer, (size_t)length, &written);
+  if (status != SC_STATUS_OK) {
+    (*env)->ReleaseByteArrayElements(env, result, buffer, JNI_ABORT);
+    throw_status(env, status);
+    return NULL;
+  }
+  (*env)->ReleaseByteArrayElements(env, result, buffer, 0);
+  return result;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_manifestFilesOpen(JNIEnv* env, jobject instance, jlong engine,
+                                                          jlong app_id, jlong depot_id,
+                                                          jlong manifest_id) {
+  (void)instance;
+  if (engine <= 0 || app_id <= 0 || depot_id <= 0) {
+    throw_argument(env, "a manifest file list needs a positive engine, app, and depot");
+    return 0;
+  }
+  sc_manifest_files_request request = {0};
+  request.struct_size = (uint32_t)sizeof(request);
+  request.app_id = (uint64_t)app_id;
+  request.depot_id = (uint64_t)depot_id;
+  request.manifest_id = (uint64_t)manifest_id;
+  sc_manifest_list_handle list = 0;
+  sc_status status = sc_manifest_files_open((sc_engine_handle)engine, &request, &list);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)list;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_manifestFilesCount(JNIEnv* env, jobject instance, jlong list) {
+  (void)instance;
+  if (list <= 0) {
+    throw_argument(env, "manifest list handle must be positive");
+    return 0;
+  }
+  uint32_t count = 0;
+  sc_status status = sc_manifest_files_count((sc_manifest_list_handle)list, &count);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jint)count;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_manifestFileRead(JNIEnv* env, jobject instance, jlong list,
+                                                         jint index) {
+  (void)instance;
+  if (list <= 0 || index < 0) {
+    throw_argument(env, "a manifest file read needs a positive list and a non-negative index");
+    return NULL;
+  }
+  sc_manifest_file_row row = {0};
+  row.struct_size = (uint32_t)sizeof(row);
+  sc_status status = sc_manifest_file_read((sc_manifest_list_handle)list, (uint32_t)index, &row);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  return manifest_file_row_array(env, &row);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_manifestFilePathCopy(JNIEnv* env, jobject instance,
+                                                             jlong list, jint index) {
+  (void)instance;
+  if (list <= 0 || index < 0) {
+    throw_argument(env, "a manifest path copy needs a positive list and a non-negative index");
+    return NULL;
+  }
+  return manifest_path_copy(env, (uint64_t)list, (uint32_t)index);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_manifestFilesRelease(JNIEnv* env, jobject instance,
+                                                             jlong list) {
+  (void)instance;
+  if (list <= 0) {
+    throw_argument(env, "manifest list handle must be positive");
+    return;
+  }
+  sc_status status = sc_manifest_files_release((sc_manifest_list_handle)list);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
 JNIEXPORT jint JNICALL
 Java_io_steamcontent_sdk_NativeBindings_chunkChecksum(JNIEnv* env, jobject instance,
                                                        jbyteArray bytes) {
