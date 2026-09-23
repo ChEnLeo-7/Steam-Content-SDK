@@ -5,7 +5,7 @@ use sc_content::{
     AccountContentProbeCause, AccountSessionConfig, AccountSessionProvider, AutoReconnectPolicy,
     ChallengeResponse, ContentEngine, ContentEngineOptions, InMemoryAccountPasswordProvider,
     LoginRequest, SessionBootstrap, SessionCapability, SessionEvent, SessionMaintenance,
-    SessionProvider, SessionPump, SessionTransport,
+    SessionProvider, SessionPump, SessionTransport, WorkshopId,
 };
 use sc_content_ffi::{
     ScEngineInfo, ScEngineSettings, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent,
@@ -96,6 +96,8 @@ enum AccountProbe {
     PicsDiagnosis,
     /// Resolves an App/Depot into an operational target, which is what a download needs.
     ResolveContent { app_id: u32, depot_id: u32 },
+    /// Resolves a Workshop item to the content identity the download family consumes.
+    ResolveWorkshop { item_id: u64 },
     SessionLiveness,
     PicsEmesgProbe,
 }
@@ -116,6 +118,7 @@ impl AccountProbe {
             Self::AccountIdentity => "account_identity",
             Self::PicsDiagnosis => "pics_diagnosis",
             Self::ResolveContent { .. } => "resolve_content",
+            Self::ResolveWorkshop { .. } => "resolve_workshop",
             Self::SessionLiveness => "session_liveness",
             Self::PicsEmesgProbe => "pics_emesg_probe",
         }
@@ -493,6 +496,37 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 probe: AccountProbe::ResolveContent { app_id, depot_id },
             }
         }
+        Some("workshop-content") => {
+            // The operational Workshop resolution: the item's details name the consumer App, and the App's
+            // product info names the depot and manifest the download family consumes. Only the identity and
+            // the stage are printed; no key, token, or URL is read or reported.
+            let flag = arguments.next().ok_or("workshop-content requires --account")?;
+            if flag != "--account" {
+                return Err("workshop-content requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is empty or contains control characters".into());
+            }
+            let item_flag = arguments.next().ok_or("workshop-content requires --item")?;
+            if item_flag != "--item" {
+                return Err("workshop-content requires --item <id>".into());
+            }
+            let item_id = arguments
+                .next()
+                .ok_or("Workshop item id is required")?
+                .parse::<u64>()
+                .map_err(|_| "Workshop item id must be a number")?;
+            if item_id == 0 {
+                return Err("Workshop item id must be non-zero".into());
+            }
+            let transport = parse_transport(&mut arguments)?;
+            Mode::Account {
+                account,
+                transport,
+                probe: AccountProbe::ResolveWorkshop { item_id },
+            }
+        }
         Some("depot-key") => {
             let flag = arguments.next().ok_or("depot-key mode requires --account")?;
             if flag != "--account" {
@@ -612,7 +646,8 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
              [--transport tcp|wss] | workshop-details --account <name> [--transport tcp|wss] | \
              workshop-search --account <name> [--transport tcp|wss] | workshop-user-files \
              --account <name> [--steam-id <id>] [--transport tcp|wss] | workshop-smoke \
-             --account <name> [--steam-id <id>] [--transport tcp|wss] | account-identity \
+             --account <name> [--steam-id <id>] [--transport tcp|wss] | workshop-content \
+             --account <name> --item <id> [--transport tcp|wss] | account-identity \
              --account <name> [--transport tcp|wss] | depot-key --account <name> \
              [--transport tcp|wss] | packages --account <name> [--transport tcp|wss] | session-liveness \
              --account <name> [--transport tcp|wss] | pics-emesg-probe --account <name> \
@@ -1696,6 +1731,32 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 error.result
             ),
         }
+    }
+
+    if let AccountProbe::ResolveWorkshop { item_id } = probe {
+        // The operational Workshop resolution: an item id in, a content identity out, through the engine's
+        // own seam. Only the identity shape and the failing stage are printed; the call itself never carries
+        // a key, a token, or a URL.
+        let engine = ContentEngine::new(
+            ContentEngineOptions::default()
+                .with_session_provider(Arc::clone(&provider) as Arc<dyn SessionProvider>)
+                .with_session_workshop_provider(),
+        )?;
+        engine.start()?;
+        match engine.resolve_workshop_content(WorkshopId::new(item_id)).await {
+            Ok(identity) => println!(
+                "SC_WORKSHOP_CONTENT_OK app={} depot={} manifest={}",
+                u64::from(identity.app_id),
+                u64::from(identity.depot_id),
+                u64::from(identity.manifest_id)
+            ),
+            Err(error) => println!(
+                "SC_WORKSHOP_CONTENT_FAILED stage={} result={:?}",
+                error.stage.as_str(),
+                error.result
+            ),
+        }
+        let _ = engine.close();
     }
 
     if let AccountProbe::WorkshopSmoke { steam_id } = probe {

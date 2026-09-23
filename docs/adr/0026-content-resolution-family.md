@@ -1,6 +1,7 @@
 # ADR 0026: Content Resolution Family
 
-Status: accepted (operational target landed; download control follows)
+Status: accepted (operational target, download control, and the Workshop identity seam landed; the host-facing
+Workshop resolution ABI follows)
 
 ## Context
 
@@ -60,6 +61,45 @@ The host-facing ABI will not return a target and will not return material. Resol
 download: `sc_download_start(engine, request, *out_task)` with a redacted `sc_task_status`. Hosts therefore never
 receive a Depot Key, a CDN token, or a signed URL, which is what makes deleting the platform implementations
 possible without moving secrets into them.
+
+## The Workshop Identity Seam
+
+ADR 0029 delegates "resolve for download" to this family. A Workshop item is not an App/Depot pair: the item's
+published-file details name a consumer App, the App's product info names the depot its Workshop content installs
+into, and that depot's product info names the manifest for a branch. The repository already read both facts, but
+only by hand inside `probe_workshop_resolution`, whose contract is a receipt, and only after a caller supplied the
+App id it was supposed to discover.
+
+Two additive entries fix that, and the diagnostics probes are untouched:
+
+- `SessionProvider::workshop_depot_facts(app_id, branch)` is the operational product-info read. It returns
+  `WorkshopDepotFacts { depot_id: Option<DepotId>, manifest_id: Option<ManifestId> }` - the `depots/workshopdepot`
+  value and the `depots/<depot>/manifests/<branch>/gid` fact - or a typed `SessionError`. There is no receipt
+  field, no count, and no reason word: a fact the document did not state is `None`, because only the caller knows
+  which fact its own stage requires. `AccountSessionProvider` implements it over the same live PICS sequence the
+  probe uses (the App's access token, then its product info, then the dispatching KeyValues reader), and every
+  other provider keeps the trait default, which reports the read as unsupported rather than inventing facts.
+- `ContentEngine::resolve_workshop_content(workshop_id) -> Result<ContentId, ContentResolutionError>` is the
+  engine-level resolution. It reads the App from `workshop().details`, the two facts from the seam, and returns
+  the `ContentId` the download family already consumes. `ContentResolutionStage` gained `WorkshopDetails`,
+  `SessionUnavailable`, `WorkshopDepot`, `ManifestIdentity`, and `Closed`, so a missing fact is reported by the
+  stage that needed it and is never replaced by a zero identity. The value returned, the facts it is built from,
+  and every error are identities and stages only: no Depot Key, CDN token, URL, or credential passes through
+  this path.
+
+Two limits are recorded rather than hidden:
+
+- The seam reads the Consumer App's own `depots/<workshopdepot>/manifests/<branch>/gid`. The `depotfromapp`
+  fallback names a second App whose own product info holds the manifest, so following it is a second read, not a
+  fact of this document; this slice reports `ManifestIdentity` instead of guessing across documents.
+  `depot_manifest_source` still implements the fallback for the App/Depot path, and a later slice can extend the
+  seam with the provider App if a live reading requires it.
+- The seam takes the raw `u32` App identity the rest of the session-provider reads take, while the facts it
+  returns and the identity the engine builds are typed (`DepotId`, `ManifestId`, `ContentId`).
+
+The host-facing ABI is deliberately not changed by this slice: there is no new `sc_*` symbol and no minor bump.
+The call a host will make - resolve an item and start a download task, with the identity staged inside the
+engine - is the follow-up ABI slice noted in `docs/IMPLEMENTATION_TODO.md`.
 
 ## The Download Provider Landed
 
@@ -137,3 +177,10 @@ process death work.
    (`download_capability=true`) and to refuse a non-interactive credential prompt.
 4. The download family's A/B evidence will compare that file tree with the old backend's output for the same
    item: equal relative paths, equal sizes, equal SHA-256.
+5. The Workshop identity seam (done): unit tests read both facts from synthetic AppInfo buffers through
+   `workshop_depot_facts`, and engine tests resolve an item to a `ContentId` and assert that a missing depot,
+   a missing manifest, an unauthenticated session, a provider whose default product-info read is unsupported,
+   an engine with no session provider, details that name no App, and a closed engine each produce their own
+   stage. The live half is the harness mode `workshop-content --account <name> --item <id>`, which prints
+   `SC_WORKSHOP_CONTENT_OK app=... depot=... manifest=...` or `SC_WORKSHOP_CONTENT_FAILED stage=...` and
+   nothing else (prepared; operator-run).

@@ -1071,6 +1071,16 @@ Status: `[~]`
   ceiling on both the caller's and the server's delay, the exact reopening boundary, and saturation.
   Nothing consumes the policy yet because live dispatch is the schema-gated item below.
 - [ ] Add sanitized response fixtures and permitted live Workshop smoke tests.
+- [ ] Add the host-facing ABI slice for Workshop item resolution (follow-up to the Rust seam). The Rust half
+  exists now: `SessionProvider::workshop_depot_facts` is the operational product-info read (the
+  `depots/workshopdepot` depot and the `depots/<depot>/manifests/<branch>/gid` fact, as typed values), and
+  `ContentEngine::resolve_workshop_content` composes the item's published-file details and that seam into the
+  `ContentId` the download family consumes, failing with a named `ContentResolutionStage` instead of a zero
+  identity (ADR 0026). What remains is the ABI: one call that takes a Workshop item id and starts a download
+  task, with the identity and the target staged inside the engine so no host receives a Depot Key, a CDN
+  token, or a URL, plus its bindings. That slice owns the ABI minor bump and the new `sc_*` symbol; this task
+  deliberately changed no C ABI. The live evidence for the Rust path is the harness mode
+  `workshop-content --account <name> --item <id>`, which prints the identity shape or the failing stage only.
 
 Exit gate: WallHub browse, detail, personal library, subscription, favorite, and download flows use
 one high-level interface.

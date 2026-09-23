@@ -8,6 +8,8 @@
 //! Only structure is read here. Depot identities are collected as numbers; string values are never
 //! retained, copied, or reported, so a live buffer never leaves the process through this path.
 
+use sc_types::{DepotId, ManifestId};
+
 /// Maximum nesting depth accepted in a product-info document.
 pub const MAX_DEPTH: usize = 16;
 /// Maximum number of nodes accepted in one document.
@@ -1029,6 +1031,52 @@ pub fn app_is_free_to_download(bytes: &[u8]) -> Result<bool, ProductInfoError> {
     Ok(app_info_facts(bytes)?.free_to_download)
 }
 
+/// The two product-info facts a Workshop depot resolution needs, as typed values.
+///
+/// This is the operational shape of the facts the readers above extract: the depot a Consumer App declares
+/// for its Workshop content (`depots/workshopdepot`) and the manifest that depot declares for one branch
+/// (`depots/<depot>/manifests/<branch>/gid`). A `None` says the document did not state the fact, which is
+/// what lets a caller name the stage that could not proceed instead of receiving a zero identity. Neither
+/// field is secret, so the whole value is safe to log.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkshopDepotFacts {
+    /// The depot named by `depots/workshopdepot`.
+    pub depot_id: Option<DepotId>,
+    /// The manifest named by `depots/<depot>/manifests/<branch>/gid`.
+    pub manifest_id: Option<ManifestId>,
+}
+
+/// Reads the two facts a Workshop depot resolution needs from one AppInfo document.
+///
+/// The document is walked once, through the same first-byte dispatch as [`workshop_depot`] and
+/// [`depot_manifest_source`], and no string value is retained. The manifest is read only for the depot
+/// `workshopdepot` names, so a document that declares another depot's manifest cannot supply this
+/// resolution's identity. The `depotfromapp` fallback is deliberately not followed here: it names a second
+/// App whose own document holds the manifest, which is a second read rather than a fact of this one, so a
+/// depot that states no manifest of its own yields `None` and the caller reports that stage.
+pub fn workshop_depot_facts(
+    bytes: &[u8],
+    branch: &str,
+) -> Result<WorkshopDepotFacts, ProductInfoError> {
+    let facts = app_info_facts(bytes)?;
+    let depot_id = facts
+        .workshop_depot
+        .map(|depot| DepotId::new(u64::from(depot)));
+    let manifest_id = facts.workshop_depot.and_then(|depot| {
+        facts
+            .manifests
+            .iter()
+            .find(|(candidate, name, _)| {
+                *candidate == depot && name.eq_ignore_ascii_case(branch.as_bytes())
+            })
+            .map(|(_, _, gid)| ManifestId::new(*gid))
+    });
+    Ok(WorkshopDepotFacts {
+        depot_id,
+        manifest_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1591,5 +1639,107 @@ mod tests {
         assert!(!app_is_free_to_download(&paid).unwrap());
         let absent = object("appinfo", &object("common", &int_node("name", 7)));
         assert!(!app_is_free_to_download(&absent).unwrap());
+    }
+
+    #[test]
+    fn reads_the_workshop_depot_and_its_branch_manifest_as_typed_facts() {
+        // The depot the App names for its Workshop content also declares its own public manifest, so both
+        // facts come from one walk of one document.
+        let mut document = br#"
+"appinfo"
+{
+	"depots"
+	{
+		"workshopdepot"		"431961"
+		"431961"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"3687007859740550172"
+				}
+			}
+		}
+		"431966"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"5369633619945201395"
+				}
+			}
+		}
+	}
+}
+"#
+        .to_vec();
+        document.push(0);
+        assert_eq!(
+            workshop_depot_facts(&document, "public").unwrap(),
+            WorkshopDepotFacts {
+                depot_id: Some(DepotId::new(431_961)),
+                manifest_id: Some(ManifestId::new(3_687_007_859_740_550_172)),
+            }
+        );
+        // Another branch states no manifest, and the other depot's identity is never borrowed.
+        assert_eq!(
+            workshop_depot_facts(&document, "beta").unwrap(),
+            WorkshopDepotFacts {
+                depot_id: Some(DepotId::new(431_961)),
+                manifest_id: None,
+            }
+        );
+    }
+
+    #[test]
+    fn workshop_depot_facts_report_absent_facts_rather_than_zeroes() {
+        // No `workshopdepot` at all: the document yields no depot and no manifest.
+        let without = object(
+            "appinfo",
+            &object(
+                "depots",
+                &object(
+                    "431961",
+                    &object("manifests", &object("public", &uint64_node("gid", 7))),
+                ),
+            ),
+        );
+        assert_eq!(
+            workshop_depot_facts(&without, "public").unwrap(),
+            WorkshopDepotFacts::default()
+        );
+
+        // The live Consumer App shape names the App itself as the Workshop depot while the App declares
+        // other depots, so the depot fact is present and the manifest fact is absent rather than borrowed.
+        let live = live_shaped_consumer_app_info();
+        assert_eq!(
+            workshop_depot_facts(&live, "public").unwrap(),
+            WorkshopDepotFacts {
+                depot_id: Some(DepotId::new(431_960)),
+                manifest_id: None,
+            }
+        );
+
+        // A depot that states no manifest of its own and names a provider is the same absent fact here:
+        // following `depotfromapp` is a second App's document, not a fact of this one.
+        let shared = object(
+            "appinfo",
+            &object(
+                "depots",
+                &concat(&[
+                    int_node("workshopdepot", 431_962),
+                    object("431962", &int_node("depotfromapp", 111_710)),
+                ]),
+            ),
+        );
+        assert_eq!(
+            workshop_depot_facts(&shared, "public").unwrap(),
+            WorkshopDepotFacts {
+                depot_id: Some(DepotId::new(431_962)),
+                manifest_id: None,
+            }
+        );
     }
 }

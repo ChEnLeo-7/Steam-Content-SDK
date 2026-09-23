@@ -2746,6 +2746,70 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         Ok(probe)
     }
 
+    /// Reads the two product-info facts a Workshop depot resolution needs, as typed values.
+    ///
+    /// This is the operational counterpart of [`Self::probe_workshop_resolution`]: the same live PICS path
+    /// (the App's access token, then its product info, then the dispatching KeyValues reader), but shaped for
+    /// a caller rather than as evidence. It returns the `workshopdepot` value and the
+    /// `depots/<depot>/manifests/<branch>/gid` fact, or a typed [`SessionError`]; it holds no receipt field,
+    /// no count, and no reason word, and it never reads a depot key, a CDN token, or a URL. A fact the
+    /// document did not state is `None`, because only the caller knows which fact its stage requires.
+    ///
+    /// The diagnostics probe stays exactly as it is: its receipts are what make a live reading interpretable,
+    /// and bending them to also serve callers would mix evidence with material (ADR 0026).
+    pub async fn read_workshop_depot_facts(
+        &self,
+        app_id: u32,
+        branch: &str,
+    ) -> Result<crate::WorkshopDepotFacts, SessionError> {
+        // The cheap guard comes first: an unauthenticated session must not reach the client lock.
+        if self.state() != ConnectionState::Authenticated {
+            return Err(SessionError::NotConnected {
+                state: self.state(),
+            });
+        }
+        let _operation = self.begin_operation("read_workshop_depot_facts").await;
+        let mut client = self.client.lock().await;
+        let tokens = client
+            .get_pics_access_tokens_unvalidated(&[], &[app_id])
+            .await
+            .map_err(|error| {
+                session_error_for(
+                    map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error).cause,
+                )
+            })?;
+        let app_token = tokens
+            .app_access_tokens
+            .iter()
+            .find(|token| token.app_id == app_id)
+            .map(|token| token.access_token.expose_secret())
+            .filter(|value| *value != 0);
+        let product = match app_token {
+            Some(token) => {
+                client
+                    .get_pics_product_info(&[app_id], &[], &[token], &[])
+                    .await
+            }
+            None => client.get_pics_public_product_info(app_id).await,
+        }
+        .map_err(|error| {
+            session_error_for(
+                map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error).cause,
+            )
+        })?;
+        let buffer = product
+            .apps
+            .iter()
+            .find(|entry| entry.app_id == Some(app_id))
+            .and_then(|entry| entry.buffer.as_deref())
+            .unwrap_or_default();
+        // A document this reader rejects cannot answer the read at all, which is the same typed failure as a
+        // provider that carries no product-info read: the capability, not the caller's input, is missing.
+        crate::workshop_depot_facts(buffer, branch).map_err(|_| SessionError::UnsupportedSchema {
+            capability: ServiceCapability("workshop_depot_facts".to_owned()),
+        })
+    }
+
     /// Resolves the account's license packages to the depot identities those packages declare.
     ///
     /// This is the Package half of the App-to-Package-to-Depot chain: the license list names packages,
@@ -3644,6 +3708,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .await
                 .map_err(|error| session_error_for(error.cause))
         })
+    }
+
+    fn workshop_depot_facts<'a>(
+        &'a self,
+        app_id: u32,
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<crate::WorkshopDepotFacts, SessionError>> {
+        Box::pin(async move { self.read_workshop_depot_facts(app_id, branch).await })
     }
 
     fn restore_session<'a>(
@@ -4571,6 +4643,61 @@ pub struct ManifestReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An account provider that is not authenticated and, for these reads, never reaches the network.
+    type OfflineAccountProvider =
+        AccountSessionProvider<sc_protocol::AsyncTcpChannel, InMemoryAccountPasswordProvider>;
+
+    fn offline_provider() -> OfflineAccountProvider {
+        let endpoint = sc_protocol::CmEndpoint::new("127.0.0.1", 1, sc_protocol::CmTransport::Tcp)
+            .expect("loopback endpoint");
+        let discovery =
+            CmDiscovery::new(vec![sc_protocol::DiscoveryCandidate::new(endpoint, 0)], 3)
+                .expect("discovery plan");
+        let channel =
+            sc_protocol::AsyncTcpChannel::new(sc_protocol::AsyncTcpChannelConfig::default())
+                .expect("channel");
+        AccountSessionProvider::new(
+            channel,
+            CmClientConfig::default(),
+            discovery,
+            DiscoveryConnectPolicy::default(),
+            AccountSessionConfig {
+                protocol_version: 1,
+                event_capacity: 16,
+                machine_id: None,
+                cell_id: None,
+                heartbeat_policy: None,
+            },
+            Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                "synthetic-not-a-secret".to_owned(),
+            ))),
+        )
+        .expect("provider")
+    }
+
+    #[tokio::test]
+    async fn reading_workshop_depot_facts_requires_an_authenticated_session() {
+        // The operational product-info read must refuse before it sends anything, through both the inherent
+        // method and the session seam, and its typed failure must echo neither the App nor the branch.
+        let provider = offline_provider();
+        let failure = provider
+            .read_workshop_depot_facts(431_960, "public")
+            .await
+            .expect_err("an unauthenticated session must refuse the operational product-info read");
+        assert!(matches!(failure, SessionError::NotConnected { .. }));
+        let text = failure.to_string();
+        assert!(
+            !text.contains("431") && !text.contains("public"),
+            "a seam failure must not echo its inputs: {text}"
+        );
+
+        let failure = provider
+            .workshop_depot_facts(431_960, "public")
+            .await
+            .expect_err("the session seam must keep the same guard");
+        assert!(matches!(failure, SessionError::NotConnected { .. }));
+    }
 
     #[tokio::test]
     async fn resolving_content_requires_an_authenticated_session() {

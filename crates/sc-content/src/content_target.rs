@@ -33,6 +33,16 @@ pub enum ContentResolutionStage {
     ManifestFetch,
     /// The manifest container was fetched but could not be decoded.
     ManifestDecode,
+    /// The Workshop item's details did not name a consumer App.
+    WorkshopDetails,
+    /// The engine holds no session provider, so product info cannot be read at all.
+    SessionUnavailable,
+    /// The consumer App's product info declares no Workshop depot.
+    WorkshopDepot,
+    /// The Workshop depot declares no manifest for the requested branch.
+    ManifestIdentity,
+    /// The engine was closed when resolution started.
+    Closed,
 }
 
 impl ContentResolutionStage {
@@ -46,6 +56,11 @@ impl ContentResolutionStage {
             Self::DepotKey => "depot_key",
             Self::ManifestFetch => "manifest_fetch",
             Self::ManifestDecode => "manifest_decode",
+            Self::WorkshopDetails => "workshop_details",
+            Self::SessionUnavailable => "session_unavailable",
+            Self::WorkshopDepot => "workshop_depot",
+            Self::ManifestIdentity => "manifest_identity",
+            Self::Closed => "closed",
         }
     }
 }
@@ -264,5 +279,26 @@ mod tests {
             "content resolution failed at manifest_decode (result=9)"
         );
         assert_eq!(error.stage.as_str(), "manifest_decode");
+    }
+
+    #[test]
+    fn workshop_stages_name_the_fact_that_was_missing() {
+        // Each Workshop stage has its own stable name, so a caller reads which fact stopped resolution
+        // instead of parsing text or receiving a zero identity.
+        for (stage, name) in [
+            (ContentResolutionStage::WorkshopDetails, "workshop_details"),
+            (
+                ContentResolutionStage::SessionUnavailable,
+                "session_unavailable",
+            ),
+            (ContentResolutionStage::WorkshopDepot, "workshop_depot"),
+            (
+                ContentResolutionStage::ManifestIdentity,
+                "manifest_identity",
+            ),
+            (ContentResolutionStage::Closed, "closed"),
+        ] {
+            assert_eq!(stage.as_str(), name);
+        }
     }
 }

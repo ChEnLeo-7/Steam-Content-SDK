@@ -83,8 +83,8 @@ pub use host_ports::{
 };
 pub use product_info::{
     app_is_free_to_download, collect_depot_ids, depot_manifest_source, distinct_names, fingerprint,
-    partial_text_names, workshop_depot, DepotManifestSource, KeyValuesWalker, NodeValue,
-    ProductInfoError, ProductInfoFingerprint, ProductInfoStructure,
+    partial_text_names, workshop_depot, workshop_depot_facts, DepotManifestSource, KeyValuesWalker,
+    NodeValue, ProductInfoError, ProductInfoFingerprint, ProductInfoStructure, WorkshopDepotFacts,
 };
 pub use published_file_model::{detail_from_published_file, summary_from_published_file};
 /// The download engine's own vocabulary, re-exported so an application composes through this crate alone.
@@ -558,6 +558,34 @@ impl ContentId {
             depot_id,
             manifest_id,
         }
+    }
+}
+
+/// The branch a Workshop depot resolution reads.
+///
+/// A Workshop item has no branch selector at the published-file read, and the pinned reference resolves a
+/// UGC item from the App's default branch, which is the same branch the App/Depot resolution treats as the
+/// default.
+const WORKSHOP_DEFAULT_BRANCH: &str = "public";
+
+/// The resolution stage a session failure becomes.
+///
+/// A session that is not connected and a session that has closed both need the same caller action, so they
+/// share a stage; every other session failure is the product-info read itself failing.
+fn resolution_stage_for_session(error: &SessionError) -> ContentResolutionStage {
+    match error {
+        SessionError::NotConnected { .. } | SessionError::Closed => {
+            ContentResolutionStage::NotAuthenticated
+        }
+        _ => ContentResolutionStage::ProductInfo,
+    }
+}
+
+/// Steam's `EResult` when a session failure carries one, and nothing otherwise.
+fn resolution_result_for_session(error: &SessionError) -> Option<i32> {
+    match error {
+        SessionError::AuthenticationFailure { result, .. } => *result,
+        _ => None,
     }
 }
 
@@ -1213,6 +1241,24 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_can_subscribe")) })
     }
 
+    /// Reads the product-info facts a Workshop depot resolution needs, as typed values.
+    ///
+    /// This is the operational product-info read: for a consumer App it returns the depot the App declares
+    /// for its Workshop content and that depot's manifest for the requested branch, or a typed session error.
+    /// It deliberately carries no receipt, no count, and no reason word - a fact the document did not state
+    /// is `None`, so the caller names the stage that could not proceed instead of receiving a zero identity.
+    /// Nothing here is secret: the facts are identities, never a key, a token, or a URL.
+    ///
+    /// The default reports an unsupported operation, so a session that predates this read keeps compiling and
+    /// the engine reports the read as missing instead of inventing an answer.
+    fn workshop_depot_facts<'a>(
+        &'a self,
+        _app_id: u32,
+        _branch: &'a str,
+    ) -> BoxFuture<'a, Result<WorkshopDepotFacts, SessionError>> {
+        Box::pin(async { Err(unsupported_read("workshop_depot_facts")) })
+    }
+
     /// Reads whatever the peer has already sent, without sending anything.
     ///
     /// A heartbeat is a write, and a peer closes a connection whose socket is never drained, so a host that
@@ -1837,6 +1883,61 @@ impl ContentEngine {
         }
     }
 
+    /// Resolves a Workshop item to the content identity the download family consumes.
+    ///
+    /// The item's published-file details name the consumer App; the session's operational product-info read
+    /// names the App's Workshop depot and that depot's manifest for the default branch. Every fact is
+    /// required, so a read that cannot produce one stops at a [`ContentResolutionStage`] that names it rather
+    /// than returning a zero identity. The result is a [`ContentId`], which is an identity and not material:
+    /// no Depot Key, CDN token, or URL passes through this call.
+    ///
+    /// This is the Workshop arm ADR 0029 delegates to the resolution family. It is additive: the App/Depot
+    /// operational path and the diagnostics probes are unchanged, and nothing here is on the C ABI.
+    pub async fn resolve_workshop_content(
+        &self,
+        item: WorkshopId,
+    ) -> Result<ContentId, ContentResolutionError> {
+        let failure = |stage| ContentResolutionError {
+            stage,
+            result: None,
+        };
+        self.lifecycle
+            .ensure_open()
+            .map_err(|_| failure(ContentResolutionStage::Closed))?;
+        let detail = self
+            .workshop()
+            .details(item)
+            .await
+            .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
+        let app_id = match detail.value.summary.app_id {
+            Field::Value { value, .. } => value,
+            // Unknown, unsupported, and denied are the same answer here: this build has no App to read.
+            _ => return Err(failure(ContentResolutionStage::WorkshopDetails)),
+        };
+        let Ok(app_raw) = u32::try_from(app_id.get()) else {
+            return Err(failure(ContentResolutionStage::WorkshopDetails));
+        };
+        let session = self
+            .session_provider
+            .as_ref()
+            .ok_or_else(|| failure(ContentResolutionStage::SessionUnavailable))?;
+        let facts = session
+            .workshop_depot_facts(app_raw, WORKSHOP_DEFAULT_BRANCH)
+            .await
+            .map_err(|error| ContentResolutionError {
+                stage: resolution_stage_for_session(&error),
+                result: resolution_result_for_session(&error),
+            })?;
+        // A missing fact is reported as the stage that needed it; it is never replaced by a zero identity.
+        let depot_id = facts
+            .depot_id
+            .ok_or_else(|| failure(ContentResolutionStage::WorkshopDepot))?;
+        let manifest_id = facts
+            .manifest_id
+            .ok_or_else(|| failure(ContentResolutionStage::ManifestIdentity))?;
+        Ok(ContentId::new(app_id, depot_id, manifest_id))
+    }
+
     /// Returns the provider-backed download manager.
     pub fn downloads(&self) -> DownloadManager {
         DownloadManager {
@@ -2050,7 +2151,11 @@ mod tests {
         }
     }
 
-    struct SyntheticWorkshopProvider;
+    struct SyntheticWorkshopProvider {
+        /// The consumer App the item's details report, so a resolution test can choose an identity or an
+        /// unavailable field.
+        app_id: Field<AppId>,
+    }
 
     impl sc_workshop::WorkshopProvider for SyntheticWorkshopProvider {
         fn capabilities(&self) -> WorkshopCapabilityReport {
@@ -2071,9 +2176,12 @@ mod tests {
             &'a self,
             item_id: WorkshopId,
         ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            let app_id = self.app_id.clone();
             Box::pin(async move {
+                let mut summary = workshop_summary(item_id);
+                summary.app_id = app_id;
                 Ok(sourced(WorkshopDetail {
-                    summary: workshop_summary(item_id),
+                    summary,
                     description: workshop_value(Utf8Text::new("details")),
                     created_at_unix_ms: workshop_value(1),
                     file_size: workshop_value(2),
@@ -2205,6 +2313,58 @@ mod tests {
 
         fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
             panic!("unavailable session operation must not be called")
+        }
+    }
+
+    /// A session whose only operational read is the Workshop product-info seam.
+    ///
+    /// It exists so the engine-level resolution can be driven to success and to each failure without a live
+    /// session, and it keeps the guard the real provider keeps: a session that is not authenticated answers
+    /// with the state it is in rather than reaching the product info.
+    struct WorkshopFactsSessionProvider {
+        state: SessionState,
+        facts: WorkshopDepotFacts,
+    }
+
+    impl SessionProvider for WorkshopFactsSessionProvider {
+        fn capabilities(&self) -> SessionCapabilityReport {
+            session_capabilities(true)
+        }
+
+        fn state(&self) -> SessionState {
+            self.state
+        }
+
+        fn events(&self) -> EventReceiver<SessionEvent> {
+            panic!("the workshop facts seam is the only operation this provider serves")
+        }
+
+        fn login<'a>(&'a self, _request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this provider serves")
+        }
+
+        fn respond_to_challenge<'a>(
+            &'a self,
+            _response: ChallengeResponse,
+        ) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this provider serves")
+        }
+
+        fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
+            panic!("the workshop facts seam is the only operation this provider serves")
+        }
+
+        fn workshop_depot_facts<'a>(
+            &'a self,
+            _app_id: u32,
+            _branch: &'a str,
+        ) -> BoxFuture<'a, Result<WorkshopDepotFacts, SessionError>> {
+            Box::pin(async move {
+                if self.state != SessionState::Authenticated {
+                    return Err(SessionError::NotConnected { state: self.state });
+                }
+                Ok(self.facts)
+            })
         }
     }
 
@@ -3549,11 +3709,13 @@ mod tests {
     #[test]
     fn injected_workshop_exposes_details_search_and_interactions() {
         runtime().block_on(async {
-            let engine = ContentEngine::new(
-                ContentEngineOptions::default()
-                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider)),
-            )
-            .unwrap();
+            let engine =
+                ContentEngine::new(ContentEngineOptions::default().with_workshop_provider(
+                    Arc::new(SyntheticWorkshopProvider {
+                        app_id: workshop_value(AppId::new(1)),
+                    }),
+                ))
+                .unwrap();
             let descriptor = engine
                 .capabilities()
                 .get(Capability::WorkshopControlPlane)
@@ -3591,6 +3753,182 @@ mod tests {
         });
     }
 
+    /// Builds an engine whose Workshop details report `app_id` and whose only session read is the Workshop
+    /// facts seam.
+    fn engine_for_workshop_resolution(
+        app_id: Field<AppId>,
+        session: Arc<dyn SessionProvider>,
+    ) -> ContentEngine {
+        ContentEngine::new(
+            ContentEngineOptions::default()
+                .with_session_provider(session)
+                .with_workshop_provider(Arc::new(SyntheticWorkshopProvider { app_id })),
+        )
+        .unwrap()
+    }
+
+    fn authenticated_workshop_facts(
+        facts: WorkshopDepotFacts,
+    ) -> Arc<WorkshopFactsSessionProvider> {
+        Arc::new(WorkshopFactsSessionProvider {
+            state: SessionState::Authenticated,
+            facts,
+        })
+    }
+
+    #[test]
+    fn a_workshop_item_resolves_to_the_identity_the_download_family_consumes() {
+        runtime().block_on(async {
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                authenticated_workshop_facts(WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(3_687_007_859_740_550_172)),
+                }),
+            );
+            let identity = engine
+                .resolve_workshop_content(WorkshopId::new(1_513_497_429))
+                .await
+                .unwrap();
+            // The identity is the App from details and the depot/manifest from the seam, and it is exactly
+            // what the download family's request already accepts.
+            assert_eq!(
+                identity,
+                ContentId::new(
+                    AppId::new(431_960),
+                    DepotId::new(431_961),
+                    ManifestId::new(3_687_007_859_740_550_172),
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn a_workshop_resolution_names_the_stage_that_could_not_proceed() {
+        runtime().block_on(async {
+            let item = WorkshopId::new(1_513_497_429);
+
+            // A missing fact: the App names no Workshop depot.
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                authenticated_workshop_facts(WorkshopDepotFacts::default()),
+            );
+            assert_eq!(
+                engine.resolve_workshop_content(item).await,
+                Err(ContentResolutionError {
+                    stage: ContentResolutionStage::WorkshopDepot,
+                    result: None,
+                })
+            );
+
+            // A missing fact: the depot declares no manifest for the branch. Neither failure is a zero
+            // identity, which is the whole point of the stages.
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                authenticated_workshop_facts(WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_960)),
+                    manifest_id: None,
+                }),
+            );
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::ManifestIdentity
+            );
+
+            // An unauthenticated session: the seam reports the state it is in.
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                Arc::new(WorkshopFactsSessionProvider {
+                    state: SessionState::Disconnected,
+                    facts: WorkshopDepotFacts {
+                        depot_id: Some(DepotId::new(431_960)),
+                        manifest_id: Some(ManifestId::new(7)),
+                    },
+                }),
+            );
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::NotAuthenticated
+            );
+
+            // A provider that cannot read product info: the trait default reports the read as unsupported.
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                Arc::new(StateOnlySessionProvider),
+            );
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::ProductInfo
+            );
+
+            // No session provider at all: the engine names that composition stage.
+            let engine =
+                ContentEngine::new(ContentEngineOptions::default().with_workshop_provider(
+                    Arc::new(SyntheticWorkshopProvider {
+                        app_id: workshop_value(AppId::new(431_960)),
+                    }),
+                ))
+                .unwrap();
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::SessionUnavailable
+            );
+
+            // Details that name no App stop at the first stage.
+            let engine = engine_for_workshop_resolution(
+                Field::Unknown {
+                    source: DataSource::Synthetic,
+                },
+                authenticated_workshop_facts(WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_960)),
+                    manifest_id: Some(ManifestId::new(7)),
+                }),
+            );
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::WorkshopDetails
+            );
+
+            // A closed engine refuses before it reads anything.
+            let engine = engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                authenticated_workshop_facts(WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_960)),
+                    manifest_id: Some(ManifestId::new(7)),
+                }),
+            );
+            engine.close().unwrap();
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(item)
+                    .await
+                    .unwrap_err()
+                    .stage,
+                ContentResolutionStage::Closed
+            );
+        });
+    }
+
     #[test]
     fn retained_control_plane_facades_reject_operations_after_engine_close() {
         runtime().block_on(async {
@@ -3604,7 +3942,9 @@ mod tests {
             let engine = ContentEngine::new(
                 ContentEngineOptions::default()
                     .with_session_provider(session_provider.clone())
-                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider)),
+                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider {
+                        app_id: workshop_value(AppId::new(1)),
+                    })),
             )
             .unwrap();
             let session = engine.session();
