@@ -147,13 +147,32 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   read is read through the same calls `search` established - `sc_workshop_page_size`,
   `sc_workshop_page_field_read`, `sc_workshop_page_text_copy`, `sc_workshop_page_state`,
   `sc_workshop_page_release` - so there is no second page shape and no second set of field ordinals.
+- **`comments` is one item's comment list as a page, and it opens two more ordinal spaces.** The request
+  carries the item whose detail screen is open, the page cursor and size, and a **comment sort** ordinal:
+  `SC_WORKSHOP_COMMENT_SORT_OLDEST_FIRST` `1`, `NEWEST_FIRST` `2` (`workshop_comment_sort`). That space is
+  one-based, contiguous, and append-only, and it is separate from `workshop_sort` because a comment list is
+  ordered by time and the core's `CommentSort` carries exactly these two states; an ordinal this release cannot
+  carry is a caller error rather than a substituted ordering, because a page returned in an order the host did
+  not send answers a different question. A comment is not a `WorkshopSummary`, so it does not reuse
+  `workshop_item_field`: `workshop_comment_field` is a second read space, one-based, contiguous, and
+  append-only, fixed here as `1` id, `2` item, `3` author, `4` body, `5` created at, `6` updated at - the order
+  `WorkshopComment` declares and the "paged list of an item's comments" the scope note names. The body is the
+  only text field, and it is copied with a `workshop_comment_field` ordinal in that same numbering rather than
+  through a second copy space, because one text field does not need one. A comment page is registered in the
+  same page table as every other page, so `sc_workshop_page_size`, `sc_workshop_page_state`, and
+  `sc_workshop_page_release` read and retire it unchanged; `sc_workshop_page_comment_field_read` and
+  `sc_workshop_page_comment_text_copy` read its items, and each page kind's field readers refuse the other's
+  page as a caller error rather than answering a space whose numbers mean something else. Comments take no
+  authorization of their own - the core's `comments` call takes only the item - so the request carries no
+  account and the SDK does not invent one.
 - **Order of landing**, amended: the two mutations landed first, because they are the smallest honest
   operation on this surface - one request struct, one confirmed state back, no paging, no `Field<T>`
   vocabulary, no text buffer - and they let the negotiation call advertise a non-empty `abi` while the
   read mapping is written against the contract above. `details` follows (one item, no paging), then
   `search` (paging plus the query vocabulary), then `author_items` and `personal_items` (the same page
   shape with different requests), then `comments`. Each one adds its ordinal to `known`, moves it into
-  `abi`, and adds its row to this ADR's evidence list.
+  `abi`, and adds its row to this ADR's evidence list; with `comments` every read the scope note names has
+  landed, so `abi` and `known` are now equal. Any later operation extends both again.
 - **Mutations answer with the confirmed state**, and `account_id` in the request is the acting account -
   an identifier the host already knows, never a credential - which keeps the write surface inside the
   secret boundary.
@@ -166,10 +185,11 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   calls, and `provider` is whatever the session actually reports (which on a degraded provider may be
   less than everything).
 - The ABI minor became 7 and the preview AAR 0.1.10 when the first slice landed, because a symbol and the
-  engine's provider wiring changed; each operation has bumped it once since. `search` takes it to 10, and the
-  two paged reads after it take it to 11.
+  engine's provider wiring changed; each operation has bumped it once since. `search` takes it to 10, the
+  two paged reads after it take it to 11, and `comments` takes it to 12.
 - The scope note's order of work still holds: reads first (details, search, author, personal, comments),
-  writes second, Android adapter per screen after that.
+  writes second, Android adapter per screen after that. The read half is complete as of `comments`, so the
+  remaining work is the adapter and the per-screen live parity evidence, not another read.
 
 ## Evidence Required
 
@@ -230,4 +250,22 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    C conformance covers the two new structs' layouts and the two new symbols. ABI minor 11. Offline coverage
    is 54 FFI tests: the request validation and refusals for both operations, and a synthetic page read
    through the shared page readers.
-9. Live parity per screen family against the current backend, as the goal requires.
+9. `comments` is landed (done): `sc_workshop_comments` resolves one item's comment page into the same page
+   handle every other paged read uses, and `sc_workshop_page_comment_field_read` /
+   `sc_workshop_page_comment_text_copy` read it comment by comment and field by field through the shared
+   four-state mapping, while `sc_workshop_page_size` / `sc_workshop_page_state` /
+   `sc_workshop_page_release` are unchanged and a comment page dies with its engine exactly as a summary page
+   does. `abi` now advertises `DETAILS | SEARCH | AUTHOR_ITEMS | PERSONAL_ITEMS | COMMENTS | SET_SUBSCRIBED |
+   SET_FAVORITED`, which is every ordinal `known` defines, so `abi == known` and the read surface the scope
+   note names is complete. Four things are decided here and must not drift: the comment-sort and
+   comment-field spaces are the numbers above and an undefined ordinal in either is a caller error, with a
+   sort this release cannot carry refused rather than substituted; a comment's `id` and `item_id` are
+   identities the core does not wrap in a `Field`, so they report the response's own source as the summary
+   identity does, while `author`, `body`, `created_at`, and `updated_at` keep the core's four presence
+   states; the body is the only text ordinal, a defined scalar ordinal reads as an absent field rather than
+   an error, and an ordinal outside the space is a caller error; and a comment page and a summary page each
+   refuse the other's field readers, because their ordinal spaces mean different things. C conformance covers
+   the new struct's layout offsets, the new symbols, and the two new ordinal spaces. ABI minor 12. Offline
+   coverage is 58 FFI tests: the request validation and refusals, and a synthetic page of two comments read
+   field by field including a body text copy.
+10. Live parity per screen family against the current backend, as the goal requires.

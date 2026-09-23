@@ -183,6 +183,24 @@ _Static_assert(offsetof(sc_workshop_personal_request, page_size) == 20,
 _Static_assert(offsetof(sc_workshop_personal_request, page_offset) == 24,
                "sc_workshop_personal_request.page_offset offset changed");
 
+_Static_assert(sizeof(sc_workshop_comments_request) == 32, "sc_workshop_comments_request layout changed");
+_Static_assert(offsetof(sc_workshop_comments_request, item_id) == 8,
+               "sc_workshop_comments_request.item_id offset changed");
+_Static_assert(offsetof(sc_workshop_comments_request, sort) == 16,
+               "sc_workshop_comments_request.sort offset changed");
+_Static_assert(offsetof(sc_workshop_comments_request, page_size) == 20,
+               "sc_workshop_comments_request.page_size offset changed");
+_Static_assert(offsetof(sc_workshop_comments_request, page_offset) == 24,
+               "sc_workshop_comments_request.page_offset offset changed");
+
+/* The comment ordinals cross the C boundary, so the header and the Rust contract have to agree on them. */
+_Static_assert(SC_WORKSHOP_COMMENT_SORT_OLDEST_FIRST == 1 && SC_WORKSHOP_COMMENT_SORT_NEWEST_FIRST == 2,
+               "comment sort ordinals changed");
+_Static_assert(SC_WORKSHOP_COMMENT_ID == 1 && SC_WORKSHOP_COMMENT_ITEM == 2 &&
+                   SC_WORKSHOP_COMMENT_AUTHOR == 3 && SC_WORKSHOP_COMMENT_BODY == 4 &&
+                   SC_WORKSHOP_COMMENT_CREATED_AT == 5 && SC_WORKSHOP_COMMENT_UPDATED_AT == 6,
+               "comment field ordinals changed");
+
 _Static_assert(sizeof(sc_stream_request) == 64, "sc_stream_request layout changed");
 _Static_assert(offsetof(sc_stream_request, app_id) == 8, "sc_stream_request.app_id offset changed");
 _Static_assert(offsetof(sc_stream_request, file_path) == 32,

@@ -25,7 +25,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 11,
+  SC_ABI_MINOR = 12,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -543,6 +543,41 @@ typedef struct sc_workshop_personal_request {
   uint32_t reserved2;
 } sc_workshop_personal_request;
 
+/* The ordering a comments request asks for, append-only. A comment list is ordered by time, so this is its own
+   request space rather than a reuse of SC_WORKSHOP_SORT_*, whose numbers rank items. An undefined number is a
+   caller error rather than a substituted ordering. */
+enum {
+  SC_WORKSHOP_COMMENT_SORT_OLDEST_FIRST = 1,
+  SC_WORKSHOP_COMMENT_SORT_NEWEST_FIRST = 2,
+};
+
+/* One comment's fields, in the order the Rust model declares them and ADR 0029 fixes them: one-based,
+   contiguous, and append-only. A comment is not a summary, so it has its own numbering rather than reusing
+   SC_WORKSHOP_ITEM_*. SC_WORKSHOP_COMMENT_BODY is the only text field, and its copy ordinal is this same
+   number: sc_workshop_page_comment_text_copy takes a value from this enum. */
+enum {
+  SC_WORKSHOP_COMMENT_ID = 1,
+  SC_WORKSHOP_COMMENT_ITEM = 2,
+  SC_WORKSHOP_COMMENT_AUTHOR = 3,
+  SC_WORKSHOP_COMMENT_BODY = 4,
+  SC_WORKSHOP_COMMENT_CREATED_AT = 5,
+  SC_WORKSHOP_COMMENT_UPDATED_AT = 6,
+};
+
+/* Versioned request for one item's comment list. `item_id` is the item whose detail screen is open and must be
+   non-zero. `sort` is an SC_WORKSHOP_COMMENT_SORT_* ordinal. `page_offset` and `page_size` are the cursor the
+   response starts at and the hard ceiling on its item count. Comments take no authorization of their own, so
+   the request carries no account. The whole struct is required. */
+typedef struct sc_workshop_comments_request {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t item_id;
+  uint32_t sort;
+  uint32_t page_size;
+  uint32_t page_offset;
+  uint32_t reserved2;
+} sc_workshop_comments_request;
+
 SC_API sc_status sc_workshop_capabilities(sc_engine_handle engine, sc_workshop_capability_report* out);
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
@@ -564,7 +599,13 @@ SC_API sc_status sc_workshop_author_items(sc_engine_handle engine,
 SC_API sc_status sc_workshop_personal_items(sc_engine_handle engine,
                                             const sc_workshop_personal_request* request,
                                             uint64_t* out_page);
-/* Reports a resolved page's item count, which bounds the item index of the two page reads. */
+/* Resolves one item's comment page into a page handle, read through sc_workshop_page_size,
+   sc_workshop_page_state, sc_workshop_page_comment_field_read, and sc_workshop_page_comment_text_copy, then
+   retired with sc_workshop_page_release. Reports SC_STATUS_UNSUPPORTED without a Workshop provider. */
+SC_API sc_status sc_workshop_comments(sc_engine_handle engine,
+                                      const sc_workshop_comments_request* request,
+                                      uint64_t* out_page);
+/* Reports a resolved page's item count, which bounds the item index of every page field read. */
 SC_API sc_status sc_workshop_page_size(uint64_t page, uint32_t* out_count);
 /* Reports the page's own readings: the cursor for the next page, the result set's total, and the
    SC_WORKSHOP_SOURCE_* ordinal that answered. Zero means "no further page", "no total", or "unavailable". */
@@ -577,6 +618,18 @@ SC_API sc_status sc_workshop_page_field_read(uint64_t page, uint32_t index, uint
    sc_workshop_text_copy follows. */
 SC_API sc_status sc_workshop_page_text_copy(uint64_t page, uint32_t index, uint32_t field_ordinal,
                                             uint8_t* buffer, size_t capacity, uint64_t* out_length);
+/* Reads one SC_WORKSHOP_COMMENT_* field of one comment in a resolved comment page. An ordinal outside the
+   comment field space, an item index outside the page's count, and a page that holds summaries are each a
+   caller error rather than a reading from the wrong numbering. */
+SC_API sc_status sc_workshop_page_comment_field_read(uint64_t page, uint32_t index,
+                                                     uint32_t field_ordinal,
+                                                     sc_workshop_field_value* out);
+/* Copies one comment's body out of a resolved comment page, through the same two-pass rule
+   sc_workshop_text_copy follows. `field_ordinal` is an SC_WORKSHOP_COMMENT_* value: only
+   SC_WORKSHOP_COMMENT_BODY carries bytes, and a defined scalar ordinal reads as an absent field. */
+SC_API sc_status sc_workshop_page_comment_text_copy(uint64_t page, uint32_t index,
+                                                    uint32_t field_ordinal, uint8_t* buffer,
+                                                    size_t capacity, uint64_t* out_length);
 SC_API sc_status sc_workshop_page_release(uint64_t page);
 SC_API sc_status sc_workshop_field_read(uint64_t result,
                                         uint32_t field_ordinal,

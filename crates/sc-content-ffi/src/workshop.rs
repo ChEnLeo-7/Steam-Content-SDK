@@ -3,18 +3,22 @@
 //! The Workshop scope note fixes what the product actually calls, and the Rust half of every one of those
 //! operations already exists in `sc-workshop`. The host-facing ABI grows one operation at a time, so this
 //! release lands the call a host needs *first* - what the installed provider can serve and what this ABI can
-//! actually call today - and then the reads: `details` (one item), and `search` (the first paged one). A host
-//! gates on the intersection instead of discovering a gap when a screen opens.
+//! actually call today - and then the reads: `details` (one item), `search` (the first paged one), and the
+//! paged reads that follow, ending with `comments`, which completes the read surface. A host gates on the
+//! intersection instead of discovering a gap when a screen opens.
 //!
-//! `details` resolves one item into a process-local result handle, and `search` resolves one page of
-//! summaries into a page handle. The host then reads one field at a time through `sc_workshop_field_read` or
-//! `sc_workshop_page_field_read`, which is what lets a field be added later as one ordinal plus one match arm
-//! rather than as growth in every caller's struct, and copies a text field through the frame's existing
-//! two-pass convention. A field the provider cannot answer is a reading, not a missing value, so the ABI
-//! keeps the core's four `Field<T>` states instead of flattening them, and a page's item ordinal is the same
-//! identity ordering the details table fixes.
+//! `details` resolves one item into a process-local result handle, and a paged read resolves one page of
+//! summaries - or, for `comments`, one page of comments - into a page handle. The host then reads one field at
+//! a time through `sc_workshop_field_read`, `sc_workshop_page_field_read`, or
+//! `sc_workshop_page_comment_field_read`, which is what lets a field be added later as one ordinal plus one
+//! match arm rather than as growth in every caller's struct, and copies a text field through the frame's
+//! existing two-pass convention. A field the provider cannot answer is a reading, not a missing value, so the
+//! ABI keeps the core's four `Field<T>` states instead of flattening them, and a page's item ordinal is the
+//! same identity ordering the details table fixes.
 
-use sc_content::{Field, SourceReport, WorkshopCapability, WorkshopDetail, WorkshopSummary};
+use sc_content::{
+    Field, SourceReport, WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopSummary,
+};
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -47,12 +51,14 @@ const KNOWN: u64 = workshop_capability::DETAILS
 ///
 /// This is deliberately separate from what the provider supports: the family bit stays unset and a host sees
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
-/// `details`, `search`, `author_items`, and `personal_items` join the two mutations here in the same release
-/// that lands each call, so the mask never advertises an operation the library cannot serve.
+/// `details`, `search`, `author_items`, `personal_items`, and `comments` join the two mutations here in the
+/// same release that lands each call, so the mask never advertises an operation the library cannot serve.
+/// With `comments` the read surface the scope note names is complete, so this mask now equals [`KNOWN`].
 const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
     | workshop_capability::SEARCH
     | workshop_capability::AUTHOR_ITEMS
     | workshop_capability::PERSONAL_ITEMS
+    | workshop_capability::COMMENTS
     | workshop_capability::SET_SUBSCRIBED
     | workshop_capability::SET_FAVORITED;
 
@@ -251,6 +257,17 @@ pub mod workshop_personal_list {
     pub const FAVORITED: u32 = 3;
 }
 
+/// The ordering a `comments` request asks for, one-based and append-only.
+///
+/// A comment list is ordered by time and the core's `CommentSort` carries exactly two states, so this is its
+/// own request space rather than a reuse of [`workshop_sort`], whose rankings are relevance orderings of
+/// items. A number this release does not define is a caller error: the SDK will not substitute an ordering a
+/// host did not ask for, because the returned page would then answer a different question.
+pub mod workshop_comment_sort {
+    pub const OLDEST_FIRST: u32 = 1;
+    pub const NEWEST_FIRST: u32 = 2;
+}
+
 /// One field's presence, its reporting source, and the state's detail.
 ///
 /// `detail` carries the capability ordinal for [`workshop_field::UNSUPPORTED`] and the authorization
@@ -319,6 +336,32 @@ const ITEM_FIELD_ORDINALS: [u32; 16] = [
     workshop_item_field::FAVOURITED,
 ];
 
+/// One comment's fields, in the order [`WorkshopComment`] declares them and ADR 0029 fixes them.
+///
+/// A comment is not a [`WorkshopSummary`], so it does not reuse [`workshop_item_field`]: it has its own space,
+/// one-based, contiguous, and append-only like every other ordinal on this frame. The body is the only text
+/// field, and its copy ordinal is its number here - there is no second copy numbering, because one text field
+/// does not need one.
+pub mod workshop_comment_field {
+    pub const ID: u32 = 1;
+    pub const ITEM: u32 = 2;
+    pub const AUTHOR: u32 = 3;
+    pub const BODY: u32 = 4;
+    pub const CREATED_AT: u32 = 5;
+    pub const UPDATED_AT: u32 = 6;
+}
+
+/// Every comment field ordinal this release defines, for the module's own contiguity test.
+#[cfg(test)]
+const COMMENT_FIELD_ORDINALS: [u32; 6] = [
+    workshop_comment_field::ID,
+    workshop_comment_field::ITEM,
+    workshop_comment_field::AUTHOR,
+    workshop_comment_field::BODY,
+    workshop_comment_field::CREATED_AT,
+    workshop_comment_field::UPDATED_AT,
+];
+
 /// One field of a resolved item: its state, its reporting source, and the state's detail.
 ///
 /// `state` is a `workshop_field` ordinal and `source` a `workshop_source` ordinal. `detail` is the
@@ -366,7 +409,11 @@ mod tests {
         }
         // The vocabulary covers every capability the negotiation call reports, in the same order.
         assert_eq!(workshop_capability::DETAILS, 1);
+        assert_eq!(workshop_capability::COMMENTS, 1 << 4);
         assert_eq!(workshop_capability::SET_FAVORITED, 1 << 6);
+        // The read surface is complete: every operation this release defines is one it can call, so a host
+        // gating on `provider & abi` is never refused by a missing read on a provider that advertises it.
+        assert_eq!(ABI_OPERATIONS, KNOWN);
         // A default field is the "nothing reported yet" value a caller sees before a call writes it.
         assert_eq!(ScWorkshopField::default().state, 0);
     }
@@ -386,6 +433,13 @@ mod tests {
         assert_eq!(workshop_text_field::DESCRIPTION, 2);
         assert_eq!(workshop_item_field::PREVIEW_URL, 6);
         assert_eq!(workshop_text_field::PREVIEW_URL, 3);
+        // A comment's fields are their own read space rather than a reuse of the item table, because a
+        // comment is not a summary: six rows, one-based and contiguous, and the body is also its copy ordinal.
+        for (index, field) in COMMENT_FIELD_ORDINALS.iter().enumerate() {
+            assert_eq!(*field, u32::try_from(index + 1).unwrap());
+        }
+        assert_eq!(workshop_comment_field::BODY, 4);
+        assert_eq!(workshop_comment_field::UPDATED_AT, 6);
     }
 
     /// The request vocabulary a host sends is append-only too, so the numbers an earlier host stored keep
@@ -438,6 +492,15 @@ mod tests {
         ];
         for (index, list) in personal_lists.iter().enumerate() {
             assert_eq!(*list, u32::try_from(index + 1).unwrap());
+        }
+        // The comment sort is request vocabulary like the item sort, but a separate space: a comment list is
+        // ordered by time, not by any of the item rankings.
+        let comment_sorts = [
+            workshop_comment_sort::OLDEST_FIRST,
+            workshop_comment_sort::NEWEST_FIRST,
+        ];
+        for (index, sort) in comment_sorts.iter().enumerate() {
+            assert_eq!(*sort, u32::try_from(index + 1).unwrap());
         }
         // The content-type filter and the content-type field read are one numbering, so a host that filters
         // by a content type and a host that reads one back speak the same numbers.
@@ -989,6 +1052,55 @@ fn field_of(
     }
 }
 
+/// The comment field table: one `workshop_comment_field` ordinal in, one versioned reading out.
+///
+/// Every arm goes through [`FieldReading`], so a comment reports the same four presence states, the same
+/// source, and the same state detail the item tables report. A comment's `id` and `item_id` are identities
+/// the core does not wrap in a `Field`, so they are present whenever the handle is and report the response's
+/// own source, exactly as the summary identity does; `author`, `body`, `created_at`, and `updated_at` keep
+/// the core's per-field states. An ordinal this release does not define is a caller error.
+fn comment_field(
+    comment: &WorkshopComment,
+    response_source: u32,
+    field_ordinal: u32,
+) -> Result<ScWorkshopFieldValue, ScStatus> {
+    let reading = match field_ordinal {
+        workshop_comment_field::ID => FieldReading::identity(comment.id.get(), response_source),
+        workshop_comment_field::ITEM => {
+            FieldReading::identity(comment.item_id.get(), response_source)
+        }
+        workshop_comment_field::AUTHOR => {
+            let mut reading = FieldReading::new();
+            reading.set(&comment.author_id, response_source, |id| Some(id.get()));
+            reading
+        }
+        workshop_comment_field::BODY => {
+            let mut reading = FieldReading::new();
+            reading.set_text(&comment.body, response_source);
+            reading
+        }
+        workshop_comment_field::CREATED_AT => {
+            let mut reading = FieldReading::new();
+            reading.set(&comment.created_at_unix_ms, response_source, |stamp| {
+                Some(*stamp)
+            });
+            reading
+        }
+        workshop_comment_field::UPDATED_AT => {
+            let mut reading = FieldReading::new();
+            reading.set(&comment.updated_at_unix_ms, response_source, |stamp| {
+                Some(*stamp)
+            });
+            reading
+        }
+        _ => {
+            set_error("workshop comment field ordinal is not defined by this release");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    Ok(reading.into_value())
+}
+
 /// Copies one text field of a resolved item into caller-owned memory.
 ///
 /// This is the frame's existing two-pass rule, exactly as `sc_last_error_message` states it: capacity zero
@@ -1171,15 +1283,76 @@ pub struct ScWorkshopPersonalRequest {
     pub reserved2: u32,
 }
 
-/// One resolved page of Workshop summaries, held until the host retires the handle.
+/// A versioned request for one item's comment list.
+///
+/// `item_id` is the item whose detail screen is open and must be non-zero. `sort` is a
+/// [`workshop_comment_sort`] ordinal; a number this release does not define is a caller error rather than a
+/// silent substitution, because the returned page would then be ordered differently than the host asked.
+/// `page_offset` and `page_size` are the cursor the response starts at and the hard ceiling on its item count.
+/// Comments need no authorization of their own - the core's `comments` call takes only the item - so the
+/// request carries no account, and the SDK does not invent one. The whole struct is required.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopCommentsRequest {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// The item whose comments are listed; must be non-zero.
+    pub item_id: u64,
+    /// A [`workshop_comment_sort`] ordinal.
+    pub sort: u32,
+    pub page_size: u32,
+    /// The zero-based comment cursor this page starts at.
+    pub page_offset: u32,
+    pub reserved2: u32,
+}
+
+/// The items one resolved page holds.
+///
+/// A page is one list, but the family's paged reads do not all return the same item: a browse, search, author,
+/// or personal read returns `WorkshopSummary` values, while `comments` returns `WorkshopComment` values. They
+/// share one handle table, one count, one state, and one release - the response-level readings do not depend
+/// on the item type - so the entry carries which list it is and the type-specific field readers accept only
+/// the list whose ordinal space they speak.
+enum PageItems {
+    Summaries(Vec<WorkshopSummary>),
+    Comments(Vec<WorkshopComment>),
+}
+
+impl PageItems {
+    /// The page's item count, which bounds every item index a host may pass.
+    fn len(&self) -> usize {
+        match self {
+            PageItems::Summaries(items) => items.len(),
+            PageItems::Comments(items) => items.len(),
+        }
+    }
+
+    /// The summaries, when this page holds them. A summary read of a comment page is a caller error.
+    fn summaries(&self) -> Option<&[WorkshopSummary]> {
+        match self {
+            PageItems::Summaries(items) => Some(items),
+            PageItems::Comments(_) => None,
+        }
+    }
+
+    /// The comments, when this page holds them. A comment read of a summary page is a caller error.
+    fn comments(&self) -> Option<&[WorkshopComment]> {
+        match self {
+            PageItems::Comments(items) => Some(items),
+            PageItems::Summaries(_) => None,
+        }
+    }
+}
+
+/// One resolved page of Workshop items, held until the host retires the handle.
 ///
 /// The page's own source travels with the items because `sc_workshop_page_field_read` reports each field's
-/// source on its own; the search's source is what a field falls back to when the core gave the field no
+/// source on its own; the read's source is what a field falls back to when the core gave the field no
 /// source of its own. `total` and `next` are the page's response-level fields, reported through
 /// [`sc_workshop_page_state`]. `owner` is the engine the page was resolved from, so releasing an engine also
 /// retires the pages it produced, exactly like the result handles.
 struct WorkshopPageEntry {
-    items: Vec<WorkshopSummary>,
+    items: PageItems,
     response_source: u32,
     total: Option<u64>,
     next: Option<u64>,
@@ -1205,14 +1378,10 @@ pub(crate) fn release_engine_pages(owner: u64) {
     }
 }
 
+/// Registers a page for the test fixtures, going through the same table the operations use.
 #[cfg(test)]
-pub(crate) fn register_page_for_test(items: Vec<WorkshopSummary>, response_source: u32) -> u64 {
-    register_page_for_test_for_owner(items, response_source, None, None, 0)
-}
-
-#[cfg(test)]
-pub(crate) fn register_page_for_test_for_owner(
-    items: Vec<WorkshopSummary>,
+fn register_page(
+    items: PageItems,
     response_source: u32,
     total: Option<u64>,
     next: Option<u64>,
@@ -1232,6 +1401,45 @@ pub(crate) fn register_page_for_test_for_owner(
             },
         );
     token
+}
+
+#[cfg(test)]
+pub(crate) fn register_page_for_test(items: Vec<WorkshopSummary>, response_source: u32) -> u64 {
+    register_page_for_test_for_owner(items, response_source, None, None, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn register_page_for_test_for_owner(
+    items: Vec<WorkshopSummary>,
+    response_source: u32,
+    total: Option<u64>,
+    next: Option<u64>,
+    owner: u64,
+) -> u64 {
+    register_page(
+        PageItems::Summaries(items),
+        response_source,
+        total,
+        next,
+        owner,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn register_comment_page_for_test(
+    items: Vec<WorkshopComment>,
+    response_source: u32,
+    total: Option<u64>,
+    next: Option<u64>,
+    owner: u64,
+) -> u64 {
+    register_page(
+        PageItems::Comments(items),
+        response_source,
+        total,
+        next,
+        owner,
+    )
 }
 
 /// Borrows a caller-supplied slice, checking the one pair rule every pointer-and-length field follows: a
@@ -1459,27 +1667,66 @@ fn personal_list_from_ordinal(ordinal: u32) -> Option<sc_content::PersonalList> 
     })
 }
 
-/// One page of summaries as the Workshop client answers it.
-type PageAnswer = Result<
-    sc_content::Sourced<sc_content::WorkshopPage<WorkshopSummary>>,
-    sc_content::ContentError,
->;
+/// Builds the core's comment query from a validated request.
+///
+/// The item identity and the page window are the request's own, and the ordering is the sort ordinal's, so the
+/// query the core runs is the one the host asked for. A sort ordinal this release does not define is a caller
+/// error: substituting the core's default would return a correctly populated page in the wrong order.
+fn comment_query(
+    request: &ScWorkshopCommentsRequest,
+) -> Result<sc_content::CommentQuery, ScStatus> {
+    let sort = match comment_sort_from_ordinal(request.sort) {
+        Some(sort) => sort,
+        None => {
+            set_error("workshop comment sort ordinal is not defined by this release");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
+    let page =
+        sc_content::PageRequest::new(u64::from(request.page_offset), u64::from(request.page_size))
+            .map_err(|error| {
+                set_error(error.to_string());
+                ScStatus::InvalidArgument
+            })?;
+    Ok(sc_content::CommentQuery {
+        item_id: sc_content::WorkshopId::new(request.item_id),
+        sort,
+        page,
+    })
+}
 
-/// Resolves one page of summaries on an engine's Workshop provider into a page handle.
+/// Maps a `workshop_comment_sort` ordinal to the core's ordering, written out rather than derived by position
+/// because the numbering is a contract, not an enum position.
+fn comment_sort_from_ordinal(ordinal: u32) -> Option<sc_content::CommentSort> {
+    use sc_content::CommentSort;
+    Some(match ordinal {
+        workshop_comment_sort::OLDEST_FIRST => CommentSort::OldestFirst,
+        workshop_comment_sort::NEWEST_FIRST => CommentSort::NewestFirst,
+        _ => return None,
+    })
+}
+
+/// One page of items as the Workshop client answers it, for whichever item type the operation returns.
+type PageAnswer<T> =
+    Result<sc_content::Sourced<sc_content::WorkshopPage<T>>, sc_content::ContentError>;
+
+/// Resolves one page of items on an engine's Workshop provider into a page handle.
 ///
 /// This is the tail every paged read shares: the engine's provider is checked, the operation runs once on the
 /// library runtime, the response's own source and response-level cursor and total travel with the items, and
 /// the handle is issued only after the page exists. `read` is the one operation-specific part - which client
-/// method the query goes to - so `search`, `author_items`, and `personal_items` cannot drift in how they
-/// resolve or register a page.
+/// method the query goes to - and `into_items` names which list the page holds, so `search`, `author_items`,
+/// `personal_items`, and `comments` cannot drift in how they resolve or register a page.
 ///
 /// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
 /// provider refuses the read or the runtime cannot run it - never a silent zero handle.
-fn resolve_summary_page<F>(engine: u64, out_page: *mut u64, read: F) -> ScStatus
+fn resolve_page<T, F, G>(engine: u64, out_page: *mut u64, read: F, into_items: G) -> ScStatus
 where
-    F: FnOnce(sc_content::WorkshopClient) -> sc_content::BoxFuture<'static, PageAnswer>
+    T: Send + 'static,
+    F: FnOnce(sc_content::WorkshopClient) -> sc_content::BoxFuture<'static, PageAnswer<T>>
         + Send
         + 'static,
+    G: FnOnce(Vec<T>) -> PageItems,
 {
     let entry = match lock(engines(), "engine") {
         Ok(registry) => registry.get(&engine).cloned(),
@@ -1530,11 +1777,12 @@ where
         _ => None,
     };
     let next = sourced.value.next.map(|page| page.offset);
+    let items = into_items(sourced.value.items);
     match lock(workshop_pages(), "workshop page") {
         Ok(mut registry) => registry.insert(
             token,
             WorkshopPageEntry {
-                items: sourced.value.items,
+                items,
                 response_source,
                 total,
                 next,
@@ -1545,6 +1793,18 @@ where
     };
     unsafe { *out_page = token };
     ScStatus::Ok
+}
+
+/// Resolves one page of summaries, which is the shape `search`, `author_items`, and `personal_items` share.
+fn resolve_summary_page<F>(engine: u64, out_page: *mut u64, read: F) -> ScStatus
+where
+    F: FnOnce(
+            sc_content::WorkshopClient,
+        ) -> sc_content::BoxFuture<'static, PageAnswer<WorkshopSummary>>
+        + Send
+        + 'static,
+{
+    resolve_page(engine, out_page, read, PageItems::Summaries)
 }
 
 /// Resolves one page of Workshop summaries into a page handle (ADR 0029).
@@ -1701,10 +1961,68 @@ pub unsafe extern "C" fn sc_workshop_personal_items(
     })
 }
 
+/// Resolves one page of an item's comments into a page handle (ADR 0029).
+///
+/// The page is resolved once, on the library runtime, and its comments are held until
+/// [`sc_workshop_page_release`] retires it. `sc_workshop_page_size` and `sc_workshop_page_state` read the same
+/// count, cursor, total, and source a summary page reports, and each comment is then read one field at a time
+/// with [`sc_workshop_page_comment_field_read`] / [`sc_workshop_page_comment_text_copy`], so a comment page is
+/// not a second page shape and does not open a second handle table. The request is validated before the
+/// provider is consulted, including the item identity, the comment sort ordinal, the page bounds, and the page
+/// size; comments take no authorization, so the request carries no account.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the read or the runtime cannot run it - never a silent zero handle.
+///
+/// # Safety
+/// `request` must point to a readable `sc_workshop_comments_request` of at least its declared size, and
+/// `out_page` must point to writable storage for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_comments(
+    engine: u64,
+    request: *const ScWorkshopCommentsRequest,
+    out_page: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_page.is_null() || request.is_null() {
+            set_error("workshop comments needs a request and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopCommentsRequest>() as u32;
+        if declared < full {
+            set_error("workshop comments struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The request is read and validated before the provider is consulted, so a malformed request is a
+        // caller error on every engine rather than a provider answer.
+        let values = unsafe { std::ptr::read_unaligned(request) };
+        if values.item_id == 0 {
+            set_error("a workshop comments read needs a non-zero item");
+            return ScStatus::InvalidArgument;
+        }
+        if values.page_size == 0 {
+            set_error("a workshop comments read needs a non-zero page size");
+            return ScStatus::InvalidArgument;
+        }
+        let query = match comment_query(&values) {
+            Ok(query) => query,
+            Err(status) => return status,
+        };
+        resolve_page(
+            engine,
+            out_page,
+            move |client| Box::pin(async move { client.comments(query).await }),
+            PageItems::Comments,
+        )
+    })
+}
+
 /// Reports a resolved page's item count, so a host can size a read loop without allocating anything.
 ///
 /// A host that only needs the count never reads a field at all; the count is what bounds the item index of
-/// [`sc_workshop_page_field_read`] and [`sc_workshop_page_text_copy`].
+/// [`sc_workshop_page_field_read`], [`sc_workshop_page_text_copy`],
+/// [`sc_workshop_page_comment_field_read`], and [`sc_workshop_page_comment_text_copy`].
 ///
 /// # Safety
 /// `out_count` must point to writable storage for one `u32`.
@@ -1803,7 +2121,8 @@ fn clamp_to_u32(value: Option<u64>) -> u32 {
 /// `WorkshopSummary` and the details read reports the same summary: the summary rows a page can answer are
 /// the identity, app, content type, title, author, preview URL, tag count, subscriptions, favourites, and
 /// updated at. An ordinal that names a detail-only row is refused as a caller error rather than answered
-/// with a zero, and the four presence states are the same readings [`sc_workshop_field_read`] returns.
+/// with a zero, and the four presence states are the same readings [`sc_workshop_field_read`] returns. A page
+/// that holds comments is refused too, because a comment's fields have their own numbering.
 ///
 /// # Safety
 /// `out` must point to a writable `sc_workshop_field_value` of at least its declared size.
@@ -1829,9 +2148,14 @@ pub unsafe extern "C" fn sc_workshop_page_field_read(
         // already resolved, so nothing that blocks or calls back into the host runs while it is held.
         let field = match lock(workshop_pages(), "workshop page") {
             Ok(registry) => match registry.get(&page) {
-                Some(entry) => match entry.items.get(index as usize) {
-                    Some(summary) => summary_field(summary, entry.response_source, field_ordinal),
-                    None => Err(invalid_index(index, entry.items.len())),
+                Some(entry) => match entry.items.summaries() {
+                    Some(items) => match items.get(index as usize) {
+                        Some(summary) => {
+                            summary_field(summary, entry.response_source, field_ordinal)
+                        }
+                        None => Err(invalid_index(index, items.len())),
+                    },
+                    None => Err(not_a_summary_page()),
                 },
                 None => Err(invalid_handle("workshop page")),
             },
@@ -1852,7 +2176,8 @@ pub unsafe extern "C" fn sc_workshop_page_field_read(
 /// This is the same two-pass rule [`sc_workshop_text_copy`] follows, and the same copy ordinals: a page item
 /// carries `TITLE` and `PREVIEW_URL`, while `DESCRIPTION` is a detail-only row and reads as an absent field
 /// here. An item index outside the page's count is a caller error, and the page's own count is reported by
-/// [`sc_workshop_page_size`].
+/// [`sc_workshop_page_size`]. A page that holds comments is refused, because a comment body is copied through
+/// [`sc_workshop_page_comment_text_copy`] and its ordinal is a comment field, not a summary text field.
 ///
 /// # Safety
 /// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to writable
@@ -1884,10 +2209,137 @@ pub unsafe extern "C" fn sc_workshop_page_text_copy(
         let Some(entry) = guard.get(&page) else {
             return invalid_handle("workshop page");
         };
-        let Some(summary) = entry.items.get(index as usize) else {
-            return invalid_index(index, entry.items.len());
+        let Some(items) = entry.items.summaries() else {
+            return not_a_summary_page();
+        };
+        let Some(summary) = items.get(index as usize) else {
+            return invalid_index(index, items.len());
         };
         let text = summary_text_for(summary, field_ordinal);
+        copy_text(text, buffer, capacity, out_length)
+    })
+}
+
+/// Reads one field of one comment in a resolved comment page.
+///
+/// The ordinal is the [`workshop_comment_field`] space ADR 0029 fixes, because a comment is not a summary and
+/// does not reuse the item table: an ordinal this release does not define is refused as a caller error rather
+/// than answered with a zero, and the four presence states, the source, and the state's detail are the same
+/// readings [`sc_workshop_field_read`] returns. A page that holds summaries is refused, because its items are
+/// read through [`sc_workshop_page_field_read`] and its ordinals mean different things.
+///
+/// # Safety
+/// `out` must point to a writable `sc_workshop_field_value` of at least its declared size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_comment_field_read(
+    page: u64,
+    index: u32,
+    field_ordinal: u32,
+    out: *mut ScWorkshopFieldValue,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("workshop comment field output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        let full = std::mem::size_of::<ScWorkshopFieldValue>() as u32;
+        if declared < full {
+            set_error("workshop comment field struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        // The guard is held for the whole mapping so a release cannot free the page mid-read; the page is
+        // already resolved, so nothing that blocks or calls back into the host runs while it is held.
+        let field = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => match registry.get(&page) {
+                Some(entry) => match entry.items.comments() {
+                    Some(items) => match items.get(index as usize) {
+                        Some(comment) => {
+                            comment_field(comment, entry.response_source, field_ordinal)
+                        }
+                        None => Err(invalid_index(index, items.len())),
+                    },
+                    None => Err(not_a_comment_page()),
+                },
+                None => Err(invalid_handle("workshop page")),
+            },
+            Err(status) => Err(status),
+        };
+        let mut value = match field {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        value.struct_size = declared;
+        unsafe { std::ptr::write(out, value) };
+        ScStatus::Ok
+    })
+}
+
+/// Copies one comment's body out of a resolved comment page into caller-owned memory.
+///
+/// The ordinal is a [`workshop_comment_field`] ordinal in the same numbering the field read uses, and
+/// [`workshop_comment_field::BODY`] is the one that carries bytes: there is no second copy numbering for
+/// comments, because a comment has exactly one text field. A defined ordinal that names a scalar field has no
+/// bytes and succeeds with a zero length, which is the same reading an absent field gives; the field's state
+/// is what tells a host which case it is. An ordinal outside the space is a caller error, an item index
+/// outside the page's count is a caller error, and the page's own count is reported by
+/// [`sc_workshop_page_size`].
+///
+/// This is the same two-pass rule [`sc_workshop_text_copy`] follows: capacity zero with a null buffer writes
+/// the byte length and answers `SC_STATUS_INVALID_ARGUMENT`, and a buffer below that length reports the full
+/// length and refuses rather than truncating silently.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to writable
+/// storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_comment_text_copy(
+    page: u64,
+    index: u32,
+    field_ordinal: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("workshop comment text length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if capacity != 0 && buffer.is_null() {
+            set_error("workshop comment text buffer is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The ordinal is validated before the page is looked up, so an undefined number is a caller error
+        // whether or not the handle exists, exactly as the field read reports it.
+        match field_ordinal {
+            workshop_comment_field::ID
+            | workshop_comment_field::ITEM
+            | workshop_comment_field::AUTHOR
+            | workshop_comment_field::BODY
+            | workshop_comment_field::CREATED_AT
+            | workshop_comment_field::UPDATED_AT => {}
+            _ => {
+                set_error("workshop comment field ordinal is not defined by this release");
+                return ScStatus::InvalidArgument;
+            }
+        }
+        // The guard is held only for the copy, so nothing the host supplied runs while a registry lock is
+        // held. An absent or unavailable field has no bytes: its state is what a host reads, not its length.
+        let guard = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&page) else {
+            return invalid_handle("workshop page");
+        };
+        let Some(items) = entry.items.comments() else {
+            return not_a_comment_page();
+        };
+        let Some(comment) = items.get(index as usize) else {
+            return invalid_index(index, items.len());
+        };
+        let text = comment_text_for(comment, field_ordinal);
         copy_text(text, buffer, capacity, out_length)
     })
 }
@@ -1912,6 +2364,21 @@ fn invalid_index(index: u32, count: usize) -> ScStatus {
     set_error(format!(
         "workshop page item index {index} is outside the page's {count} items"
     ));
+    ScStatus::InvalidArgument
+}
+
+/// Reports a summary-item read of a page that holds comments.
+///
+/// The two item types have separate field spaces, so answering a comment page from the summary table would
+/// report numbers that mean something else. The mismatch is a caller error rather than a substituted reading.
+fn not_a_summary_page() -> ScStatus {
+    set_error("this workshop page holds comments, not summaries");
+    ScStatus::InvalidArgument
+}
+
+/// Reports a comment read of a page that holds summaries.
+fn not_a_comment_page() -> ScStatus {
+    set_error("this workshop page holds summaries, not comments");
     ScStatus::InvalidArgument
 }
 
@@ -1964,6 +2431,22 @@ fn summary_text_for(summary: &WorkshopSummary, field_ordinal: u32) -> Option<&st
             _ => None,
         },
         workshop_text_field::PREVIEW_URL => match &summary.preview_url {
+            Field::Value { value, .. } => Some(value.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The comment body, which is the one text field a comment carries.
+///
+/// The ordinal is the comment field space's own [`workshop_comment_field::BODY`]: a comment needs no second
+/// copy numbering. A defined ordinal that names a scalar field has no bytes and reads as an absent field,
+/// which is a reading a host distinguishes through [`sc_workshop_page_comment_field_read`]; an ordinal outside
+/// the space is refused before this is reached.
+fn comment_text_for(comment: &WorkshopComment, field_ordinal: u32) -> Option<&str> {
+    match field_ordinal {
+        workshop_comment_field::BODY => match &comment.body {
             Field::Value { value, .. } => Some(value.as_str()),
             _ => None,
         },
@@ -2147,8 +2630,8 @@ impl FieldValue for sc_types::Utf8Text {
 mod read_tests {
     use super::*;
     use sc_content::{
-        AccountId, AppId, AuthorizationRequirement, VisibilityFilter, WorkshopContentType,
-        WorkshopInteraction, WorkshopSummary,
+        AccountId, AppId, AuthorizationRequirement, CommentId, VisibilityFilter,
+        WorkshopContentType, WorkshopInteraction, WorkshopSummary,
     };
     use sc_types::{Utf8Text, WorkshopId};
 
@@ -3156,9 +3639,21 @@ mod read_tests {
             None,
             token,
         );
+        // A comment page lives in the same table, so it dies with its engine the same way.
+        let comments = register_comment_page_for_test(
+            comment_page(),
+            workshop_source::SYNTHETIC,
+            None,
+            None,
+            token,
+        );
         let mut count = 0_u32;
         assert_eq!(
             unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_size(comments, &mut count) },
             ScStatus::Ok
         );
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
@@ -3166,6 +3661,11 @@ mod read_tests {
             unsafe { sc_workshop_page_size(page, &mut count) },
             ScStatus::InvalidHandle,
             "a page cannot outlive the engine that resolved it"
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_size(comments, &mut count) },
+            ScStatus::InvalidHandle,
+            "a comment page cannot outlive its engine either"
         );
     }
 
@@ -3402,6 +3902,454 @@ mod read_tests {
         assert_eq!(state.source, workshop_source::COMMUNITY);
         assert_eq!(state.next_offset, 2);
         assert_eq!(state.total, 2);
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+    }
+
+    fn comments_request() -> ScWorkshopCommentsRequest {
+        ScWorkshopCommentsRequest {
+            struct_size: std::mem::size_of::<ScWorkshopCommentsRequest>() as u32,
+            item_id: 4242,
+            sort: workshop_comment_sort::NEWEST_FIRST,
+            page_size: 20,
+            ..ScWorkshopCommentsRequest::default()
+        }
+    }
+
+    /// One comment as a comment page reports it: the two identities the core does not wrap in a `Field`, and
+    /// the four fields it does, so one fixture exercises the whole comment table.
+    fn comment(id: u64, body: &str) -> WorkshopComment {
+        WorkshopComment {
+            id: CommentId::new(id),
+            item_id: WorkshopId::new(4242),
+            author_id: Field::Value {
+                value: AccountId::new(11),
+                source: sc_content::DataSource::WebApi,
+            },
+            body: Field::Value {
+                value: Utf8Text::new(body),
+                source: sc_content::DataSource::WebApi,
+            },
+            created_at_unix_ms: Field::Value {
+                value: 1_600_000_000_000,
+                source: sc_content::DataSource::WebApi,
+            },
+            // A page item can be just as unavailable as a resolved one, so the comment reads must keep the
+            // four states distinct rather than flattening them.
+            updated_at_unix_ms: Field::Unknown {
+                source: sc_content::DataSource::Community,
+            },
+        }
+    }
+
+    /// A two-comment page, so the item index has something to be wrong about and the second comment proves
+    /// the index selects the comment rather than always the first.
+    fn comment_page() -> Vec<WorkshopComment> {
+        vec![
+            comment(77, "a comment body"),
+            comment(78, "another comment body"),
+        ]
+    }
+
+    fn read_comment(page: u64, index: u32, field_ordinal: u32) -> ScWorkshopFieldValue {
+        let mut value = ScWorkshopFieldValue {
+            struct_size: std::mem::size_of::<ScWorkshopFieldValue>() as u32,
+            ..ScWorkshopFieldValue::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_comment_field_read(page, index, field_ordinal, &mut value) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            value.struct_size,
+            std::mem::size_of::<ScWorkshopFieldValue>() as u32
+        );
+        value
+    }
+
+    /// The same measure-pass convention as the item copy: capacity zero reports the length and answers
+    /// `INVALID_ARGUMENT`, and a buffer of exactly that length then succeeds.
+    fn copy_comment_text(page: u64, index: u32, field_ordinal: u32) -> String {
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(
+                    page,
+                    index,
+                    field_ordinal,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        let mut buffer = vec![0_u8; usize::try_from(length).expect("length")];
+        let mut written = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(
+                    page,
+                    index,
+                    field_ordinal,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(written, length);
+        String::from_utf8(buffer).expect("utf8")
+    }
+
+    /// The comments read refuses an engine with no Workshop provider, and the refusal happens before a handle
+    /// is issued so a caller never sees a page it cannot read.
+    #[test]
+    fn comments_refuse_an_engine_without_a_provider() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let request = comments_request();
+        let mut page = u64::MAX;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(page, u64::MAX, "a refused comments read writes no handle");
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// The comments request is validated before the provider is consulted: a short struct, a zero item, a
+    /// zero page size, an undefined sort, a page window the core refuses, and a null request or output are
+    /// all caller errors on a provider-less engine, which could not otherwise tell them apart from "no
+    /// provider".
+    #[test]
+    fn comments_validate_their_request_and_output() {
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 0_u64;
+        let mut request = comments_request();
+        request.struct_size = 4;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidStructSize
+        );
+        // A zero item and a zero page size are refused rather than defaulted, so a host cannot ask for the
+        // comments of nothing or for an unbounded page.
+        let mut request = comments_request();
+        request.item_id = 0;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = comments_request();
+        request.page_size = 0;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // A comment sort this release does not define is refused rather than substituted: a page returned in
+        // an order the host did not ask for would be a different answer, not a degraded one.
+        let mut request = comments_request();
+        request.sort = 0;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        let mut request = comments_request();
+        request.sort = 99;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // A page size over the core's own ceiling is the core's refusal rather than a second set of bounds.
+        let mut request = comments_request();
+        request.page_size = 101;
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        // Every defined sort passes validation, so the refusals above are the ordinal and not the request.
+        for sort in [
+            workshop_comment_sort::OLDEST_FIRST,
+            workshop_comment_sort::NEWEST_FIRST,
+        ] {
+            let mut request = comments_request();
+            request.sort = sort;
+            assert_eq!(
+                unsafe { sc_workshop_comments(token, &request, &mut page) },
+                ScStatus::Unsupported
+            );
+        }
+        // Null request and null output are caller errors rather than crashes, and an unknown engine handle is
+        // reported rather than dereferenced.
+        let request = comments_request();
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, &request, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_comments(token, std::ptr::null(), &mut page) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_comments(999_999, &request, &mut page) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A comment page is registered in the same table every other page uses, so the shared count, state, and
+    /// release calls read it unchanged while the comment reads report every field and copy the body.
+    #[test]
+    fn comment_page_reads_every_field_and_copies_the_body() {
+        let page = register_comment_page_for_test(
+            comment_page(),
+            workshop_source::SYNTHETIC,
+            Some(2),
+            Some(2),
+            0,
+        );
+        let mut count = 0_u32;
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(count, 2);
+
+        // The index selects the comment, and the two identities report the response's own source because the
+        // core wraps no `Field` around them.
+        let value = read_comment(page, 0, workshop_comment_field::ID);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::SYNTHETIC);
+        assert_eq!(value.value, 77);
+        assert_eq!(
+            read_comment(page, 0, workshop_comment_field::ITEM).value,
+            4242
+        );
+        assert_eq!(read_comment(page, 1, workshop_comment_field::ID).value, 78);
+        assert_eq!(
+            read_comment(page, 1, workshop_comment_field::ITEM).value,
+            4242
+        );
+
+        assert_eq!(
+            read_comment(page, 0, workshop_comment_field::AUTHOR).value,
+            11
+        );
+        assert_eq!(
+            read_comment(page, 0, workshop_comment_field::CREATED_AT).value,
+            1_600_000_000_000
+        );
+        // An unavailable field stays a reading: the provider answered "unknown" from the community source,
+        // which is not the same as "this provider cannot answer".
+        let value = read_comment(page, 0, workshop_comment_field::UPDATED_AT);
+        assert_eq!(value.state, workshop_field::UNKNOWN);
+        assert_eq!(value.source, workshop_source::COMMUNITY);
+        assert_eq!(value.detail, 0);
+        assert_eq!(value.value, 0);
+
+        // The body reports its byte length and is copied through the same two-pass rule every text field uses.
+        let value = read_comment(page, 0, workshop_comment_field::BODY);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::WEB_API);
+        assert_eq!(value.length, "a comment body".len() as u64);
+        assert_eq!(
+            copy_comment_text(page, 0, workshop_comment_field::BODY),
+            "a comment body".to_owned()
+        );
+        assert_eq!(
+            read_comment(page, 1, workshop_comment_field::BODY).length,
+            "another comment body".len() as u64
+        );
+        assert_eq!(
+            copy_comment_text(page, 1, workshop_comment_field::BODY),
+            "another comment body".to_owned()
+        );
+
+        // The page's own readings are the same cursor, total, and source a summary page reports.
+        let mut state = ScWorkshopSearchPage {
+            struct_size: std::mem::size_of::<ScWorkshopSearchPage>() as u32,
+            ..ScWorkshopSearchPage::default()
+        };
+        assert_eq!(
+            unsafe { sc_workshop_page_state(page, &mut state) },
+            ScStatus::Ok
+        );
+        assert_eq!(state.source, workshop_source::SYNTHETIC);
+        assert_eq!(state.next_offset, 2);
+        assert_eq!(state.total, 2);
+
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_workshop_page_release(page) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    /// An ordinal or an item index a comment page cannot answer is a caller error, and a summary page and a
+    /// comment page each refuse the other's field readers because their ordinals mean different things.
+    #[test]
+    fn comment_reads_refuse_an_unknown_ordinal_index_or_page_kind() {
+        let page = register_comment_page_for_test(
+            comment_page(),
+            workshop_source::SYNTHETIC,
+            None,
+            None,
+            0,
+        );
+        let mut value = ScWorkshopFieldValue {
+            struct_size: std::mem::size_of::<ScWorkshopFieldValue>() as u32,
+            ..ScWorkshopFieldValue::default()
+        };
+        // The zero ordinal and one past the comment table are both undefined.
+        assert_eq!(
+            unsafe { sc_workshop_page_comment_field_read(page, 0, 0, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_comment_field_read(page, 0, 99, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        // The second comment is the last valid index; the one past it is a caller error.
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_field_read(page, 2, workshop_comment_field::ID, &mut value)
+            },
+            ScStatus::InvalidArgument
+        );
+        // An undefined copy ordinal is a caller error too, and a defined scalar one reads as an absent field:
+        // the copy reports no bytes, and the field read is what reports the reason.
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(page, 0, 0, std::ptr::null_mut(), 0, &mut length)
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(
+                    page,
+                    0,
+                    99,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(
+                    page,
+                    0,
+                    workshop_comment_field::AUTHOR,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(length, 0);
+        // A short output struct, a null output, and a handle this process never issued are each reported.
+        let mut short = ScWorkshopFieldValue {
+            struct_size: 8,
+            ..ScWorkshopFieldValue::default()
+        };
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_field_read(page, 0, workshop_comment_field::ID, &mut short)
+            },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_field_read(
+                    page,
+                    0,
+                    workshop_comment_field::ID,
+                    std::ptr::null_mut(),
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_field_read(
+                    999_999,
+                    0,
+                    workshop_comment_field::ID,
+                    &mut value,
+                )
+            },
+            ScStatus::InvalidHandle
+        );
+        // Each field reader accepts only the page whose ordinals it speaks.
+        let summaries = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_field_read(
+                    summaries,
+                    0,
+                    workshop_comment_field::ID,
+                    &mut value,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_field_read(page, 0, workshop_item_field::ITEM, &mut value) },
+            ScStatus::InvalidArgument
+        );
+        let mut length = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_comment_text_copy(
+                    summaries,
+                    0,
+                    workshop_comment_field::BODY,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_text_copy(
+                    page,
+                    0,
+                    workshop_text_field::TITLE,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        // The shared count and release still work on both kinds of page, because there is one page table.
+        assert_eq!(
+            unsafe { sc_workshop_page_size(summaries, &mut 0_u32) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            unsafe { sc_workshop_page_size(page, &mut 0_u32) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_workshop_page_release(summaries) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
     }
 }

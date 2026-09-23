@@ -14,8 +14,11 @@ sc_task_resume
 sc_stream_open
 sc_workshop_author_items
 sc_workshop_capabilities
+sc_workshop_comments
 sc_workshop_details
 sc_workshop_field_read
+sc_workshop_page_comment_field_read
+sc_workshop_page_comment_text_copy
 sc_workshop_page_field_read
 sc_workshop_page_release
 sc_workshop_page_size
