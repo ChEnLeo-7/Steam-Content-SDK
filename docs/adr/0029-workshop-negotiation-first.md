@@ -43,6 +43,37 @@ exactly which state it is in.
 - Kotlin binding: deferred to the first operation, because a negotiation call with nothing to negotiate
   is not usable from a product. This is recorded here so the deferral is a decision, not an omission.
 
+## The read operations' contract
+
+The first operation to land is `details`, and it fixes the shape every later read follows, because the
+core's own model is richer than a bare struct and the ABI must not flatten it:
+
+- **Presence is a field, not a missing value.** `sc-workshop` reports every field as
+  `Field<T> = Value | Unknown | Unsupported | Denied`, and each state carries the source that reported
+  it (plus the capability or authorization requirement for the last two). The ABI maps each field to
+  one `sc_workshop_field` triple: `state` ordinal, `source` ordinal, and `detail` - the capability
+  ordinal when the state is `Unsupported`, the authorization ordinal when it is `Denied`, zero
+  otherwise. A host therefore renders "this is unknown" differently from "this provider cannot answer
+  it" and from "you are not signed in", which is exactly what the product's screens already do.
+- **Text is two-pass, caller-owned.** `sc_workshop_details` fills the item struct, including each text
+  field's length; the host then copies one field at a time with
+  `sc_workshop_text_copy(engine, field_ordinal, buffer, capacity, out_length)`, which follows the
+  frame's existing two-pass rule and never allocates on the host's behalf. Field ordinals are
+  append-only, so a struct that grows keeps its old meanings.
+- **Reads are one request struct per operation** carrying only what a host knows (item id, query text,
+  tags, sort ordinal, page cursor, page size), versioned by `struct_size`, and they return a source
+  ordinal for the response as a whole so a host can show that a page came from a fallback.
+- **Pages are sized, then read.** `sc_workshop_page_size` reports the item count and the byte size a
+  page needs; `sc_workshop_page_read` writes at most that many summaries into caller memory. A host
+  that only needs a count never allocates a page.
+- **Writes return the new state**, so `sc_workshop_set_subscribed` answers with the resulting
+  subscribed state rather than a boolean success, and a failure is a typed status rather than a silent
+  `false`.
+- **Order of landing**: `details` first (one item, no paging), then `search` (paging plus the query
+  vocabulary), then `author_items` and `personal_items` (the same page shape with different requests),
+  then `comments`, then the two writes. Each one adds its ordinal to `known`, moves it into `abi`, and
+  adds its row to this ADR's evidence list.
+
 ## Consequences
 
 - The provider is wired now, so the first operation slice is purely additive: implement the call, add
@@ -63,5 +94,6 @@ exactly which state it is in.
    rule (a typedef and a function cannot share one identifier, so the struct is
    `sc_workshop_capability_report`).
 3. Per-operation evidence as each operation lands: a typed request/response pair, a source ordinal, and
-   the matching bit moved from `known` into `abi`.
+   the matching bit moved from `known` into `abi`. The first is `details`, whose evidence must include
+   the four presence states as distinct readings and a text field read through the two-pass copy.
 4. Live parity per screen family against the current backend, as the goal requires.
