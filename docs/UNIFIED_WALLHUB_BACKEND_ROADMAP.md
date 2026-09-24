@@ -13,6 +13,7 @@ the dependency order the goal fixed:
 | Range streaming | complete: one manifest file of one authorized depot, read through the same chunk source and cache as downloads | ADR 0028 |
 | Manifest file listing | complete: one resolved content identity lists its decoded manifest's files (path, size, flags, chunk count) through the same data plane the range family gates on | ADR 0030 |
 | Workshop | scope fixed; the negotiation call, the two mutations, and four read operations (`details`, the paged `search`, and the paged `author_items` and `personal_items`) landed; the comments read is next | ADR 0029, `docs/workshop-family-scope.md` |
+| Player | accepted, not landed: persona name and own playtime are the two readings the Workshop family cannot answer, because its author field is an account id - ADR 0020 keeps Steam protocol out of both platforms even where its capability list does not name the reading, so they need their own family | ADR 0032 |
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
 | Device identity | the host supplies a stable seed and the engine derives the `machine_id` Steam's logons carry | ADR 0010, ADR 0031 |
 
@@ -23,13 +24,16 @@ device harness on real hardware - which reports, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent
 readings rather than constants.
 
-Not yet verified: an app-level signed release install and the download A/B. Both need the LAN build
-worker, which is currently failing for an environmental reason recorded with its fix in
-`docs/build-and-device-notes.md`.
+Not yet verified: an app-level signed release install and the download A/B. The LAN build worker is green
+again - the full Rust suite passes with `--no-fail-fast`, the C ABI conformance check reports
+`SC_WIN_ABI_SYMBOLS=OK` and `SC_WIN_ABI_CONFORMANCE=OK`, and the 0.1.18 AAR builds and publishes - so the
+remaining step is an operator-confirmed device cycle rather than a worker repair.
 
-Next, in order: the remaining Workshop read operation (comments) moving
-one bit at a time into `abi`; the app-level device verification and the download A/B once the worker is
-reset; then the
+Next, in order: the remaining Workshop read operation (comments), which needs no ABI change because its FFI
+function is already exported; then the readings the Android deletion rows still wait on, which
+`docs/android-workshop-adapter-spec.md` enumerates per method - collection children, item tags and views,
+comment write, and the Player family; then the app-level device verification and the download A/B once the
+worker is reset; then the
 Webview adapter, whose starting point is recorded in `docs/webview-adapter-scope.md` and whose first
 step is the session family plus the engine settings in the Node binding.
 
