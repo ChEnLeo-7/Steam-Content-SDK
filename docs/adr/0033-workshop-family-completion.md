@@ -69,7 +69,8 @@ reads.
 - Personal lists and the two interactions need the **acting account**, which no app model carries and the
   AAR deliberately does not take from a credential. That reading is decided in ADR 0034: the session
   reports the signed-in account id, and the adapter stops deriving it from a stored token.
-- The ABI minor moves 16 -> 17 for this change, and the player family of ADR 0032 follows it at 17 -> 18.
+- The ABI minor moves 17 -> 18 for this change, after the session account identity of ADR 0034 took 16 -> 17,
+  and the player family of ADR 0032 follows at 18 -> 19.
   The Kotlin and Node bindings move in the same change, as ADR 0024 requires.
 
 The field numbers this rests on, read from the locked schema at the pinned commit

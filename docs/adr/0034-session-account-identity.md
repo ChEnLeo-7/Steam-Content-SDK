@@ -45,7 +45,8 @@ The session reports the signed-in account's id, and nothing else about it.
 - The app adapter reads the id from the session it already opened and stops importing anything from
   `SteamCredentialStore.kt`, which removes the last adapter dependency on a file the deletion removes.
 - This is an additive change: a new function, no new handle, no changed struct, no changed ordinal. It
-  lands with the Workshop completion of ADR 0033 and shares that change's minor move.
+  takes its own minor move, 16 -> 17: the device-identity change consumed 16, and the Workshop comments
+  slice that landed before this one moved no minor at all.
 
 ## Consequences
 
