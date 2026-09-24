@@ -485,8 +485,10 @@ fn client_rejects_inputs_before_calling_provider() {
 fn a_comment_write_that_names_no_created_comment_is_a_contract_violation() {
     block_on(async {
         let calls = Arc::new(Calls::default());
-        let client = WorkshopClient::new(Arc::new(SyntheticProvider::malicious(
+        let client = WorkshopClient::new(Arc::new(SyntheticProvider::configured(
+            calls.clone(),
             Attack::ZeroCommentId,
+            default_capabilities(),
         )));
         assert_contract(client.post_comment(comment_post()).await);
         assert_eq!(
