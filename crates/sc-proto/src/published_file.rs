@@ -1136,10 +1136,10 @@ mod tests {
         assert_eq!(encoded[0], 0x09);
         let selector_key = encoded
             .windows(2)
-            .position(|pair| pair == [0x32_u8, 10].as_slice())
+            .position(|pair| pair == [0x32_u8, 11].as_slice())
             .expect("field 6 key and length");
         assert_eq!(
-            &encoded[selector_key + 2..selector_key + 12],
+            &encoded[selector_key + 2..selector_key + 13],
             b"myfavorites"
         );
         assert!(!encoded.contains(&0x3a));
