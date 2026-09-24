@@ -43,6 +43,7 @@ pub mod app_relationship_request {
     /// `publishedfileid`, a `uint64`: the item the relationship is added to or removed from.
     pub const PUBLISHEDFILEID: u32 = 1;
     /// `appid`, a `uint32`: the App the relationship is scoped to. Not set by this build.
+    #[allow(dead_code)] // the number is on record even though this build does not set it
     pub const APPID: u32 = 2;
     /// `relationship`, a `uint32`: which relationship is added or removed.
     pub const RELATIONSHIP: u32 = 3;
