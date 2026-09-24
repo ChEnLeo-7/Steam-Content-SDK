@@ -242,29 +242,16 @@ The split is now explicit, so a check that cannot run is a recorded gap rather t
 | `cargo fmt` / clippy via `scripts/check.sh` | green |
 | AAR rebuild + publication into the Android repository | green (`0.1.18`, sha256 identical on both sides) |
 | Live harness modes (`session-abi-account`, `session-abi-restore`) | green once a trust bundle that fits is supplied |
-| `scripts/check-c.sh` (C ABI layout, symbols, linkage) | **absent**: it needs `cc`, `nm`, `readelf` |
+| C ABI conformance | **green** through `test-sources/native/abi/check-abi-msvc.ps1` (layout asserts, runtime walk, export table vs allowlist, no mangling); `scripts/check-c.sh` itself still needs `cc`, `nm`, `readelf` |
 
-`check-c.sh` is 21 lines and delegates to `scripts/check-abi.sh`, which is 70 lines: it compiles
-`abi_layout.c`, compares the exported `sc_*` set against the allowlist through `nm -D` and
-`readelf --dyn-syms`, repeats that for the static archive through `nm`, rejects C++-mangled exports, then
-compiles and runs `abi_runtime.c` linked both shared and static. Every one of those tools is POSIX
-binutils; the equivalent Windows path is `cl` + `dumpbin`, and it is a real port rather than a flag:
+`check-c.sh` is 21 lines and delegates to `scripts/check-abi.sh`, which is 70 lines and needs `cc`, `nm`, and
+`readelf`. Rather than install a second toolchain, the worker runs the same checks through the toolchain it
+already has: `test-sources/native/abi/check-abi-msvc.ps1` enters the Visual Studio environment with
+`vcvars64.bat`, compiles and runs `abi_layout.c` and `abi_runtime.c` with `cl /std:c11 /W4 /WX`, runs the
+runtime walk against `sc_content_ffi.dll`, and compares `dumpbin /exports` against the same
+`public-symbols.txt` allowlist - 68 symbols on the current ABI. It also rejects mangled exports.
 
-- `cl.exe`/`dumpbin.exe` are not on `PATH` outside a Visual Studio environment, so the check has to run
-  through `vcvars64.bat` first;
-- the static-archive comparison has no COFF equivalent of the `nm` global/local filter in this form;
-- the static runtime link pulls Rust's Windows system libraries.
-
-Two ways to close it, with honest costs:
-
-- **Port it to MSVC** (the toolchain the worker already has): the check runs through `vcvars64.bat`, the
-  export comparison uses `dumpbin /exports` against the allowlist, and the static-linkage arm has to be
-  simplified or dropped, because a Rust staticlib on Windows pulls its system libraries and the COFF
-  archive has no `nm`-style global filter in that form. Hours of work, no new toolchain on the machine.
-- **Install a POSIX toolchain and build for it**: MSYS2 (`winget install MSYS2.MSYS2`, then
-  `pacman -S --needed mingw-w64-ucrt-x86_64-gcc binutils`) plus the `x86_64-pc-windows-gnu` Rust target
-  and `cargo build --target x86_64-pc-windows-gnu`. The extra target is required because the default
-  Windows build is MSVC and GNU `ld` cannot link an MSVC import library; with both pieces the script runs
-  close to unchanged.
-Until one of them happens, ABI changes carry the POSIX-host check as their only C-side evidence, and the
-Windows run reports `SDK_C_CONFORMANCE=FAILED(optional)` rather than claiming a pass.
+One arm stays POSIX-only and says so instead of pretending: the static-archive comparison reads global
+`sc_*` definitions through `nm`, and a COFF archive next to Rust's Windows system libraries has no
+equivalent in that form (`SC_WIN_ABI_STATIC=SKIPPED`). The dynamic export table, which is what a C host
+actually links against, is checked in full.
