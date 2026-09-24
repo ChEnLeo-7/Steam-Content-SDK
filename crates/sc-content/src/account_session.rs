@@ -2605,7 +2605,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         if self.state() != ConnectionState::Authenticated
             || account_ids.is_empty()
             || account_ids.len() > MAX_PLAYER_ACCOUNT_IDS
-            || account_ids.iter().any(|account_id| *account_id == 0)
+            || account_ids.contains(&0)
         {
             return Err(player_guard_error());
         }
