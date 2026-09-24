@@ -12,6 +12,8 @@ use sha1::{Digest, Sha1};
 use std::fmt;
 use std::io::Read;
 
+mod community;
+
 mod published_file;
 
 pub mod generated {
@@ -20,6 +22,11 @@ pub mod generated {
 
 mod authentication;
 pub use authentication::*;
+
+pub use community::{
+    CommunityComment, CommunityGetCommentThreadRequest, CommunityGetCommentThreadResponse,
+    COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+};
 
 /// Builds the bounded Steam `MessageObject` machine identity used by `CMsgClientLogon.machine_id`.
 ///
@@ -694,6 +701,18 @@ fn read_string_limited(field: Field<'_>, limit: u64) -> Result<String, ProtoErro
         .map_err(|_| ProtoError::AllocationFailed)?;
     output.extend_from_slice(field.value);
     String::from_utf8(output).map_err(|_| ProtoError::InvalidUtf8)
+}
+
+/// Reads one length-delimited nested message through its own decoder.
+///
+/// Every hand-written message family reads a nested message the same way, so the rule - the field must be
+/// length-delimited, and the bytes decode under the same limits as the enclosing message - lives here once.
+pub(crate) fn read_nested<T: ProtoMessage>(
+    field: Field<'_>,
+    limits: ProtoLimits,
+) -> Result<T, ProtoError> {
+    let bytes = read_bytes(field, limits)?;
+    T::decode(&bytes, limits)
 }
 
 fn push_bytes(output: &mut Vec<u8>, bytes: &[u8], limits: ProtoLimits) -> Result<(), ProtoError> {

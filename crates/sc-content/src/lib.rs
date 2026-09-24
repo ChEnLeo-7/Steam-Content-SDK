@@ -1253,6 +1253,20 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_can_subscribe")) })
     }
 
+    /// Reads one item's comment thread through the community service.
+    ///
+    /// The thread a Workshop item's comments live on is a community-service resource, so this is not a
+    /// published-file method even though the seam groups it with the other Workshop reads. The default
+    /// reports an unsupported operation, so a session that predates this read keeps compiling and the
+    /// Workshop facade reports the operation as missing instead of inventing an answer.
+    fn published_file_comments<'a>(
+        &'a self,
+        _request: sc_protocol::ProtoCommunityGetCommentThreadRequest,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoCommunityGetCommentThreadResponse, SessionError>>
+    {
+        Box::pin(async { Err(unsupported_read("published_file_comments")) })
+    }
+
     /// Reads the product-info facts a Workshop depot resolution needs, as typed values.
     ///
     /// This is the operational product-info read: for a consumer App it returns the depot the App declares
@@ -3642,7 +3656,10 @@ mod tests {
             assert!(capabilities.supports(WorkshopCapability::Details));
             assert!(capabilities.supports(WorkshopCapability::Search));
             assert!(capabilities.supports(WorkshopCapability::Subscribe));
-            assert!(!capabilities.supports(WorkshopCapability::Comments));
+            // Comments are served by the community service and the session-backed provider implements the
+            // read, so the facade advertises it. The anonymous session below implements no published-file
+            // read, so the call itself still reports the session's refusal rather than a fabricated page.
+            assert!(capabilities.supports(WorkshopCapability::Comments));
 
             // The read reaches the session, which does not implement it, so the facade reports the failure
             // instead of fabricating an item.

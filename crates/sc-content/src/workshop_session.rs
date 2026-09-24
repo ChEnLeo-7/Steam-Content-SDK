@@ -2,9 +2,14 @@
 //!
 //! This is the composition root's Workshop provider: it holds an injected [`PublishedFileSource`] rather than
 //! a concrete session, maps its typed reads onto the seam's model, and states honestly which operations it
-//! does not implement. `details` and `search` are implemented; author, personal, comment, subscribe and
+//! does not implement. `details`, `search`, `comments` and `subscribe` are implemented; author, personal and
 //! favorite operations report [`WorkshopErrorCode::Unsupported`], and the capability report advertises the
 //! same matrix, so a caller learns what is missing before it asks.
+//!
+//! `comments` is the one read that is not a published-file call: a Workshop item's comment thread lives on
+//! the community service, so the provider resolves the item's author from its details and then reads
+//! `Community.GetCommentThread#1`. The seam's query carries only the item, and the provider does not widen
+//! it: the owner is read, never asked for from the host.
 //!
 //! Two refusals are deliberate rather than incidental:
 //!
@@ -19,18 +24,22 @@
 use crate::account_session::{
     AccountContentProbeCause, AccountContentProbeError, PublishedFileSource,
 };
-use crate::published_file_model::{detail_from_published_file, summary_from_published_file};
+use crate::published_file_model::{
+    comment_from_community_comment, detail_from_published_file, summary_from_published_file,
+};
 use sc_protocol::{
+    ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
+    COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 use sc_types::WorkshopId;
 use sc_workshop::{
-    AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentQuery, DataSource,
-    Degradation, DegradationReason, Field, InteractionRequest, InteractionResult, PageRequest,
-    PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced, TagMatch,
-    WorkshopCapability, WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopPage,
-    WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
+    AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentQuery, CommentSort,
+    DataSource, Degradation, DegradationReason, Field, InteractionRequest, InteractionResult,
+    PageRequest, PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced, TagMatch,
+    WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError, WorkshopErrorCode,
+    WorkshopPage, WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
 };
 use std::sync::Arc;
 
@@ -54,6 +63,16 @@ fn query_type_for(sort: WorkshopSort, searching: bool) -> Option<u32> {
         WorkshopSort::MostFavorited => return None,
     };
     u32::try_from(member).ok()
+}
+
+/// Whether a seam comment sort asks the community thread for the oldest-first ordering.
+///
+/// The service orders a thread newest first by default and carries one flag for the other state, so the
+/// seam's two comment sorts map exactly onto it and neither is approximated. The mapping is written out
+/// rather than inferred from the ordinal positions.
+fn comment_oldest_first(sort: CommentSort) -> bool {
+    // The service's flag is exactly the seam's older-first state; the other state is its own default.
+    sort == CommentSort::OldestFirst
 }
 
 /// Maps one published-file failure onto the seam's error.
@@ -203,6 +222,21 @@ impl PublishedFileSource for SessionPublishedFileSource {
                 .map_err(probe_error)
         })
     }
+
+    fn published_file_comments<'a>(
+        &'a self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_comments(request)
+                .await
+                .map_err(probe_error)
+        })
+    }
 }
 
 /// A Workshop provider whose reads come from the real session.
@@ -256,8 +290,8 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                     ),
                     descriptor(
                         WorkshopCapability::Comments,
-                        false,
-                        sc_workshop::AuthorizationRequirement::SignedIn,
+                        true,
+                        sc_workshop::AuthorizationRequirement::None,
                     ),
                     descriptor(
                         WorkshopCapability::Subscribe,
@@ -414,6 +448,109 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
             },
         }
     }
+
+    /// Turns one seam comment query and the item's author into the community service request, or reports
+    /// why it cannot be expressed.
+    fn comment_request_for(
+        &self,
+        query: &CommentQuery,
+        owner_id: u64,
+    ) -> WorkshopResult<ProtoCommunityGetCommentThreadRequest> {
+        let start = i32::try_from(query.page.offset).map_err(|_| {
+            WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the comment cursor cannot be represented",
+                RetryAdvice::Never,
+            )
+        })?;
+        let count = i32::try_from(query.page.limit).map_err(|_| {
+            WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the comment page size cannot be represented",
+                RetryAdvice::Never,
+            )
+        })?;
+        if count <= 0 {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the comment page size must be positive",
+                RetryAdvice::Never,
+            ));
+        }
+        Ok(ProtoCommunityGetCommentThreadRequest {
+            steam_id: owner_id,
+            comment_thread_type: COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+            feature_id: query.item_id.get(),
+            feature_id2: COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
+            start,
+            count,
+            // The service orders newest first unless asked for oldest first, which is the seam's other state.
+            oldest_first: comment_oldest_first(query.sort),
+        })
+    }
+
+    /// Maps one community thread page onto the seam's comment page, including the next window.
+    fn comment_page_from_response(
+        &self,
+        query: &CommentQuery,
+        response: ProtoCommunityGetCommentThreadResponse,
+    ) -> Sourced<WorkshopPage<WorkshopComment>> {
+        let returned = u64::try_from(response.comments.len()).unwrap_or(u64::MAX);
+        let items: Vec<WorkshopComment> = response
+            .comments
+            .iter()
+            .map(|comment| comment_from_community_comment(comment, query.item_id).value)
+            .collect();
+        // The thread reports its own size, but a service that omits it still lets a full page advance: the
+        // next window is only offered when the page came back full.
+        let total = response
+            .total_count
+            .and_then(|total| u64::try_from(total).ok());
+        let more = match total {
+            Some(total) => query
+                .page
+                .offset
+                .checked_add(returned)
+                .is_some_and(|end| end < total && returned > 0),
+            None => returned > 0 && returned >= query.page.limit,
+        };
+        let next = more
+            .then(|| PageRequest {
+                offset: query.page.offset.saturating_add(returned),
+                limit: query.page.limit,
+            })
+            .filter(|next| next.end().is_ok());
+        // Every mapped comment leaves `updated_at` unknown because the thread reports no edit time, so a
+        // page that holds comments reports one unavailable field and an empty page reports none.
+        let degraded = !items.is_empty();
+        Sourced {
+            value: WorkshopPage {
+                items,
+                request: query.page,
+                next,
+                total: match total {
+                    Some(total) => Field::Value {
+                        value: total,
+                        source: DataSource::UnifiedMessages,
+                    },
+                    None => Field::Unknown {
+                        source: DataSource::UnifiedMessages,
+                    },
+                },
+            },
+            report: SourceReport {
+                source: DataSource::UnifiedMessages,
+                degraded: if degraded {
+                    vec![Degradation {
+                        source: DataSource::UnifiedMessages,
+                        reason: DegradationReason::FieldUnavailable,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
 }
 
 impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWorkshopProvider<S> {
@@ -478,12 +615,47 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
 
     fn comments<'a>(
         &'a self,
-        _query: CommentQuery,
+        query: CommentQuery,
     ) -> sc_workshop::BoxFuture<
         'a,
         WorkshopResult<Sourced<WorkshopPage<sc_workshop::WorkshopComment>>>,
     > {
-        Box::pin(async move { Err(unsupported()) })
+        Box::pin(async move {
+            let item_id = query.item_id.get();
+            // The seam's query carries only the item, while the community thread is addressed by the item's
+            // owner and its identity. The owner is read from the item's details first, the same order the
+            // platform caller resolves it, so the provider never asks its host for an account it can read.
+            let details = self
+                .source
+                .published_file_details(None, &[item_id])
+                .await
+                .map_err(workshop_error)?;
+            let item = details
+                .iter()
+                .find(|item| item.published_file_id == item_id)
+                .ok_or_else(|| {
+                    WorkshopError::new(
+                        WorkshopErrorCode::NotFound,
+                        "the service returned no item with this identity",
+                        RetryAdvice::Never,
+                    )
+                })?;
+            ensure_success(item)?;
+            let owner_id = item.creator.ok_or_else(|| {
+                WorkshopError::new(
+                    WorkshopErrorCode::ProviderContractViolation,
+                    "the service did not report the item's author, so its comment thread cannot be addressed",
+                    RetryAdvice::Never,
+                )
+            })?;
+            let request = self.comment_request_for(&query, owner_id)?;
+            let response = self
+                .source
+                .published_file_comments(request)
+                .await
+                .map_err(workshop_error)?;
+            Ok(self.comment_page_from_response(&query, response))
+        })
     }
 
     fn set_subscribed<'a>(
@@ -539,16 +711,20 @@ fn ensure_success(item: &ProtoPublishedFileDetails) -> WorkshopResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sc_protocol::ProtoCommunityComment;
     use sc_types::Utf8Text;
-    use sc_workshop::AccountId;
+    use sc_workshop::{AccountId, CommentId};
     use std::sync::Mutex;
 
-    /// A synthetic source: fixed items and pages, and a recorded request log.
+    /// A synthetic source: fixed items, pages and comments, and a recorded request log.
     struct SyntheticSource {
         details: Vec<ProtoPublishedFileDetails>,
         page: sc_protocol::ProtoPublishedFileQueryFilesResponse,
+        comments: Vec<ProtoCommunityComment>,
+        comment_total: Option<i32>,
         failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
+        comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
     }
 
     impl SyntheticSource {
@@ -560,8 +736,11 @@ mod tests {
                     published_file_details: details,
                     next_cursor: None,
                 },
+                comments: Vec::new(),
+                comment_total: None,
                 failure: None,
                 requests: Mutex::new(Vec::new()),
+                comment_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -569,8 +748,11 @@ mod tests {
             Self {
                 details: Vec::new(),
                 page: sc_protocol::ProtoPublishedFileQueryFilesResponse::default(),
+                comments: Vec::new(),
+                comment_total: None,
                 failure: Some(cause),
                 requests: Mutex::new(Vec::new()),
+                comment_requests: Mutex::new(Vec::new()),
             }
         }
     }
@@ -658,6 +840,34 @@ mod tests {
         ) -> crate::BoxFuture<'a, Result<bool, AccountContentProbeError>> {
             Box::pin(async move { Ok(true) })
         }
+
+        fn published_file_comments<'a>(
+            &'a self,
+            request: ProtoCommunityGetCommentThreadRequest,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                self.comment_requests.lock().expect("lock").push(request);
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(ProtoCommunityGetCommentThreadResponse {
+                        comments: self.comments.clone(),
+                        total_count: self.comment_total,
+                    }),
+                }
+            })
+        }
+    }
+
+    fn comment(id: u64, text: &str) -> ProtoCommunityComment {
+        ProtoCommunityComment {
+            comment_id: id,
+            author_id: Some(2),
+            created_at: Some(1_700_000_000),
+            body: Some(text.to_owned()),
+        }
     }
 
     fn item(id: u64) -> ProtoPublishedFileDetails {
@@ -696,10 +906,10 @@ mod tests {
         assert!(capabilities.supports(WorkshopCapability::Details));
         assert!(capabilities.supports(WorkshopCapability::Search));
         assert!(capabilities.supports(WorkshopCapability::Subscribe));
+        assert!(capabilities.supports(WorkshopCapability::Comments));
         for missing in [
             WorkshopCapability::AuthorItems,
             WorkshopCapability::PersonalItems,
-            WorkshopCapability::Comments,
             WorkshopCapability::Favorite,
         ] {
             assert!(
@@ -707,6 +917,132 @@ mod tests {
                 "{missing:?} is not implemented and must not be advertised"
             );
         }
+    }
+
+    #[test]
+    fn comments_resolve_the_item_author_then_map_the_page() {
+        let mut source = SyntheticSource::new(vec![item(7)], 1);
+        source.comments = vec![
+            comment(11, "A synthetic comment"),
+            comment(12, "Another synthetic comment"),
+        ];
+        source.comment_total = Some(3);
+        let source = Arc::new(source);
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let page = block_on(provider.comments(CommentQuery {
+            item_id: WorkshopId::new(7),
+            sort: CommentSort::OldestFirst,
+            page: PageRequest::new(0, 2).expect("page"),
+        }))
+        .expect("comments");
+        assert_eq!(page.value.items.len(), 2);
+        let first = &page.value.items[0];
+        assert_eq!(first.id, CommentId::new(11));
+        assert_eq!(first.item_id, WorkshopId::new(7));
+        assert_eq!(
+            first.author_id,
+            Field::Value {
+                value: AccountId::new(2),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            first.body,
+            Field::Value {
+                value: Utf8Text::new("A synthetic comment"),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            first.created_at_unix_ms,
+            Field::Value {
+                value: 1_700_000_000_000,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert!(matches!(
+            first.updated_at_unix_ms,
+            Field::Unknown {
+                source: DataSource::UnifiedMessages
+            }
+        ));
+        assert_eq!(
+            page.value.total,
+            Field::Value {
+                value: 3,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            page.value.next,
+            Some(PageRequest {
+                offset: 2,
+                limit: 2
+            })
+        );
+        assert_eq!(page.report.source, DataSource::UnifiedMessages);
+
+        // The request is the evidence for the address: the item's author read from its details, the public
+        // thread kind, the platform's second key, the page window and the oldest-first ordering.
+        let requests = source.comment_requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].steam_id, 76_561_197_999_999_999);
+        assert_eq!(
+            requests[0].comment_thread_type,
+            COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC
+        );
+        assert_eq!(requests[0].feature_id, 7);
+        assert_eq!(
+            requests[0].feature_id2,
+            COMMENT_THREAD_FEATURE2_PUBLISHED_FILE
+        );
+        assert_eq!(requests[0].start, 0);
+        assert_eq!(requests[0].count, 2);
+        assert!(requests[0].oldest_first);
+    }
+
+    #[test]
+    fn comments_report_an_item_without_a_reported_author_as_a_contract_violation() {
+        // The thread is addressed by the item's author, so an item whose author the service did not report
+        // cannot be read: reporting an empty comment page would present a missing address as no comments.
+        let mut source = SyntheticSource::new(vec![item(7)], 1);
+        source.details[0].creator = None;
+        let refused = block_on(provider(source).comments(CommentQuery {
+            item_id: WorkshopId::new(7),
+            sort: CommentSort::NewestFirst,
+            page: PageRequest::new(0, 10).expect("page"),
+        }))
+        .expect_err("no author");
+        assert_eq!(refused.code, WorkshopErrorCode::ProviderContractViolation);
+    }
+
+    #[test]
+    fn the_seam_client_accepts_a_comment_page_and_refuses_a_missing_item() {
+        let mut source = SyntheticSource::new(vec![item(7)], 1);
+        source.comments = vec![comment(11, "A synthetic comment")];
+        source.comment_total = Some(1);
+        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(source)));
+        let page = block_on(client.comments(CommentQuery {
+            item_id: WorkshopId::new(7),
+            sort: CommentSort::OldestFirst,
+            page: PageRequest::new(0, 10).expect("page"),
+        }))
+        .expect("client comments");
+        assert_eq!(page.value.items.len(), 1);
+        assert_eq!(page.value.items[0].id, CommentId::new(11));
+        assert_eq!(page.value.items[0].item_id, WorkshopId::new(7));
+
+        // The provider resolves the item before the thread, so an item the service does not return is
+        // reported as not found rather than as an empty comment page.
+        let missing = block_on(provider(SyntheticSource::new(vec![item(8)], 1)).comments(
+            CommentQuery {
+                item_id: WorkshopId::new(7),
+                sort: CommentSort::OldestFirst,
+                page: PageRequest::new(0, 10).expect("page"),
+            },
+        ))
+        .expect_err("missing item");
+        assert_eq!(missing.code, WorkshopErrorCode::NotFound);
     }
 
     #[test]

@@ -10,7 +10,9 @@ use sc_protocol::{
     AsyncHeartbeatDecision, AsyncTcpChannelError, AsyncTcpLinkError, AuthSessionGuardType,
     AuthTokenPlatformType, AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest,
     CmClientConfig, CmClientCounters, CmDiscovery, DiscoveryConnectPolicy,
-    PicsProductInfoDiagnostics, PollAuthSessionStatusRequest, ProtoPublishedFileDetails,
+    PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
+    ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
+    ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse,
@@ -2510,6 +2512,34 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// Reads one item's comment thread through the community service.
+    ///
+    /// The thread a Workshop item's comments live on is addressed by the item's owner and the item's own
+    /// identity, so the caller supplies both. Only the fields the seam's comment model carries are read,
+    /// and the response's deleted and hidden flags have no home in that model.
+    pub async fn read_published_file_comments(
+        &self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self.begin_operation("read_published_file_comments").await;
+        if self.state() != ConnectionState::Authenticated
+            || request.steam_id == 0
+            || request.feature_id == 0
+            || request.start < 0
+            || request.count <= 0
+            || request.count > 100
+        {
+            return Err(published_file_guard_error());
+        }
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.published_file_comments(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(published_file_call_error(error)),
+        }
+    }
+
     /// Asks whether the account could subscribe to one item.
     pub async fn read_published_file_can_subscribe(
         &self,
@@ -3699,6 +3729,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn published_file_comments<'a>(
+        &'a self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_comments(request)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn published_file_set_subscribed<'a>(
         &'a self,
         published_file_id: u64,
@@ -4387,6 +4428,12 @@ pub trait PublishedFileSource: Send + Sync {
         num_per_page: u32,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>;
 
+    /// Reads one item's comment thread through the community service.
+    fn published_file_comments<'a>(
+        &'a self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>>;
+
     /// Asks whether the account could subscribe to one item.
     fn published_file_can_subscribe<'a>(
         &'a self,
@@ -4438,6 +4485,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             self.read_published_file_user_files(steam_id, app_id, page, num_per_page)
                 .await
         })
+    }
+
+    fn published_file_comments<'a>(
+        &'a self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>>
+    {
+        Box::pin(async move { self.read_published_file_comments(request).await })
     }
 
     fn published_file_can_subscribe<'a>(

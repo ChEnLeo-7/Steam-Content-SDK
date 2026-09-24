@@ -22,8 +22,8 @@ use crate::generated::authentication::{
 };
 use crate::{
     push_bool, push_fixed64, push_i32, push_message, push_string, push_u32, push_u64, read_bool,
-    read_bytes, read_fixed64, read_i32, read_string, read_u32, read_u64, repeated_count,
-    reserve_repeated, validate_limits, Field, ProtoError, ProtoLimits, ProtoMessage, Reader,
+    read_fixed64, read_i32, read_nested, read_string, read_u32, read_u64, repeated_count,
+    reserve_repeated, validate_limits, ProtoError, ProtoLimits, ProtoMessage, Reader,
 };
 
 /// The `EPublishedFileQueryType` members this SDK maps a seam sort onto.
@@ -303,12 +303,6 @@ impl ProtoMessage for PublishedFileGetDetailsResponse {
         }
         Ok(response)
     }
-}
-
-/// Reads one length-delimited nested message through its own decoder.
-fn read_nested<T: ProtoMessage>(field: Field<'_>, limits: ProtoLimits) -> Result<T, ProtoError> {
-    let bytes = read_bytes(field, limits)?;
-    T::decode(&bytes, limits)
 }
 
 /// `PublishedFile.QueryFiles#1`'s request, bounded to the fields this SDK sets.

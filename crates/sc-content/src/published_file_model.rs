@@ -13,11 +13,11 @@
 //! Every field reports the source it came from, which for a published-file read is the unified-message
 //! service.
 
-use sc_protocol::ProtoPublishedFileDetails;
+use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileDetails};
 use sc_types::{Utf8Text, WorkshopId};
 use sc_workshop::{
-    AccountId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
-    WorkshopDetail, WorkshopInteraction, WorkshopSummary, WorkshopTag,
+    AccountId, CommentId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
+    WorkshopComment, WorkshopDetail, WorkshopInteraction, WorkshopSummary, WorkshopTag,
 };
 
 /// The source every field of a published-file read reports.
@@ -129,6 +129,34 @@ pub fn detail_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<W
     };
     Sourced {
         value: detail,
+        report: report(true),
+    }
+}
+
+/// Maps one community comment to the seam's comment model.
+///
+/// The seam's comment carries an item identity and an edit time that the community thread does not report
+/// for this read: the item is the caller's own query, so it is supplied here, and `updated_at_unix_ms` stays
+/// [`Field::Unknown`] rather than copying the creation time, which is a different fact. The service's
+/// deleted and hidden flags have no field in this model, so they are carried no further than the codec.
+pub fn comment_from_community_comment(
+    comment: &ProtoCommunityComment,
+    item_id: WorkshopId,
+) -> Sourced<WorkshopComment> {
+    let value = WorkshopComment {
+        id: CommentId::new(comment.comment_id),
+        item_id,
+        author_id: present(comment.author_id.map(AccountId::new)),
+        body: present(comment.body.clone().map(Utf8Text::new)),
+        created_at_unix_ms: present(
+            comment
+                .created_at
+                .map(|seconds| u64::from(seconds).saturating_mul(1_000)),
+        ),
+        updated_at_unix_ms: Field::Unknown { source: SOURCE },
+    };
+    Sourced {
+        value,
         report: report(true),
     }
 }
@@ -309,5 +337,53 @@ mod tests {
             .value
             .file_size
             .is_unknown());
+    }
+
+    #[test]
+    fn a_comment_maps_identity_author_body_and_creation_time() {
+        let comment = ProtoCommunityComment {
+            comment_id: 11,
+            author_id: Some(2),
+            created_at: Some(1_700_000_000),
+            body: Some("A synthetic comment".to_owned()),
+        };
+        let mapped = comment_from_community_comment(&comment, WorkshopId::new(7));
+        assert_eq!(mapped.value.id, CommentId::new(11));
+        assert_eq!(mapped.value.item_id, WorkshopId::new(7));
+        assert_eq!(
+            mapped.value.author_id,
+            Field::Value {
+                value: AccountId::new(2),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.body,
+            Field::Value {
+                value: Utf8Text::new("A synthetic comment"),
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            mapped.value.created_at_unix_ms,
+            Field::Value {
+                value: 1_700_000_000_000,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        // The thread reports no edit time, so the updated field is unknown rather than a copy of the
+        // creation time, which is a different fact.
+        assert!(mapped.value.updated_at_unix_ms.is_unknown());
+        assert_eq!(mapped.report.source, DataSource::UnifiedMessages);
+        assert_eq!(mapped.report.degraded.len(), 1);
+    }
+
+    #[test]
+    fn a_comment_without_an_author_or_body_leaves_both_unknown() {
+        let mapped =
+            comment_from_community_comment(&ProtoCommunityComment::default(), WorkshopId::new(7));
+        assert!(mapped.value.author_id.is_unknown());
+        assert!(mapped.value.body.is_unknown());
+        assert!(mapped.value.created_at_unix_ms.is_unknown());
     }
 }
