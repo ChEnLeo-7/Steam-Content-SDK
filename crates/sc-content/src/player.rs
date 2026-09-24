@@ -281,7 +281,7 @@ impl<S: PlayerSource + ?Sized> PlayerProvider for SessionPlayerProvider<S> {
                     RetryAdvice::Never,
                 ));
             }
-            if account_ids.iter().any(|account_id| *account_id == 0) {
+            if account_ids.contains(&0) {
                 return Err(invalid_input(
                     "a player profile read needs non-zero accounts",
                 ));

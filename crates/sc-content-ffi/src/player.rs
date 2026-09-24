@@ -223,7 +223,7 @@ pub unsafe extern "C" fn sc_player_profiles_open(
         }
         let accounts: Vec<u64> =
             unsafe { std::slice::from_raw_parts(account_ids, account_count) }.to_vec();
-        if accounts.iter().any(|account_id| *account_id == 0) {
+        if accounts.contains(&0) {
             set_error("a player profile read needs non-zero accounts");
             return ScStatus::InvalidArgument;
         }
