@@ -21,16 +21,16 @@ Five Kotlin files import kSteam today, all named above.
 
 ## Android: SDK capability gaps that block those rows
 
-The rows above are not only an adapter problem. Read against the SDK as it stands (ABI minor 16, AAR
-preview 0.1.20), five product-visible capabilities have no SDK entry point, so their Android callers
-cannot move off kSteam or `wallhub-rust` yet.
+The rows above are not only an adapter problem. Read against the SDK as it stands (ABI minor 19, AAR
+preview 0.1.20), the five product-visible capabilities this table was written around now have SDK entry
+points, so the table states which reading serves each one and what remains genuinely open.
 
-| Product capability | Android caller | SDK state | Smallest addition |
+| Product capability | Android caller | SDK state | What remains |
 | --- | --- | --- | --- |
-| Workshop comment list | `KSteamSessionRepository.getAuthenticatedComments`, used at `CommunityWorkshopRepository.kt:184` | the AAR's `workshopComments` and the FFI's `sc_workshop_comments` exist, but the real provider returns `unsupported()` (`../crates/sc-content/src/workshop_session.rs:479`) | `Community.GetCommentThread#1` behind the existing `PublishedFileSource` seam, so the exported FFI starts working - no ABI change. It is not `PublishedFile.GetComments`: that method does not exist in the locked schema, and the old backend calls the community thread, which is also what carries the total count |
-| Posting a comment | `WorkshopDetailViewModel.kt:356` | no comment write in the FFI's 67 exports | `Community.PostCommentToThread#1` plus one FFI function - ABI minor |
-| Author persona name and per-app playtime | `LibraryScreen.kt:585`, `ProfileScreen.kt:59` (`getAppPlaytime`) | no `Player.*` method exists: the runtime calls six `PublishedFile.*` methods and nothing else | `Player.GetPlayerSummaries#1` and `Player.GetOwnedGames#1` as a new player family |
-| Collection children | `SteamDiscoverCollectionResolver.kt:54` | the details response carries no children list (`../crates/sc-proto/src/published_file.rs`) | extend the details request/response, or add `PublishedFile.GetCollectionDetails#1` |
+| Workshop comment list | `KSteamSessionRepository.getAuthenticatedComments`, used at `CommunityWorkshopRepository.kt:184` | served: `sc_workshop_comments` is backed by `Community.GetCommentThread#1` through the real provider, which reads the item's author from its details and then the community thread (`../crates/sc-content/src/workshop_session.rs:648`; `../crates/sc-proto/src/community.rs:102`) | the comment author's persona and avatar come from the player family, and the date label is a product formatter, not an SDK ordinal |
+| Posting a comment | `WorkshopDetailViewModel.kt:356` | served: `sc_workshop_post_comment` (`../crates/sc-content-ffi/src/workshop.rs:1174`) behind the `POST_COMMENT` operation bit (`../crates/sc-content-ffi/src/workshop.rs:53`), backed by `Community.PostCommentToThread#1` | none in the SDK; the adapter call is the remaining work |
+| Author persona name and per-app playtime | `LibraryScreen.kt:585`, `ProfileScreen.kt:59` (`getAppPlaytime`) | served: the player family of ADR 0032 exposes `sc_player_profiles_open` / `_count` / `_field_read` / `_text_copy` and `sc_player_playtime_read` (`../crates/sc-content-ffi/src/player.rs:205,467`) | none in the SDK; turning the reported avatar hash into a URL stays a product rule |
+| Collection children | `SteamDiscoverCollectionResolver.kt:54` | served: `sc_workshop_result_child_count` and `sc_workshop_result_child_read` (`../crates/sc-content-ffi/src/workshop.rs:1764,1807`) read the ordered children of the details result the item already resolved | none |
 | ETC2 RGBA compression | `TexMobileConverter.kt:602` through `WallHubRust.compressEtc2Rgba`, on the production scene-conversion path (`FormalWorkshopConversionWorker` -> `WorkshopConverter.convertScene` -> `convertToEtc2File`) | no texture or ETC2 capability in the SDK, and ADR 0020 says there should not be one | none in the SDK: the encoder leaves `wallhub-rust` for the product's own adapter, and only the depot and crypto parts of that crate are answered by the SDK |
 
 The ETC2 row is deliberately not an SDK row. ADR 0020 keeps "Android-specific MPKG/ETC2 conversion" as a
@@ -45,16 +45,27 @@ The operator confirmed that reading directly on 2026-09-24: the SDK carries Stea
 work only, and texture compression and the rest of the product-format surface stay on the App side. So the
 encoder's destination is the app's own build, and no part of this workspace gains a texture family.
 
-For the other rows, the Steam side stays with the SDK, but the persona and playtime row is worth stating
-carefully: ADR 0020's capability list names Workshop search, details, comments, subscriptions, favorites,
-and personal lists, and does not name player summaries or owned-games playtime. Those readings are still
-Steam protocol, so the same ADR's "neither platform may own a second Steam protocol" keeps them out of the
-app; the choice is between an additive player family and dropping the reading from the product, and it is
-an operator-visible capability decision rather than an implementation detail.
+For the other rows, the Steam side stays with the SDK, and the persona and playtime row shows why: ADR 0020's
+capability list names Workshop search, details, comments, subscriptions, favorites, and personal lists, and
+does not name player summaries or owned-games playtime. Those readings are still Steam protocol, so the same
+ADR's "neither platform may own a second Steam protocol" kept them out of the app; ADR 0032 then took the
+operator-visible decision and landed them as an additive player family rather than dropping the reading from
+the product.
 
-The four Steam-side rows are additive per ADR 0024 and need no change to an existing exported signature, so
-they can land before the device cycle and keep the session, content, and range evidence already gathered
-valid.
+What remains is narrower than this table was written around, and it is field-level or request-level rather
+than whole methods: `WorkshopDetail.canPlay` has no ordinal in the details field table
+(`../crates/sc-content-ffi/src/workshop.rs:700`), additional previews are still only the single
+`PREVIEW_URL` text (`../crates/sc-content-ffi/src/workshop.rs:686`), a comment's date label is a product
+formatter over the reported timestamps, batch details have no entry point (the AAR resolves one item at a
+time), the VOTED personal list has no ordinal (`WorkshopPersonalList` carries only `PUBLISHED`,
+`SUBSCRIBED`, and `FAVORITED`, `../crates/sc-content-ffi/src/workshop.rs:653`), and a page row still cannot
+report `FILE_SIZE`, `SUBSCRIBED`, or `FAVOURITED` because those stay details-only
+(`../crates/sc-content-ffi/src/workshop.rs:1522`). The session-backed provider also still advertises author
+items, personal items, and the favourite mutation as unavailable
+(`../crates/sc-content/src/workshop_session.rs:284`), so those ABI operations are not reachable yet.
+
+Every addition here was additive per ADR 0024: no existing exported signature or ordinal changed and the new
+ones were appended, so the session, content, and range evidence already gathered stays valid.
 
 ## Webview: the bundled .NET child process
 

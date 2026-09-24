@@ -8,19 +8,21 @@ the dependency order the goal fixed:
 
 | Family | State | Frame |
 | --- | --- | --- |
-| Session | live through the ABI; anonymous logon measured at 1.9 s and an **account logon with a locally entered password measured on 2026-09-24** (`SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true`, no Guard challenge on that run) | ADR 0025 |
+| Session | live through the ABI; anonymous logon measured at 1.9 s and an **account logon with a locally entered password measured on 2026-09-24** (`SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true`, no Guard challenge on that run); the signed-in account id is readable through `sc_session_account_id` (ADR 0034) | ADR 0025, ADR 0034 |
 | Resolution, manifest, download control | complete, including a host-chosen destination, pause/resume, and a resume that reuses the durable journal | ADR 0026 |
 | Range streaming | complete: one manifest file of one authorized depot, read through the same chunk source and cache as downloads | ADR 0028 |
 | Manifest file listing | complete: one resolved content identity lists its decoded manifest's files (path, size, flags, chunk count) through the same data plane the range family gates on | ADR 0030 |
-| Workshop | scope fixed; the negotiation call, the two mutations, and four read operations (`details`, the paged `search`, and the paged `author_items` and `personal_items`) landed; the comments read is next | ADR 0029, `docs/workshop-family-scope.md` |
-| Player | accepted, not landed: persona name and own playtime are the two readings the Workshop family cannot answer, because its author field is an account id - ADR 0020 keeps Steam protocol out of both platforms even where its capability list does not name the reading, so they need their own family | ADR 0032 |
+| Workshop | scope fixed; the negotiation call, `details`, the paged `search`, the comments read (`Community.GetCommentThread#1`), the comment write, and subscribe landed, and ADR 0033 completed the family with collection children, item tag text, the `VIEWS` counter at ordinal 17, and the three appended rankings. The session-backed provider still reports author items, personal items, and the favourite mutation as unavailable, so those ABI operations stay unreachable | ADR 0029, ADR 0033, `docs/workshop-family-scope.md` |
+| Player | complete (ADR 0032): `Player.GetPlayerLinkDetails#1` reads a bounded set of account ids' persona names and avatar hashes, and `Player.GetOwnedGames#1` reads the signed-in account's playtime for one App; the plane sets `capability::PLAYER` and registers the profiles handle as kind 5 | ADR 0032 |
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
 | Device identity | the host supplies a stable seed and the engine derives the `machine_id` Steam's logons carry | ADR 0010, ADR 0031 |
 
-ABI minor is 16 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
-15, and the host-supplied device seed to 16), and the preview AAR is 0.1.20. Verified by: the repository's own checks (15 pass, 2 with an
-environment skip, 0 fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
-device harness on real hardware - which reports, for example,
+ABI minor is 19 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
+15, and the host-supplied device seed to 16; the session account identity of ADR 0034 took it to 17, the
+Workshop family completion of ADR 0033 to 18, and the player family of ADR 0032 to 19), and the preview AAR
+is 0.1.20. Verified by earlier runs: the repository's own checks (15 pass, 2 with an environment skip, 0
+fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR device harness on real
+hardware - which reported, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent
 readings rather than constants.
 
@@ -29,11 +31,14 @@ again - the full Rust suite passes with `--no-fail-fast`, the C ABI conformance 
 `SC_WIN_ABI_SYMBOLS=OK` and `SC_WIN_ABI_CONFORMANCE=OK`, and the 0.1.20 AAR builds and publishes - so the
 remaining step is an operator-confirmed device cycle rather than a worker repair.
 
-Next, in order: the remaining Workshop read operation (comments), which needs no ABI change because its FFI
-function is already exported; then the readings the Android deletion rows still wait on, which
-`docs/android-workshop-adapter-spec.md` enumerates per method - collection children, item tags and views,
-comment write, and the Player family; then the app-level device verification and the download A/B once the
-worker is reset; then the
+Next, in order: the Android adapter work the deletion rows still wait on, which
+`docs/android-workshop-adapter-spec.md` enumerates per method - the comments read, comment write, collection
+children, item tags and views, and the Player family all have an SDK entry point now, so what remains there is
+the adapter plus the field-level gaps that document still lists (batch details, additional previews, comment
+date labels, the VOTED personal list, and page-row file size and interaction state); then the three operations
+the installed session-backed provider still refuses - author items, personal items, and the favourite mutation
+(`crates/sc-content/src/workshop_session.rs`); then the app-level device verification and the download A/B
+once the worker is reset; then the
 Webview adapter, whose starting point is recorded in `docs/webview-adapter-scope.md` and whose first
 step is the session family plus the engine settings in the Node binding.
 
