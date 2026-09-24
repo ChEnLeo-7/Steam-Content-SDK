@@ -41,6 +41,10 @@ the SDK's chunk primitives, and its one product-format primitive (the vendored e
 `wallhub-rust/native/`, BSD-style per `ETCPAK-LICENSE.txt`) is a product adapter that has to live in the
 app rather than gain a new SDK family. Nothing in this section adds C++ compilation to this workspace.
 
+The operator confirmed that reading directly on 2026-09-24: the SDK carries Steam protocol and download
+work only, and texture compression and the rest of the product-format surface stay on the App side. So the
+encoder's destination is the app's own build, and no part of this workspace gains a texture family.
+
 For the other rows, the Steam side stays with the SDK, but the persona and playtime row is worth stating
 carefully: ADR 0020's capability list names Workshop search, details, comments, subscriptions, favorites,
 and personal lists, and does not name player summaries or owned-games playtime. Those readings are still
