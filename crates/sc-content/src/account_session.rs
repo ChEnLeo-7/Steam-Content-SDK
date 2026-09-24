@@ -2258,7 +2258,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         };
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
-        for (index, server) in servers.iter().enumerate() {
+        for index in eligible_content_server_indices(&servers, app_id)? {
+            let server = &servers[index];
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
             };
@@ -2346,6 +2347,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             auth_placement: sc_cdn::AuthPlacement::Query,
             omit_connection_close: true,
             prefer_ipv4: true,
+            // A candidate is reached directly. Leaving the default policy in place makes the CDN client refuse
+            // every candidate as a proxy before it connects, which is the redacted refusal the last device
+            // reading named; the diagnostics paths in this file select the same policy the same way.
+            proxy: sc_cdn::ProxyPolicy::Direct,
             ..sc_cdn::CdnConfig::default()
         };
         let Ok(mut cdn) = sc_cdn::CdnClient::new(
@@ -4672,6 +4677,45 @@ fn resolution_manifest_identity(
         .or_else(|| from_product_info.filter(|value| *value != 0))
 }
 
+/// The positions of the ContentServerDirectory records that may serve this App, in the order they arrived.
+///
+/// A record is skipped when it is a proxy, when its allowed-App set excludes this App, or when it does not
+/// advertise the HTTPS port its candidates are reached on: the content-access precedent in `sc-services`
+/// and the Android backend both make that decision, and a proxy record answers for other nodes rather than
+/// for this App. A skipped record is not a failure while another record remains; a directory that yields
+/// none is the same `ContentServers` failure the resolution reported before, with a redacted word saying
+/// why. The redacted word and the surviving-candidate count are the only things a host may read: no record,
+/// host, or count is printed, and a skipped record is never named.
+fn eligible_content_server_indices(
+    servers: &[sc_protocol::ProtoContentServerInfo],
+    app_id: u32,
+) -> Result<Vec<usize>, crate::ContentResolutionError> {
+    let mut eligible = Vec::new();
+    for (index, server) in servers.iter().enumerate() {
+        let app_excluded =
+            !server.allowed_app_ids.is_empty() && !server.allowed_app_ids.contains(&app_id);
+        let advertises_https = server
+            .https_support
+            .as_deref()
+            .is_some_and(|value| value.contains("443"));
+        if server.use_as_proxy == Some(true) || app_excluded || !advertises_https {
+            continue;
+        }
+        eligible.push(index);
+    }
+    if eligible.is_empty() {
+        return Err(crate::ContentResolutionError {
+            stage: crate::ContentResolutionStage::ContentServers,
+            result: None,
+            cdn: Some(crate::CdnFailure {
+                kind: "no_eligible_candidate",
+                http_status: None,
+            }),
+        });
+    }
+    Ok(eligible)
+}
+
 /// The session-level error that stands for one probe cause.
 ///
 /// A transport cause stays transport-shaped so a Workshop caller still sees a retryable failure; everything
@@ -5225,6 +5269,67 @@ mod tests {
         assert!(
             !text.contains("431") && !text.contains("ca-bundle"),
             "a resolution failure must not echo its inputs: {text}"
+        );
+    }
+
+    #[test]
+    fn only_a_directory_record_that_serves_the_app_becomes_a_candidate() {
+        // Three synthetic records: one is a proxy for other nodes, one is allowed only for a different App,
+        // and one serves every App over the advertised HTTPS port. Only the last may be offered, and the
+        // selection reports its position rather than any record content.
+        const REQUESTED_APP: u32 = 7;
+        const OTHER_APP: u32 = 8;
+        let servers = vec![
+            sc_protocol::ProtoContentServerInfo {
+                use_as_proxy: Some(true),
+                https_support: Some("443".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("443".to_owned()),
+                allowed_app_ids: vec![OTHER_APP],
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("443".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+        ];
+        assert_eq!(
+            eligible_content_server_indices(&servers, REQUESTED_APP).unwrap(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn a_directory_with_no_eligible_record_keeps_the_content_servers_failure() {
+        // Every record is excluded for one of the three reasons, so the resolution stops at the same
+        // `ContentServers` failure it reported before instead of building an empty candidate set or
+        // panicking on it, and the redacted word says the directory yielded no record this App may use.
+        const REQUESTED_APP: u32 = 7;
+        const OTHER_APP: u32 = 8;
+        let servers = vec![
+            sc_protocol::ProtoContentServerInfo {
+                use_as_proxy: Some(true),
+                https_support: Some("443".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("443".to_owned()),
+                allowed_app_ids: vec![OTHER_APP],
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("80".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+        ];
+        let failure = eligible_content_server_indices(&servers, REQUESTED_APP)
+            .expect_err("a directory with no eligible record must fail");
+        assert_eq!(failure.stage, crate::ContentResolutionStage::ContentServers);
+        assert_eq!(
+            failure.cdn.map(|cdn| cdn.kind),
+            Some("no_eligible_candidate")
         );
     }
 

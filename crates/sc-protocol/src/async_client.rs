@@ -4746,6 +4746,7 @@ mod tests {
                             vhost: Some("cdn.example".to_owned()),
                             use_as_proxy: Some(false),
                             https_support: Some("443".to_owned()),
+                            allowed_app_ids: Vec::new(),
                         }],
                         no_change: Some(false),
                     }

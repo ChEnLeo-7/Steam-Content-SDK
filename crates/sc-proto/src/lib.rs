@@ -2174,6 +2174,7 @@ pub struct ContentServerInfo {
     pub vhost: Option<String>,
     pub use_as_proxy: Option<bool>,
     pub https_support: Option<String>,
+    pub allowed_app_ids: Vec<u32>,
 }
 
 impl ProtoMessage for ContentServerInfo {
@@ -2181,6 +2182,7 @@ impl ProtoMessage for ContentServerInfo {
 
     fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
         validate_limits(limits)?;
+        repeated_count(self.allowed_app_ids.len(), limits)?;
         let mut output = Vec::new();
         use generated::authentication::ccontent_server_directory_server_info as fields;
         if let Some(value) = &self.server_type {
@@ -2207,6 +2209,9 @@ impl ProtoMessage for ContentServerInfo {
         if let Some(value) = &self.https_support {
             push_string(&mut output, fields::HTTPS_SUPPORT, value, limits)?;
         }
+        for value in &self.allowed_app_ids {
+            push_u32(&mut output, fields::ALLOWED_APP_IDS, *value, limits)?;
+        }
         Ok(output)
     }
 
@@ -2224,6 +2229,9 @@ impl ProtoMessage for ContentServerInfo {
                 fields::VHOST => output.vhost = Some(read_string(field)?),
                 fields::USE_AS_PROXY => output.use_as_proxy = Some(read_bool(field)?),
                 fields::HTTPS_SUPPORT => output.https_support = Some(read_string(field)?),
+                fields::ALLOWED_APP_IDS => {
+                    read_repeated_u32(field, &mut output.allowed_app_ids, limits)?
+                }
                 _ => {}
             }
         }
@@ -3882,6 +3890,7 @@ mod tests {
                 vhost: Some("cdn.example".to_owned()),
                 use_as_proxy: Some(false),
                 https_support: Some("443".to_owned()),
+                allowed_app_ids: vec![7],
             }],
             no_change: Some(false),
         };
