@@ -140,6 +140,7 @@ test("session calls map an unknown handle to INVALID_HANDLE", () => {
     code: "INVALID_HANDLE",
     status: STATUS.INVALID_HANDLE,
   });
+  assert.throws(() => native.sessionAccountId(unknown), { code: "INVALID_HANDLE" });
   assert.throws(() => native.sessionCapabilities(unknown), { code: "INVALID_HANDLE" });
   assert.throws(() => native.sessionPollEvent(unknown, 0), { code: "INVALID_HANDLE" });
   assert.throws(() => native.sessionChallenge(unknown), { code: "INVALID_HANDLE" });

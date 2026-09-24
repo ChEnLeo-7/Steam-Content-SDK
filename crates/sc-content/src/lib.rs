@@ -1189,6 +1189,17 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Returns the signed-in account's SteamID64, when the provider reported one.
+    ///
+    /// The value is an identifier, not a credential: it names the account the session is authorized as, and
+    /// it is the same number an account-scoped Workshop read or mutation takes. Nothing else about the
+    /// account crosses this call - no token, no expiry, no persona, no name - and the provider reads it from
+    /// the logon response rather than decoding one. The default reports none, so a provider without an
+    /// account model - an anonymous session, a test double - is unaffected.
+    fn account_id<'a>(&'a self) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async { None })
+    }
+
     /// Performs one host-scheduled maintenance step.
     ///
     /// The default reports an unsupported operation. Scheduling belongs to the host.
@@ -1412,6 +1423,19 @@ impl Session {
         self.lifecycle.ensure_open()?;
         match self.provider.as_ref() {
             Some(provider) => Ok(provider.retained_refresh_token().await),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the signed-in account's SteamID64, when the provider reported one.
+    ///
+    /// The value is an identifier, not a credential. A SteamID64 is never zero, so `None` means no account
+    /// is signed in; a caller that needs a plain scalar reads zero instead. Nothing here exposes a token, an
+    /// expiry, a persona, or a name.
+    pub async fn account_id(&self) -> Result<Option<u64>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        match self.provider.as_ref() {
+            Some(provider) => Ok(provider.account_id().await),
             None => Ok(None),
         }
     }

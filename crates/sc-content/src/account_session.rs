@@ -3627,6 +3627,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn account_id<'a>(&'a self) -> crate::BoxFuture<'a, Option<u64>> {
+        // Only the id is read out of the logon identity; the profile name stays where it is, and no token is
+        // touched.
+        Box::pin(async move {
+            self.identity
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|identity| identity.steam_id)
+        })
+    }
+
     fn capabilities(&self) -> SessionCapabilityReport {
         SessionCapabilityReport {
             capabilities: vec![

@@ -490,6 +490,51 @@ pub unsafe extern "C" fn sc_session_get_state(session: u64, out: *mut ScSessionS
     })
 }
 
+/// Writes the signed-in account's SteamID64, or zero when no account is signed in.
+///
+/// The value is an identifier, not a credential: it names the account the session is authorized as, which is
+/// what an account-scoped Workshop read or mutation takes. Nothing else about the account crosses this call -
+/// no token, no expiry, no persona, no name - and no credential is read to produce it. A SteamID64 is never
+/// zero, so a host reads zero as "nobody signed in" rather than as an account.
+///
+/// # Safety
+/// `out_account_id` must point to writable storage for one identifier.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_account_id(session: u64, out_account_id: *mut u64) -> ScStatus {
+    catch_abi(|| {
+        if out_account_id.is_null() {
+            set_error("session account id output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.account_id().await);
+        });
+        let account_id = match receiver.recv() {
+            Ok(Ok(account_id)) => account_id.unwrap_or(0),
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Unsupported;
+            }
+            Err(_) => {
+                set_error("the session did not answer the account id read");
+                return ScStatus::Internal;
+            }
+        };
+        unsafe { *out_account_id = account_id };
+        ScStatus::Ok
+    })
+}
+
 /// Polls at most one session event, waiting no longer than `timeout_ms`.
 ///
 /// A challenge event stores the pending challenge on the session; its text is read with
@@ -1090,6 +1135,7 @@ mod tests {
         challenge: bool,
         fail_login: bool,
         password_seen: Mutex<Option<String>>,
+        account_id: Mutex<Option<u64>>,
     }
 
     impl FakeSession {
@@ -1100,12 +1146,17 @@ mod tests {
                 challenge,
                 fail_login,
                 password_seen: Mutex::new(None),
+                account_id: Mutex::new(None),
             }
         }
 
         fn set_state(&self, state: ConnectionState) {
             *self.state.lock().expect("state") = state;
             let _ = self.bus.publish(SessionEvent::StateChanged(state));
+        }
+
+        fn set_account_id(&self, account_id: Option<u64>) {
+            *self.account_id.lock().expect("account id") = account_id;
         }
 
         fn take_password(&self) -> Option<String> {
@@ -1136,6 +1187,10 @@ mod tests {
 
         fn state(&self) -> ConnectionState {
             *self.state.lock().expect("state")
+        }
+
+        fn account_id<'a>(&'a self) -> BoxFuture<'a, Option<u64>> {
+            Box::pin(async move { *self.account_id.lock().expect("account id") })
         }
 
         fn metrics(&self) -> Option<SessionMetrics> {
@@ -1276,6 +1331,56 @@ mod tests {
             },
             ScStatus::InvalidHandle
         );
+        assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// The account id is a plain `u64` identity: a signed-in value round-trips unchanged, nobody signed in
+    /// answers zero rather than an absent reading, and the family's own null-pointer and handle rules hold.
+    #[test]
+    fn account_id_reports_the_signed_in_account_and_zero_when_nobody_is() {
+        use crate::{sc_engine_release, ScStatus};
+        // A synthetic SteamID64: an arbitrary numeric identity, never a real account and never a credential.
+        const SYNTHETIC_ACCOUNT_ID: u64 = 76_561_197_000_000_001;
+        let provider = Arc::new(FakeSession::new(false, false));
+        let slot = Arc::new(SlotPasswordProvider::new());
+        let engine = ContentEngine::new(options_with(Arc::clone(&provider), Arc::clone(&slot)))
+            .expect("engine");
+        let engine = register_engine_for_test(engine, Arc::clone(&slot)).expect("registered");
+        let mut session = 0_u64;
+        assert_eq!(
+            unsafe { sc_session_create(engine, &mut session) },
+            ScStatus::Ok
+        );
+
+        // No account is signed in: the call answers zero, never an absent reading.
+        let mut account_id = u64::MAX;
+        assert_eq!(
+            unsafe { sc_session_account_id(session, &mut account_id) },
+            ScStatus::Ok
+        );
+        assert_eq!(account_id, 0);
+
+        // A signed-in identifier round-trips unchanged.
+        provider.set_account_id(Some(SYNTHETIC_ACCOUNT_ID));
+        assert_eq!(
+            unsafe { sc_session_account_id(session, &mut account_id) },
+            ScStatus::Ok
+        );
+        assert_eq!(account_id, SYNTHETIC_ACCOUNT_ID);
+
+        // A null out-pointer is refused, and an unknown handle is refused before any write, so the caller's
+        // storage keeps the last value rather than a partial one.
+        assert_eq!(
+            unsafe { sc_session_account_id(session, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_session_account_id(u64::MAX, &mut account_id) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(account_id, SYNTHETIC_ACCOUNT_ID);
+
         assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }

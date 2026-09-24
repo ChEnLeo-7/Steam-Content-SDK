@@ -734,6 +734,11 @@ export class Session {
   capabilities(): SessionCapabilities;
   /** The provider's lifecycle state ordinal, indexed by `SESSION_STATES`. */
   state(): number;
+  /**
+   * The signed-in account's SteamID64, or `0n` when nobody is signed in. The value is an identifier, not a
+   * credential: no token is read or returned, and a Steam id is never zero.
+   */
+  accountId(): bigint;
   /** Performs one native poll. `timeoutMs` is bounded to 0..1000; null means no event. */
   pollEvent(timeoutMs?: number): SessionEvent | null;
   /** The pending authentication challenge, or null when none is pending. */

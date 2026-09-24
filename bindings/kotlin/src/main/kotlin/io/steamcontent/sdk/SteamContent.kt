@@ -1014,6 +1014,15 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
     /** Returns the lifecycle state, or throws when the provider cannot report one. */
     fun state(): Int = NativeBindings.sessionState(requireOpen())
 
+    /**
+     * Returns the signed-in account's SteamID64, or 0 when no account is signed in.
+     *
+     * The value is an identifier, not a credential: it names the account the session is authorized as, which
+     * is what an account-scoped Workshop call takes. Nothing else about the account crosses this call, and no
+     * token is read or returned. A Steam id is never zero, so 0 means "nobody".
+     */
+    fun accountId(): Long = NativeBindings.sessionAccountId(requireOpen())
+
     /** Polls at most one event; null means the queue was empty. */
     @JvmOverloads
     fun pollEvent(timeoutMs: Int = 0): Event? {
@@ -1586,6 +1595,7 @@ internal object NativeBindings {
     @JvmSynthetic external fun sessionCreate(handle: Long): Long
     @JvmSynthetic external fun sessionCapabilities(session: Long): LongArray
     @JvmSynthetic external fun sessionState(session: Long): Int
+    @JvmSynthetic external fun sessionAccountId(session: Long): Long
     @JvmSynthetic external fun sessionPollEvent(session: Long, timeoutMs: Int): LongArray?
     @JvmSynthetic external fun sessionChallenge(session: Long): LongArray?
     @JvmSynthetic external fun sessionChallengeText(session: Long, field: Int): ByteArray?

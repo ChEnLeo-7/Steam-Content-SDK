@@ -26,7 +26,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 16,
+  SC_ABI_MINOR = 17,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -824,6 +824,9 @@ SC_API sc_status sc_task_last_error(sc_task_handle task, uint8_t* out, size_t ca
 SC_API sc_status sc_session_create(sc_engine_handle engine, sc_session_handle* out_session);
 SC_API sc_status sc_session_get_capabilities(sc_session_handle session, sc_session_capabilities* out);
 SC_API sc_status sc_session_get_state(sc_session_handle session, sc_session_state* out);
+/* Writes the signed-in account's SteamID64 as an identifier, or 0 when no account is signed in. The value is
+   account data, not a credential: no token is read or returned, and a Steam id is never zero. */
+SC_API sc_status sc_session_account_id(sc_session_handle session, uint64_t* out_account_id);
 SC_API sc_status sc_session_poll_event(sc_session_handle session, sc_session_event* out, uint32_t timeout_ms);
 SC_API sc_status sc_session_get_challenge(sc_session_handle session, sc_session_challenge* out);
 SC_API sc_status sc_session_challenge_text(sc_session_handle session, uint32_t field, uint8_t* out,

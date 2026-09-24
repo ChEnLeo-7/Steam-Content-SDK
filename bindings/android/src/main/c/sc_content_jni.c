@@ -1136,6 +1136,25 @@ Java_io_steamcontent_sdk_NativeBindings_sessionState(JNIEnv* env, jobject instan
   return (jint)state.state;
 }
 
+/* The signed-in account's SteamID64 as an identifier, or 0 when nobody is signed in. The value is account
+   data, not a credential: no token is read or returned by this bridge. */
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionAccountId(JNIEnv* env, jobject instance,
+                                                          jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return 0;
+  }
+  uint64_t account_id = 0;
+  sc_status status = sc_session_account_id((sc_session_handle)session, &account_id);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)account_id;
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_sessionPollEvent(JNIEnv* env, jobject instance,
                                                           jlong session, jint timeout_ms) {

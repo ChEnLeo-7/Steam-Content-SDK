@@ -951,6 +951,18 @@ class Session {
     return this.#native.sessionState(this.#handle);
   }
 
+  /**
+   * The signed-in account's SteamID64 as a BigInt, or 0n when nobody is signed in.
+   *
+   * The value is an identifier, not a credential: it names the account the session is authorized as, which
+   * is what an account-scoped Workshop call takes. Nothing else about the account crosses this call, and no
+   * token is read or returned. A Steam id is never zero, so 0n means "nobody".
+   */
+  accountId() {
+    this.#requireOpen();
+    return this.#native.sessionAccountId(this.#handle);
+  }
+
   pollEvent(timeoutMs = 0) {
     this.#requireOpen();
     integer(timeoutMs, "timeoutMs", 0, MAX_POLL_TIMEOUT_MS);

@@ -106,6 +106,11 @@ int main(void) {
   if (sc_session_get_state(UINT64_C(0xfeed), &session_state) != SC_STATUS_INVALID_HANDLE) return 43;
   session_state.struct_size = 4;
   if (sc_session_get_state(UINT64_C(0xfeed), &session_state) != SC_STATUS_INVALID_STRUCT_SIZE) return 46;
+  /* The account id accessor validates its output before its handle, and an unknown handle writes nothing. */
+  uint64_t account_id = UINT64_C(0);
+  if (sc_session_account_id(UINT64_C(0xfeed), NULL) != SC_STATUS_INVALID_ARGUMENT) return 80;
+  if (sc_session_account_id(UINT64_C(0xfeed), &account_id) != SC_STATUS_INVALID_HANDLE) return 81;
+  if (account_id != UINT64_C(0)) return 82;
   if (sc_session_release(UINT64_C(0xfeed)) != SC_STATUS_INVALID_HANDLE) return 44;
   if (sc_engine_release(session_engine) != SC_STATUS_OK) return 45;
 

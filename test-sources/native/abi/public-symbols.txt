@@ -67,3 +67,4 @@ sc_download_start
 sc_task_get_status
 sc_task_poll_event
 sc_task_last_error
+sc_session_account_id

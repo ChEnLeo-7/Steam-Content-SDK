@@ -866,6 +866,17 @@ napi_value session_state(napi_env env, napi_callback_info info) {
   return output;
 }
 
+napi_value session_account_id(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!get_args(env, info, 1, args)) return nullptr;
+  std::uint64_t session;
+  if (!get_u64(env, args[0], &session)) return nullptr;
+  std::uint64_t account_id = 0;
+  const sc_status status = sc_session_account_id(session, &account_id);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  return make_u64(env, account_id);
+}
+
 napi_value session_poll_event(napi_env env, napi_callback_info info) {
   napi_value args[2];
   if (!get_args(env, info, 2, args)) return nullptr;
@@ -1636,6 +1647,7 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "sessionCreate", session_create);
   export_function(env, exports, "sessionCapabilities", session_capabilities);
   export_function(env, exports, "sessionState", session_state);
+  export_function(env, exports, "sessionAccountId", session_account_id);
   export_function(env, exports, "sessionPollEvent", session_poll_event);
   export_function(env, exports, "sessionChallenge", session_challenge);
   export_function(env, exports, "sessionChallengeText", session_challenge_text);
