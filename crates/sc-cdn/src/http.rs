@@ -5,7 +5,7 @@ use sc_transport::{Header, InMemoryByteSource, Response};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -940,11 +940,7 @@ mod tests {
         request_to("localhost", path, range)
     }
 
-    /// The same request against an explicit host.
-    ///
-    /// A loopback test binds one address family, so the URL has to name that family: on a dual-stack host
-    /// `localhost` resolves to `::1` first and a client that honours its connect deadline never reaches an
-    /// IPv4 listener, which is a property of the test's own setup rather than of the client.
+    /// The same request against an explicit host, for a test that needs one.
     fn request_to(host: &str, path: String, range: Option<ByteRange>) -> HttpRequest {
         HttpRequest {
             url: format!("https://{host}{path}"),
@@ -1026,13 +1022,12 @@ mod tests {
             .unwrap();
         let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
         let range = ByteRange::new(0, 2).unwrap();
-        let response = client
-            .get(&request_to(
-                "127.0.0.1",
-                format!(":{port}/chunk"),
-                Some(range),
-            ))
-            .unwrap();
+        // The certificate names `localhost`, and on a dual-stack host that name resolves to `::1` first
+        // while this test's listener is IPv4, so the name keeps its verification and the address is pinned
+        // separately. A URL that said `127.0.0.1` would fail the certificate's name check instead.
+        let mut http_request = request(format!(":{port}/chunk"), Some(range));
+        http_request.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let response = client.get(&http_request).unwrap();
         assert_eq!(response.status(), 206);
         let mut body = response.into_body();
         assert_eq!(body.read_chunk().unwrap(), Some(b"raw".to_vec()));
