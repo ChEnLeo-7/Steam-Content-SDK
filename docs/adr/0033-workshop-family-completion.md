@@ -66,8 +66,10 @@ reads.
 - Posting a comment is the family's first write that changes account-visible state on someone else's item.
   It carries the same redaction rule as every other live reading: the text and the request id are never
   logged or turned into a fixture, and the conformance tests assert on a synthetic item.
-- The details response grows two fields and the codec one, all inside the already approved published-file
-  schema path, so no schema-lock change is needed.
+- The details response grows two fields and the codec one, all inside `PublishedFileDetails` and the
+  `GetDetails` request the approved generator unit already covers
+  (`docs/schema-review-request-workshop.md`), and the comment write rides the community path that the same
+  review locked for the comments read, so no schema-lock change is needed for any of the four.
 - Child reads are a details result operation rather than a list handle; a host that wants a whole
   collection walks the details call it already makes, exactly as the old path did.
 - The summary half of the field table now has a row past `UPDATED_AT` that a page row can read. That is the

@@ -31,6 +31,12 @@ readings cannot stay in the app the way MPKG/ETC2 conversion does; they need an 
 product drops the reading. The capability list in ADR 0020 does not name them, which makes that a
 capability decision, but it does not make a second protocol implementation permissible.
 
+That decision was taken when the final objective became complete replacement of the old backend: the
+2026-09-22 revision of `docs/schema-review-request-workshop.md` supersedes its own earlier "deferred" and
+locks `steam/steammessages_player.steamclient.proto`, naming exactly these two surfaces and these two call
+sites as the demand. So this ADR fixes the family's shape rather than reopening whether the readings
+belong to the SDK at all.
+
 ## Decision
 
 The SDK exposes a **player family** with exactly the two readings the product needs, and nothing more.
