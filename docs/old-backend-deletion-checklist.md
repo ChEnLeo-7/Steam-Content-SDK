@@ -22,7 +22,7 @@ Five Kotlin files import kSteam today, all named above.
 ## Android: SDK capability gaps that block those rows
 
 The rows above are not only an adapter problem. Read against the SDK as it stands (ABI minor 16, AAR
-preview 0.1.18), five product-visible capabilities have no SDK entry point, so their Android callers
+preview 0.1.20), five product-visible capabilities have no SDK entry point, so their Android callers
 cannot move off kSteam or `wallhub-rust` yet.
 
 | Product capability | Android caller | SDK state | Smallest addition |

@@ -136,7 +136,7 @@ javac -cp "${PWD}/target/build/android-aar/verify/classes.jar" \
 # repository copies this directory into its local repository; this script never writes into a
 # sibling WallHub checkout. The version is bumped whenever the artifact content changes, because a
 # Gradle consumer caches a static version and would otherwise keep using the previous AAR.
-aar_version="${SC_ANDROID_AAR_VERSION:-0.1.18}"
+aar_version="${SC_ANDROID_AAR_VERSION:-0.1.20}"
 maven_out="${PWD}/target/build/android-aar/maven/io/steamcontent/sdk/sc-content-android-preview/${aar_version}"
 mkdir -p "${maven_out}"
 cp "${aar}" "${maven_out}/sc-content-android-preview-${aar_version}.aar"

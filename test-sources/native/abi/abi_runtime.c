@@ -73,8 +73,13 @@ int main(void) {
   if (sc_engine_get_info(frame_engine, &info) != SC_STATUS_OK) return 30;
   if (expect(info.abi_major == SC_ABI_MAJOR && info.abi_minor >= SC_ABI_MINOR, 31)) return 31;
   if (expect((info.capabilities & SC_CAPABILITY_TASK_HANDLES) != 0, 32)) return 32;
-  /* A family bit must stay clear until the family lands. */
-  if (expect((info.capabilities & SC_CAPABILITY_SESSION) == 0, 33)) return 33;
+  /* A family bit must stay clear until the provider or plane behind it is installed, and this engine has
+     none: no session-backed family may be claimed. */
+  if (expect((info.capabilities &
+              (SC_CAPABILITY_SESSION | SC_CAPABILITY_RESOLUTION | SC_CAPABILITY_DOWNLOAD_CONTROL |
+               SC_CAPABILITY_RANGE_STREAM | SC_CAPABILITY_WORKSHOP | SC_CAPABILITY_PLAYER)) == 0,
+             33))
+    return 33;
 
   sc_engine_info small = {0};
   small.struct_size = 8;

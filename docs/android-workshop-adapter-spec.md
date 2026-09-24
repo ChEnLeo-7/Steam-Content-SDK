@@ -15,9 +15,10 @@ Every citation in this file is relative to one of these roots.
 | `FFI:` | `Steam Content SDK/crates/sc-content-ffi/src/workshop.rs` | what each ordinal actually reads |
 | `CORE:` | `Steam Content SDK/crates/sc-workshop/src/model.rs` | core item/comment structs |
 
-The AAR surface documented here is built from `AAR` and published as version `0.1.18`
-(`Steam Content SDK/scripts/check-android-aar.sh:139`), which is the version the app pins
-(`app/build.gradle.kts:218`). Current kSteam binding site to be repointed:
+The AAR surface documented here is built from `AAR` and published as version `0.1.20`
+(`Steam Content SDK/scripts/check-android-aar.sh:139`). The app still pins the older `0.1.18`
+(`app/build.gradle.kts:218`) and must be repointed to the published version before this mapping is
+exercised. Current kSteam binding site to be repointed:
 `APP:di/RepositoryModule.kt:131` (playtime), `:139` (account), `:143` (unified).
 
 Capability gate for every read: `SteamContentEngine.workshopCapabilities()` (`AAR:236`) and

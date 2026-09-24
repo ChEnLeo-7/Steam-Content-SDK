@@ -1446,6 +1446,10 @@ mod tests {
             crate::capability::SESSION,
             "an engine with a provider must advertise the session family"
         );
+        // A session alone is not a content plane and not a Workshop provider: the two session-backed
+        // families must stay clear until their own provider is installed.
+        assert_eq!(info.capabilities & crate::capability::RESOLUTION, 0);
+        assert_eq!(info.capabilities & crate::capability::WORKSHOP, 0);
         let mut session = 0_u64;
         assert_eq!(
             unsafe { sc_session_create(token, &mut session) },

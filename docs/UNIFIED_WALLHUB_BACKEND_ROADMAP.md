@@ -18,7 +18,7 @@ the dependency order the goal fixed:
 | Device identity | the host supplies a stable seed and the engine derives the `machine_id` Steam's logons carry | ADR 0010, ADR 0031 |
 
 ABI minor is 16 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
-15, and the host-supplied device seed to 16), and the preview AAR is 0.1.18. Verified by: the repository's own checks (15 pass, 2 with an
+15, and the host-supplied device seed to 16), and the preview AAR is 0.1.20. Verified by: the repository's own checks (15 pass, 2 with an
 environment skip, 0 fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR
 device harness on real hardware - which reports, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent
@@ -26,7 +26,7 @@ readings rather than constants.
 
 Not yet verified: an app-level signed release install and the download A/B. The LAN build worker is green
 again - the full Rust suite passes with `--no-fail-fast`, the C ABI conformance check reports
-`SC_WIN_ABI_SYMBOLS=OK` and `SC_WIN_ABI_CONFORMANCE=OK`, and the 0.1.18 AAR builds and publishes - so the
+`SC_WIN_ABI_SYMBOLS=OK` and `SC_WIN_ABI_CONFORMANCE=OK`, and the 0.1.20 AAR builds and publishes - so the
 remaining step is an operator-confirmed device cycle rather than a worker repair.
 
 Next, in order: the remaining Workshop read operation (comments), which needs no ABI change because its FFI

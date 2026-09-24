@@ -129,21 +129,24 @@ pub mod feature {
     pub const CAPABILITY_QUERY: u64 = 1 << 2;
 }
 
-/// What an engine can actually do (ADR 0024). A bit is set only when the family is implemented.
+/// What an engine can actually do (ADR 0024). A bit is set only when the family is implemented *and* the
+/// provider or plane behind it is installed on that engine.
 pub mod capability {
     pub const TASK_HANDLES: u64 = 1 << 0;
     pub const PREVIEW_STREAM: u64 = 1 << 1;
-    /// Reserved for the session family; never set before it lands.
+    /// Set when a session provider is installed on this engine (ADR 0025).
     pub const SESSION: u64 = 1 << 2;
-    /// Reserved for resolution and manifest handling.
+    /// Set when the session-backed content resolver is installed, so this engine can authorize content
+    /// (ADR 0026).
     pub const RESOLUTION: u64 = 1 << 3;
-    /// Reserved for download task control.
+    /// Set when a download provider is installed on this engine (ADR 0026).
     pub const DOWNLOAD_CONTROL: u64 = 1 << 4;
-    /// Reserved for Range streaming over the shared cache.
+    /// Set when the session-backed range-stream plane is installed on this engine (ADR 0028).
     pub const RANGE_STREAM: u64 = 1 << 5;
-    /// Reserved for the Workshop family.
+    /// Set when a Workshop provider is installed on this engine. The read family is complete, so the coarse
+    /// bit is no longer withheld while the ABI operation mask is empty (ADR 0029, ADR 0033).
     pub const WORKSHOP: u64 = 1 << 6;
-    /// Reserved for the player family (ADR 0032): a session-backed player plane is installed.
+    /// Set when a session-backed player plane is installed (ADR 0032).
     pub const PLAYER: u64 = 1 << 7;
 }
 
@@ -611,6 +614,10 @@ fn engine_options_with_session(
 pub(crate) struct EngineEntry {
     pub(crate) engine: ContentEngine,
     pub(crate) password_slot: Arc<session::SlotPasswordProvider>,
+    /// Present when the engine holds the session-backed content resolver, so `RESOLUTION` is a real
+    /// capability. It is recorded at creation because the resolver is consumed to compose the data plane and
+    /// is not reachable from the built engine.
+    pub(crate) resolution_plane: bool,
     /// Present when this engine can authorize content, so `RANGE_STREAM` is a real capability.
     pub(crate) stream_plane: Option<Arc<StreamPlane>>,
     events: Mutex<EventReceiver<RuntimeEvent>>,
@@ -798,6 +805,10 @@ pub(crate) fn register_engine_for_test(
         closed: std::sync::atomic::AtomicBool::new(false),
         engine,
         password_slot,
+        // A test registers an engine whose providers were injected directly, so it never holds the
+        // session-backed resolver `RESOLUTION` reports on. Callers that need the bit set go through
+        // `create_engine`, which records the resolver it built.
+        resolution_plane: false,
         stream_plane: None,
     });
     lock(engines(), "engine")?.insert(token, entry);
@@ -903,6 +914,9 @@ fn create_engine(
         Ok(value) => value,
         Err(status) => return status,
     };
+    // The resolver is the session-backed content plane. It is consumed to compose the download provider and
+    // the stream plane, so its presence is recorded here before the options move into the engine.
+    let resolution_plane = options.content_resolver.is_some();
     let engine = match ContentEngine::new(options) {
         Ok(value) => value,
         Err(error) => {
@@ -920,6 +934,7 @@ fn create_engine(
         closed: std::sync::atomic::AtomicBool::new(false),
         engine,
         password_slot,
+        resolution_plane,
         stream_plane,
     });
     match lock(engines(), "engine") {
@@ -2015,16 +2030,23 @@ pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo)
             EngineState::Closing => 2,
             EngineState::Closed => 3,
         };
-        // A family is reported only when the provider behind it is actually installed on this engine.
+        // A coarse family bit is reported only when the provider or plane behind it is actually installed on
+        // this engine, so an engine created without a session claims none of the session-backed families.
         let mut capabilities = ENGINE_CAPABILITIES;
         if entry.engine.session().capabilities().is_ok() {
             capabilities |= capability::SESSION;
+        }
+        if entry.resolution_plane {
+            capabilities |= capability::RESOLUTION;
         }
         if entry.engine.downloads().is_configured() {
             capabilities |= capability::DOWNLOAD_CONTROL;
         }
         if entry.stream_plane.is_some() {
             capabilities |= capability::RANGE_STREAM;
+        }
+        if entry.engine.workshop().capabilities().is_ok() {
+            capabilities |= capability::WORKSHOP;
         }
         if entry.engine.player().is_available() {
             capabilities |= capability::PLAYER;
@@ -3113,7 +3135,7 @@ mod tests {
             assert_eq!(
                 info.capabilities & family,
                 0,
-                "a family bit must not be set before the family lands"
+                "a session-backed family bit must not be set on an engine with no provider or plane"
             );
         }
 

@@ -1330,8 +1330,9 @@ object AbiFeature {
 /**
  * Capability bits an engine can report, mirroring the C constants (ADR 0024).
  *
- * The library sets a bit only when the family is implemented, so [SESSION] and the families after it stay
- * clear until they land. A host must negotiate with [SteamContentEngine.Info.supports] instead of assuming.
+ * The library sets a bit only when the family is implemented *and* the provider or plane behind it is
+ * installed on that engine, so [SESSION] and the families after it stay clear on an engine that does not
+ * hold them. A host must negotiate with [SteamContentEngine.Info.supports] instead of assuming.
  */
 object EngineCapability {
     const val TASK_HANDLES: Long = 1L shl 0

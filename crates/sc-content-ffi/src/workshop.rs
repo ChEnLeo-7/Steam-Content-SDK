@@ -3617,6 +3617,59 @@ mod read_tests {
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
+    /// The coarse Workshop bit is set only when a Workshop provider is installed, mirroring the session and
+    /// player families, and the completed read family means the bit is no longer withheld while the ABI
+    /// operation mask is empty (ADR 0029, ADR 0033).
+    #[test]
+    fn the_workshop_capability_bit_is_set_only_with_a_workshop_provider() {
+        let mut info = crate::ScEngineInfo {
+            struct_size: std::mem::size_of::<crate::ScEngineInfo>() as u32,
+            ..crate::ScEngineInfo::default()
+        };
+        // A provider-less engine reports the bit clear, which is what lets a host report "unsupported"
+        // instead of discovering the gap at the first read.
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        assert_eq!(
+            unsafe { crate::sc_engine_get_info(token, &mut info) },
+            ScStatus::Ok
+        );
+        assert_eq!(info.capabilities & crate::capability::WORKSHOP, 0);
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+
+        // A provider that can answer the read family sets it.
+        let engine = sc_content::ContentEngine::new(
+            sc_content::ContentEngineOptions::default().with_workshop_provider(
+                std::sync::Arc::new(ResolveWorkshopProvider {
+                    app_id: Field::Value {
+                        value: AppId::new(431_960),
+                        source: DataSource::WebApi,
+                    },
+                }),
+            ),
+        )
+        .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        assert_eq!(
+            unsafe { crate::sc_engine_get_info(token, &mut info) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            info.capabilities & crate::capability::WORKSHOP,
+            crate::capability::WORKSHOP
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
     /// The request and the output are validated before the provider is consulted, and a null output is a
     /// caller error rather than a crash.
     #[test]
