@@ -14,7 +14,7 @@
 //! service.
 
 use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileChild, ProtoPublishedFileDetails};
-use sc_types::{Utf8Text, WorkshopId};
+use sc_types::{ManifestId, Utf8Text, WorkshopId};
 use sc_workshop::{
     AccountId, CommentId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
     WorkshopComment, WorkshopDetail, WorkshopInteraction, WorkshopSummary, WorkshopTag,
@@ -137,6 +137,11 @@ pub fn detail_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<W
         description: present(item.file_description.clone().map(Utf8Text::new)),
         created_at_unix_ms: present(Some(u64::from(item.time_created).saturating_mul(1_000))),
         file_size: present((item.file_size != 0).then_some(item.file_size)),
+        // A zero content identity is the service stating nothing, exactly as an absent field does, so it maps
+        // to unknown rather than to a zero a resolution could act on.
+        content_manifest: present(
+            (item.content_file != 0).then_some(ManifestId::new(item.content_file)),
+        ),
         // The service's visibility number is not translated: the enum that names it is outside the approved
         // schema closure, so this build reports it as unavailable rather than guessing.
         visibility: Field::Unknown { source: SOURCE },
@@ -378,6 +383,27 @@ mod tests {
         assert!(detail_from_published_file(&empty)
             .value
             .file_size
+            .is_unknown());
+    }
+
+    #[test]
+    fn an_items_own_content_identity_maps_to_its_content_manifest() {
+        // The item's own published content names the manifest a download fetches, and a real identity is
+        // routinely above `i64::MAX`, so the mapping must carry the whole unsigned value.
+        let mut stated = item();
+        stated.content_file = 18_000_000_000_000_000_001;
+        assert_eq!(
+            detail_from_published_file(&stated).value.content_manifest,
+            Field::Value {
+                value: ManifestId::new(18_000_000_000_000_000_001),
+                source: DataSource::UnifiedMessages
+            }
+        );
+
+        // A zero is the service stating nothing, which is unknown rather than an identity to act on.
+        assert!(detail_from_published_file(&item())
+            .value
+            .content_manifest
             .is_unknown());
     }
 

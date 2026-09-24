@@ -89,6 +89,9 @@ impl WorkshopProvider for SyntheticProvider {
                     },
                 },
                 children: value(vec![WorkshopId::new(21), WorkshopId::new(22)]),
+                // The item's own content identity is a fact a provider may not state, and unknown says so
+                // without claiming the read is unsupported.
+                content_manifest: Field::Unknown { source: SOURCE },
             };
             if matches!(attack, Attack::UnknownFieldSource) {
                 detail.description = Field::Value {

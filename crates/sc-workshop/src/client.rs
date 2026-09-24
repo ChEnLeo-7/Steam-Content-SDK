@@ -503,6 +503,7 @@ fn validate_detail(
     validate_field(&detail.description, report, capabilities)?;
     validate_field(&detail.created_at_unix_ms, report, capabilities)?;
     validate_field(&detail.file_size, report, capabilities)?;
+    validate_field(&detail.content_manifest, report, capabilities)?;
     validate_field(&detail.visibility, report, capabilities)?;
     validate_field(&detail.interaction.subscribed, report, capabilities)?;
     validate_field(&detail.interaction.favorited, report, capabilities)?;

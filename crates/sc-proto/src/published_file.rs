@@ -199,6 +199,12 @@ pub struct PublishedFileDetails {
     pub file_description: Option<String>,
     /// The item's content size in bytes.
     pub file_size: u64,
+    /// The identity the item's own content publishes, when the service reports one.
+    ///
+    /// The pinned reference takes this value as the manifest identity of a published-file download, paired
+    /// with the Consumer App's Workshop depot, and only asks the App's product info for a branch manifest when
+    /// the item stated none - so it is read as an identity here rather than as a name this build interprets.
+    pub content_file: u64,
     /// The item's preview image URL, when the service reports it.
     pub preview_url: Option<String>,
     /// When the item was created, in Unix seconds.
@@ -259,6 +265,16 @@ impl ProtoMessage for PublishedFileDetails {
         }
         if self.file_size != 0 {
             push_u64(&mut output, details::FILE_SIZE, self.file_size, limits)?;
+        }
+        // The descriptor declares this field `fixed64`, so it is eight little-endian bytes and never a varint,
+        // which is what lets an identity above `i64::MAX` survive the codec unchanged.
+        if self.content_file != 0 {
+            push_fixed64(
+                &mut output,
+                details::HCONTENT_FILE,
+                self.content_file,
+                limits,
+            )?;
         }
         if let Some(url) = &self.preview_url {
             push_string(&mut output, details::PREVIEW_URL, url, limits)?;
@@ -329,6 +345,7 @@ impl ProtoMessage for PublishedFileDetails {
                     item.file_description = Some(read_string(field)?);
                 }
                 details::FILE_SIZE => item.file_size = read_u64(field)?,
+                details::HCONTENT_FILE => item.content_file = read_fixed64(field)?,
                 details::PREVIEW_URL => item.preview_url = Some(read_string(field)?),
                 details::TIME_CREATED => item.time_created = read_u32(field)?,
                 details::VISIBILITY => item.visibility = read_u32(field)?,
@@ -905,6 +922,9 @@ mod tests {
         let item = PublishedFileDetails {
             result: 1,
             published_file_id: 1_513_497_429,
+            // Above `i64::MAX`, because the descriptor declares this field `fixed64` and a real content
+            // identity is unsigned: the codec must carry the whole value rather than a sign-extended one.
+            content_file: 18_000_000_000_000_000_001,
             views: 4_242,
             children: vec![
                 PublishedFileChild {
@@ -921,6 +941,7 @@ mod tests {
         let body = item.encode(limits()).expect("encodes");
         let decoded = PublishedFileDetails::decode(&body, limits()).expect("decodes");
         assert_eq!(decoded.views, 4_242);
+        assert_eq!(decoded.content_file, item.content_file);
         assert_eq!(decoded.children, item.children);
         assert_eq!(
             decoded
@@ -957,6 +978,7 @@ mod tests {
             file_name: Some("scene.pkg".to_owned()),
             file_description: Some("A synthetic description".to_owned()),
             file_size: 4_194_304,
+            content_file: 18_000_000_000_000_000_001,
             preview_url: Some("https://example.invalid/preview.jpg".to_owned()),
             time_created: 1_700_000_000,
             time_updated: 1_700_000_100,
@@ -1204,6 +1226,9 @@ mod tests {
         assert_eq!(get_details_response::PUBLISHEDFILEDETAILS, 1);
         assert_eq!(details::PUBLISHEDFILEID, 2);
         assert_eq!(details::FILE_SIZE, 8);
+        // The item's own content identity is field 14 and declared `fixed64`, which is why the codec reads it
+        // with `read_fixed64` rather than a varint reader.
+        assert_eq!(details::HCONTENT_FILE, 14);
         assert_eq!(details::TITLE, 16);
         assert_eq!(details::SUBSCRIPTIONS, 36);
         assert_eq!(details::FAVORITED, 37);

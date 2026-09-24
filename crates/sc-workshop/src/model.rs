@@ -1,5 +1,5 @@
 use crate::{RetryAdvice, WorkshopError, WorkshopErrorCode, WorkshopResult};
-use sc_types::{AppId, Utf8Text, WorkshopId};
+use sc_types::{AppId, ManifestId, Utf8Text, WorkshopId};
 
 /// Hard maximum for items or comments returned by one request.
 pub const MAX_PAGE_SIZE: u64 = 100;
@@ -455,6 +455,11 @@ pub struct WorkshopDetail {
     pub description: Field<Utf8Text>,
     pub created_at_unix_ms: Field<u64>,
     pub file_size: Field<u64>,
+    /// The manifest identity the item's own published content declares, when the service reports one.
+    ///
+    /// A Workshop item's content identity is a fact of the item, not of the App whose Workshop it belongs to,
+    /// so a resolution reads it here and treats the App's product-info branch manifest as the fallback.
+    pub content_manifest: Field<ManifestId>,
     pub visibility: Field<VisibilityFilter>,
     pub interaction: WorkshopInteraction,
     /// The collection's child item ids, ordered by the response's own `sortorder` ascending.

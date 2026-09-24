@@ -2120,11 +2120,15 @@ impl ContentEngine {
 
     /// Resolves a Workshop item to the content identity the download family consumes.
     ///
-    /// The item's published-file details name the consumer App; the session's operational product-info read
-    /// names the App's Workshop depot and that depot's manifest for the default branch. Every fact is
-    /// required, so a read that cannot produce one stops at a [`ContentResolutionStage`] that names it rather
-    /// than returning a zero identity. The result is a [`ContentId`], which is an identity and not material:
-    /// no Depot Key, CDN token, or URL passes through this call.
+    /// The item's published-file details name the consumer App *and* the manifest identity the item's own
+    /// content publishes; the session's operational product-info read names the App's Workshop depot and,
+    /// when the item itself stated no manifest, that depot's manifest for the default branch. The pinned
+    /// reference pairs exactly those facts for a published-file download - it asks product info for a branch
+    /// manifest only when the item stated none - so the item's own identity is read first and the seam is the
+    /// fallback. A read that cannot produce an App or a depot stops at a [`ContentResolutionStage`] that names
+    /// it rather than returning a zero identity, and a chain where neither source states a manifest stops at
+    /// [`ContentResolutionStage::ManifestIdentity`]. The result is a [`ContentId`], which is an identity and
+    /// not material: no Depot Key, CDN token, or URL passes through this call.
     ///
     /// This is the Workshop arm ADR 0029 delegates to the resolution family. It is additive: the App/Depot
     /// operational path and the diagnostics probes are unchanged, and nothing here is on the C ABI.
@@ -2152,6 +2156,13 @@ impl ContentEngine {
         let Ok(app_raw) = u32::try_from(app_id.get()) else {
             return Err(failure(ContentResolutionStage::WorkshopDetails));
         };
+        // The item's own content identity, when its details state one. A depot's product info carries a branch
+        // manifest for the App's own content, not for one item, so this is the value a published-file download
+        // actually fetches.
+        let item_manifest = match detail.value.content_manifest {
+            Field::Value { value, .. } => Some(value),
+            _ => None,
+        };
         let session = self
             .session_provider
             .as_ref()
@@ -2167,8 +2178,10 @@ impl ContentEngine {
         let depot_id = facts
             .depot_id
             .ok_or_else(|| failure(ContentResolutionStage::WorkshopDepot))?;
-        let manifest_id = facts
-            .manifest_id
+        // The item's own identity wins, and the App's product-info manifest is the fallback: a fact neither
+        // source stated is reported as the stage that needed it and is never replaced by a zero identity.
+        let manifest_id = item_manifest
+            .or(facts.manifest_id)
             .ok_or_else(|| failure(ContentResolutionStage::ManifestIdentity))?;
         Ok(ContentId::new(app_id, depot_id, manifest_id))
     }
@@ -2391,6 +2404,33 @@ mod tests {
         /// The consumer App the item's details report, so a resolution test can choose an identity or an
         /// unavailable field.
         app_id: Field<AppId>,
+        /// The manifest identity the item's own details report, when a test wants the item to state one.
+        content_manifest: Field<ManifestId>,
+    }
+
+    impl SyntheticWorkshopProvider {
+        /// A provider whose item states no content manifest of its own, which is the shape a resolution test
+        /// with a product-info manifest needs.
+        fn new(app_id: Field<AppId>) -> Self {
+            Self {
+                app_id,
+                content_manifest: Field::Unknown {
+                    source: DataSource::Synthetic,
+                },
+            }
+        }
+
+        /// The same provider with the item's own content identity stated, which is the shape a real published
+        /// file has.
+        fn with_content_manifest(
+            app_id: Field<AppId>,
+            content_manifest: Field<ManifestId>,
+        ) -> Self {
+            Self {
+                app_id,
+                content_manifest,
+            }
+        }
     }
 
     impl sc_workshop::WorkshopProvider for SyntheticWorkshopProvider {
@@ -2421,6 +2461,7 @@ mod tests {
                     description: workshop_value(Utf8Text::new("details")),
                     created_at_unix_ms: workshop_value(1),
                     file_size: workshop_value(2),
+                    content_manifest: self.content_manifest.clone(),
                     visibility: workshop_value(VisibilityFilter::Public),
                     interaction: WorkshopInteraction {
                         subscribed: workshop_value(false),
@@ -3964,13 +4005,12 @@ mod tests {
     #[test]
     fn injected_workshop_exposes_details_search_and_interactions() {
         runtime().block_on(async {
-            let engine =
-                ContentEngine::new(ContentEngineOptions::default().with_workshop_provider(
-                    Arc::new(SyntheticWorkshopProvider {
-                        app_id: workshop_value(AppId::new(1)),
-                    }),
-                ))
-                .unwrap();
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_workshop_provider(Arc::new(
+                    SyntheticWorkshopProvider::new(workshop_value(AppId::new(1))),
+                )),
+            )
+            .unwrap();
             let descriptor = engine
                 .capabilities()
                 .get(Capability::WorkshopControlPlane)
@@ -4017,7 +4057,7 @@ mod tests {
         ContentEngine::new(
             ContentEngineOptions::default()
                 .with_session_provider(session)
-                .with_workshop_provider(Arc::new(SyntheticWorkshopProvider { app_id })),
+                .with_workshop_provider(Arc::new(SyntheticWorkshopProvider::new(app_id))),
         )
         .unwrap()
     }
@@ -4054,6 +4094,67 @@ mod tests {
                     DepotId::new(431_961),
                     ManifestId::new(3_687_007_859_740_550_172),
                 )
+            );
+        });
+    }
+
+    #[test]
+    fn a_resolution_reads_the_manifest_the_item_itself_publishes() {
+        runtime().block_on(async {
+            // A real published file states its own content identity while its consumer App's product info
+            // states only the depot its Workshop content installs into: the depot has no branch manifest for
+            // one item, so a resolution that required one from product info could never complete.
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(authenticated_workshop_facts(WorkshopDepotFacts {
+                        depot_id: Some(DepotId::new(4_243)),
+                        manifest_id: None,
+                    }))
+                    .with_workshop_provider(Arc::new(
+                        SyntheticWorkshopProvider::with_content_manifest(
+                            workshop_value(AppId::new(4_242)),
+                            workshop_value(ManifestId::new(18_000_000_000_000_000_001)),
+                        ),
+                    )),
+            )
+            .unwrap();
+            let identity = engine
+                .resolve_workshop_content(WorkshopId::new(9_242))
+                .await
+                .unwrap();
+            assert_eq!(
+                identity,
+                ContentId::new(
+                    AppId::new(4_242),
+                    DepotId::new(4_243),
+                    ManifestId::new(18_000_000_000_000_000_001),
+                )
+            );
+
+            // A product-info manifest the depot also states does not displace the item's own identity: the
+            // pinned reference asks its product-info read for a branch manifest only when the item stated
+            // none, so a real item's own content is what a download fetches.
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(authenticated_workshop_facts(WorkshopDepotFacts {
+                        depot_id: Some(DepotId::new(4_243)),
+                        manifest_id: Some(ManifestId::new(7)),
+                    }))
+                    .with_workshop_provider(Arc::new(
+                        SyntheticWorkshopProvider::with_content_manifest(
+                            workshop_value(AppId::new(4_242)),
+                            workshop_value(ManifestId::new(18_000_000_000_000_000_001)),
+                        ),
+                    )),
+            )
+            .unwrap();
+            assert_eq!(
+                engine
+                    .resolve_workshop_content(WorkshopId::new(9_242))
+                    .await
+                    .unwrap()
+                    .manifest_id,
+                ManifestId::new(18_000_000_000_000_000_001)
             );
         });
     }
@@ -4129,13 +4230,12 @@ mod tests {
             );
 
             // No session provider at all: the engine names that composition stage.
-            let engine =
-                ContentEngine::new(ContentEngineOptions::default().with_workshop_provider(
-                    Arc::new(SyntheticWorkshopProvider {
-                        app_id: workshop_value(AppId::new(431_960)),
-                    }),
-                ))
-                .unwrap();
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_workshop_provider(Arc::new(
+                    SyntheticWorkshopProvider::new(workshop_value(AppId::new(431_960))),
+                )),
+            )
+            .unwrap();
             assert_eq!(
                 engine
                     .resolve_workshop_content(item)
@@ -4197,9 +4297,9 @@ mod tests {
             let engine = ContentEngine::new(
                 ContentEngineOptions::default()
                     .with_session_provider(session_provider.clone())
-                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider {
-                        app_id: workshop_value(AppId::new(1)),
-                    })),
+                    .with_workshop_provider(Arc::new(SyntheticWorkshopProvider::new(
+                        workshop_value(AppId::new(1)),
+                    ))),
             )
             .unwrap();
             let session = engine.session();

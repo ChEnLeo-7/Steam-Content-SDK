@@ -3515,6 +3515,11 @@ mod read_tests {
                 value: 4096,
                 source: sc_content::DataSource::WebApi,
             },
+            // The item's own content identity is a fact this fixture leaves unstated, so a resolution that
+            // reads it falls back to the product-info manifest the fixtures below supply.
+            content_manifest: Field::Unknown {
+                source: sc_content::DataSource::WebApi,
+            },
             visibility: Field::Value {
                 value: VisibilityFilter::Public,
                 source: sc_content::DataSource::WebApi,
