@@ -223,19 +223,19 @@ impl ProtoMessage for CommunityComment {
 
     fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
         let mut reader = Reader::new(input, limits)?;
-        let mut comment = Self::default();
+        let mut value = Self::default();
         while let Some(field) = reader.next()? {
             match field.number {
-                comment::GIDCOMMENT => comment.comment_id = read_fixed64(field)?,
-                comment::STEAMID => comment.author_id = Some(read_fixed64(field)?),
+                comment::GIDCOMMENT => value.comment_id = read_fixed64(field)?,
+                comment::STEAMID => value.author_id = Some(read_fixed64(field)?),
                 // `timestamp` is declared `uint32`; it is read as one so a service value above `i32::MAX`
                 // stays the identity it is rather than becoming a negative instant.
-                comment::TIMESTAMP => comment.created_at = Some(read_u32(field)?),
-                comment::TEXT => comment.body = Some(read_string(field)?),
+                comment::TIMESTAMP => value.created_at = Some(read_u32(field)?),
+                comment::TEXT => value.body = Some(read_string(field)?),
                 _ => {}
             }
         }
-        Ok(comment)
+        Ok(value)
     }
 }
 
