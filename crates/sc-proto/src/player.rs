@@ -573,7 +573,7 @@ mod tests {
         // identity would write.
         assert_eq!(encoded[0], 0x08);
         // Field 3 `include_played_free_games` is a varint `1` under key `0x18`.
-        assert!(encoded.windows(2).any(|pair| pair == &[0x18_u8, 0x01]));
+        assert!(encoded.windows(2).any(|pair| pair == [0x18_u8, 0x01]));
         // Field 4 `appids_filter` is a varint under key `0x20`.
         assert_eq!(
             PlayerGetOwnedGamesRequest::decode(&encoded, limits()).expect("decodes"),
@@ -597,7 +597,7 @@ mod tests {
         // A present but zero counter is still a present field: `playtime_forever` (field 4, key `0x20`)
         // is written as an explicit zero rather than omitted, which is what distinguishes "played zero
         // minutes" from "the service said nothing".
-        assert!(body.windows(2).any(|pair| pair == &[0x20_u8, 0x00]));
+        assert!(body.windows(2).any(|pair| pair == [0x20_u8, 0x00]));
         let decoded = PlayerGetOwnedGamesResponse::decode(&body, limits()).expect("decodes");
         assert_eq!(decoded.games, vec![row]);
 
