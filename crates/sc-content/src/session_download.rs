@@ -38,6 +38,20 @@ pub trait ContentResolver: Send + Sync {
     ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>>;
 }
 
+/// The App, depot, and manifest identity a content request asks the session to authorize.
+///
+/// The manifest travels with the identity because a caller that already resolved a Workshop item holds it: the
+/// item's own content file, which is what the download fetches. A zero identity means the caller stated none,
+/// and the session's own product-info read supplies the App's branch manifest for the depot instead.
+fn resolution_request_identity(content: ContentId) -> (u32, u32, Option<u64>) {
+    let manifest_id = u64::from(content.manifest_id);
+    (
+        u32::try_from(u64::from(content.app_id)).unwrap_or(0),
+        u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+        (manifest_id != 0).then_some(manifest_id),
+    )
+}
+
 /// The account session is the real resolver: it owns the authorized material.
 impl<C, P> ContentResolver for crate::AccountSessionProvider<C, P>
 where
@@ -50,9 +64,11 @@ where
         trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
         Box::pin(async move {
-            self.resolve_content_target_with_roots(
-                u32::try_from(u64::from(content.app_id)).unwrap_or(0),
-                u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+            let (app_id, depot_id, manifest_id) = resolution_request_identity(content);
+            self.resolve_content_target_with_manifest(
+                app_id,
+                depot_id,
+                manifest_id,
                 trust_roots_pem,
             )
             .await
@@ -722,5 +738,21 @@ mod tests {
             layout.checkpoint_path(content),
             PathBuf::from("/tmp/wallhub/7-8.journal")
         );
+    }
+
+    #[test]
+    fn a_content_request_carries_its_own_manifest_to_the_session() {
+        // A Workshop download resolves the item's own content identity before it starts the task, and that
+        // identity is the manifest the request fetches. The resolver must hand it to the session rather than
+        // asking product info for a branch manifest of the depot, which a Workshop depot does not carry.
+        let resolved = ContentId::new(AppId::new(4_242), DepotId::new(4_243), ManifestId::new(18));
+        assert_eq!(
+            resolution_request_identity(resolved),
+            (4_242, 4_243, Some(18))
+        );
+
+        // A caller that states no manifest leaves it to the session's own product-info read.
+        let unnamed = ContentId::new(AppId::new(4_242), DepotId::new(4_243), ManifestId::new(0));
+        assert_eq!(resolution_request_identity(unnamed), (4_242, 4_243, None));
     }
 }

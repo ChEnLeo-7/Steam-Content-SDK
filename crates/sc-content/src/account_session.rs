@@ -2134,10 +2134,35 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ///
     /// A platform whose trust store is not a file - Android keeps one PEM file per certificate - passes the
     /// bundle it assembled, so the same bytes serve the CM route, the CDN route, and the chunk fetches.
+    /// The manifest identity comes from the App's own product info, which is the shape a caller that knows
+    /// only an App and a depot has; a caller that already holds an identity passes it through
+    /// [`Self::resolve_content_target_with_manifest`].
     pub async fn resolve_content_target_with_roots(
         &self,
         app_id: u32,
         depot_id: u32,
+        trust_roots_pem: &[u8],
+    ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
+        self.resolve_content_target_with_manifest(app_id, depot_id, None, trust_roots_pem)
+            .await
+    }
+
+    /// Resolves one App/Depot pair, taking a manifest identity the caller already holds when it has one.
+    ///
+    /// A published-file host resolves a Workshop item to the item's own content identity before it starts a
+    /// download - the item's own content file, paired with the consumer App and the depot that App names for
+    /// its Workshop content - and that identity is what the download fetches. It is also the one identity the
+    /// App's product info cannot state: a consumer App's `depots/workshopdepot` names the App itself, and its
+    /// numeric depots each declare their own public branch manifest, so a read of
+    /// `depots/<workshopdepot>/manifests/<branch>/gid` can only ever be absent. A supplied non-zero
+    /// `manifest_id` is therefore used as it stands, and the product-info read happens only when the caller
+    /// stated none, where its own result is the answer. Nothing else about the read changes: the Depot Key,
+    /// the Manifest Request Code, the CDN candidates, and the decode all key off the same identity.
+    pub async fn resolve_content_target_with_manifest(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: Option<u64>,
         trust_roots_pem: &[u8],
     ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
         use crate::content_target::{
@@ -2151,24 +2176,30 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             });
         }
         let mut client = self.client.lock().await;
-        let manifest_id = match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                return Err(Failure {
-                    stage: Stage::ProductInfo,
-                    result: None,
-                })
+        // The product-info read is the fallback, not the source: a caller that already holds the identity is
+        // asked for nothing, and an item's own manifest is never displaced by the App's branch manifest.
+        let from_product_info = if manifest_id.filter(|value| *value != 0).is_some() {
+            None
+        } else {
+            match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(Failure {
+                        stage: Stage::ProductInfo,
+                        result: map_content_probe_error(
+                            AccountContentProbeStage::PicsProductInfo,
+                            error,
+                        )
+                        .result,
+                    })
+                }
             }
-            Err(error) => {
-                return Err(Failure {
-                    stage: Stage::ProductInfo,
-                    result: map_content_probe_error(
-                        AccountContentProbeStage::PicsProductInfo,
-                        error,
-                    )
-                    .result,
-                })
-            }
+        };
+        let Some(manifest_id) = resolution_manifest_identity(manifest_id, from_product_info) else {
+            return Err(Failure {
+                stage: Stage::ProductInfo,
+                result: None,
+            });
         };
         let request_code = match client
             .get_manifest_request_code(app_id, depot_id, manifest_id)
@@ -4584,6 +4615,22 @@ fn identity_from_logon(result: &sc_protocol::AnonymousLogonResult) -> AccountIde
     }
 }
 
+/// The manifest identity a resolution uses: one the caller already stated wins, and the App's own
+/// product-info branch manifest is only the fallback.
+///
+/// A published-file host resolves an item to the item's own content identity before it starts a download, and
+/// that identity is the one value the App's product info cannot state: a consumer App names itself in
+/// `depots/workshopdepot` and declares branch manifests only for its numeric depots. A zero identity is the
+/// service stating nothing, exactly as an absent one is, so it does not displace a stated fallback.
+fn resolution_manifest_identity(
+    supplied: Option<u64>,
+    from_product_info: Option<u64>,
+) -> Option<u64> {
+    supplied
+        .filter(|value| *value != 0)
+        .or_else(|| from_product_info.filter(|value| *value != 0))
+}
+
 /// The session-level error that stands for one probe cause.
 ///
 /// A transport cause stays transport-shaped so a Workshop caller still sees a retryable failure; everything
@@ -5080,6 +5127,20 @@ mod tests {
             .await
             .expect_err("the session seam must keep the same guard");
         assert!(matches!(failure, SessionError::NotConnected { .. }));
+    }
+
+    #[test]
+    fn a_stated_manifest_identity_is_not_displaced_by_the_apps_product_info() {
+        // A published file's own content identity is what its download fetches, and it is the one value the
+        // consumer App's product info cannot state: the App names itself in `depots/workshopdepot` and declares
+        // branch manifests only for its numeric depots. A supplied identity therefore wins, and the App's own
+        // branch manifest remains the fallback for a caller that stated none. A zero identity is the service
+        // stating nothing, exactly as an absent one is, so it too falls back.
+        assert_eq!(resolution_manifest_identity(Some(11), Some(22)), Some(11));
+        assert_eq!(resolution_manifest_identity(Some(11), None), Some(11));
+        assert_eq!(resolution_manifest_identity(None, Some(22)), Some(22));
+        assert_eq!(resolution_manifest_identity(Some(0), Some(22)), Some(22));
+        assert_eq!(resolution_manifest_identity(None, None), None);
     }
 
     #[tokio::test]
