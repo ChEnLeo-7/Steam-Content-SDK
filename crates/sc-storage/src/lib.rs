@@ -1086,7 +1086,14 @@ impl CheckpointJournal {
         if truncated {
             let length = file.metadata()?.len();
             discarded_tail_bytes = length.saturating_sub(good_offset);
-            file.set_len(good_offset)?;
+            // The journal handle is opened for appending, and Windows refuses to truncate through such a
+            // handle (`set_len` answers ACCESS_DENIED, with or without `write`), while Unix does not care.
+            // The truncation therefore goes through a second handle opened for writing; the append handle
+            // stays valid and its next append lands at the new end.
+            {
+                let truncate = OpenOptions::new().write(true).open(path)?;
+                truncate.set_len(good_offset)?;
+            }
             file.sync_all()?;
         }
         Ok((
