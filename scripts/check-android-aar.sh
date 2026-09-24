@@ -37,7 +37,9 @@ export CC_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
 export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android26-clang++"
 export AR_aarch64_linux_android="${ndk_bin}/llvm-ar"
 export CARGO_TARGET_DIR="${PWD}/target/build/android-aar/rust"
-export GRADLE_USER_HOME="${PWD}/target/build/android-aar/gradle-user-home"
+# A caller that wants the resolved dependencies to survive the run points this at a persistent directory;
+# the default stays inside `target/`, which is what a one-shot host wants.
+export GRADLE_USER_HOME="${SC_AAR_GRADLE_USER_HOME:-${PWD}/target/build/android-aar/gradle-user-home}"
 export GRADLE_RO_DEP_CACHE="${GRADLE_RO_DEP_CACHE:-/root/.gradle/caches}"
 
 gradle="${GRADLE:-/root/.gradle/wrapper/dists/gradle-8.12.1-bin/eumc4uhoysa37zql93vfjkxy0/gradle-8.12.1/bin/gradle}"
@@ -70,22 +72,28 @@ mkdir -p "${native_dir}" "${classes}" \
   "${local_maven}/kotlin-stdlib/1.9.24" \
   "${local_maven}/kotlin-reflect/1.9.24"
 
-# The Kotlin jars the offline Gradle build resolves from the local Maven layout are taken from the
-# host's own Gradle dependency cache. It is the same directory GRADLE_RO_DEP_CACHE names above, so a
-# worker on another host only has to point that variable at its own cache: no install path is assumed.
+# Seeding the local Maven layout from the host's Gradle cache is what lets the Gradle build run offline, so
+# it is done when the cache holds the jars. A host whose cache does not have them yet is not an error: the
+# build resolves them itself, and with `SC_AAR_GRADLE_OFFLINE=0` (or a warm persistent GRADLE_USER_HOME)
+# the next run finds them here.
 dep_cache="${GRADLE_RO_DEP_CACHE}"
-if [ ! -d "${dep_cache}/modules-2/files-2.1/org.jetbrains.kotlin" ]; then
-  printf '%s\n' "SC_ANDROID_JAR_CACHE_MISSING: no Kotlin jars under ${dep_cache}/modules-2; set GRADLE_RO_DEP_CACHE to a Gradle cache that holds them" >&2
-  exit 1
+kotlin_cache="${dep_cache}/modules-2/files-2.1/org.jetbrains.kotlin"
+if [ -d "${kotlin_cache}/kotlin-stdlib/1.9.24" ] && [ -d "${kotlin_cache}/kotlin-reflect/1.9.24" ]; then
+  cp "${kotlin_cache}"/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.jar \
+    "${local_maven}/kotlin-stdlib/1.9.24/"
+  cp "${kotlin_cache}"/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.pom \
+    "${local_maven}/kotlin-stdlib/1.9.24/"
+  cp "${kotlin_cache}"/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.jar \
+    "${local_maven}/kotlin-reflect/1.9.24/"
+  cp "${kotlin_cache}"/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.pom \
+    "${local_maven}/kotlin-reflect/1.9.24/"
+else
+  printf '%s\n' "SC_ANDROID_JAR_CACHE_ABSENT: no Kotlin 1.9.24 under ${kotlin_cache}; the Gradle build resolves it itself"
 fi
-cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.jar \
-  "${local_maven}/kotlin-stdlib/1.9.24/"
-cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/1.9.24/*/kotlin-stdlib-1.9.24.pom \
-  "${local_maven}/kotlin-stdlib/1.9.24/"
-cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.jar \
-  "${local_maven}/kotlin-reflect/1.9.24/"
-cp "${dep_cache}"/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.9.24/*/kotlin-reflect-1.9.24.pom \
-  "${local_maven}/kotlin-reflect/1.9.24/"
+gradle_offline="--offline"
+if [ "${SC_AAR_GRADLE_OFFLINE:-1}" = "0" ]; then
+  gradle_offline=""
+fi
 
 cargo build -p sc-content-ffi --target aarch64-linux-android --offline --locked
 cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${native_dir}/"
@@ -99,11 +107,11 @@ cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${nat
   -Wl,--no-undefined -Wl,-z,defs -Wl,-soname,libsc_content_jni.so \
   -o "${native_dir}/libsc_content_jni.so"
 
-"${gradle}" --offline --no-daemon --project-cache-dir "${project_cache}" -p bindings/android clean
+"${gradle}" ${gradle_offline} --no-daemon --project-cache-dir "${project_cache}" -p bindings/android clean
 typedef_dir="${PWD}/target/build/android-aar/gradle/intermediates/annotations_typedef_file/release/extractReleaseAnnotations"
 mkdir -p "${typedef_dir}"
 : > "${typedef_dir}/typedefs.txt"
-"${gradle}" --offline --no-daemon --project-cache-dir "${project_cache}" \
+"${gradle}" ${gradle_offline} --no-daemon --project-cache-dir "${project_cache}" \
   -p bindings/android testReleaseUnitTest assembleRelease
 
 test -f "${aar}"

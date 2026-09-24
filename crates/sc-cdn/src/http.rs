@@ -1007,6 +1007,16 @@ mod tests {
             };
             stream.write_all(&response).unwrap();
             stream.flush().unwrap();
+            // Drain until the peer closes. Returning here would drop the socket immediately after the
+            // write, and Windows aborts a close that leaves unread data in the receive queue with a
+            // reset - the client then fails mid-body instead of reading the response it was sent.
+            let mut sink = [0_u8; 64];
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
         });
         ready_receiver.recv().unwrap();
 
