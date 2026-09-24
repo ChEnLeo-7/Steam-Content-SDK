@@ -233,3 +233,12 @@ process death work.
    compile evidence from the AAR build. The device harness reads
    `SC_ANDROID_WORKSHOP_RESOLVE outcome=refused stage=...` from the same offline data-plane engine the other
    Workshop probes use, which needs no network and no credential.
+
+## Clarification 2026-09-24: which plane the RESOLUTION bit reports
+
+`sc_engine_info` reports RESOLUTION when the engine holds the session-backed content resolver, not when a
+download provider is configured. The two are independent: an ACCOUNT engine without a storage root can
+report RESOLUTION while `sc_download_start` and `sc_manifest_files_open` still need DOWNLOAD_CONTROL and
+RANGE_STREAM, so a host gates the resolution reads on RESOLUTION and the data-plane calls on their own
+bits. The section above keeps its meaning as the description of the host entry; this only fixes which
+condition the coarse bit reports, and it is what the engine now does.
