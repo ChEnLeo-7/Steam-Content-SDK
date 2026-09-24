@@ -2849,3 +2849,67 @@ the download adapter that replaces the current transfer path behind an opt-in fl
 already proven on this device by the SDK's own conformance probe, which builds the same account engine from the
 same system bundle, a candidate route, and a storage root, and reports `SESSION` and `DOWNLOAD_CONTROL` as
 available (`SC_ANDROID_DATA_PLANE_EXERCISED download_capability=true failure_ordinal=5`).
+
+## CD4: The Device Parity Campaign (2026-09-24/25)
+
+The first flag build that put the SDK behind the running application (session, depot core, and range stream all
+selected) turned the migration's remaining work into a sequence of device readings, each ending at a named
+stage. Nothing in this section is inferred: every step was read from `adb logcat` on the device, and each fix was
+shipped as a new AAR and a rebuilt application before the next reading.
+
+Startup selection, the first reading of the build:
+`content credential selected=steam-content-sdk-store`, `depot engine selected=steam-content-sdk`,
+`session backend selected=steam-content-sdk`. The three flags were also proven present in the installed dex.
+
+The chain, in the order the device exposed it:
+
+1. **Account restore refused the engine's own token** (`AccessTokenLogon cause=RemoteResult (result=Some(5))`,
+   `EResult 5`). The engine asked Steam for an *ephemeral* auth session and then treated its refresh token as a
+   durable credential; the persistent session the pinned schema defaults to is what ADR 0025 requires. Fixed in
+   `e538e80` (SDK 0.1.21) - the token is now minted by a session Steam will honour later.
+2. **A stale CM candidate list was replayed forever.** The route source served the cached directory for up to
+   seven days and never invalidated it after a failed connect pass, so every retry used the same dead four
+   candidates; `AdapterFailure` ("protocol adapter failed") was the symptom. Fixed app-side (`f1d63a9`): the cache
+   answers only while fresh, a retry never re-offers the list that just failed, and a transport-class failure
+   retries exactly once against live candidates. Clearing the application's data (forcing live discovery) was the
+   reading that proved the cache was the cause.
+3. **The retry was unreachable.** A transport failure was classified and published, but the attempt never ended:
+   the event dispatch reported "not over" for that class, the session rested `Disconnected`, the idle branch
+   agreed, and every SDK call in the loop is synchronous JNI, so the surrounding timeout could not cancel it.
+   Fixed in `3dccbe0`, which also resets the failure marker per attempt and adds one redacted line -
+   `attempt failure class=<ordinal> stage=restore|logon`. The next reading showed `class=3 stage=restore` followed
+   by `source=live retry=true`: the retry finally ran.
+4. **Content resolution stopped at `product_info`.** The item's own manifest was dropped when the download task
+   resolved its target again, so the resolver asked the App's product info for a depot manifest it cannot state.
+   Fixed in `07d2d38` (SDK 0.1.23); a later device reading showed `download served by=steam-content-sdk
+   app=... depot=...` with depot equal to the App's own id, which is exactly the structurally empty case.
+5. **`manifest_fetch (cdn=proxy)`.** The redacted token added in `60bd224` named the refusing party: the CDN client
+   had been built with the default *system proxy* policy, so every candidate was refused before any connection.
+   Fixed in `40a8666` (direct connection), together with candidate eligibility - proxy records and records whose
+   allowed-App set excludes the App are skipped, and the advertised-port rule was added at the same time.
+6. **`content_servers (cdn=no_eligible_candidate)`.** The new filter then excluded every record of a real
+   directory. The port rule was the culprit - the working backend never applied it and the real field is commonly
+   `mandatory` or absent - so `b9d1290` dropped it and made filtering a *preference*: an entirely excluded list
+   falls back to the unfiltered records, and the fallback is named in the redacted kind.
+7. **`manifest_fetch (cdn=transport)`.** A permanent-class transport failure aborted the whole fetch on the first
+   candidate (a DNS or TLS failure at the first eligible record's HTTPS form); the diagnostic probe had hidden
+   this because it wraps each candidate in its own client. Fixed in `17ff9ba` (SDK 0.1.27): every transport failure
+   is a failover candidate, and the layer is named - `transport_dns`, `transport_connect`, or `transport_tls`.
+
+Revision trail for this campaign: AAR `0.1.21` through `0.1.27`, each pinned by the application and each proven
+installed by comparing `lib/arm64-v8a/libsc_content_ffi.so` against the `.so` inside that AAR. Application
+commits: `f1d63a9`, `b002da3`, `bd96443`, `3dccbe0`, plus the AAR pins `1f65387`, `f46409b`, `5b3fa3e`, `34aad80`,
+`caedef5`, `bbe8bdb`, `48149a3`, and the adapter work `0f20729`, `5380dd6`, `5d61449`, `2e58d0b`, `48b593b`.
+
+**What remains, stated plainly.** The last reading of the campaign was `manifest_fetch (cdn=transport)` before
+`17ff9ba` was installed; the next device attempt will name the layer, and each name has a known next step -
+`transport_dns` points at the host/vhost choice (the working backend and `sc-services` prefer `vhost`, this path
+uses `host`), `transport_connect` at the route (the operational resolution forces a direct connection and has no
+proxy input, unlike the probe), `transport_tls` at the handshake or trust bundle. Beyond that: the kSteam
+deletion rows still stand as the checklist records them, the texture encoder stays a product adapter per ADR
+0020, and the Webview side remains untouched apart from the binding sync.
+
+**Cleanup at the end of the campaign.** Every background capture was stopped, the Windows build worker spawned for
+these runs was stopped by pid and the temporary SMB password file removed, and the diagnostic subagents were left
+idle with no work in flight. The temporary `wallhub.useSdk*` flags remain in `gradle.properties` for the next
+reading and are reverted when the campaign closes.
