@@ -471,33 +471,21 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             })?;
         drop(password);
 
-        let begin = client
-            .begin_auth_session_via_credentials(&BeginAuthSessionViaCredentialsRequest {
-                device_friendly_name: Some("Steam Content SDK".to_owned()),
-                account_name: Some(account_name),
-                encrypted_password: Some(encrypted_password),
-                encryption_timestamp: key.timestamp,
-                remember_login: Some(false),
-                platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
-                persistence: Some(SessionPersistence::Ephemeral as i32),
-                website_id: Some("Client".to_owned()),
-                device_details: self.machine_id.as_ref().map(|machine_id| {
-                    AuthenticationDeviceDetails {
-                        device_friendly_name: Some("Steam Content SDK".to_owned()),
-                        platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
-                        os_type: Some(-184),
-                        machine_id: Some(machine_id.clone()),
-                        ..AuthenticationDeviceDetails::default()
-                    }
-                }),
-                guard_data: None,
-                language: Some(0),
-                qos_level: Some(2),
-            })
-            .await
-            .map_err(|error| {
-                map_auth_client_error(AuthenticationFailureStage::BeginAuthSession, error)
-            })?;
+        let begin = {
+            // The request is scoped so the encrypted password is dropped as soon as the call returns.
+            let request = begin_auth_session_request(
+                account_name,
+                encrypted_password,
+                key.timestamp,
+                self.machine_id.as_deref(),
+            );
+            client
+                .begin_auth_session_via_credentials(&request)
+                .await
+                .map_err(|error| {
+                    map_auth_client_error(AuthenticationFailureStage::BeginAuthSession, error)
+                })?
+        };
 
         let client_id = begin.client_id.ok_or(SessionError::AuthenticationFailure {
             stage: AuthenticationFailureStage::BeginAuthSession,
@@ -4110,6 +4098,43 @@ fn bounded_poll_interval(interval: Option<f32>) -> Duration {
     Duration::from_secs_f32(seconds.clamp(0.25, 60.0))
 }
 
+/// Builds the credential-authentication request for one account logon.
+///
+/// The session is requested as **persistent**, which is the pinned schema's own default. That is not a
+/// preference: the CM access-token logon inside this flow consumes the refresh token, and the same token is
+/// what the host is handed to persist and to replay through `restore_session` on a later start (ADR 0025
+/// requires "restore on a fresh process without a password"). A credential session requested as ephemeral
+/// issues a token that is only good for the flow that obtained it, so that later standalone logon is refused
+/// with `InvalidPassword` (EResult 5) at `AccessTokenLogon`. An account identity the host supplied still
+/// rides the request as the `device_details.machine_id` the platform owns (ADR 0010).
+fn begin_auth_session_request(
+    account_name: String,
+    encrypted_password: ProtoSecretString,
+    encryption_timestamp: Option<u64>,
+    machine_id: Option<&[u8]>,
+) -> BeginAuthSessionViaCredentialsRequest {
+    BeginAuthSessionViaCredentialsRequest {
+        device_friendly_name: Some("Steam Content SDK".to_owned()),
+        account_name: Some(account_name),
+        encrypted_password: Some(encrypted_password),
+        encryption_timestamp,
+        remember_login: Some(false),
+        platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
+        persistence: Some(SessionPersistence::Persistent as i32),
+        website_id: Some("Client".to_owned()),
+        device_details: machine_id.map(|machine_id| AuthenticationDeviceDetails {
+            device_friendly_name: Some("Steam Content SDK".to_owned()),
+            platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
+            os_type: Some(-184),
+            machine_id: Some(machine_id.to_vec()),
+            ..AuthenticationDeviceDetails::default()
+        }),
+        guard_data: None,
+        language: Some(0),
+        qos_level: Some(2),
+    }
+}
+
 // Steam's authentication poll returns a subordinate access token and a refresh token. The CM
 // ClientLogon `access_token` field expects the refresh token used by the Steam client session.
 fn cm_logon_token(
@@ -5542,6 +5567,53 @@ mod tests {
 
         let token = cm_logon_token(&response).expect("refresh token should be selected");
         assert_eq!(token.expose_secret(), "refresh");
+    }
+
+    /// The credential logon must ask Steam for a persistent session. The refresh token this logon yields is
+    /// what the host persists and replays through `restore` on a later start, and a token issued for an
+    /// ephemeral session is refused by that later standalone logon. The rest of the request keeps its shape,
+    /// the host's device identity still rides it, and the encrypted password stays a redacted secret.
+    #[test]
+    fn a_password_logon_asks_for_a_persistent_auth_session() {
+        let machine_id = [7_u8; 32];
+        let request = begin_auth_session_request(
+            "account".to_owned(),
+            ProtoSecretString::new("synthetic-encrypted-password"),
+            Some(1_700_000_000),
+            Some(&machine_id),
+        );
+
+        assert_eq!(
+            request.persistence,
+            Some(SessionPersistence::Persistent as i32)
+        );
+        assert_eq!(request.account_name.as_deref(), Some("account"));
+        assert_eq!(
+            request.platform_type,
+            Some(AuthTokenPlatformType::SteamClient as i32)
+        );
+        assert_eq!(
+            request
+                .device_details
+                .as_ref()
+                .and_then(|details| details.machine_id.as_deref()),
+            Some(machine_id.as_slice())
+        );
+        assert!(!format!("{request:?}").contains("synthetic-encrypted-password"));
+
+        // An engine the host gave no device seed sends no device block at all, and the session is still
+        // requested as persistent.
+        let without_identity = begin_auth_session_request(
+            "account".to_owned(),
+            ProtoSecretString::new("synthetic-encrypted-password"),
+            None,
+            None,
+        );
+        assert!(without_identity.device_details.is_none());
+        assert_eq!(
+            without_identity.persistence,
+            Some(SessionPersistence::Persistent as i32)
+        );
     }
 
     #[test]
