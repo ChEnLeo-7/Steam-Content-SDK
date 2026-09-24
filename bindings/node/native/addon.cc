@@ -291,6 +291,33 @@ bool get_optional_u64(napi_env env, napi_value object, const char* name, std::ui
   return true;
 }
 
+// Reads a required array of unsigned 64-bit identities, the shape `playerProfilesOpen` takes. The JS
+// surface converts a safe non-negative number into a bigint before the call, so every element here is a
+// lossless unsigned bigint; a present array that is not one is named rather than truncated.
+bool get_u64_array_argument(napi_env env, napi_value value, const char* label,
+                            std::vector<std::uint64_t>* output) {
+  bool is_array = false;
+  if (napi_is_array(env, value, &is_array) != napi_ok || !is_array) {
+    const std::string message = std::string(label) + " must be an array of account ids";
+    napi_throw_type_error(env, nullptr, message.c_str());
+    return false;
+  }
+  std::uint32_t count = 0;
+  if (napi_get_array_length(env, value, &count) != napi_ok) {
+    napi_throw_type_error(env, nullptr, label);
+    return false;
+  }
+  output->reserve(count);
+  for (std::uint32_t index = 0; index < count; ++index) {
+    napi_value element;
+    if (napi_get_element(env, value, index, &element) != napi_ok) return false;
+    std::uint64_t identity = 0;
+    if (!get_u64(env, element, &identity)) return false;
+    output->push_back(identity);
+  }
+  return true;
+}
+
 const std::uint8_t* bytes_or_null(const std::vector<std::uint8_t>& storage) {
   return storage.empty() ? nullptr : storage.data();
 }
@@ -1210,6 +1237,24 @@ napi_value field_value_object(napi_env env, const sc_workshop_field_value& value
   return output;
 }
 
+// The player family's spelling of the same field reading (ADR 0032). The two structs carry the same
+// fields in the same order, so the packing is shared vocabulary rather than a second shape: a host reads
+// `state`, `source`, `detail`, `value`, and `length` the same way on either family.
+napi_value field_value_object(napi_env env, const sc_player_field_value& value) {
+  napi_value output;
+  napi_value number;
+  napi_create_object(env, &output);
+  napi_create_uint32(env, value.state, &number);
+  napi_set_named_property(env, output, "state", number);
+  napi_create_uint32(env, value.source, &number);
+  napi_set_named_property(env, output, "source", number);
+  napi_create_uint32(env, value.detail, &number);
+  napi_set_named_property(env, output, "detail", number);
+  napi_set_named_property(env, output, "value", make_u64(env, value.value));
+  napi_set_named_property(env, output, "length", make_u64(env, value.length));
+  return output;
+}
+
 // Copies one Workshop text field through the frame's two-pass rule and answers a JS string, or null when
 // the field has no bytes. The caller-owned buffer lives here for the duration of the copy, so the C ABI
 // never allocates on the host's behalf. No bytes is the "absent or empty" reading: the field's own state
@@ -1680,6 +1725,103 @@ napi_value workshop_comments(napi_env env, napi_callback_info info) {
   return status == SC_STATUS_OK ? make_u64(env, page) : throw_status(env, status);
 }
 
+// Resolves a bounded set of account identities into a player profile handle whose fields are read one at
+// a time (ADR 0032). The account ids are identities the host already knows, never credentials, and this
+// marshaller only forwards them. An empty array is the caller error the C ABI names rather than an empty
+// profile set, and an engine without a player plane is the C ABI's UNSUPPORTED so a host that found the
+// capability bit clear never mistakes "no profile" for "no persona".
+napi_value player_profiles_open(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t engine;
+  if (!get_u64(env, args[0], &engine)) return nullptr;
+  std::vector<std::uint64_t> account_ids;
+  if (!get_u64_array_argument(env, args[1], "accountIds", &account_ids)) return nullptr;
+
+  std::uint64_t handle = 0;
+  const std::uint64_t* identities = account_ids.empty() ? nullptr : account_ids.data();
+  const sc_status status =
+      sc_player_profiles_open(engine, identities, account_ids.size(), &handle);
+  return status == SC_STATUS_OK ? make_u64(env, handle) : throw_status(env, status);
+}
+
+napi_value player_profiles_count(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!get_args(env, info, 1, args)) return nullptr;
+  std::uint64_t handle;
+  if (!get_u64(env, args[0], &handle)) return nullptr;
+  std::uint32_t count = 0;
+  const sc_status status = sc_player_profiles_count(handle, &count);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  napi_value output;
+  napi_create_uint32(env, count, &output);
+  return output;
+}
+
+napi_value player_profile_field_read(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!get_args(env, info, 3, args)) return nullptr;
+  std::uint64_t handle;
+  std::uint32_t index;
+  std::uint32_t field_ordinal;
+  if (!get_u64(env, args[0], &handle) || !get_u32(env, args[1], &index) ||
+      !get_u32(env, args[2], &field_ordinal)) {
+    return nullptr;
+  }
+  sc_player_field_value value{};
+  value.struct_size = sizeof(value);
+  const sc_status status = sc_player_profile_field_read(handle, index, field_ordinal, &value);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  return field_value_object(env, value);
+}
+
+napi_value player_profile_text_copy(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!get_args(env, info, 3, args)) return nullptr;
+  std::uint64_t handle;
+  std::uint32_t index;
+  std::uint32_t field_ordinal;
+  if (!get_u64(env, args[0], &handle) || !get_u32(env, args[1], &index) ||
+      !get_u32(env, args[2], &field_ordinal)) {
+    return nullptr;
+  }
+  return copy_workshop_text(env, [&](std::uint8_t* buffer, std::size_t capacity,
+                                     std::uint64_t* out_length) {
+    return sc_player_profile_text_copy(handle, index, field_ordinal, buffer, capacity, out_length);
+  });
+}
+
+// Reads one App's playtime for the signed-in account (ADR 0032). The caller never names the account: it is
+// the session's own. `present` is the row's own flag, so "no record" stays distinct from "played zero
+// minutes" without a not-found status.
+napi_value player_playtime_read(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t engine;
+  std::uint64_t app_id;
+  if (!get_u64(env, args[0], &engine) || !get_u64(env, args[1], &app_id)) return nullptr;
+
+  sc_player_playtime_row row{};
+  row.struct_size = sizeof(row);
+  const sc_status status = sc_player_playtime_read(engine, app_id, &row);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+
+  napi_value output;
+  napi_value value;
+  napi_create_object(env, &output);
+  napi_create_uint32(env, row.app_id, &value);
+  napi_set_named_property(env, output, "appId", value);
+  napi_create_uint32(env, row.present, &value);
+  napi_set_named_property(env, output, "present", value);
+  napi_create_uint32(env, row.playtime_forever_minutes, &value);
+  napi_set_named_property(env, output, "playtimeForeverMinutes", value);
+  napi_create_uint32(env, row.playtime_2weeks_minutes, &value);
+  napi_set_named_property(env, output, "playtime2WeeksMinutes", value);
+  napi_create_uint32(env, row.last_played_unix_seconds, &value);
+  napi_set_named_property(env, output, "lastPlayedUnixSeconds", value);
+  return output;
+}
+
 void export_function(napi_env env, napi_value exports, const char* name, napi_callback callback) {
   napi_value function;
   napi_create_function(env, name, NAPI_AUTO_LENGTH, callback, nullptr, &function);
@@ -1756,5 +1898,11 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "workshopPageCommentField", workshop_page_comment_field_read);
   export_function(env, exports, "workshopPageCommentText", workshop_page_comment_text_copy);
   export_function(env, exports, "workshopPageRelease", handle_call<sc_workshop_page_release>);
+  export_function(env, exports, "playerProfilesOpen", player_profiles_open);
+  export_function(env, exports, "playerProfilesCount", player_profiles_count);
+  export_function(env, exports, "playerProfileField", player_profile_field_read);
+  export_function(env, exports, "playerProfileTextCopy", player_profile_text_copy);
+  export_function(env, exports, "playerProfilesRelease", handle_call<sc_player_profiles_release>);
+  export_function(env, exports, "playerPlaytimeRead", player_playtime_read);
   return exports;
 }

@@ -7,8 +7,15 @@
 
 mod download;
 mod manifest_files;
+mod player;
 mod session;
 mod workshop;
+
+pub use player::{
+    player_profile_field, sc_player_playtime_read, sc_player_profile_field_read,
+    sc_player_profile_text_copy, sc_player_profiles_count, sc_player_profiles_open,
+    sc_player_profiles_release, ScPlayerFieldValue, ScPlayerPlaytimeRow,
+};
 
 pub use workshop::{
     sc_workshop_author_items, sc_workshop_capabilities, sc_workshop_comments, sc_workshop_details,
@@ -52,7 +59,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 18;
+const ABI_MINOR: u16 = 19;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -136,6 +143,8 @@ pub mod capability {
     pub const RANGE_STREAM: u64 = 1 << 5;
     /// Reserved for the Workshop family.
     pub const WORKSHOP: u64 = 1 << 6;
+    /// Reserved for the player family (ADR 0032): a session-backed player plane is installed.
+    pub const PLAYER: u64 = 1 << 7;
 }
 
 const FEATURES: u64 =
@@ -533,9 +542,15 @@ fn engine_options_with_session(
                 .with_anonymous_session_from_bootstrap(bootstrap)
                 .await
         };
-        // A bootstrapped session can serve the Workshop control plane, so the engine is built with that provider
-        // attached; the ABI still reports the family through `sc_workshop_capabilities`, never implicitly.
-        let _ = sender.send(built.map(ContentEngineOptions::with_session_workshop_provider));
+        // A bootstrapped session can serve the Workshop control plane and the player family, so the engine is
+        // built with those providers attached; the ABI still reports each family through its own call, never
+        // implicitly. The player family is one capability bit (`capability::PLAYER`), set only when this plane
+        // is installed, so a host that finds it clear reports unsupported instead of reading an empty persona.
+        let _ = sender.send(built.map(|options| {
+            options
+                .with_session_workshop_provider()
+                .with_session_player_provider()
+        }));
     });
     match receiver.recv() {
         Ok(Ok(options)) => match data_plane {
@@ -754,6 +769,7 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
     session::release_engine_sessions(owner);
     workshop::release_engine_results(owner);
     workshop::release_engine_pages(owner);
+    player::release_engine_profiles(owner);
     manifest_files::release_engine_manifest_lists(owner);
     if let Err(error) = entry.engine.close() {
         set_error(error.to_string());
@@ -1785,6 +1801,7 @@ pub unsafe extern "C" fn sc_handle_release(handle: u64, kind: u32) -> ScStatus {
         2 => sc_task_release(handle),
         3 => sc_stream_release(handle),
         4 => manifest_files::sc_manifest_files_release(handle),
+        5 => player::sc_player_profiles_release(handle),
         _ => {
             set_error("unknown handle kind");
             ScStatus::InvalidArgument
@@ -2008,6 +2025,9 @@ pub unsafe extern "C" fn sc_engine_get_info(engine: u64, out: *mut ScEngineInfo)
         }
         if entry.stream_plane.is_some() {
             capabilities |= capability::RANGE_STREAM;
+        }
+        if entry.engine.player().is_available() {
+            capabilities |= capability::PLAYER;
         }
         let info = ScEngineInfo {
             struct_size: declared,
@@ -3088,6 +3108,7 @@ mod tests {
             capability::DOWNLOAD_CONTROL,
             capability::RANGE_STREAM,
             capability::WORKSHOP,
+            capability::PLAYER,
         ] {
             assert_eq!(
                 info.capabilities & family,

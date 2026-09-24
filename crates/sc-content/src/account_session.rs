@@ -13,6 +13,7 @@ use sc_protocol::{
     PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
+    ProtoPlayerGetOwnedGamesRequest, ProtoPlayerGetOwnedGamesResponse, ProtoPlayerLinkDetails,
     ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
@@ -2590,6 +2591,68 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// Reads one or more accounts' public profiles through `Player.GetPlayerLinkDetails#1` (ADR 0032).
+    ///
+    /// The player family's profile half, on the same authenticated unified-message path every published-file
+    /// read uses. The request is bounded to the identities the caller already has, so no name, hash, or URL
+    /// enters it; the response is returned as the service's own model and only the public half is decoded.
+    pub async fn read_player_link_details(
+        &self,
+        account_ids: &[u64],
+    ) -> Result<Vec<ProtoPlayerLinkDetails>, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self.begin_operation("read_player_link_details").await;
+        if self.state() != ConnectionState::Authenticated
+            || account_ids.is_empty()
+            || account_ids.len() > MAX_PLAYER_ACCOUNT_IDS
+            || account_ids.iter().any(|account_id| *account_id == 0)
+        {
+            return Err(player_guard_error());
+        }
+        let request = sc_protocol::ProtoPlayerGetPlayerLinkDetailsRequest {
+            steam_ids: account_ids.to_vec(),
+        };
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.player_link_details(&request).await {
+            Ok(response) => Ok(response.accounts),
+            Err(error) => Err(player_call_error(error)),
+        }
+    }
+
+    /// Reads one App's playtime for the signed-in account through `Player.GetOwnedGames#1` (ADR 0032).
+    ///
+    /// The player family's playtime half: the account is read from the session's own logon identity, never
+    /// supplied by a caller, the filter names the one App asked about, and the response is the service's own
+    /// row model. Only the playtime fields are decoded, so no name, icon, or capsule string reaches this read.
+    pub async fn read_owned_games(
+        &self,
+        app_id: u32,
+    ) -> Result<ProtoPlayerGetOwnedGamesResponse, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self.begin_operation("read_owned_games").await;
+        let account_id = self
+            .account_identity()
+            .await
+            .and_then(|identity| identity.steam_id);
+        if self.state() != ConnectionState::Authenticated || app_id == 0 || account_id.is_none() {
+            return Err(player_guard_error());
+        }
+        let request = ProtoPlayerGetOwnedGamesRequest {
+            // The signed-in account is the only account this family asks about; a caller never names one.
+            steam_id: account_id.unwrap_or(0),
+            // The product's own read includes a free App the account played, matching the old path.
+            include_played_free_games: true,
+            app_ids_filter: vec![app_id],
+        };
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.player_owned_games(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(player_call_error(error)),
+        }
+    }
+
     /// Searches one App's Workshop through `PublishedFile.QueryFiles#1` and reports a redacted receipt.
     ///
     /// The ranking comes from the generated `EPublishedFileQueryType` members and the page bounds are checked
@@ -3824,6 +3887,28 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         Box::pin(async move { self.read_workshop_depot_facts(app_id, branch).await })
     }
 
+    fn player_link_details<'a>(
+        &'a self,
+        account_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPlayerLinkDetails>, SessionError>> {
+        Box::pin(async move {
+            self.read_player_link_details(account_ids)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn owned_games<'a>(
+        &'a self,
+        app_id: u32,
+    ) -> BoxFuture<'a, Result<ProtoPlayerGetOwnedGamesResponse, SessionError>> {
+        Box::pin(async move {
+            self.read_owned_games(app_id)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn restore_session<'a>(
         &'a self,
         account_name: &'a str,
@@ -4447,6 +4532,33 @@ fn published_file_call_error(error: AsyncCmClientError) -> AccountContentProbeEr
     map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error)
 }
 
+/// Greatest number of account identities one profile read may ask for.
+///
+/// The ceiling lives on the player seam so the session and the provider refuse the same request at the same
+/// bound; this constant only names it where the session's guard is written.
+const MAX_PLAYER_ACCOUNT_IDS: usize = crate::player::MAX_PLAYER_ACCOUNT_IDS;
+
+/// The typed rejection a player call makes before it touches the wire.
+///
+/// This reuses the published-file stage because the player family rides the same authenticated
+/// unified-message path: a refusal before the wire is the same kind of caller error, and the seam maps it
+/// through the same taxonomy rather than inventing a parallel one.
+fn player_guard_error() -> AccountContentProbeError {
+    AccountContentProbeError {
+        stage: AccountContentProbeStage::PublishedFileDetails,
+        cause: AccountContentProbeCause::Protocol,
+        result: None,
+        product_info_pages_received: None,
+        product_info_response_pending: None,
+        product_info_diagnostics: None,
+    }
+}
+
+/// Maps one typed client failure from a player call into the probe error the seam reads.
+fn player_call_error(error: AsyncCmClientError) -> AccountContentProbeError {
+    map_content_probe_error(AccountContentProbeStage::PublishedFileDetails, error)
+}
+
 /// The published-file reads a Workshop provider needs from a session.
 ///
 /// A seam implementation holds this rather than the concrete session type, so a test can drive it with a
@@ -4570,6 +4682,44 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             self.read_published_file_can_subscribe(published_file_id)
                 .await
         })
+    }
+}
+
+/// The player reads a player provider needs from a session (ADR 0032).
+///
+/// A seam implementation holds this rather than the concrete session type, so a test can drive it with a
+/// synthetic source and the composition root can inject the real one. Both methods ride the same
+/// authenticated unified-message path the published-file reads do, and both answer with the service's own
+/// bounded model so the seam owns the mapping.
+pub trait PlayerSource: Send + Sync {
+    /// Reads one or more accounts' public profiles.
+    fn player_link_details<'a>(
+        &'a self,
+        account_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPlayerLinkDetails>, AccountContentProbeError>>;
+
+    /// Reads one App's playtime for the signed-in account.
+    fn owned_games<'a>(
+        &'a self,
+        app_id: u32,
+    ) -> BoxFuture<'a, Result<ProtoPlayerGetOwnedGamesResponse, AccountContentProbeError>>;
+}
+
+impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> PlayerSource
+    for AccountSessionProvider<C, P>
+{
+    fn player_link_details<'a>(
+        &'a self,
+        account_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPlayerLinkDetails>, AccountContentProbeError>> {
+        Box::pin(async move { self.read_player_link_details(account_ids).await })
+    }
+
+    fn owned_games<'a>(
+        &'a self,
+        app_id: u32,
+    ) -> BoxFuture<'a, Result<ProtoPlayerGetOwnedGamesResponse, AccountContentProbeError>> {
+        Box::pin(async move { self.read_owned_games(app_id).await })
     }
 }
 

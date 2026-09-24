@@ -161,6 +161,37 @@ export interface WorkshopFieldValue {
 }
 
 /**
+ * One player profile field's presence, reporting source, and the state's detail (ADR 0032).
+ *
+ * `state` is a `PLAYER_FIELD_STATES` ordinal and `source` a `WORKSHOP_SOURCES` ordinal, the same spaces
+ * the Workshop family publishes, so a host translates nothing between the two families. `detail` keeps
+ * the same `UNSUPPORTED`/`DENIED` meaning. The account identity is scalar and reports its number in
+ * `value`; a text field reports its byte length in `length` and is read with `PlayerProfiles.text`.
+ */
+export interface PlayerFieldValue {
+  readonly state: number;
+  readonly source: number;
+  readonly detail: number;
+  readonly value: bigint;
+  readonly length: bigint;
+}
+
+/**
+ * One App's playtime for the signed-in account (ADR 0032).
+ *
+ * `present` is separate from the counters, so `false` is "this account has no record for this App" while
+ * a present row can still state zero minutes for every counter. `appId` is always the App the caller
+ * asked about, and `lastPlayedUnixSeconds` is Unix seconds.
+ */
+export interface PlayerPlaytime {
+  readonly appId: number;
+  readonly present: boolean;
+  readonly playtimeForeverMinutes: number;
+  readonly playtime2WeeksMinutes: number;
+  readonly lastPlayedUnixSeconds: number;
+}
+
+/**
  * What a resolved Workshop page reports about itself, apart from its items.
  *
  * `count` bounds the item index of every `WorkshopPage` read. `nextOffset` is the cursor a caller
@@ -345,8 +376,8 @@ export const TASK_FAILURES: Readonly<{
  * Engine capability bits, mirroring `SC_CAPABILITY_*`.
  *
  * The C ABI sets a bit only when the family is implemented and installed, so `SESSION`,
- * `DOWNLOAD_CONTROL`, `RANGE_STREAM`, and `WORKSHOP` stay clear until the engine actually has the
- * provider behind them. `SteamContentEngine.info()` reports the mask this engine answered with; the
+ * `DOWNLOAD_CONTROL`, `RANGE_STREAM`, `WORKSHOP`, and `PLAYER` stay clear until the engine actually has
+ * the provider behind them. `SteamContentEngine.info()` reports the mask this engine answered with; the
  * matching entry points report `UNSUPPORTED` while the bit is clear.
  */
 export const CAPABILITIES: Readonly<{
@@ -357,6 +388,7 @@ export const CAPABILITIES: Readonly<{
   DOWNLOAD_CONTROL: 16;
   RANGE_STREAM: 32;
   WORKSHOP: 64;
+  PLAYER: 128;
 }>;
 
 /** Feature bits the library's ABI provides, mirroring `SC_FEATURE_*` (ADR 0024). */
@@ -558,6 +590,31 @@ export const WORKSHOP_VISIBILITIES: Readonly<{
 }>;
 
 /**
+ * One profile's field ordinals, one-based and append-only, mirroring `SC_PLAYER_PROFILE_*` (ADR 0032).
+ *
+ * `ACCOUNT_ID` is a scalar read through `PlayerProfiles.field`; `PERSONA_NAME` and `AVATAR_HASH` are text
+ * fields copied through `PlayerProfiles.text`. The avatar crosses as its hash, never a URL.
+ */
+export const PLAYER_PROFILE_FIELDS: Readonly<{
+  ACCOUNT_ID: 1;
+  PERSONA_NAME: 2;
+  AVATAR_HASH: 3;
+}>;
+
+/**
+ * The presence state of a player field, mirroring the `SC_PLAYER_FIELD_*` ordinals (ADR 0032).
+ *
+ * This is the same four-number vocabulary `WORKSHOP_FIELD_STATES` publishes, so a host translates
+ * nothing between the two families, and `detail` keeps the same `UNSUPPORTED`/`DENIED` meaning.
+ */
+export const PLAYER_FIELD_STATES: Readonly<{
+  VALUE: 1;
+  UNKNOWN: 2;
+  UNSUPPORTED: 3;
+  DENIED: 4;
+}>;
+
+/**
  * What the library and this engine negotiated (ADR 0024), read once by `SteamContentEngine.info()`.
  *
  * `capabilities` is the reading a host gates on: `supports(CAPABILITIES.WORKSHOP)` answers whether the
@@ -750,6 +807,31 @@ export class WorkshopPage {
 }
 
 /**
+ * A resolved set of player profiles, held until `close()` (ADR 0032).
+ *
+ * The set is resolved once and read one field at a time, so a field the service did not state keeps its
+ * own reading instead of becoming an empty string. `field` takes a `PLAYER_PROFILE_FIELDS` ordinal; the
+ * account identity is scalar and carries its number in `value`, while the persona and avatar hash are
+ * copied through `text`. The avatar crosses as its hash, never a URL.
+ */
+export class PlayerProfiles {
+  private constructor();
+  /** How many profiles the resolved set holds, which bounds the profile index of every read. */
+  count(): number;
+  /** One field of one profile: its presence, source, and state detail; a scalar field carries `value`. */
+  field(index: number, ordinal: number): PlayerFieldValue;
+  /**
+   * Copies one text field of one profile, or null when the field has no bytes.
+   *
+   * An absent field and an empty present one both have no bytes, so `field` is what distinguishes them
+   * through state and length. The account-identity ordinal is scalar and has no bytes.
+   */
+  text(index: number, ordinal: number): string | null;
+  /** Idempotently releases the native profile set. */
+  close(): void;
+}
+
+/**
  * A session handle owned by an engine (ADR 0025).
  *
  * Commands are asynchronous: they return immediately, and their outcome arrives as a
@@ -893,6 +975,20 @@ export class SteamContentEngine {
    * `WORKSHOP_COMMENT_FIELDS` vocabulary rather than the summary one.
    */
   workshopComments(request: WorkshopCommentsRequest): WorkshopPage;
+  /**
+   * Resolves a bounded set of account profiles (ADR 0032), read through `PlayerProfiles`.
+   *
+   * `accountIds` are identities the host already knows, never credentials, and this binding only
+   * forwards them. Throws `UNSUPPORTED` when the engine has no player plane, the same gate the Workshop
+   * family has, rather than answering with an empty profile set.
+   */
+  openPlayerProfiles(accountIds: readonly U64[]): PlayerProfiles;
+  /**
+   * Reads one App's playtime for the signed-in account (ADR 0032). The caller never names the account:
+   * it is the session's own. `present` is separate from the counters, so `false` is "no record" while a
+   * present row can still state zero minutes. Throws `UNSUPPORTED` when the engine has no player plane.
+   */
+  playerPlaytime(appId: U64): PlayerPlaytime;
   /** Performs one native poll. timeoutMs is bounded to 0..1000; null means no event. */
   poll(timeoutMs?: number): ScEvent | null;
   events(options?: EventIteratorOptions): AsyncIterableIterator<ScEvent>;

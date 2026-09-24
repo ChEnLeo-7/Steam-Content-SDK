@@ -73,3 +73,9 @@ sc_task_get_status
 sc_task_poll_event
 sc_task_last_error
 sc_session_account_id
+sc_player_profiles_open
+sc_player_profiles_count
+sc_player_profile_field_read
+sc_player_profile_text_copy
+sc_player_profiles_release
+sc_player_playtime_read

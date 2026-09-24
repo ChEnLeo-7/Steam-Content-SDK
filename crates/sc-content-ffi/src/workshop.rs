@@ -3193,7 +3193,11 @@ fn not_a_comment_page() -> ScStatus {
 /// how a host measures before it allocates; a buffer below that length copies what fits, reports the full
 /// length, and answers the same status rather than truncating silently; a buffer of at least that length
 /// copies the bytes and succeeds. An absent field has no bytes and succeeds with a zero length.
-fn copy_text(
+/// Copies one caller-owned text field through the frame's two-pass convention.
+///
+/// Shared with the player family so the measure-pass rule and the short-buffer status are the frame's own
+/// behaviour in one place rather than two copies that could drift.
+pub(crate) fn copy_text(
     text: Option<&str>,
     buffer: *mut u8,
     capacity: usize,
@@ -3368,7 +3372,9 @@ fn source_ordinal_of_source(source: sc_content::DataSource) -> Option<u32> {
 ///
 /// `Unsupported` keeps the capability the core named, and `Denied` the authorization requirement, so the
 /// two cases a host must render differently stay different numbers. Every other state reports zero detail.
-fn field_state<T>(field: &Field<T>, fallback: u32) -> (u32, u32, u32) {
+/// Shared with the player family, whose two text fields are the same core `Field<T>` states: one presence
+/// vocabulary for the whole frame rather than a second numbering.
+pub(crate) fn field_state<T>(field: &Field<T>, fallback: u32) -> (u32, u32, u32) {
     let source = resolved_source(field, fallback);
     match field {
         Field::Value { .. } => (workshop_field::VALUE, source, 0),

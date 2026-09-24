@@ -16,6 +16,7 @@ mod device_identity;
 mod events;
 mod host_ports;
 mod manifest_files;
+mod player;
 mod product_info;
 mod published_file_model;
 mod session_bootstrap;
@@ -62,10 +63,10 @@ pub use account_session::{
     AccountContentProbeStage, AccountPasswordProvider, AccountSessionConfig,
     AccountSessionProvider, AccountSessionProviderError, DepotKeyProbe,
     InMemoryAccountPasswordProvider, ManifestAccessProbe, ManifestProbeOverrides, ManifestReceipt,
-    PackageDepotProbe, PicsEmptyRequestProbe, ProductInfoDiagnosis, ProductInfoDiagnosisKind,
-    ProductInfoDiagnosisStep, PublishedFileDetailsProbe, PublishedFileSearchProbe,
-    PublishedFileSource, ServiceWaitRecord, SessionLivenessReport, SessionLivenessRound,
-    WorkshopResolutionProbe,
+    PackageDepotProbe, PicsEmptyRequestProbe, PlayerSource, ProductInfoDiagnosis,
+    ProductInfoDiagnosisKind, ProductInfoDiagnosisStep, PublishedFileDetailsProbe,
+    PublishedFileSearchProbe, PublishedFileSource, ServiceWaitRecord, SessionLivenessReport,
+    SessionLivenessRound, WorkshopResolutionProbe,
 };
 
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
@@ -105,6 +106,12 @@ pub use session_bootstrap::{
 pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
 
 pub use manifest_files::{list_manifest_files, ManifestFileSummary, ManifestFilesError};
+
+/// The player family's core seam (ADR 0032).
+pub use player::{
+    PlayerPlaytime, PlayerProfile, PlayerProvider, SessionPlayerProvider, SessionPlayerSource,
+    MAX_PLAYER_ACCOUNT_IDS,
+};
 
 pub use session_stream::{
     open_content_range_stream, ContentRangeStream, ContentStreamError, SharedOpenedSource,
@@ -288,6 +295,11 @@ pub struct ContentEngineOptions {
     /// Whether the Workshop facade should be built over the injected session instead of over a separately
     /// supplied Workshop provider. Set by [`ContentEngineOptions::with_session_workshop_provider`].
     pub workshop_from_session: bool,
+    /// Optional player implementation supplied by the host application (ADR 0032).
+    pub player_provider: Option<Arc<dyn PlayerProvider>>,
+    /// Whether the player facade should be built over the injected session instead of over a separately
+    /// supplied player provider. Set by [`ContentEngineOptions::with_session_player_provider`].
+    pub player_from_session: bool,
     /// Optional hook used to cancel or close provider-owned background activity.
     pub provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
     /// Platform ports configured by the host. This is descriptive until a live provider requires a
@@ -309,6 +321,7 @@ impl fmt::Debug for ContentEngineOptions {
                 &self.account_password_provider.is_some(),
             )
             .field("workshop_provider", &self.workshop_provider.is_some())
+            .field("player_provider", &self.player_provider.is_some())
             .field("provider_close_hook", &self.provider_close_hook.is_some())
             .field("platform_ports", &self.platform_ports)
             .finish()
@@ -359,6 +372,25 @@ impl ContentEngineOptions {
     /// Workshop provider still wins, because a host that named one meant it.
     pub fn with_session_workshop_provider(mut self) -> Self {
         self.workshop_from_session = true;
+        self
+    }
+
+    /// Installs an injected player provider (ADR 0032).
+    pub fn with_player_provider(mut self, provider: Arc<dyn PlayerProvider>) -> Self {
+        self.player_provider = Some(provider);
+        self.player_from_session = false;
+        self
+    }
+
+    /// Builds the player facade over the injected session, so a host that already supplies a session does
+    /// not have to assemble a player provider from it.
+    ///
+    /// This is the player half of the same composition rule the session-backed Workshop facade follows: one
+    /// session, one player interface. The profile and playtime reads are part of the session contract; a
+    /// session that implements neither reports them as unsupported rather than inventing an answer. A
+    /// separately supplied player provider still wins, because a host that named one meant it.
+    pub fn with_session_player_provider(mut self) -> Self {
+        self.player_from_session = true;
         self
     }
 
@@ -1310,6 +1342,31 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("workshop_depot_facts")) })
     }
 
+    /// Reads one or more accounts' public profiles through the player service (ADR 0032).
+    ///
+    /// The profile half of the player family, on the same authenticated unified-message path the
+    /// published-file reads use. The default reports an unsupported operation, so a session that predates
+    /// this read keeps compiling and the player facade reports the read as missing instead of inventing a
+    /// persona.
+    fn player_link_details<'a>(
+        &'a self,
+        _account_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<sc_protocol::ProtoPlayerLinkDetails>, SessionError>> {
+        Box::pin(async { Err(unsupported_read("player_link_details")) })
+    }
+
+    /// Reads one App's playtime for the signed-in account through the player service (ADR 0032).
+    ///
+    /// The playtime half of the player family. The default reports an unsupported operation, so a session
+    /// that predates this read keeps compiling and the player facade reports the read as missing instead of
+    /// answering a zero playtime.
+    fn owned_games<'a>(
+        &'a self,
+        _app_id: u32,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoPlayerGetOwnedGamesResponse, SessionError>> {
+        Box::pin(async { Err(unsupported_read("owned_games")) })
+    }
+
     /// Reads whatever the peer has already sent, without sending anything.
     ///
     /// A heartbeat is a write, and a peer closes a connection whose socket is never drained, so a host that
@@ -1754,6 +1811,48 @@ impl WorkshopClient {
     }
 }
 
+/// A high-level player client over the provider-independent player seam (ADR 0032).
+///
+/// The two reads are the whole family. [`is_available`](Self::is_available) is the negotiation answer the
+/// ABI's player capability bit mirrors: an engine with no player plane reports the bit clear, and each call
+/// answers [`ContentError::Workshop`] with `Unsupported`, so a host can tell "this engine cannot answer"
+/// from "this account has no persona". Errors are the Workshop family's own taxonomy, reused rather than
+/// duplicated, because both families ride the same authenticated unified-message path.
+#[derive(Clone)]
+pub struct PlayerClient {
+    provider: Option<Arc<dyn PlayerProvider>>,
+    lifecycle: Arc<ControlPlaneLifecycle>,
+}
+
+impl PlayerClient {
+    /// Whether a player plane is installed on this engine.
+    pub fn is_available(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    /// Reads the public profiles of the requested accounts, in request order.
+    pub async fn profiles(&self, account_ids: &[u64]) -> Result<Vec<PlayerProfile>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.provider
+            .as_ref()
+            .ok_or_else(|| ContentError::Workshop(workshop_session::unsupported()))?
+            .profiles(account_ids)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    /// Reads one App's playtime for the signed-in account.
+    pub async fn playtime(&self, app_id: u32) -> Result<PlayerPlaytime, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.provider
+            .as_ref()
+            .ok_or_else(|| ContentError::Workshop(workshop_session::unsupported()))?
+            .playtime(app_id)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+}
+
 struct ControlPlaneLifecycle {
     closing: AtomicBool,
     provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
@@ -1787,6 +1886,7 @@ pub struct ContentEngine {
     stream_provider: Option<Arc<dyn StreamProvider>>,
     session_provider: Option<Arc<dyn SessionProvider>>,
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
+    player_provider: Option<Arc<dyn PlayerProvider>>,
     session_capabilities: Option<SessionCapabilityReport>,
     workshop_capabilities: Option<WorkshopCapabilityReport>,
     lifecycle: Arc<ControlPlaneLifecycle>,
@@ -1840,12 +1940,24 @@ impl ContentEngine {
         let workshop_capabilities = workshop_provider
             .as_ref()
             .map(|provider| provider.capabilities());
+        // The player facade follows the same rule: a host that asked for the session-backed one gets it
+        // here, after the session provider is known, and a separately supplied one wins.
+        let player_provider = match (options.player_provider, options.player_from_session) {
+            (Some(provider), _) => Some(provider),
+            (None, true) => options.session_provider.as_ref().map(|session| {
+                Arc::new(SessionPlayerProvider::new(Arc::new(
+                    SessionPlayerSource::new(Arc::clone(session)),
+                ))) as Arc<dyn PlayerProvider>
+            }),
+            (None, false) => None,
+        };
         Ok(Self {
             runtime,
             download_provider: options.download_provider,
             stream_provider: options.stream_provider,
             session_provider: options.session_provider,
             workshop_provider,
+            player_provider,
             session_capabilities,
             workshop_capabilities,
             lifecycle: Arc::new(ControlPlaneLifecycle {
@@ -1981,6 +2093,14 @@ impl ContentEngine {
         }
     }
 
+    /// Returns the player facade (ADR 0032).
+    pub fn player(&self) -> PlayerClient {
+        PlayerClient {
+            provider: self.player_provider.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
+        }
+    }
+
     /// Resolves a Workshop item to the content identity the download family consumes.
     ///
     /// The item's published-file details name the consumer App; the session's operational product-info read
@@ -2071,6 +2191,7 @@ impl fmt::Debug for ContentEngine {
             .field("stream_provider", &self.stream_provider.is_some())
             .field("session_provider", &self.session_provider.is_some())
             .field("workshop_provider", &self.workshop_provider.is_some())
+            .field("player_provider", &self.player_provider.is_some())
             .finish()
     }
 }

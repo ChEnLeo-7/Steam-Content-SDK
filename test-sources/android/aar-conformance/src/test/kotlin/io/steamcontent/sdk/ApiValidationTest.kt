@@ -98,4 +98,15 @@ class ApiValidationTest {
         assertEquals(9, WorkshopContentType.GAME_MANAGED_ITEM)
         assertEquals(4, WorkshopVisibility.PRIVATE)
     }
+
+    @Test
+    fun playerConstantsMatchTheCAbi() {
+        // The capability bit and the field ordinals ADR 0032 fixes. The four presence states are the
+        // frame's own vocabulary, so they share the Workshop numbers rather than opening a second space.
+        assertEquals(1L shl 7, EngineCapability.PLAYER)
+        assertEquals(1, PlayerProfileField.ACCOUNT_ID)
+        assertEquals(3, PlayerProfileField.AVATAR_HASH)
+        assertEquals(1, PlayerField.VALUE)
+        assertEquals(4, PlayerField.DENIED)
+    }
 }

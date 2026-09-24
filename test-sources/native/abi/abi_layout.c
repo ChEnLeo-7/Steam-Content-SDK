@@ -127,6 +127,30 @@ _Static_assert(offsetof(sc_workshop_field_value, value) == 24,
 _Static_assert(offsetof(sc_workshop_field_value, length) == 32,
                "sc_workshop_field_value.length offset changed");
 
+_Static_assert(sizeof(sc_player_field_value) == 40, "sc_player_field_value layout changed");
+_Static_assert(offsetof(sc_player_field_value, state) == 8,
+               "sc_player_field_value.state offset changed");
+_Static_assert(offsetof(sc_player_field_value, source) == 12,
+               "sc_player_field_value.source offset changed");
+_Static_assert(offsetof(sc_player_field_value, detail) == 16,
+               "sc_player_field_value.detail offset changed");
+_Static_assert(offsetof(sc_player_field_value, value) == 24,
+               "sc_player_field_value.value offset changed");
+_Static_assert(offsetof(sc_player_field_value, length) == 32,
+               "sc_player_field_value.length offset changed");
+
+_Static_assert(sizeof(sc_player_playtime_row) == 32, "sc_player_playtime_row layout changed");
+_Static_assert(offsetof(sc_player_playtime_row, app_id) == 8,
+               "sc_player_playtime_row.app_id offset changed");
+_Static_assert(offsetof(sc_player_playtime_row, present) == 12,
+               "sc_player_playtime_row.present offset changed");
+_Static_assert(offsetof(sc_player_playtime_row, playtime_forever_minutes) == 16,
+               "sc_player_playtime_row.playtime_forever_minutes offset changed");
+_Static_assert(offsetof(sc_player_playtime_row, playtime_2weeks_minutes) == 20,
+               "sc_player_playtime_row.playtime_2weeks_minutes offset changed");
+_Static_assert(offsetof(sc_player_playtime_row, last_played_unix_seconds) == 24,
+               "sc_player_playtime_row.last_played_unix_seconds offset changed");
+
 _Static_assert(sizeof(sc_workshop_capability_report) == 40, "sc_workshop_capabilities layout changed");
 _Static_assert(offsetof(sc_workshop_capability_report, provider) == 8,
                "sc_workshop_capabilities.provider offset changed");

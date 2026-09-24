@@ -87,9 +87,9 @@ const FEATURES = Object.freeze({
  * Engine capability bits, mirroring `SC_CAPABILITY_*`.
  *
  * The C ABI sets a bit only when the family is implemented and installed, so `DOWNLOAD_CONTROL`,
- * `RANGE_STREAM`, `SESSION`, and `WORKSHOP` stay clear until the engine actually has the provider
- * behind them. `SteamContentEngine.info()` reports the mask this engine answered with, and the entry
- * points report `UNSUPPORTED` when the matching capability is clear.
+ * `RANGE_STREAM`, `SESSION`, `WORKSHOP`, and `PLAYER` stay clear until the engine actually has the
+ * provider behind them. `SteamContentEngine.info()` reports the mask this engine answered with, and the
+ * entry points report `UNSUPPORTED` when the matching capability is clear.
  */
 const CAPABILITIES = Object.freeze({
   TASK_HANDLES: 1 << 0,
@@ -99,6 +99,7 @@ const CAPABILITIES = Object.freeze({
   DOWNLOAD_CONTROL: 1 << 4,
   RANGE_STREAM: 1 << 5,
   WORKSHOP: 1 << 6,
+  PLAYER: 1 << 7,
 });
 
 /**
@@ -295,6 +296,32 @@ const WORKSHOP_VISIBILITIES = Object.freeze({
   FRIENDS_ONLY: 3,
   PRIVATE: 4,
   UNLISTED: 5,
+});
+
+/**
+ * One profile's field ordinals, one-based and append-only, mirroring `SC_PLAYER_PROFILE_*` (ADR 0032).
+ *
+ * `ACCOUNT_ID` is a scalar and is read through `PlayerProfiles.field`, where it carries its number in
+ * `value`; `PERSONA_NAME` and `AVATAR_HASH` are text fields and are copied through
+ * `PlayerProfiles.text`. The avatar crosses this surface as the hash the service reported, never a URL.
+ */
+const PLAYER_PROFILE_FIELDS = Object.freeze({
+  ACCOUNT_ID: 1,
+  PERSONA_NAME: 2,
+  AVATAR_HASH: 3,
+});
+
+/**
+ * The presence state of a player field, mirroring the `SC_PLAYER_FIELD_*` ordinals (ADR 0032).
+ *
+ * This is the same four-number vocabulary `WORKSHOP_FIELD_STATES` publishes, so a host translates
+ * nothing between the two families, and `detail` keeps the same `UNSUPPORTED`/`DENIED` meaning.
+ */
+const PLAYER_FIELD_STATES = Object.freeze({
+  VALUE: 1,
+  UNKNOWN: 2,
+  UNSUPPORTED: 3,
+  DENIED: 4,
 });
 
 const DEFAULT_EVENT_CAPACITY = 64;
@@ -978,6 +1005,72 @@ class WorkshopPage {
 }
 
 /**
+ * A resolved set of player profiles, held until `close()` (ADR 0032).
+ *
+ * The set is resolved once and read one field at a time, so a field the service did not state keeps its
+ * own reading instead of becoming an empty string. `field(index, ordinal)` takes a
+ * `PLAYER_PROFILE_FIELDS` ordinal; the account identity is scalar and carries its number in `value`,
+ * while the persona and avatar hash are copied through `text(index, ordinal)`. The avatar crosses as
+ * its hash, never a URL.
+ */
+class PlayerProfiles {
+  #native;
+  #handle;
+
+  constructor(binding, handle) {
+    this.#native = binding;
+    this.#handle = handle;
+  }
+
+  /** How many profiles the resolved set holds, which bounds the profile index of every read. */
+  count() {
+    this.#requireOpen();
+    return this.#native.playerProfilesCount(this.#handle);
+  }
+
+  /** One field of one profile: its presence, source, and state detail; a scalar field carries `value`. */
+  field(index, ordinal) {
+    this.#requireOpen();
+    integer(index, "index", 0, MAX_U32);
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#native.playerProfileField(this.#handle, index, ordinal);
+  }
+
+  /**
+   * Copies one text field of one profile, or null when the field has no bytes.
+   *
+   * An absent field and an empty present one both have no bytes, so `field(index, ordinal)` is what
+   * distinguishes them through state and length. The account-identity ordinal is scalar and has no bytes.
+   */
+  text(index, ordinal) {
+    this.#requireOpen();
+    integer(index, "index", 0, MAX_U32);
+    integer(ordinal, "ordinal", 0, MAX_U32);
+    return this.#native.playerProfileTextCopy(this.#handle, index, ordinal);
+  }
+
+  /** Idempotently releases the native profile set. */
+  close() {
+    if (this.#handle === 0n) return;
+    const handle = this.#handle;
+    try {
+      this.#native.playerProfilesRelease(handle);
+    } catch (error) {
+      if (error.status !== STATUS.INVALID_HANDLE) throw error;
+    }
+    this.#handle = 0n;
+  }
+
+  #requireOpen() {
+    if (this.#handle !== 0n) return;
+    const error = new Error("player profiles are closed");
+    error.status = STATUS.CLOSED;
+    error.code = "CLOSED";
+    throw error;
+  }
+}
+
+/**
  * A session handle owned by an engine (ADR 0025).
  *
  * Commands are asynchronous: they return immediately, and their outcome arrives as a
@@ -1442,6 +1535,47 @@ class SteamContentEngine {
     );
   }
 
+  /**
+   * Resolves a bounded set of account profiles (ADR 0032), read through `PlayerProfiles`.
+   *
+   * `accountIds` are identities the host already knows, never credentials, and this binding only
+   * forwards them. The set is resolved when the handle is opened and held until it is closed. Throws
+   * `UNSUPPORTED` when the engine has no player plane, the same gate the Workshop family has, rather
+   * than answering with an empty profile set a host could mistake for "no persona".
+   */
+  openPlayerProfiles(accountIds) {
+    this.#requireOpen();
+    if (!Array.isArray(accountIds)) {
+      throw new TypeError("accountIds must be an array of account ids");
+    }
+    return new PlayerProfiles(
+      this.#native,
+      this.#native.playerProfilesOpen(
+        this.#handle,
+        accountIds.map((accountId) => u64(accountId, "accountId")),
+      ),
+    );
+  }
+
+  /**
+   * Reads one App's playtime for the signed-in account (ADR 0032).
+   *
+   * The caller never names the account: it is the session's own. `present` is separate from the
+   * counters, so `false` is "this account has no record for this App" while a `true` reading can still
+   * state zero minutes for every counter. Throws `UNSUPPORTED` when the engine has no player plane.
+   */
+  playerPlaytime(appId) {
+    this.#requireOpen();
+    const row = this.#native.playerPlaytimeRead(this.#handle, u64(appId, "appId"));
+    return {
+      appId: row.appId,
+      present: row.present !== 0,
+      playtimeForeverMinutes: row.playtimeForeverMinutes,
+      playtime2WeeksMinutes: row.playtime2WeeksMinutes,
+      lastPlayedUnixSeconds: row.lastPlayedUnixSeconds,
+    };
+  }
+
   poll(timeoutMs = 0) {
     this.#requireOpen();
     integer(timeoutMs, "timeoutMs", 0, MAX_POLL_TIMEOUT_MS);
@@ -1483,6 +1617,9 @@ module.exports = {
   MANIFEST_FILE_STATES,
   ManifestFileList,
   FEATURES,
+  PLAYER_FIELD_STATES,
+  PLAYER_PROFILE_FIELDS,
+  PlayerProfiles,
   PreviewStream,
   PreviewTask,
   RangeStream,

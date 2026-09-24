@@ -94,6 +94,12 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          */
         private const val WORKSHOP_RESOLVE_SLOTS: Int = 15
 
+        /**
+         * The slots one native playtime row carries, in the order the Kotlin binding reads them: app, present,
+         * forever minutes, two-week minutes, and the last-played instant.
+         */
+        private const val PLAYER_PLAYTIME_SLOTS: Int = 5
+
         @JvmStatic
         @JvmOverloads
         fun create(options: Options = Options()): SteamContentEngine {
@@ -304,6 +310,39 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     )
 
     /**
+     * One player profile field's presence, reporting source, and the state's detail (ADR 0032).
+     *
+     * The four presence states are the frame's own vocabulary, so [state] is a [PlayerField] ordinal that
+     * shares [WorkshopField]'s numbers and [source] is a [WorkshopSource] ordinal; [detail] keeps the same
+     * UNSUPPORTED/DENIED meaning the Workshop fields publish. [value] carries the scalar account identity and
+     * [length] carries a text field's byte length, which [PlayerProfiles.text] copies.
+     */
+    data class PlayerFieldValue(
+        val state: Long,
+        val source: Long,
+        val detail: Long,
+        val value: Long,
+        val length: Long,
+    )
+
+    /**
+     * One App's playtime for the signed-in account (ADR 0032).
+     *
+     * [present] is the answer to "does this account have a record for this App at all": it is false when the
+     * call completed with no row and true when the service returned one, even if every counter is zero, so
+     * "no record" stays distinct from "played zero minutes". [appId] is always the App the caller asked
+     * about. All three counters are zero when the record states none, and [lastPlayedUnixSeconds] is Unix
+     * seconds.
+     */
+    data class PlayerPlaytime(
+        val appId: Long,
+        val present: Boolean,
+        val playtimeForeverMinutes: Long,
+        val playtime2WeeksMinutes: Long,
+        val lastPlayedUnixSeconds: Long,
+    )
+
+    /**
      * What a resolved Workshop page reports about itself, apart from its items.
      *
      * [count] bounds the item index of every [WorkshopPage] read. [nextOffset] is the cursor a caller passes as
@@ -443,6 +482,43 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     /** Resolves the item a [WorkshopDetailsRequest] names. */
     @Synchronized
     fun openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult = openWorkshopItem(request.itemId)
+
+    /**
+     * Resolves a bounded set of account ids into a profile handle (ADR 0032), read one field at a time
+     * through [PlayerProfiles].
+     *
+     * The accounts are resolved once and held by the library until the profiles are closed. The player plane
+     * must be installed, so an engine without one throws [IllegalStateException] rather than answering with
+     * an empty profile set a caller could mistake for "no persona".
+     */
+    @Synchronized
+    fun openPlayerProfiles(accountIds: LongArray): PlayerProfiles {
+        require(accountIds.isNotEmpty()) { "a player profile read needs at least one account" }
+        val handle = NativeBindings.playerProfilesOpen(requireOpen(), accountIds)
+        check(handle > 0L) { "the native player profile read produced no handle" }
+        return PlayerProfiles(handle)
+    }
+
+    /**
+     * Reads one App's playtime for the signed-in account (ADR 0032).
+     *
+     * The account is the session's own; the caller never names one. [PlayerPlaytime.present] is separate from
+     * the counters, so "no record" stays distinct from "played zero minutes". An engine without a player
+     * plane throws [IllegalStateException].
+     */
+    @Synchronized
+    fun playerPlaytime(appId: Long): PlayerPlaytime {
+        require(appId > 0) { "a player playtime read needs a positive app" }
+        val values = NativeBindings.playerPlaytime(requireOpen(), appId)
+        check(values.size == PLAYER_PLAYTIME_SLOTS) { "the native player playtime answer is malformed" }
+        return PlayerPlaytime(
+            appId = values[0],
+            present = values[1] != 0L,
+            playtimeForeverMinutes = values[2],
+            playtime2WeeksMinutes = values[3],
+            lastPlayedUnixSeconds = values[4],
+        )
+    }
 
     /**
      * Resolves one Workshop item to the content identity a download accepts (ADR 0026).
@@ -883,6 +959,64 @@ class WorkshopResult internal constructor(@Volatile private var nativeHandle: Lo
 }
 
 /**
+ * One engine's resolved player profiles, held until [close] (ADR 0032).
+ *
+ * The profiles are resolved once and read one field at a time rather than flattened into one wide value, so a
+ * field the service did not state keeps its own reading instead of becoming an empty string. [field] reads a
+ * [PlayerProfileField] ordinal; [text] copies the two text ordinals through the frame's two-pass rule.
+ */
+class PlayerProfiles internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    /** How many profiles the resolved set holds, which bounds the index of every read. */
+    @Synchronized
+    fun count(): Int = NativeBindings.playerProfilesCount(requireOpen())
+
+    /**
+     * Reads one field of the profile at [index]; [ordinal] is a [PlayerProfileField] value.
+     *
+     * [PlayerProfileField.ACCOUNT_ID] is scalar and reports the account in
+     * [SteamContentEngine.PlayerFieldValue.value]; the two text ordinals report a byte length and are copied
+     * with [text]. An index outside [count] and an ordinal this release does not define are refused by the
+     * native layer.
+     */
+    @Synchronized
+    fun field(index: Int, ordinal: Int): SteamContentEngine.PlayerFieldValue {
+        val values = NativeBindings.playerProfileField(requireOpen(), index, ordinal)
+        return SteamContentEngine.PlayerFieldValue(
+            state = values[0],
+            source = values[1],
+            detail = values[2],
+            value = values[3],
+            length = values[4],
+        )
+    }
+
+    /**
+     * Copies one text field of the profile at [index]; [ordinal] is [PlayerProfileField.PERSONA_NAME] or
+     * [PlayerProfileField.AVATAR_HASH].
+     *
+     * Returns null when the copy produced no bytes, which is the reading for a field the service did not
+     * state. An empty present value also has no bytes, so [field] is what distinguishes the two through the
+     * field's own state and length. The avatar is copied as its hash, never a URL.
+     */
+    @Synchronized
+    fun text(index: Int, ordinal: Int): String? {
+        val bytes = NativeBindings.playerProfileTextCopy(requireOpen(), index, ordinal) ?: return null
+        return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+    }
+
+    @Synchronized
+    override fun close() {
+        if (nativeHandle != 0L) {
+            NativeBindings.playerProfilesRelease(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    private fun requireOpen(): Long =
+        nativeHandle.takeIf { it != 0L } ?: throw IllegalStateException("player profiles are closed")
+}
+
+/**
  * A resolved page of Workshop items, held until [close] (ADR 0029).
  *
  * A page holds either summaries or comments; the two item types have separate field spaces, so [field] and
@@ -1207,6 +1341,9 @@ object EngineCapability {
     const val DOWNLOAD_CONTROL: Long = 1L shl 4
     const val RANGE_STREAM: Long = 1L shl 5
     const val WORKSHOP: Long = 1L shl 6
+
+    /** Set only when a session-backed player plane is installed (ADR 0032). */
+    const val PLAYER: Long = 1L shl 7
 }
 
 /**
@@ -1276,6 +1413,32 @@ object WorkshopIdentityField {
 
 /** The presence state of a Workshop field, mirroring the C ordinals (ADR 0029). */
 object WorkshopField {
+    const val VALUE: Int = 1
+    const val UNKNOWN: Int = 2
+    const val UNSUPPORTED: Int = 3
+    const val DENIED: Int = 4
+}
+
+/**
+ * One resolved profile's field ordinals, one-based and append-only (ADR 0032).
+ *
+ * [ACCOUNT_ID] is a scalar carried in [SteamContentEngine.PlayerFieldValue.value]; the other two are text
+ * fields, read through [PlayerProfiles.text].
+ */
+object PlayerProfileField {
+    const val ACCOUNT_ID: Int = 1
+    const val PERSONA_NAME: Int = 2
+    const val AVATAR_HASH: Int = 3
+}
+
+/**
+ * The presence state of one player profile field, mirroring the C ordinals (ADR 0032).
+ *
+ * The four states are the frame's own vocabulary and share [WorkshopField]'s numbers, so a host translates
+ * nothing between the two families. `source` is the same [WorkshopSource] space and `detail` keeps the same
+ * UNSUPPORTED/DENIED meaning.
+ */
+object PlayerField {
     const val VALUE: Int = 1
     const val UNKNOWN: Int = 2
     const val UNSUPPORTED: Int = 3
@@ -1635,6 +1798,12 @@ internal object NativeBindings {
     @JvmSynthetic external fun workshopPageCommentField(page: Long, index: Int, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopPageCommentTextCopy(page: Long, index: Int, fieldOrdinal: Int): ByteArray?
     @JvmSynthetic external fun workshopPageRelease(page: Long)
+    @JvmSynthetic external fun playerProfilesOpen(engine: Long, accountIds: LongArray): Long
+    @JvmSynthetic external fun playerProfilesCount(handle: Long): Int
+    @JvmSynthetic external fun playerProfileField(handle: Long, index: Int, ordinal: Int): LongArray
+    @JvmSynthetic external fun playerProfileTextCopy(handle: Long, index: Int, ordinal: Int): ByteArray?
+    @JvmSynthetic external fun playerProfilesRelease(handle: Long)
+    @JvmSynthetic external fun playerPlaytime(engine: Long, appId: Long): LongArray
     @JvmSynthetic external fun streamCreate(bytes: ByteArray): Long
     @JvmSynthetic external fun streamOpen(
         engine: Long,

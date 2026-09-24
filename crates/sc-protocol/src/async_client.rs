@@ -13,7 +13,9 @@ use super::{
     ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
     ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
-    ProtoPicsProductPackageInfoRequest, ProtoPublishedFileCanSubscribeRequest,
+    ProtoPicsProductPackageInfoRequest, ProtoPlayerGetOwnedGamesRequest,
+    ProtoPlayerGetOwnedGamesResponse, ProtoPlayerGetPlayerLinkDetailsRequest,
+    ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileCanSubscribeRequest,
     ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
     ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
@@ -2117,6 +2119,62 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             )
             .await?;
         Ok(ProtoCommunityPostCommentToThreadResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Reads one or more accounts' public profiles through `Player.GetPlayerLinkDetails#1`.
+    ///
+    /// This is the profile half of the player family (ADR 0032): the approved schema route records
+    /// `steam/steammessages_player.steamclient.proto` for it. The request and response are the bounded
+    /// codecs in `sc-proto`; this function owns only the method name, the framing family, and the
+    /// correlation, so a schema change is reviewed in one place. The response carries a public and a
+    /// private half per account, and the codec models only the public one - the SDK never reads or
+    /// returns account-private data.
+    pub async fn player_link_details(
+        &mut self,
+        request: &ProtoPlayerGetPlayerLinkDetailsRequest,
+    ) -> Result<ProtoPlayerGetPlayerLinkDetailsResponse, AsyncCmClientError> {
+        if request.steam_ids.is_empty() {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "Player.GetPlayerLinkDetails#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPlayerGetPlayerLinkDetailsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Reads one App's playtime for one account through `Player.GetOwnedGames#1`.
+    ///
+    /// This is the playtime half of the player family (ADR 0032). The request is filtered to the App the
+    /// caller asks about, so the response is one row or none; the caller owns the account, the
+    /// played-free-games flag, and the filter. The request and response are the bounded codecs in
+    /// `sc-proto`, and the status counters this service returns are not part of the read.
+    pub async fn player_owned_games(
+        &mut self,
+        request: &ProtoPlayerGetOwnedGamesRequest,
+    ) -> Result<ProtoPlayerGetOwnedGamesResponse, AsyncCmClientError> {
+        if request.steam_id == 0 || request.app_ids_filter.is_empty() {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "Player.GetOwnedGames#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPlayerGetOwnedGamesResponse::decode(
             &response.body,
             self.config.proto_limits,
         )?)

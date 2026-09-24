@@ -14,6 +14,8 @@ use std::io::Read;
 
 mod community;
 
+mod player;
+
 mod published_file;
 
 pub mod generated {
@@ -27,6 +29,14 @@ pub use community::{
     CommunityComment, CommunityGetCommentThreadRequest, CommunityGetCommentThreadResponse,
     CommunityPostCommentToThreadRequest, CommunityPostCommentToThreadResponse,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+};
+
+/// The player family's bounded codecs (ADR 0032). Hand-written constants trace to the locked
+/// `steam/steammessages_player.steamclient.proto`, exactly as the community read's do.
+pub use player::{
+    PlayerAccountPublicData, PlayerGetOwnedGamesRequest, PlayerGetOwnedGamesResponse,
+    PlayerGetPlayerLinkDetailsRequest, PlayerGetPlayerLinkDetailsResponse, PlayerLinkDetails,
+    PlayerOwnedGame,
 };
 
 /// Builds the bounded Steam `MessageObject` machine identity used by `CMsgClientLogon.machine_id`.

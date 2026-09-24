@@ -86,7 +86,7 @@ fn comment_oldest_first(sort: CommentSort) -> bool {
 }
 
 /// Maps one published-file failure onto the seam's error.
-fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
+pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
     match error.cause {
         AccountContentProbeCause::RemoteClosed
         | AccountContentProbeCause::ReadTimeout
@@ -118,7 +118,7 @@ fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
 }
 
 /// The error an operation this provider does not implement reports.
-fn unsupported() -> WorkshopError {
+pub(crate) fn unsupported() -> WorkshopError {
     WorkshopError::new(
         WorkshopErrorCode::Unsupported,
         "this provider does not implement the operation",
@@ -143,7 +143,7 @@ impl SessionPublishedFileSource {
 }
 
 /// The typed rejection one session-level failure becomes for the seam.
-fn probe_error(error: crate::SessionError) -> AccountContentProbeError {
+pub(crate) fn probe_error(error: crate::SessionError) -> AccountContentProbeError {
     let cause = match error {
         crate::SessionError::NotConnected { .. } | crate::SessionError::Closed => {
             AccountContentProbeCause::TransportOther

@@ -407,15 +407,16 @@ static jlongArray field_value_array(JNIEnv* env, const sc_workshop_field_value* 
   return result;
 }
 
-/* Which Workshop text copy a measured read goes through. The five calls share the frame's two-pass rule, so
-   the measure/allocate/copy path is written once. The two tag copies take the tag index in the ordinal slot
-   and, for a page item, the item index in the index slot. */
+/* Which text copy a measured read goes through, Workshop and player alike. These calls share the frame's
+   two-pass rule, so the measure/allocate/copy path is written once. The two tag copies take the tag index in
+   the ordinal slot and, for a page item, the item index in the index slot. */
 enum text_copy_kind {
   TEXT_COPY_RESULT,
   TEXT_COPY_PAGE_SUMMARY,
   TEXT_COPY_PAGE_COMMENT,
   TEXT_COPY_RESULT_TAG,
   TEXT_COPY_PAGE_TAG,
+  TEXT_COPY_PLAYER_PROFILE,
 };
 
 static sc_status text_copy_call(enum text_copy_kind kind, uint64_t handle, uint32_t index,
@@ -431,6 +432,8 @@ static sc_status text_copy_call(enum text_copy_kind kind, uint64_t handle, uint3
     case TEXT_COPY_PAGE_TAG:
       return sc_workshop_page_tag_text_copy(handle, index, field_ordinal, buffer, capacity,
                                             out_length);
+    case TEXT_COPY_PLAYER_PROFILE:
+      return sc_player_profile_text_copy(handle, index, field_ordinal, buffer, capacity, out_length);
     default:
       return sc_workshop_page_comment_text_copy(handle, index, field_ordinal, buffer, capacity,
                                                 out_length);
@@ -1737,4 +1740,151 @@ Java_io_steamcontent_sdk_NativeBindings_taskRelease(JNIEnv* env, jobject instanc
   }
   sc_status status = sc_task_release((sc_task_handle)task);
   if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+/* The player family (ADR 0032): the two readings the Workshop family cannot answer. Each call validates its
+   own handles and indices, maps a typed status to the same IllegalArgumentException/IllegalStateException
+   split the rest of the frame uses, and answers NULL (or zero) only after the exception is pending. */
+
+/* The five slots one player profile field read answers with. */
+static jlongArray player_field_value_array(JNIEnv* env, const sc_player_field_value* value) {
+  jlong values[5] = {(jlong)value->state,  (jlong)value->source, (jlong)value->detail,
+                     (jlong)value->value,  (jlong)value->length};
+  jlongArray result = (*env)->NewLongArray(env, 5);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+  return result;
+}
+
+/* Copies a caller-supplied account-id array into native memory, so the SDK borrows it only for the call. A
+   profile read always needs at least one non-zero account, so a null or empty array is left for the ABI to
+   refuse rather than treated as "no filter" the way the Workshop content-type list is. */
+static int copy_account_ids(JNIEnv* env, jlongArray values, uint64_t** out_values, size_t* out_count) {
+  *out_values = NULL;
+  *out_count = 0;
+  if (values == NULL) return 1;
+  jsize length = (*env)->GetArrayLength(env, values);
+  if (length <= 0) return 1;
+  uint64_t* buffer = malloc((size_t)length * sizeof(uint64_t));
+  if (buffer == NULL) {
+    throw_exception(env, "java/lang/OutOfMemoryError", "player account id list");
+    return 0;
+  }
+  (*env)->GetLongArrayRegion(env, values, 0, length, (jlong*)buffer);
+  if ((*env)->ExceptionCheck(env)) {
+    free(buffer);
+    return 0;
+  }
+  *out_values = buffer;
+  *out_count = (size_t)length;
+  return 1;
+}
+
+/* Resolves a bounded set of account ids into a profile handle. An engine without a player plane answers
+   SC_STATUS_UNSUPPORTED, which the shim maps to the same IllegalStateException the Workshop family uses. */
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerProfilesOpen(JNIEnv* env, jobject instance, jlong engine,
+                                                           jlongArray account_ids) {
+  (void)instance;
+  if (engine <= 0) {
+    throw_argument(env, "a player profile read needs a positive engine");
+    return 0;
+  }
+  uint64_t* accounts = NULL;
+  size_t account_count = 0;
+  if (!copy_account_ids(env, account_ids, &accounts, &account_count)) return 0;
+  sc_player_profiles_handle handle = 0;
+  sc_status status =
+      sc_player_profiles_open((sc_engine_handle)engine, accounts, account_count, &handle);
+  free(accounts);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)handle;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerProfilesCount(JNIEnv* env, jobject instance, jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "player profiles handle must be positive");
+    return -1;
+  }
+  uint32_t count = 0;
+  sc_status status = sc_player_profiles_count((sc_player_profiles_handle)handle, &count);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return -1;
+  }
+  return (jint)count;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerProfileField(JNIEnv* env, jobject instance, jlong handle,
+                                                           jint index, jint ordinal) {
+  (void)instance;
+  if (handle <= 0 || index < 0 || ordinal <= 0) {
+    throw_argument(env, "a player profile field read needs a positive handle and ordinal");
+    return NULL;
+  }
+  sc_player_field_value value = {0};
+  value.struct_size = (uint32_t)sizeof(value);
+  sc_status status = sc_player_profile_field_read((sc_player_profiles_handle)handle, (uint32_t)index,
+                                                  (uint32_t)ordinal, &value);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  return player_field_value_array(env, &value);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerProfileTextCopy(JNIEnv* env, jobject instance,
+                                                              jlong handle, jint index, jint ordinal) {
+  (void)instance;
+  if (handle <= 0 || index < 0 || ordinal <= 0) {
+    throw_argument(env, "a player profile text copy needs a positive handle and ordinal");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_PLAYER_PROFILE, (uint64_t)handle, (uint32_t)index,
+                   (uint32_t)ordinal);
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerProfilesRelease(JNIEnv* env, jobject instance,
+                                                              jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "player profiles handle must be positive");
+    return;
+  }
+  sc_status status = sc_player_profiles_release((sc_player_profiles_handle)handle);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+/* Reads one App's playtime for the signed-in account into the five slots the Kotlin binding reads: app,
+   present, forever minutes, two-week minutes, and the last-played instant. `present` is separate from the
+   counters so "no record" stays distinct from "played zero minutes". */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_playerPlaytime(JNIEnv* env, jobject instance, jlong engine,
+                                                       jlong app_id) {
+  (void)instance;
+  if (engine <= 0 || app_id <= 0) {
+    throw_argument(env, "a player playtime read needs a positive engine and app");
+    return NULL;
+  }
+  sc_player_playtime_row row = {0};
+  row.struct_size = (uint32_t)sizeof(row);
+  sc_status status = sc_player_playtime_read((sc_engine_handle)engine, (uint64_t)app_id, &row);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[5] = {(jlong)row.app_id, (jlong)row.present, (jlong)row.playtime_forever_minutes,
+                     (jlong)row.playtime_2weeks_minutes, (jlong)row.last_played_unix_seconds};
+  jlongArray result = (*env)->NewLongArray(env, 5);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+  return result;
 }

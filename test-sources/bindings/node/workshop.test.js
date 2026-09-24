@@ -79,7 +79,8 @@ test("the Workshop ordinal spaces are contiguous, append-only, and frozen", () =
   assert.equal(Object.values(WORKSHOP_OPERATIONS).length, 8);
   assert.equal(WORKSHOP_OPERATIONS.RESOLVE, 1 << 7);
   Object.values(CAPABILITIES).forEach((bit, index) => assert.equal(bit, 1 << index));
-  assert.equal(Object.values(CAPABILITIES).length, 7);
+  // Seven Workshop-era families plus the player bit the player family adds.
+  assert.equal(Object.values(CAPABILITIES).length, 8);
   Object.values(FEATURES).forEach((bit, index) => assert.equal(bit, 1 << index));
   assert.equal(Object.values(FEATURES).length, 3);
 

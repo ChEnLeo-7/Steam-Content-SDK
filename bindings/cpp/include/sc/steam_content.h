@@ -21,12 +21,13 @@ typedef uint64_t sc_session_handle;
 typedef uint64_t sc_task_handle;
 typedef uint64_t sc_stream_handle;
 typedef uint64_t sc_manifest_list_handle;
+typedef uint64_t sc_player_profiles_handle;
 
 typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 18,
+  SC_ABI_MINOR = 19,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -56,6 +57,9 @@ enum {
   SC_CAPABILITY_DOWNLOAD_CONTROL = 1u << 4,
   SC_CAPABILITY_RANGE_STREAM = 1u << 5,
   SC_CAPABILITY_WORKSHOP = 1u << 6,
+  /* Set only when a session-backed player plane is installed (ADR 0032). A host that finds it clear reports
+     unsupported instead of reading an empty persona. */
+  SC_CAPABILITY_PLAYER = 1u << 7,
 };
 /* How an engine obtains a session (ADR 0025). */
 enum {
@@ -769,6 +773,88 @@ SC_API sc_status sc_workshop_set_subscribed(sc_engine_handle engine,
 SC_API sc_status sc_workshop_set_favorited(sc_engine_handle engine,
                                            const sc_workshop_interaction_request* request,
                                            sc_workshop_interaction_state* out);
+
+/* The player family (ADR 0032): the two readings the Workshop family cannot answer. Both ride the same
+   authenticated unified-message path the Workshop reads use, and both are reported through the engine's
+   SC_CAPABILITY_PLAYER bit, which is set only when a player plane is installed. */
+
+/* Profile field ordinals, one-based and append-only. SC_PLAYER_PROFILE_ACCOUNT_ID is a scalar carried in
+   `value`; the other two are text fields, read through sc_player_profile_text_copy. */
+enum {
+  SC_PLAYER_PROFILE_ACCOUNT_ID = 1,
+  SC_PLAYER_PROFILE_PERSONA_NAME = 2,
+  SC_PLAYER_PROFILE_AVATAR_HASH = 3,
+};
+
+/* The presence vocabulary is the frame's own four states: these are the player spelling of the same numbers
+   SC_WORKSHOP_FIELD_* publishes, so a host translates nothing between the two families. `source` is the same
+   SC_WORKSHOP_SOURCE_* space, and `detail` keeps the same UNSUPPORTED/DENIED meaning. */
+enum {
+  SC_PLAYER_FIELD_VALUE = SC_WORKSHOP_FIELD_VALUE,
+  SC_PLAYER_FIELD_UNKNOWN = SC_WORKSHOP_FIELD_UNKNOWN,
+  SC_PLAYER_FIELD_UNSUPPORTED = SC_WORKSHOP_FIELD_UNSUPPORTED,
+  SC_PLAYER_FIELD_DENIED = SC_WORKSHOP_FIELD_DENIED,
+};
+
+/* One field of one resolved profile: its state, its reporting source, and the state's detail. `state` is an
+   SC_PLAYER_FIELD_* ordinal and `source` a SC_WORKSHOP_SOURCE_* ordinal. `value` carries the scalar account
+   identity and is zero for a text field, whose byte length is in `length`; a text field is read with
+   sc_player_profile_text_copy. */
+typedef struct sc_player_field_value {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t state;
+  uint32_t source;
+  uint32_t detail;
+  uint32_t reserved2;
+  uint64_t value;
+  uint64_t length;
+} sc_player_field_value;
+
+/* One App's playtime for the signed-in account. `present` is the answer to "does this account have a record
+   for this App at all": it is 0 when the call completed with no row, and 1 when the service returned a row,
+   even if every counter is zero. This is separate from the counters because the status set has no not-found
+   value. `app_id` is always the App the caller asked about. All three counters are zero when the record
+   states none, and `last_played_unix_seconds` is Unix seconds. */
+typedef struct sc_player_playtime_row {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint32_t app_id;
+  uint32_t present;
+  uint32_t playtime_forever_minutes;
+  uint32_t playtime_2weeks_minutes;
+  uint32_t last_played_unix_seconds;
+  uint32_t reserved1;
+} sc_player_playtime_row;
+
+/* Resolves a bounded set of account ids into a process-local profile handle, read one field at a time with
+   sc_player_profile_field_read / sc_player_profile_text_copy. `account_ids` is an array of `account_count`
+   identities, all non-zero; a zero count, a zero identity, or more than the SDK's ceiling is a caller error.
+   Reports SC_STATUS_UNSUPPORTED when the engine has no player plane, so a host that found SC_CAPABILITY_PLAYER
+   clear does not mistake an empty profile set for "no persona". The handle is a child of the engine and is
+   retired by sc_player_profiles_release or by releasing the engine. */
+SC_API sc_status sc_player_profiles_open(sc_engine_handle engine, const uint64_t* account_ids,
+                                         size_t account_count, sc_player_profiles_handle* out_handle);
+/* Reports how many profiles a resolved handle holds, which bounds the index of every field read. */
+SC_API sc_status sc_player_profiles_count(sc_player_profiles_handle handle, uint32_t* out_count);
+/* Reads one SC_PLAYER_PROFILE_* field of one resolved profile. An index outside the handle's count and an
+   ordinal this release does not define are caller errors. */
+SC_API sc_status sc_player_profile_field_read(sc_player_profiles_handle handle, uint32_t index,
+                                              uint32_t ordinal, sc_player_field_value* out);
+/* Copies one text field of one resolved profile through the frame's two-pass rule: capacity zero with a null
+   buffer writes the byte length and answers SC_STATUS_INVALID_ARGUMENT, a smaller buffer loses nothing
+   silently, and a buffer of at least the reported length succeeds. The account-identity ordinal is scalar and
+   is refused. The avatar is copied as its hash, never a URL. */
+SC_API sc_status sc_player_profile_text_copy(sc_player_profiles_handle handle, uint32_t index,
+                                             uint32_t ordinal, uint8_t* out, size_t capacity,
+                                             uint64_t* out_length);
+/* Retires a resolved profile set. Repeating release reports SC_STATUS_INVALID_HANDLE. */
+SC_API sc_status sc_player_profiles_release(sc_player_profiles_handle handle);
+/* Reads one App's playtime for the signed-in account into a caller-owned row. The caller never names the
+   account: it is the session's own. Reports SC_STATUS_UNSUPPORTED when the engine has no player plane, and a
+   caller error for a null output, a short struct, or a zero App. */
+SC_API sc_status sc_player_playtime_read(sc_engine_handle engine, uint64_t app_id,
+                                         sc_player_playtime_row* out_row);
 
 /* Versioned request for one depot-backed range stream. The whole struct is required: a caller either knows this
    family or does not call it. The named file must be one the decoded manifest describes, and the engine must
