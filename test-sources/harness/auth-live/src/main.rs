@@ -2566,9 +2566,11 @@ unsafe fn abi_open_engine(
 /// this is what turns `InvalidArgument` into a diagnosis.
 fn abi_library_error() -> String {
     let mut length = 0_usize;
+    // A zero-capacity, null-buffer call is the sizing pass. It answers with the required length and
+    // reports `InvalidArgument`, because it copied nothing - not `BufferTooSmall`.
     let status =
         unsafe { sc_content_ffi::sc_last_error_message(std::ptr::null_mut(), 0, &mut length) };
-    if status != ScStatus::Ok && status != ScStatus::BufferTooSmall {
+    if status != ScStatus::InvalidArgument && status != ScStatus::Ok {
         return String::new();
     }
     if length == 0 {
