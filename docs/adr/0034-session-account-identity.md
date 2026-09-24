@@ -32,6 +32,11 @@ The session reports the signed-in account's id, and nothing else about it.
 - The family gains `sc_session_account_id(session, out_account_id)`, which writes the account's Steam id as
   a `u64` and answers `SC_STATUS_OK` with `0` written when no account is signed in. A zero is "nobody",
   never an account, because Steam ids are never zero.
+- The value already exists inside the engine: `sc-content`'s `AccountIdentity` holds the SteamID64 Steam
+  reported in the logon response, alongside the profile name, and its own documentation states that neither
+  value is a credential
+  (`crates/sc-content/src/account_session.rs`, `identity_from_logon`). This change exposes the id through the
+  session family; it does not make the engine learn anything new, and it does not read the refresh token.
 - The AAR exposes it as `SteamSession.accountId(): Long`, documented as an identifier, not a credential. The
   Node binding follows in the same change (ADR 0024).
 - It reports only the account id: no token, no expiry, no persona, no avatar, no account name. The id is an
