@@ -19,6 +19,26 @@ row still needs its parity reading.
 
 Five Kotlin files import kSteam today, all named above.
 
+## Android: SDK capability gaps that block those rows
+
+The rows above are not only an adapter problem. Read against the SDK as it stands (ABI minor 16, AAR
+preview 0.1.18), five product-visible capabilities have no SDK entry point, so their Android callers
+cannot move off kSteam or `wallhub-rust` yet.
+
+| Product capability | Android caller | SDK state | Smallest addition |
+| --- | --- | --- | --- |
+| Workshop comment list | `KSteamSessionRepository.getAuthenticatedComments`, used at `CommunityWorkshopRepository.kt:184` | the AAR's `workshopComments` and the FFI's `sc_workshop_comments` exist, but the real provider returns `unsupported()` (`../crates/sc-content/src/workshop_session.rs:479`) | `PublishedFile.GetComments#1` behind the existing `PublishedFileSource` seam, so the exported FFI starts working - no ABI change |
+| Posting a comment | `WorkshopDetailViewModel.kt:356` | no comment write in the FFI's 67 exports | `PublishedFile.PostComment#1` plus one FFI function - ABI minor |
+| Author persona name and per-app playtime | `LibraryScreen.kt:585`, `ProfileScreen.kt:59` (`getAppPlaytime`) | no `Player.*` method exists: the runtime calls six `PublishedFile.*` methods and nothing else | `Player.GetPlayerSummaries#1` and `Player.GetOwnedGames#1` as a new player family |
+| Collection children | `SteamDiscoverCollectionResolver.kt:54` | the details response carries no children list (`../crates/sc-proto/src/published_file.rs`) | extend the details request/response, or add `PublishedFile.GetCollectionDetails#1` |
+| ETC2 RGBA compression | `TexMobileConverter.kt:602` through `WallHubRust.compressEtc2Rgba`, on the production scene-conversion path (`FormalWorkshopConversionWorker` -> `WorkshopConverter.convertScene` -> `convertToEtc2File`) | no texture or ETC2 capability in the SDK, in Rust or in the Kotlin bindings | move the vendored etcpak C++ (`wallhub-rust/native/`, BSD-style per `ETCPAK-LICENSE.txt`) behind a new SDK family |
+
+Two consequences for the order. First, the four Steam-side rows are additive per ADR 0024 and need no
+change to an existing exported signature, so they can land before the device cycle and keep the session,
+content, and range evidence already gathered valid. Second, the ETC2 row is the only one that adds a C++
+compilation step to the SDK, so it carries the supply-chain and cross-platform build review, not just a
+protocol implementation.
+
 ## Webview: the bundled .NET child process
 
 | Row | What it is | Parity needed before deletion |
