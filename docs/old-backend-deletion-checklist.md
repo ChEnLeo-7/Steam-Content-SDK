@@ -31,13 +31,26 @@ cannot move off kSteam or `wallhub-rust` yet.
 | Posting a comment | `WorkshopDetailViewModel.kt:356` | no comment write in the FFI's 67 exports | `PublishedFile.PostComment#1` plus one FFI function - ABI minor |
 | Author persona name and per-app playtime | `LibraryScreen.kt:585`, `ProfileScreen.kt:59` (`getAppPlaytime`) | no `Player.*` method exists: the runtime calls six `PublishedFile.*` methods and nothing else | `Player.GetPlayerSummaries#1` and `Player.GetOwnedGames#1` as a new player family |
 | Collection children | `SteamDiscoverCollectionResolver.kt:54` | the details response carries no children list (`../crates/sc-proto/src/published_file.rs`) | extend the details request/response, or add `PublishedFile.GetCollectionDetails#1` |
-| ETC2 RGBA compression | `TexMobileConverter.kt:602` through `WallHubRust.compressEtc2Rgba`, on the production scene-conversion path (`FormalWorkshopConversionWorker` -> `WorkshopConverter.convertScene` -> `convertToEtc2File`) | no texture or ETC2 capability in the SDK, in Rust or in the Kotlin bindings | move the vendored etcpak C++ (`wallhub-rust/native/`, BSD-style per `ETCPAK-LICENSE.txt`) behind a new SDK family |
+| ETC2 RGBA compression | `TexMobileConverter.kt:602` through `WallHubRust.compressEtc2Rgba`, on the production scene-conversion path (`FormalWorkshopConversionWorker` -> `WorkshopConverter.convertScene` -> `convertToEtc2File`) | no texture or ETC2 capability in the SDK, and ADR 0020 says there should not be one | none in the SDK: the encoder leaves `wallhub-rust` for the product's own adapter, and only the depot and crypto parts of that crate are answered by the SDK |
 
-Two consequences for the order. First, the four Steam-side rows are additive per ADR 0024 and need no
-change to an existing exported signature, so they can land before the device cycle and keep the session,
-content, and range evidence already gathered valid. Second, the ETC2 row is the only one that adds a C++
-compilation step to the SDK, so it carries the supply-chain and cross-platform build review, not just a
-protocol implementation.
+The ETC2 row is deliberately not an SDK row. ADR 0020 keeps "Android-specific MPKG/ETC2 conversion" as a
+platform/product adapter, while forbidding either platform from owning a second Steam, authorization,
+Manifest, CDN, download-recovery, or Range-cache backend. So `wallhub-rust` splits: its chunk
+verify/decode/download, crypto, and compression are already served by `SteamContentSdkDepotDownloader` and
+the SDK's chunk primitives, and its one product-format primitive (the vendored etcpak encoder under
+`wallhub-rust/native/`, BSD-style per `ETCPAK-LICENSE.txt`) is a product adapter that has to live in the
+app rather than gain a new SDK family. Nothing in this section adds C++ compilation to this workspace.
+
+For the other rows, the Steam side stays with the SDK, but the persona and playtime row is worth stating
+carefully: ADR 0020's capability list names Workshop search, details, comments, subscriptions, favorites,
+and personal lists, and does not name player summaries or owned-games playtime. Those readings are still
+Steam protocol, so the same ADR's "neither platform may own a second Steam protocol" keeps them out of the
+app; the choice is between an additive player family and dropping the reading from the product, and it is
+an operator-visible capability decision rather than an implementation detail.
+
+The four Steam-side rows are additive per ADR 0024 and need no change to an existing exported signature, so
+they can land before the device cycle and keep the session, content, and range evidence already gathered
+valid.
 
 ## Webview: the bundled .NET child process
 
