@@ -51,7 +51,7 @@ reads.
 - **Comment write.** `Community.PostCommentToThread#1` - the write half of the thread family the comments
   read already uses - behind `sc_workshop_post_comment(engine, item_id, owner_id, text_ptr, text_len)`. It
   is a new operation, so it takes the next free operation bit, `workshop_capability::POST_COMMENT = 1 << 8`,
-  and joins `KNOWN` and `ABI_OPERATIONS` in the release that lands the call. A non-numeric owner id is
+  and joins `KNOWN` and `ABI_OPERATIONS` in the release that lands the call. The core's capability matrix gains the matching `PostComment` entry in the same change, because a host gates a write on `provider & abi` and an operation the provider never advertises is unreachable. A non-numeric owner id is
   `SC_STATUS_INVALID_ARGUMENT`, not a guessed account.
 - The three reads need no operation bit of their own: the field reading already answers whether a value is
   present, unknown, or absent, and a host that sees `absent` for a tag string is being told the truth about

@@ -58,7 +58,7 @@ The SDK exposes a **player family** with exactly the two readings the product ne
   a product rule, exactly as it is on the old path.
 - The family is one capability bit (`capability::PLAYER`, the next free bit after the Workshop family),
   set only when the session-backed player plane is installed, so a host that finds it clear reports
-  unsupported instead of reading an empty persona. The ABI minor moves 16 -> 17 (ADR 0024) and the
+  unsupported instead of reading an empty persona. The ABI minor moves 18 -> 19 (ADR 0024) and the
   Kotlin and Node bindings follow in the same change.
 - Live readings stay redacted under ADR 0020: a persona name, an avatar hash, or a playtime figure from
   a real account is never printed into a log, a fixture, or a report.
