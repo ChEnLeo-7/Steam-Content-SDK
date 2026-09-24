@@ -5,7 +5,7 @@ use sc_transport::{Header, InMemoryByteSource, Response};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -872,6 +872,7 @@ mod tests {
     use crate::{ByteRange, ProxyPolicy, Secret};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use sc_transport::{BodyLimits, RequestDeadlines};
+    use std::net::Ipv4Addr;
     use std::sync::{mpsc, Mutex};
     use std::thread;
 

@@ -2527,7 +2527,7 @@ unsafe fn abi_open_engine(
     let mut engine = 0_u64;
     let status = sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine);
     if status != ScStatus::Ok {
-        return Err(format!("engine creation failed: {status:?}").into());
+        return Err(format!("engine creation failed: {status:?} ({})", abi_library_error()).into());
     }
     let mut info = ScEngineInfo {
         struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
@@ -2535,12 +2535,12 @@ unsafe fn abi_open_engine(
     };
     let status = sc_content_ffi::sc_engine_get_info(engine, &mut info);
     if status != ScStatus::Ok {
-        return Err(format!("engine info failed: {status:?}").into());
+        return Err(format!("engine info failed: {status:?} ({})", abi_library_error()).into());
     }
     let mut session = 0_u64;
     let status = sc_content_ffi::sc_session_create(engine, &mut session);
     if status != ScStatus::Ok {
-        return Err(format!("session creation failed: {status:?}").into());
+        return Err(format!("session creation failed: {status:?} ({})", abi_library_error()).into());
     }
     let mut capabilities = ScSessionCapabilities {
         struct_size: std::mem::size_of::<ScSessionCapabilities>() as u32,
@@ -2548,7 +2548,7 @@ unsafe fn abi_open_engine(
     };
     let status = sc_content_ffi::sc_session_get_capabilities(session, &mut capabilities);
     if status != ScStatus::Ok {
-        return Err(format!("session capabilities failed: {status:?}").into());
+        return Err(format!("session capabilities failed: {status:?} ({})", abi_library_error()).into());
     }
     println!(
         "SC_SESSION_ABI_ENGINE session_capability={} engine_state={} available={:#x} known={:#x}",
@@ -2558,6 +2558,32 @@ unsafe fn abi_open_engine(
         capabilities.known,
     );
     Ok((engine, session, capabilities.available))
+}
+
+/// Reads the library's redacted last-error message.
+///
+/// Every ABI failure sets one, and a bare status word says nothing about which argument was refused -
+/// this is what turns `InvalidArgument` into a diagnosis.
+fn abi_library_error() -> String {
+    let mut length = 0_usize;
+    let status =
+        unsafe { sc_content_ffi::sc_last_error_message(std::ptr::null_mut(), 0, &mut length) };
+    if status != ScStatus::Ok && status != ScStatus::BufferTooSmall {
+        return String::new();
+    }
+    if length == 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0_u8; length];
+    let mut written = 0_usize;
+    let status = unsafe {
+        sc_content_ffi::sc_last_error_message(buffer.as_mut_ptr(), buffer.len(), &mut written)
+    };
+    if status != ScStatus::Ok {
+        return String::new();
+    }
+    buffer.truncate(written.min(length));
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 fn abi_last_error(session: u64) -> String {
