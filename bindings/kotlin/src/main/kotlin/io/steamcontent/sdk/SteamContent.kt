@@ -265,6 +265,27 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
     }
 
     /**
+     * Writes one comment to an item's public thread (ADR 0033).
+     *
+     * This is the family's first write that changes account-visible state on an item the caller may not own.
+     * [ownerId] is the account that owns the thread - an identifier the caller already holds, never a
+     * credential. [text] is encoded as UTF-8 for the call only: the SDK never logs it, retains it, or returns
+     * it, and the native layer refuses an empty, non-UTF-8, or oversized body. The operation is gated on
+     * [WorkshopOperation.POST_COMMENT].
+     */
+    @Synchronized
+    fun postComment(itemId: Long, ownerId: Long, text: String) {
+        require(itemId > 0 && ownerId > 0) { "a comment needs a positive item and thread owner" }
+        require(text.isNotEmpty()) { "a comment needs a non-empty body" }
+        NativeBindings.workshopPostComment(
+            requireOpen(),
+            itemId,
+            ownerId,
+            text.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    /**
      * One Workshop field's presence, reporting source, and the state's detail (ADR 0029).
      *
      * [state] is a [WorkshopField] ordinal and [source] a [WorkshopSource] ordinal, so a provider that
@@ -812,6 +833,43 @@ class WorkshopResult internal constructor(@Volatile private var nativeHandle: Lo
         return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
     }
 
+    /**
+     * The number of ordered children a resolved collection states (ADR 0033).
+     *
+     * The children are part of the same details response the item was resolved from, ordered by the response's
+     * own `sortorder` ascending, so no second handle is opened to read them. An item that is not a collection,
+     * or one whose response stated no children, reports zero.
+     */
+    @Synchronized
+    fun childCount(): Int = NativeBindings.workshopResultChildCount(requireOpen())
+
+    /**
+     * Reads one child identity of this collection, in the order [childCount] bounds.
+     *
+     * An index outside that count is refused by the native layer rather than answered with a zero, and
+     * [childCount] is what tells a caller how many are readable.
+     */
+    @Synchronized
+    fun child(index: Int): Long {
+        require(index >= 0) { "a workshop child index must not be negative" }
+        return NativeBindings.workshopResultChildRead(requireOpen(), index)
+    }
+
+    /**
+     * Copies one tag of this item; [tagIndex] indexes the list [field] reports through
+     * [WorkshopItemField.TAG_COUNT].
+     *
+     * The tags are copied one at a time and are never joined into a delimiter string, so a caller that needs
+     * one string joins the copies itself. Returns null when the copy produced no bytes, exactly as [text]
+     * does, and an index outside the item's stated list is refused by the native layer.
+     */
+    @Synchronized
+    fun tagText(tagIndex: Int): String? {
+        require(tagIndex >= 0) { "a workshop tag index must not be negative" }
+        val bytes = NativeBindings.workshopResultTagTextCopy(requireOpen(), tagIndex) ?: return null
+        return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+    }
+
     @Synchronized
     override fun close() {
         if (nativeHandle != 0L) {
@@ -893,6 +951,22 @@ class WorkshopPage internal constructor(
             } else {
                 NativeBindings.workshopPageTextCopy(handle, index, ordinal)
             } ?: return null
+        return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
+    }
+
+    /**
+     * Copies one tag of the item at [index]; [tagIndex] indexes that item's reported tag list (ADR 0033).
+     *
+     * This is the page half of [WorkshopResult.tagText] and follows the same rules: the tags are never joined
+     * into one string, an item index outside the page is refused, and an index outside the item's stated tag
+     * list is refused too. A comment page has no tags, so it is refused rather than answered from the wrong
+     * numbering.
+     */
+    @Synchronized
+    fun tagText(index: Int, tagIndex: Int): String? {
+        require(!comments) { "a comment page has no tags" }
+        require(index >= 0 && tagIndex >= 0) { "workshop page indices must not be negative" }
+        val bytes = NativeBindings.workshopPageTagTextCopy(requireOpen(), index, tagIndex) ?: return null
         return if (bytes.isEmpty()) null else bytes.toString(Charsets.UTF_8)
     }
 
@@ -1159,6 +1233,14 @@ object WorkshopOperation {
      * mask; it appears in `abi` and `known` because it is a call this release can make.
      */
     const val RESOLVE: Long = 1L shl 7
+
+    /**
+     * Writes one comment to a Workshop item's public thread (ADR 0033).
+     *
+     * The provider mask carries this one, because the installed provider either can write the thread or
+     * cannot.
+     */
+    const val POST_COMMENT: Long = 1L shl 8
 }
 
 /**
@@ -1235,6 +1317,9 @@ object WorkshopItemField {
     const val VISIBILITY: Int = 14
     const val SUBSCRIBED: Int = 15
     const val FAVOURITED: Int = 16
+
+    /** The item's view count (ADR 0033), readable on a page row as well as on a result. */
+    const val VIEWS: Int = 17
 }
 
 /** The text-copy ordinals, a second numbering the ADR fixes alongside [WorkshopItemField]. */
@@ -1262,6 +1347,11 @@ object WorkshopSort {
     const val MOST_SUBSCRIBED: Int = 4
     const val MOST_FAVORITED: Int = 5
     const val MOST_POPULAR: Int = 6
+
+    /** The ranking by total up-votes, and the two friends rankings (ADR 0033). */
+    const val TOTAL_VOTES: Int = 7
+    const val FRIENDS_FAVORITED: Int = 8
+    const val FRIENDS_CREATED: Int = 9
 }
 
 /**
@@ -1491,10 +1581,19 @@ internal object NativeBindings {
         accountId: Long,
         enabled: Boolean,
     ): LongArray
+    @JvmSynthetic external fun workshopPostComment(
+        engine: Long,
+        itemId: Long,
+        ownerId: Long,
+        text: ByteArray,
+    )
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
     @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long): LongArray
     @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
+    @JvmSynthetic external fun workshopResultChildCount(result: Long): Int
+    @JvmSynthetic external fun workshopResultChildRead(result: Long, index: Int): Long
+    @JvmSynthetic external fun workshopResultTagTextCopy(result: Long, tagIndex: Int): ByteArray?
     @JvmSynthetic external fun workshopResultRelease(result: Long)
     @JvmSynthetic external fun workshopSearch(
         engine: Long,
@@ -1532,6 +1631,7 @@ internal object NativeBindings {
     @JvmSynthetic external fun workshopPageState(page: Long): LongArray
     @JvmSynthetic external fun workshopPageField(page: Long, index: Int, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopPageTextCopy(page: Long, index: Int, fieldOrdinal: Int): ByteArray?
+    @JvmSynthetic external fun workshopPageTagTextCopy(page: Long, index: Int, tagIndex: Int): ByteArray?
     @JvmSynthetic external fun workshopPageCommentField(page: Long, index: Int, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopPageCommentTextCopy(page: Long, index: Int, fieldOrdinal: Int): ByteArray?
     @JvmSynthetic external fun workshopPageRelease(page: Long)

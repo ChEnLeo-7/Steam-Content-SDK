@@ -595,6 +595,13 @@ mod tests {
             unreachable!()
         }
 
+        fn post_comment<'a>(
+            &'a self,
+            _post: crate::CommentPost,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<crate::CommentId>>> {
+            unreachable!()
+        }
+
         fn set_subscribed<'a>(
             &'a self,
             _request: crate::InteractionRequest,
@@ -640,6 +647,7 @@ mod tests {
             tags: value(Vec::new()),
             subscriptions: value(0),
             favorites: value(0),
+            views: value(0),
             updated_at_unix_ms: value(0),
         }
     }

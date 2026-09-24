@@ -10,6 +10,12 @@ pub const MAX_QUERY_TAGS: usize = 64;
 /// Hard maximum for one tag in UTF-8 bytes.
 pub const MAX_TAG_BYTES: usize = 128;
 
+/// Hard maximum for a comment body in UTF-8 bytes.
+///
+/// The locked schema names no bound, so this is this SDK's own ceiling rather than a service limit: it keeps a
+/// caller-supplied body from being an unbounded allocation on the wire.
+pub const MAX_COMMENT_BYTES: usize = 4_096;
+
 /// Stable account identity used for author and personal-content routing.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AccountId(u64);
@@ -47,6 +53,7 @@ pub enum WorkshopCapability {
     Comments,
     Subscribe,
     Favorite,
+    PostComment,
 }
 
 /// Authentication or ownership required by an operation or unavailable field.
@@ -295,6 +302,12 @@ pub enum WorkshopSort {
     MostSubscribed,
     MostFavorited,
     MostPopular,
+    /// The ranking by total up-votes.
+    TotalVotes,
+    /// The items the caller's friends favourited.
+    FriendsFavorited,
+    /// The items the caller's friends created.
+    FriendsCreated,
 }
 
 /// Tag matching mode for a query.
@@ -406,6 +419,18 @@ pub struct CommentQuery {
     pub page: PageRequest,
 }
 
+/// A comment a caller asks to write to one item's public thread.
+///
+/// `owner_id` is the account that owns the thread the comment is written to - an identifier the caller
+/// already holds, never a credential. The comment read resolves that owner from the item's details; the
+/// write takes it explicitly because the community method addresses the thread by it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommentPost {
+    pub item_id: WorkshopId,
+    pub owner_id: AccountId,
+    pub body: Utf8Text,
+}
+
 /// Compact browse result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkshopSummary {
@@ -418,6 +443,8 @@ pub struct WorkshopSummary {
     pub tags: Field<Vec<WorkshopTag>>,
     pub subscriptions: Field<u64>,
     pub favorites: Field<u64>,
+    /// How many accounts have viewed the item.
+    pub views: Field<u64>,
     pub updated_at_unix_ms: Field<u64>,
 }
 
@@ -430,6 +457,8 @@ pub struct WorkshopDetail {
     pub file_size: Field<u64>,
     pub visibility: Field<VisibilityFilter>,
     pub interaction: WorkshopInteraction,
+    /// The collection's child item ids, ordered by the response's own `sortorder` ascending.
+    pub children: Field<Vec<WorkshopId>>,
 }
 
 /// Authenticated account state for one item.

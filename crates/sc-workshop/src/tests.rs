@@ -88,6 +88,7 @@ impl WorkshopProvider for SyntheticProvider {
                         authorization: AuthorizationRequirement::SignedIn,
                     },
                 },
+                children: value(vec![WorkshopId::new(21), WorkshopId::new(22)]),
             };
             if matches!(attack, Attack::UnknownFieldSource) {
                 detail.description = Field::Value {
@@ -206,6 +207,26 @@ impl WorkshopProvider for SyntheticProvider {
         })
     }
 
+    fn post_comment<'a>(
+        &'a self,
+        post: CommentPost,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<CommentId>>> {
+        self.record(WorkshopCapability::PostComment);
+        let attack = self.attack;
+        Box::pin(async move {
+            // The write's own answer names the comment the service created; the attack returns no identity so
+            // the client's confirmation check is exercised.
+            let _ = post;
+            Ok(sourced(CommentId::new(
+                if matches!(attack, Attack::ZeroCommentId) {
+                    0
+                } else {
+                    1_513_497_429
+                },
+            )))
+        })
+    }
+
     fn set_subscribed<'a>(
         &'a self,
         request: InteractionRequest,
@@ -294,6 +315,13 @@ impl WorkshopProvider for OversizedPageProvider {
         unreachable_future()
     }
 
+    fn post_comment<'a>(
+        &'a self,
+        _post: CommentPost,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<CommentId>>> {
+        unreachable_future()
+    }
+
     fn set_subscribed<'a>(
         &'a self,
         _request: InteractionRequest,
@@ -359,6 +387,15 @@ fn client_routes_all_operations_and_preserves_field_states() {
             .await
             .unwrap();
         client.comments(comment_query()).await.unwrap();
+        assert_eq!(
+            client
+                .post_comment(comment_post())
+                .await
+                .unwrap()
+                .value
+                .get(),
+            1_513_497_429
+        );
         client
             .set_subscribed(interaction_request(true))
             .await
@@ -376,6 +413,7 @@ fn client_routes_all_operations_and_preserves_field_states() {
                 WorkshopCapability::AuthorItems,
                 WorkshopCapability::PersonalItems,
                 WorkshopCapability::Comments,
+                WorkshopCapability::PostComment,
                 WorkshopCapability::Subscribe,
                 WorkshopCapability::Favorite,
             ]
@@ -414,7 +452,47 @@ fn client_rejects_inputs_before_calling_provider() {
                 .code,
             WorkshopErrorCode::AccessDenied
         );
+        // A comment write refuses a zero item, a zero thread owner, an empty body, and an oversized one before
+        // the provider is consulted, so a malformed write is never sent.
+        for invalid in [
+            CommentPost {
+                item_id: WorkshopId::new(0),
+                ..comment_post()
+            },
+            CommentPost {
+                owner_id: AccountId::new(0),
+                ..comment_post()
+            },
+            CommentPost {
+                body: Utf8Text::new(""),
+                ..comment_post()
+            },
+            CommentPost {
+                body: Utf8Text::new("x".repeat(MAX_COMMENT_BYTES + 1)),
+                ..comment_post()
+            },
+        ] {
+            assert_eq!(
+                client.post_comment(invalid).await.unwrap_err().code,
+                WorkshopErrorCode::InvalidInput
+            );
+        }
         assert!(calls.operations.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn a_comment_write_that_names_no_created_comment_is_a_contract_violation() {
+    block_on(async {
+        let calls = Arc::new(Calls::default());
+        let client = WorkshopClient::new(Arc::new(SyntheticProvider::malicious(
+            Attack::ZeroCommentId,
+        )));
+        assert_contract(client.post_comment(comment_post()).await);
+        assert_eq!(
+            *calls.operations.lock().unwrap(),
+            vec![WorkshopCapability::PostComment]
+        );
     });
 }
 
@@ -719,6 +797,10 @@ fn default_capabilities() -> CapabilityReport {
                     ),
                     descriptor(WorkshopCapability::Comments, AuthorizationRequirement::None),
                     descriptor(
+                        WorkshopCapability::PostComment,
+                        AuthorizationRequirement::None,
+                    ),
+                    descriptor(
                         WorkshopCapability::Subscribe,
                         AuthorizationRequirement::SignedIn,
                     ),
@@ -771,6 +853,7 @@ fn summary(id: WorkshopId) -> WorkshopSummary {
         tags: value(vec![WorkshopTag::new("synthetic").unwrap()]),
         subscriptions: value(3),
         favorites: value(2),
+        views: value(6),
         updated_at_unix_ms: value(2_000),
     }
 }
@@ -808,6 +891,14 @@ fn comment_query() -> CommentQuery {
         item_id: WorkshopId::new(10),
         sort: CommentSort::NewestFirst,
         page: PageRequest::default(),
+    }
+}
+
+fn comment_post() -> CommentPost {
+    CommentPost {
+        item_id: WorkshopId::new(10),
+        owner_id: AccountId::new(7),
+        body: Utf8Text::new("Synthetic comment"),
     }
 }
 

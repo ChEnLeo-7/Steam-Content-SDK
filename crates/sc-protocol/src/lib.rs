@@ -32,6 +32,8 @@ pub use sc_proto::{
     CommunityComment as ProtoCommunityComment,
     CommunityGetCommentThreadRequest as ProtoCommunityGetCommentThreadRequest,
     CommunityGetCommentThreadResponse as ProtoCommunityGetCommentThreadResponse,
+    CommunityPostCommentToThreadRequest as ProtoCommunityPostCommentToThreadRequest,
+    CommunityPostCommentToThreadResponse as ProtoCommunityPostCommentToThreadResponse,
     ContentManifestMetadata, ContentManifestPayload, ContentManifestSignature,
     ContentServerInfo as ProtoContentServerInfo,
     GetCdnAuthTokenRequest as ProtoGetCdnAuthTokenRequest,
@@ -55,6 +57,7 @@ pub use sc_proto::{
     PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoError, ProtoLimits,
     ProtoMessage, PublishedFileCanSubscribeRequest as ProtoPublishedFileCanSubscribeRequest,
     PublishedFileCanSubscribeResponse as ProtoPublishedFileCanSubscribeResponse,
+    PublishedFileChild as ProtoPublishedFileChild,
     PublishedFileDetails as ProtoPublishedFileDetails,
     PublishedFileGetDetailsRequest as ProtoPublishedFileGetDetailsRequest,
     PublishedFileGetDetailsResponse as ProtoPublishedFileGetDetailsResponse,
@@ -66,10 +69,12 @@ pub use sc_proto::{
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
     TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
     UpdateAuthSessionWithSteamGuardCodeResponse, COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
-    COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
-    QUERY_TYPE_RANKED_BY_PUBLICATION_DATE, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-    QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS, QUERY_TYPE_RANKED_BY_TREND,
-    QUERY_TYPE_RANKED_BY_VOTE,
+    COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+    QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
+    QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE, QUERY_TYPE_RANKED_BY_VOTES_UP,
 };
 
 /// A CM message after its protobuf body has been decoded into the narrow typed protocol model.

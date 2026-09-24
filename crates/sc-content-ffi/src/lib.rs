@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-const ABI_MINOR: u16 = 17;
+const ABI_MINOR: u16 = 18;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

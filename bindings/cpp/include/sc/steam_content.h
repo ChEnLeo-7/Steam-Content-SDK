@@ -26,7 +26,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 17,
+  SC_ABI_MINOR = 18,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -329,6 +329,9 @@ enum {
      matrix has no matching entry, so this bit never appears in a provider mask; it appears in `abi` and
      `known` because it is a call this release can make. */
   SC_WORKSHOP_RESOLVE = 1u << 7,
+  /* Writes one comment to a Workshop item's public thread (ADR 0033). The provider mask carries this one,
+     because the installed provider either can write the thread or cannot. */
+  SC_WORKSHOP_POST_COMMENT = 1u << 8,
 };
 
 /* The stage a Workshop item resolution stopped at, mirroring the core's `ContentResolutionStage` in its
@@ -411,6 +414,9 @@ enum {
   SC_WORKSHOP_ITEM_VISIBILITY = 14,
   SC_WORKSHOP_ITEM_SUBSCRIBED = 15,
   SC_WORKSHOP_ITEM_FAVOURITED = 16,
+  /* The item's view count (ADR 0033), the one row past SC_WORKSHOP_ITEM_UPDATED_AT that a page item can also
+     answer. */
+  SC_WORKSHOP_ITEM_VIEWS = 17,
 };
 
 /* One resolved item's summary rows, which are also a page item's field space: `sc_workshop_page_field_read`
@@ -425,6 +431,10 @@ enum {
   SC_WORKSHOP_SORT_MOST_SUBSCRIBED = 4,
   SC_WORKSHOP_SORT_MOST_FAVORITED = 5,
   SC_WORKSHOP_SORT_MOST_POPULAR = 6,
+  /* The ranking by total up-votes, and the two friends rankings (ADR 0033). */
+  SC_WORKSHOP_SORT_TOTAL_VOTES = 7,
+  SC_WORKSHOP_SORT_FRIENDS_FAVORITED = 8,
+  SC_WORKSHOP_SORT_FRIENDS_CREATED = 9,
 };
 
 /* The trend window a browse or search request asks for. Zero is the provider's own default for the requested
@@ -730,6 +740,29 @@ SC_API sc_status sc_workshop_text_copy(uint64_t result,
                                        size_t capacity,
                                        uint64_t* out_length);
 SC_API sc_status sc_workshop_result_release(uint64_t result);
+/* Reports how many ordered children a resolved collection states (ADR 0033). The children are part of the
+   same details response, so this reads the details result handle rather than opening a second kind; an item
+   whose response stated no children reports zero. */
+SC_API sc_status sc_workshop_result_child_count(uint64_t result, uint32_t* out_count);
+/* Reads one child identity of a resolved collection, in the order the count bounds (ordered by the response's
+   own sortorder ascending). An index outside the stated list is a caller error. */
+SC_API sc_status sc_workshop_result_child_read(uint64_t result, uint32_t index, uint64_t* out_value);
+/* Copies one tag of a resolved item through the same two-pass rule sc_workshop_text_copy follows (ADR 0033).
+   The count is SC_WORKSHOP_ITEM_TAG_COUNT; the tags are never joined into one delimiter string, and an index
+   outside the item's stated list is a caller error. */
+SC_API sc_status sc_workshop_result_tag_text_copy(uint64_t result, uint32_t tag_index, uint8_t* buffer,
+                                                  size_t capacity, uint64_t* out_length);
+/* Copies one tag of one item in a resolved page, through the same two-pass rule and the same tag numbering as
+   sc_workshop_result_tag_text_copy (ADR 0033). */
+SC_API sc_status sc_workshop_page_tag_text_copy(uint64_t page, uint32_t item_index, uint32_t tag_index,
+                                                uint8_t* buffer, size_t capacity,
+                                                uint64_t* out_length);
+/* Writes one comment to a Workshop item's public thread (ADR 0033). `text` is a bounded caller-owned buffer
+   borrowed only for the call and never retained or logged; a zero item or thread owner, an empty body, a body
+   that is not UTF-8, and a body past the SDK's ceiling are caller errors. Reports SC_STATUS_UNSUPPORTED
+   without a Workshop provider. */
+SC_API sc_status sc_workshop_post_comment(sc_engine_handle engine, uint64_t item_id, uint64_t owner_id,
+                                          const uint8_t* text, size_t text_length);
 SC_API sc_status sc_workshop_set_subscribed(sc_engine_handle engine,
                                             const sc_workshop_interaction_request* request,
                                             sc_workshop_interaction_state* out);

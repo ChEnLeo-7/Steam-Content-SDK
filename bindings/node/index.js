@@ -116,6 +116,7 @@ const WORKSHOP_OPERATIONS = Object.freeze({
   SET_SUBSCRIBED: 1 << 5,
   SET_FAVORITED: 1 << 6,
   RESOLVE: 1 << 7,
+  POST_COMMENT: 1 << 8,
 });
 
 /**
@@ -196,6 +197,7 @@ const WORKSHOP_ITEM_FIELDS = Object.freeze({
   VISIBILITY: 14,
   SUBSCRIBED: 15,
   FAVOURITED: 16,
+  VIEWS: 17,
 });
 
 /** The text-copy ordinals, a second numbering the ADR fixes alongside `WORKSHOP_ITEM_FIELDS`. */
@@ -229,6 +231,9 @@ const WORKSHOP_SORTS = Object.freeze({
   MOST_SUBSCRIBED: 4,
   MOST_FAVORITED: 5,
   MOST_POPULAR: 6,
+  TOTAL_VOTES: 7,
+  FRIENDS_FAVORITED: 8,
+  FRIENDS_CREATED: 9,
 });
 
 /**
@@ -825,6 +830,36 @@ class WorkshopResult {
     return this.#native.workshopTextCopy(this.#handle, ordinal);
   }
 
+  /**
+   * The number of ordered children a resolved collection states (ADR 0033).
+   *
+   * The children are part of the same details response, ordered by the response's own `sortorder`
+   * ascending, so no second handle is opened to read them. An item that is not a collection reports zero.
+   */
+  childCount() {
+    this.#requireOpen();
+    return this.#native.workshopResultChildCount(this.#handle);
+  }
+
+  /** One child identity, in the order `childCount()` bounds; an index outside it is a caller error. */
+  child(index) {
+    this.#requireOpen();
+    integer(index, "index", 0, MAX_U32);
+    return this.#native.workshopResultChildRead(this.#handle, index);
+  }
+
+  /**
+   * Copies one tag of this item, or null when the copy produced no bytes (ADR 0033).
+   *
+   * `tagIndex` indexes the list `WORKSHOP_ITEM_FIELDS.TAG_COUNT` reports; the tags are copied one at a
+   * time and are never joined into one delimiter string, so a caller that needs one joins them itself.
+   */
+  tagText(tagIndex) {
+    this.#requireOpen();
+    integer(tagIndex, "tagIndex", 0, MAX_U32);
+    return this.#native.workshopResultTagTextCopy(this.#handle, tagIndex);
+  }
+
   /** Idempotently releases the native result. */
   close() {
     if (this.#handle === 0n) return;
@@ -899,6 +934,26 @@ class WorkshopPage {
     return this.#comments
       ? this.#native.workshopPageCommentText(this.#handle, index, ordinal)
       : this.#native.workshopPageText(this.#handle, index, ordinal);
+  }
+
+  /**
+   * Copies one tag of the item at `index`, or null when the copy produced no bytes (ADR 0033).
+   *
+   * This is the page half of `WorkshopResult.tagText`: the tags are never joined into one string, an item
+   * index outside the page is refused, and an index outside the item's stated tag list is refused too. A
+   * comment page has no tags, so it is refused rather than answered from the wrong numbering.
+   */
+  tagText(index, tagIndex) {
+    this.#requireOpen();
+    if (this.#comments) {
+      const error = new Error("a comment page has no tags");
+      error.status = STATUS.INVALID_ARGUMENT;
+      error.code = "INVALID_ARGUMENT";
+      throw error;
+    }
+    integer(index, "index", 0, MAX_U32);
+    integer(tagIndex, "tagIndex", 0, MAX_U32);
+    return this.#native.workshopPageTagTextCopy(this.#handle, index, tagIndex);
   }
 
   /** Idempotently releases the native page. */
@@ -1238,6 +1293,28 @@ class SteamContentEngine {
         u64(accountId, "accountId"),
         enabledBoolean(enabled),
       ),
+    );
+  }
+
+  /**
+   * Writes one comment to an item's public thread (ADR 0033).
+   *
+   * This is the family's first write that changes account-visible state on an item the caller may not own.
+   * `ownerId` is the account that owns the thread - an identifier the host already knows, never a
+   * credential. `text` is encoded as UTF-8 for the call only: this binding never retains, logs, or returns
+   * it, and the native layer refuses an empty, non-UTF-8, or oversized body. The operation is gated on
+   * `WORKSHOP_OPERATIONS.POST_COMMENT`.
+   */
+  postComment(itemId, ownerId, text) {
+    this.#requireOpen();
+    if (typeof text !== "string") {
+      throw new TypeError("text must be a string");
+    }
+    return this.#native.workshopPostComment(
+      this.#handle,
+      u64(itemId, "itemId"),
+      u64(ownerId, "ownerId"),
+      text,
     );
   }
 

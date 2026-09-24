@@ -311,6 +311,27 @@ static int copy_borrowed_bytes(JNIEnv* env, jbyteArray bytes, jbyte** out_bytes,
   return 1;
 }
 
+/* Writes one comment to an item's public thread (ADR 0033). The body is copied out of its Java array for the
+   call only, so no array stays pinned and nothing is retained afterwards. */
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPostComment(JNIEnv* env, jobject instance,
+                                                            jlong engine, jlong item_id,
+                                                            jlong owner_id, jbyteArray text) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0 || owner_id <= 0) {
+    throw_argument(env, "a workshop comment needs a positive engine, item, and thread owner");
+    return;
+  }
+  jbyte* body = NULL;
+  size_t body_length = 0;
+  if (!copy_borrowed_bytes(env, text, &body, &body_length, "workshop comment text")) return;
+  sc_status status = sc_workshop_post_comment((sc_engine_handle)engine, (uint64_t)item_id,
+                                              (uint64_t)owner_id, (const uint8_t*)body,
+                                              body_length);
+  free(body);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
 /* Builds the tag table a search request borrows. Each tag is copied out of its Java array, so no array stays
    pinned across the native call. A null tag entry is a caller error rather than an empty tag. */
 static int copy_tags(JNIEnv* env, jobjectArray tags, sc_workshop_search_tag** out_table,
@@ -386,9 +407,16 @@ static jlongArray field_value_array(JNIEnv* env, const sc_workshop_field_value* 
   return result;
 }
 
-/* Which Workshop text copy a measured read goes through. The three calls share the frame's two-pass rule, so
-   the measure/allocate/copy path is written once. */
-enum text_copy_kind { TEXT_COPY_RESULT, TEXT_COPY_PAGE_SUMMARY, TEXT_COPY_PAGE_COMMENT };
+/* Which Workshop text copy a measured read goes through. The five calls share the frame's two-pass rule, so
+   the measure/allocate/copy path is written once. The two tag copies take the tag index in the ordinal slot
+   and, for a page item, the item index in the index slot. */
+enum text_copy_kind {
+  TEXT_COPY_RESULT,
+  TEXT_COPY_PAGE_SUMMARY,
+  TEXT_COPY_PAGE_COMMENT,
+  TEXT_COPY_RESULT_TAG,
+  TEXT_COPY_PAGE_TAG,
+};
 
 static sc_status text_copy_call(enum text_copy_kind kind, uint64_t handle, uint32_t index,
                                 uint32_t field_ordinal, uint8_t* buffer, size_t capacity,
@@ -398,6 +426,11 @@ static sc_status text_copy_call(enum text_copy_kind kind, uint64_t handle, uint3
       return sc_workshop_text_copy(handle, field_ordinal, buffer, capacity, out_length);
     case TEXT_COPY_PAGE_SUMMARY:
       return sc_workshop_page_text_copy(handle, index, field_ordinal, buffer, capacity, out_length);
+    case TEXT_COPY_RESULT_TAG:
+      return sc_workshop_result_tag_text_copy(handle, field_ordinal, buffer, capacity, out_length);
+    case TEXT_COPY_PAGE_TAG:
+      return sc_workshop_page_tag_text_copy(handle, index, field_ordinal, buffer, capacity,
+                                            out_length);
     default:
       return sc_workshop_page_comment_text_copy(handle, index, field_ordinal, buffer, capacity,
                                                 out_length);
@@ -526,6 +559,53 @@ Java_io_steamcontent_sdk_NativeBindings_workshopResultTextCopy(JNIEnv* env, jobj
     return NULL;
   }
   return copy_text(env, TEXT_COPY_RESULT, (uint64_t)result, 0, (uint32_t)field_ordinal);
+}
+
+/* A collection's children are read from the same details result handle, so no second handle kind is opened. */
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultChildCount(JNIEnv* env, jobject instance,
+                                                                 jlong result) {
+  (void)instance;
+  if (result <= 0) {
+    throw_argument(env, "workshop result handle must be positive");
+    return -1;
+  }
+  uint32_t count = 0;
+  sc_status status = sc_workshop_result_child_count((uint64_t)result, &count);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return -1;
+  }
+  return (jint)count;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultChildRead(JNIEnv* env, jobject instance,
+                                                                jlong result, jint index) {
+  (void)instance;
+  if (result <= 0 || index < 0) {
+    throw_argument(env, "a workshop child read needs a positive result and index");
+    return 0;
+  }
+  uint64_t child = 0;
+  sc_status status =
+      sc_workshop_result_child_read((uint64_t)result, (uint32_t)index, &child);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)child;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopResultTagTextCopy(JNIEnv* env, jobject instance,
+                                                                  jlong result, jint tag_index) {
+  (void)instance;
+  if (result <= 0 || tag_index < 0) {
+    throw_argument(env, "a workshop tag text copy needs a positive result and index");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_RESULT_TAG, (uint64_t)result, 0, (uint32_t)tag_index);
 }
 
 JNIEXPORT void JNICALL
@@ -739,6 +819,18 @@ Java_io_steamcontent_sdk_NativeBindings_workshopPageTextCopy(JNIEnv* env, jobjec
   }
   return copy_text(env, TEXT_COPY_PAGE_SUMMARY, (uint64_t)page, (uint32_t)index,
                    (uint32_t)field_ordinal);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopPageTagTextCopy(JNIEnv* env, jobject instance,
+                                                                jlong page, jint index,
+                                                                jint tag_index) {
+  (void)instance;
+  if (page <= 0 || index < 0 || tag_index < 0) {
+    throw_argument(env, "a workshop page tag text copy needs a positive page and indices");
+    return NULL;
+  }
+  return copy_text(env, TEXT_COPY_PAGE_TAG, (uint64_t)page, (uint32_t)index, (uint32_t)tag_index);
 }
 
 JNIEXPORT jlongArray JNICALL

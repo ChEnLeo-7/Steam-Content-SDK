@@ -68,6 +68,8 @@ class ApiValidationTest {
         assertEquals(1L shl 0, WorkshopOperation.DETAILS)
         assertEquals(1L shl 4, WorkshopOperation.COMMENTS)
         assertEquals(1L shl 6, WorkshopOperation.SET_FAVORITED)
+        // The bit the comment write took, one past the resolution bit (ADR 0033).
+        assertEquals(1L shl 8, WorkshopOperation.POST_COMMENT)
         assertEquals(1, WorkshopField.VALUE)
         assertEquals(4, WorkshopField.DENIED)
         assertEquals(3, WorkshopAuthorization.ITEM_AUTHOR)
@@ -75,6 +77,8 @@ class ApiValidationTest {
         // The item table and the text-copy table are separate numberings on the same fields.
         assertEquals(1, WorkshopItemField.ITEM)
         assertEquals(16, WorkshopItemField.FAVOURITED)
+        // The one row past FAVOURITED a page row can also answer (ADR 0033).
+        assertEquals(17, WorkshopItemField.VIEWS)
         assertEquals(4, WorkshopItemField.TITLE)
         assertEquals(1, WorkshopTextField.TITLE)
         assertEquals(11, WorkshopItemField.DESCRIPTION)
@@ -84,6 +88,10 @@ class ApiValidationTest {
         assertEquals(4, WorkshopCommentField.BODY)
         assertEquals(6, WorkshopCommentField.UPDATED_AT)
         assertEquals(1, WorkshopSort.RELEVANCE)
+        // The three rankings the family completes (ADR 0033).
+        assertEquals(7, WorkshopSort.TOTAL_VOTES)
+        assertEquals(8, WorkshopSort.FRIENDS_FAVORITED)
+        assertEquals(9, WorkshopSort.FRIENDS_CREATED)
         assertEquals(0, WorkshopTrendWindow.DEFAULT)
         assertEquals(3, WorkshopPersonalList.FAVORITED)
         assertEquals(2, WorkshopCommentSort.NEWEST_FIRST)

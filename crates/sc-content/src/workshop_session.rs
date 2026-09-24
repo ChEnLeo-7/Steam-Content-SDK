@@ -29,17 +29,21 @@ use crate::published_file_model::{
 };
 use sc_protocol::{
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
+    ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
     ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
-    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    QUERY_TYPE_RANKED_BY_VOTES_UP,
 };
 use sc_types::WorkshopId;
 use sc_workshop::{
-    AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentQuery, CommentSort,
-    DataSource, Degradation, DegradationReason, Field, InteractionRequest, InteractionResult,
-    PageRequest, PersonalQuery, RetryAdvice, SourceCapabilities, SourceReport, Sourced, TagMatch,
-    WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError, WorkshopErrorCode,
-    WorkshopPage, WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
+    AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentId, CommentPost,
+    CommentQuery, CommentSort, DataSource, Degradation, DegradationReason, Field,
+    InteractionRequest, InteractionResult, PageRequest, PersonalQuery, RetryAdvice,
+    SourceCapabilities, SourceReport, Sourced, TagMatch, WorkshopCapability, WorkshopComment,
+    WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopPage, WorkshopProvider,
+    WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
 };
 use std::sync::Arc;
 
@@ -59,6 +63,12 @@ fn query_type_for(sort: WorkshopSort, searching: bool) -> Option<u32> {
             sc_protocol::QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS
         }
         WorkshopSort::MostPopular => sc_protocol::QUERY_TYPE_RANKED_BY_TREND,
+        // The three rankings the product's own sorts use: total up-votes, and the two friends orderings.
+        WorkshopSort::TotalVotes => QUERY_TYPE_RANKED_BY_VOTES_UP,
+        WorkshopSort::FriendsFavorited => {
+            QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE
+        }
+        WorkshopSort::FriendsCreated => QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
         // No member names a favourites ranking, so this sort is reported rather than approximated.
         WorkshopSort::MostFavorited => return None,
     };
@@ -237,6 +247,21 @@ impl PublishedFileSource for SessionPublishedFileSource {
                 .map_err(probe_error)
         })
     }
+
+    fn published_file_post_comment<'a>(
+        &'a self,
+        request: ProtoCommunityPostCommentToThreadRequest,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<ProtoCommunityPostCommentToThreadResponse, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_post_comment(request)
+                .await
+                .map_err(probe_error)
+        })
+    }
 }
 
 /// A Workshop provider whose reads come from the real session.
@@ -290,6 +315,13 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                     ),
                     descriptor(
                         WorkshopCapability::Comments,
+                        true,
+                        sc_workshop::AuthorizationRequirement::None,
+                    ),
+                    // The comment write rides the same host-supplied authenticated session, so, like the
+                    // comments read, it requires no caller-supplied authorization of its own.
+                    descriptor(
+                        WorkshopCapability::PostComment,
                         true,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
@@ -658,6 +690,40 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
         })
     }
 
+    fn post_comment<'a>(
+        &'a self,
+        post: CommentPost,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<CommentId>>> {
+        Box::pin(async move {
+            // The write goes to the same thread the comments read addresses: the item's owner, the published
+            // file thread kind, and the same `-1` second key. The body is the only free-form field, and it is
+            // carried no further than the request.
+            let request = ProtoCommunityPostCommentToThreadRequest {
+                steam_id: post.owner_id.get(),
+                comment_thread_type: COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+                feature_id: post.item_id.get(),
+                feature_id2: COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
+                text: post.body.into_string(),
+                // A top-level comment: this seam does not carry a parent comment.
+                parent_comment_id: None,
+            };
+            let response = self
+                .source
+                .published_file_post_comment(request)
+                .await
+                .map_err(workshop_error)?;
+            // The service answers with the identity of the comment it created; reporting it is the write's
+            // confirmed state, and a zero identity is refused by the seam client as a contract violation.
+            Ok(Sourced {
+                value: CommentId::new(response.comment_id),
+                report: SourceReport {
+                    source: DataSource::UnifiedMessages,
+                    degraded: Vec::new(),
+                },
+            })
+        })
+    }
+
     fn set_subscribed<'a>(
         &'a self,
         request: InteractionRequest,
@@ -725,6 +791,7 @@ mod tests {
         failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
+        comment_posts: Mutex<Vec<ProtoCommunityPostCommentToThreadRequest>>,
     }
 
     impl SyntheticSource {
@@ -741,6 +808,7 @@ mod tests {
                 failure: None,
                 requests: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
+                comment_posts: Mutex::new(Vec::new()),
             }
         }
 
@@ -753,6 +821,7 @@ mod tests {
                 failure: Some(cause),
                 requests: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
+                comment_posts: Mutex::new(Vec::new()),
             }
         }
     }
@@ -859,6 +928,24 @@ mod tests {
                 }
             })
         }
+
+        fn published_file_post_comment<'a>(
+            &'a self,
+            request: ProtoCommunityPostCommentToThreadRequest,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<ProtoCommunityPostCommentToThreadResponse, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                self.comment_posts.lock().expect("lock").push(request);
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(ProtoCommunityPostCommentToThreadResponse {
+                        comment_id: 1_513_497_429,
+                    }),
+                }
+            })
+        }
     }
 
     fn comment(id: u64, text: &str) -> ProtoCommunityComment {
@@ -907,6 +994,7 @@ mod tests {
         assert!(capabilities.supports(WorkshopCapability::Search));
         assert!(capabilities.supports(WorkshopCapability::Subscribe));
         assert!(capabilities.supports(WorkshopCapability::Comments));
+        assert!(capabilities.supports(WorkshopCapability::PostComment));
         for missing in [
             WorkshopCapability::AuthorItems,
             WorkshopCapability::PersonalItems,
@@ -1268,6 +1356,157 @@ mod tests {
         }))
         .expect_err("no favourites ranking");
         assert_eq!(sort.code, WorkshopErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn the_completed_sorts_map_to_their_generated_ranking_members() {
+        // The three members the family completes, and the members that were already there, are all judged
+        // here so a mapping that drifted would be caught without a live call. The generated members are
+        // `i32`, so each is narrowed the same way `query_type_for` narrows it.
+        assert_eq!(
+            query_type_for(WorkshopSort::TotalVotes, false),
+            Some(u32::try_from(QUERY_TYPE_RANKED_BY_VOTES_UP).expect("fits"))
+        );
+        assert_eq!(
+            query_type_for(WorkshopSort::FriendsFavorited, false),
+            Some(
+                u32::try_from(QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE)
+                    .expect("fits")
+            )
+        );
+        assert_eq!(
+            query_type_for(WorkshopSort::FriendsCreated, false),
+            Some(
+                u32::try_from(QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE)
+                    .expect("fits")
+            )
+        );
+        assert_eq!(query_type_for(WorkshopSort::TotalVotes, false), Some(11));
+        assert_eq!(
+            query_type_for(WorkshopSort::FriendsFavorited, false),
+            Some(4)
+        );
+        assert_eq!(query_type_for(WorkshopSort::FriendsCreated, false), Some(5));
+        // A text search stays its own ranking, a browse uses the default vote ranking, and the one sort no
+        // member names is still refused rather than approximated.
+        assert_eq!(
+            query_type_for(WorkshopSort::Relevance, true),
+            Some(u32::try_from(QUERY_TYPE_RANKED_BY_TEXT_SEARCH).expect("fits"))
+        );
+        assert_eq!(
+            query_type_for(WorkshopSort::Relevance, false),
+            Some(u32::try_from(sc_protocol::QUERY_TYPE_RANKED_BY_VOTE).expect("fits"))
+        );
+        assert_eq!(query_type_for(WorkshopSort::MostPopular, false), Some(3));
+        assert_eq!(query_type_for(WorkshopSort::MostFavorited, false), None);
+    }
+
+    #[test]
+    fn a_search_carries_a_completed_sort_through_to_the_request() {
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
+        block_on(
+            SessionWorkshopProvider::new(Arc::clone(&source)).search(WorkshopQuery {
+                sort: WorkshopSort::FriendsCreated,
+                filter: sc_workshop::WorkshopFilter {
+                    app_id: Some(sc_types::AppId::new(431_960)),
+                    ..sc_workshop::WorkshopFilter::default()
+                },
+                ..WorkshopQuery::default()
+            }),
+        )
+        .expect("friends-created search");
+        let requests = source.requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].query_type,
+            QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE
+        );
+    }
+
+    #[test]
+    fn details_project_a_collections_children_in_sortorder() {
+        let mut collection = item(7);
+        collection.children = vec![
+            sc_protocol::ProtoPublishedFileChild {
+                published_file_id: 30,
+                sort_order: 2,
+            },
+            sc_protocol::ProtoPublishedFileChild {
+                published_file_id: 10,
+                sort_order: 0,
+            },
+            sc_protocol::ProtoPublishedFileChild {
+                published_file_id: 20,
+                sort_order: 1,
+            },
+        ];
+        let details = block_on(
+            provider(SyntheticSource::new(vec![collection], 1)).details(WorkshopId::new(7)),
+        )
+        .expect("details");
+        match &details.value.children {
+            Field::Value { value, .. } => assert_eq!(
+                value.iter().map(|child| child.get()).collect::<Vec<_>>(),
+                vec![10, 20, 30],
+                "the response's sortorder decides the order, not the wire order"
+            ),
+            other => panic!("expected stated children, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_comment_write_addresses_the_items_thread_and_reports_the_created_comment() {
+        let source = Arc::new(SyntheticSource::new(vec![item(7)], 1));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let written = block_on(provider.post_comment(CommentPost {
+            item_id: WorkshopId::new(7),
+            owner_id: AccountId::new(76_561_197_999_999_999),
+            body: Utf8Text::new("A synthetic comment"),
+        }))
+        .expect("post comment");
+        assert_eq!(written.value, CommentId::new(1_513_497_429));
+        assert_eq!(written.report.source, DataSource::UnifiedMessages);
+
+        // The request is the evidence for the address: the item's owner as the request named it, the public
+        // thread kind, the platform's second key, and the body.
+        let requests = source.comment_posts.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].steam_id, 76_561_197_999_999_999);
+        assert_eq!(
+            requests[0].comment_thread_type,
+            COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC
+        );
+        assert_eq!(requests[0].feature_id, 7);
+        assert_eq!(
+            requests[0].feature_id2,
+            COMMENT_THREAD_FEATURE2_PUBLISHED_FILE
+        );
+        assert_eq!(requests[0].text, "A synthetic comment");
+        assert_eq!(requests[0].parent_comment_id, None);
+    }
+
+    #[test]
+    fn the_seam_client_accepts_a_comment_write_and_reports_a_transport_failure() {
+        let source = SyntheticSource::new(vec![item(7)], 1);
+        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(source)));
+        let written = block_on(client.post_comment(CommentPost {
+            item_id: WorkshopId::new(7),
+            owner_id: AccountId::new(76_561_197_999_999_999),
+            body: Utf8Text::new("A synthetic comment"),
+        }))
+        .expect("client post comment");
+        assert_eq!(written.value, CommentId::new(1_513_497_429));
+
+        let failing = sc_workshop::WorkshopClient::new(Arc::new(provider(
+            SyntheticSource::failing(AccountContentProbeCause::TransportIo),
+        )));
+        let refused = block_on(failing.post_comment(CommentPost {
+            item_id: WorkshopId::new(7),
+            owner_id: AccountId::new(76_561_197_999_999_999),
+            body: Utf8Text::new("A synthetic comment"),
+        }))
+        .expect_err("transport failure");
+        assert_eq!(refused.code, WorkshopErrorCode::TemporarilyUnavailable);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! Every field reports the source it came from, which for a published-file read is the unified-message
 //! service.
 
-use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileDetails};
+use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileChild, ProtoPublishedFileDetails};
 use sc_types::{Utf8Text, WorkshopId};
 use sc_workshop::{
     AccountId, CommentId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
@@ -75,6 +75,23 @@ fn report(degraded: bool) -> SourceReport {
     }
 }
 
+/// The children a response carried, ordered by the `sortorder` the service attached to each.
+///
+/// The details request asks for children, so the response's own list is the reading: a collection with no
+/// children states an empty list rather than an unavailable one. A tie in `sortorder` keeps the order the
+/// service reported, because the sort is stable.
+fn children(values: &[ProtoPublishedFileChild]) -> Field<Vec<WorkshopId>> {
+    let mut ordered: Vec<&ProtoPublishedFileChild> = values.iter().collect();
+    ordered.sort_by_key(|child| child.sort_order);
+    Field::Value {
+        value: ordered
+            .into_iter()
+            .map(|child| WorkshopId::new(child.published_file_id))
+            .collect(),
+        source: SOURCE,
+    }
+}
+
 /// Maps one published-file item to the seam's summary.
 ///
 /// `content_type` is [`Field::Unknown`] by decision: the service reports a file-type number and the enum that
@@ -100,6 +117,7 @@ pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<
         tags,
         subscriptions: field(Some(u64::from(item.subscriptions))),
         favorites: field(Some(u64::from(item.favorited))),
+        views: field(Some(u64::from(item.views))),
         updated_at_unix_ms: field(Some(u64::from(item.time_updated).saturating_mul(1_000))),
     };
     Sourced {
@@ -126,6 +144,7 @@ pub fn detail_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<W
             subscribed: Field::Unknown { source: SOURCE },
             favorited: Field::Unknown { source: SOURCE },
         },
+        children: children(&item.children),
     };
     Sourced {
         value: detail,
@@ -193,8 +212,23 @@ mod tests {
             time_updated: 1_700_000_100,
             file_type: 9,
             tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
+            views: 4_242,
             subscriptions: 12,
             favorited: 3,
+            children: vec![
+                ProtoPublishedFileChild {
+                    published_file_id: 1_513_497_432,
+                    sort_order: 2,
+                },
+                ProtoPublishedFileChild {
+                    published_file_id: 1_513_497_430,
+                    sort_order: 0,
+                },
+                ProtoPublishedFileChild {
+                    published_file_id: 1_513_497_431,
+                    sort_order: 1,
+                },
+            ],
             ..ProtoPublishedFileDetails::default()
         }
     }
@@ -244,6 +278,14 @@ mod tests {
             mapped.value.favorites,
             Field::Value {
                 value: 3,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        // The view counter is a real field, reported as the service stated it.
+        assert_eq!(
+            mapped.value.views,
+            Field::Value {
+                value: 4_242,
                 source: DataSource::UnifiedMessages
             }
         );
@@ -337,6 +379,31 @@ mod tests {
             .value
             .file_size
             .is_unknown());
+    }
+
+    #[test]
+    fn a_collections_children_are_ordered_by_the_services_own_sortorder() {
+        let mapped = detail_from_published_file(&item());
+        match &mapped.value.children {
+            Field::Value { value, source } => {
+                assert_eq!(*source, DataSource::UnifiedMessages);
+                assert_eq!(
+                    value.iter().map(|child| child.get()).collect::<Vec<_>>(),
+                    vec![1_513_497_430, 1_513_497_431, 1_513_497_432],
+                    "the response's sortorder decides the order, not the wire order"
+                );
+            }
+            other => panic!("expected the stated children, got {other:?}"),
+        }
+
+        // A response that stated no children states an empty list, which is a reading rather than a value
+        // this build refused to guess.
+        let mut empty = item();
+        empty.children = Vec::new();
+        match detail_from_published_file(&empty).value.children {
+            Field::Value { value, .. } => assert!(value.is_empty()),
+            other => panic!("expected an empty stated list, got {other:?}"),
+        }
     }
 
     #[test]

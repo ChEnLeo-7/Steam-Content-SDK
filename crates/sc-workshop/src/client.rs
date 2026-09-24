@@ -1,9 +1,10 @@
 use crate::{
     invalid, validate_filter, validate_page, AccountId, AuthorQuery, Authorization,
-    AuthorizationRequirement, CapabilityReport, CommentQuery, DataSource, DegradationReason, Field,
-    InteractionRequest, InteractionResult, PersonalList, PersonalQuery, RetryAdvice, Sourced,
-    WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError, WorkshopErrorCode,
-    WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary, MAX_QUERY_BYTES,
+    AuthorizationRequirement, CapabilityReport, CommentId, CommentPost, CommentQuery, DataSource,
+    DegradationReason, Field, InteractionRequest, InteractionResult, PersonalList, PersonalQuery,
+    RetryAdvice, Sourced, WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError,
+    WorkshopErrorCode, WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary,
+    MAX_COMMENT_BYTES, MAX_QUERY_BYTES,
 };
 use sc_types::WorkshopId;
 use std::future::Future;
@@ -45,6 +46,11 @@ pub trait WorkshopProvider: Send + Sync {
         &'a self,
         query: CommentQuery,
     ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>>>;
+
+    fn post_comment<'a>(
+        &'a self,
+        post: CommentPost,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<CommentId>>>;
 
     fn set_subscribed<'a>(
         &'a self,
@@ -222,6 +228,36 @@ impl WorkshopClient {
             authorization,
         )?;
         validate_comment_page(&result.value, &result.report, &capabilities)?;
+        Ok(result)
+    }
+
+    /// Writes one comment to an item's public thread, answering the identity the service created.
+    ///
+    /// This is the only operation in this client that changes account-visible state on an item the caller may
+    /// not own, so it is gated on the provider's own advertisement and the body is bounded before anything is
+    /// sent. The body is never reported in an error: a refusal names the shape of the input, not its bytes.
+    pub async fn post_comment(&self, post: CommentPost) -> WorkshopResult<Sourced<CommentId>> {
+        let capabilities = self.require(WorkshopCapability::PostComment)?;
+        validate_item(post.item_id)?;
+        validate_account(post.owner_id)?;
+        validate_comment_body(&post.body)?;
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(
+            &capabilities,
+            WorkshopCapability::PostComment,
+            authorization,
+        )?;
+        let result = self.provider.post_comment(post).await?;
+        if result.value.is_zero() {
+            return Err(contract("provider returned a zero comment identity"));
+        }
+        validate_sourced(&result, &capabilities, WorkshopCapability::PostComment)?;
+        validate_selected_authorization(
+            &capabilities,
+            result.report.source,
+            WorkshopCapability::PostComment,
+            authorization,
+        )?;
         Ok(result)
     }
 
@@ -469,7 +505,8 @@ fn validate_detail(
     validate_field(&detail.file_size, report, capabilities)?;
     validate_field(&detail.visibility, report, capabilities)?;
     validate_field(&detail.interaction.subscribed, report, capabilities)?;
-    validate_field(&detail.interaction.favorited, report, capabilities)
+    validate_field(&detail.interaction.favorited, report, capabilities)?;
+    validate_field(&detail.children, report, capabilities)
 }
 
 fn validate_summary_page(
@@ -510,6 +547,7 @@ fn validate_summary(
     validate_field(&summary.tags, report, capabilities)?;
     validate_field(&summary.subscriptions, report, capabilities)?;
     validate_field(&summary.favorites, report, capabilities)?;
+    validate_field(&summary.views, report, capabilities)?;
     validate_field(&summary.updated_at_unix_ms, report, capabilities)
 }
 
@@ -610,6 +648,15 @@ fn validate_query(query: &WorkshopQuery) -> WorkshopResult<()> {
         if text.is_empty() || text.len() > MAX_QUERY_BYTES || text.chars().any(char::is_control) {
             return Err(invalid("Workshop query text is invalid"));
         }
+    }
+    Ok(())
+}
+
+/// A comment body is bounded but not otherwise constrained: it is free text, so a newline is a legitimate
+/// byte and only an empty or oversized body is refused.
+fn validate_comment_body(body: &sc_types::Utf8Text) -> WorkshopResult<()> {
+    if body.is_empty() || body.len() > MAX_COMMENT_BYTES {
+        return Err(invalid("Workshop comment body is invalid"));
     }
     Ok(())
 }

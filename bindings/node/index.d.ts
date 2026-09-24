@@ -381,6 +381,7 @@ export const WORKSHOP_OPERATIONS: Readonly<{
   SET_SUBSCRIBED: 32;
   SET_FAVORITED: 64;
   RESOLVE: 128;
+  POST_COMMENT: 256;
 }>;
 
 /**
@@ -456,6 +457,7 @@ export const WORKSHOP_ITEM_FIELDS: Readonly<{
   VISIBILITY: 14;
   SUBSCRIBED: 15;
   FAVOURITED: 16;
+  VIEWS: 17;
 }>;
 
 /** The text-copy ordinals, a second numbering the ADR fixes alongside `WORKSHOP_ITEM_FIELDS`. */
@@ -489,6 +491,9 @@ export const WORKSHOP_SORTS: Readonly<{
   MOST_SUBSCRIBED: 4;
   MOST_FAVORITED: 5;
   MOST_POPULAR: 6;
+  TOTAL_VOTES: 7;
+  FRIENDS_FAVORITED: 8;
+  FRIENDS_CREATED: 9;
 }>;
 
 /**
@@ -694,6 +699,22 @@ export class WorkshopResult {
    * one both have no bytes, so `field(ordinal)` is what distinguishes them through state and length.
    */
   text(ordinal: number): string | null;
+  /**
+   * The number of ordered children a resolved collection states (ADR 0033).
+   *
+   * The children are part of the same details response, ordered by the response's own `sortorder`
+   * ascending, so no second handle is opened. An item that is not a collection reports zero.
+   */
+  childCount(): number;
+  /** One child identity, in the order `childCount()` bounds; an index outside it is a caller error. */
+  child(index: number): bigint;
+  /**
+   * Copies one tag of this item, or null when the copy produced no bytes (ADR 0033).
+   *
+   * `tagIndex` indexes the list `WORKSHOP_ITEM_FIELDS.TAG_COUNT` reports; the tags are never joined into
+   * one delimiter string, so a caller that needs one joins them itself.
+   */
+  tagText(tagIndex: number): string | null;
   /** Idempotently releases the native result. */
   close(): void;
 }
@@ -717,6 +738,13 @@ export class WorkshopPage {
   field(index: number, ordinal: number): WorkshopFieldValue;
   /** Copies one text field of the item at `index`, or null when the copy produced no bytes. */
   text(index: number, ordinal: number): string | null;
+  /**
+   * Copies one tag of the item at `index`, or null when the copy produced no bytes (ADR 0033).
+   *
+   * The tags are never joined into one string; an item index outside the page and a tag index outside the
+   * item's stated list are both refused, and a comment page has no tags at all.
+   */
+  tagText(index: number, tagIndex: number): string | null;
   /** Idempotently releases the native page. */
   close(): void;
 }
@@ -828,6 +856,15 @@ export class SteamContentEngine {
   setSubscribed(itemId: U64, accountId: U64, enabled: boolean): WorkshopInteractionState;
   /** Sets or clears one item's favourite; the same contract as `setSubscribed`. */
   setFavorited(itemId: U64, accountId: U64, enabled: boolean): WorkshopInteractionState;
+  /**
+   * Writes one comment to an item's public thread (ADR 0033).
+   *
+   * `ownerId` is the account that owns the thread - an identifier the host already knows, never a
+   * credential. `text` is encoded for the call only: this binding never retains, logs, or returns it, and
+   * the native layer refuses an empty, non-UTF-8, or oversized body. The operation is gated on
+   * `WORKSHOP_OPERATIONS.POST_COMMENT`.
+   */
+  postComment(itemId: U64, ownerId: U64, text: string): void;
   /**
    * Resolves one Workshop item (ADR 0029) into a `WorkshopResult` its fields are read through. Throws
    * `UNSUPPORTED` when the engine has no Workshop provider.

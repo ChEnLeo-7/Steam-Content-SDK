@@ -25,6 +25,7 @@ pub use authentication::*;
 
 pub use community::{
     CommunityComment, CommunityGetCommentThreadRequest, CommunityGetCommentThreadResponse,
+    CommunityPostCommentToThreadRequest, CommunityPostCommentToThreadResponse,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
 };
 
@@ -33,13 +34,15 @@ pub use community::{
 /// The seed is host-owned and should be stable for one installation. The codec is independently
 /// authored: it emits the three current machine leaves and does not inspect host hardware.
 pub use published_file::{
-    PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileDetails,
-    PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
+    PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileChild,
+    PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
     PublishedFileGetUserFilesRequest, PublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse, PublishedFileSubscribeRequest,
+    QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+    QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-    QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE,
+    QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE, QUERY_TYPE_RANKED_BY_VOTES_UP,
 };
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {

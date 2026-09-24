@@ -6,19 +6,21 @@ use super::{
     CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg,
     GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse, LegacyHeaderKind,
     MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoClientHello,
-    ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse, ProtoError,
-    ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse, ProtoGetManifestRequestCodeRequest,
-    ProtoGetManifestRequestCodeResponse, ProtoGetServersForSteamPipeRequest,
-    ProtoGetServersForSteamPipeResponse, ProtoHeaderFields, ProtoLimits, ProtoMessage,
-    ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse, ProtoPicsProductAppInfoRequest,
-    ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse, ProtoPicsProductPackageInfoRequest,
-    ProtoPublishedFileCanSubscribeRequest, ProtoPublishedFileCanSubscribeResponse,
-    ProtoPublishedFileGetDetailsRequest, ProtoPublishedFileGetDetailsResponse,
-    ProtoPublishedFileGetUserFilesRequest, ProtoPublishedFileGetUserFilesResponse,
-    ProtoPublishedFileQueryFilesRequest, ProtoPublishedFileQueryFilesResponse,
-    ProtoPublishedFileSubscribeRequest, ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError,
-    TypedCmMessage, TypedMessage, TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
-    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
+    ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
+    ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
+    ProtoError, ProtoGetCdnAuthTokenRequest, ProtoGetCdnAuthTokenResponse,
+    ProtoGetManifestRequestCodeRequest, ProtoGetManifestRequestCodeResponse,
+    ProtoGetServersForSteamPipeRequest, ProtoGetServersForSteamPipeResponse, ProtoHeaderFields,
+    ProtoLimits, ProtoMessage, ProtoPicsAccessTokenRequest, ProtoPicsAccessTokenResponse,
+    ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
+    ProtoPicsProductPackageInfoRequest, ProtoPublishedFileCanSubscribeRequest,
+    ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
+    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
+    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscribeRequest, ProtoSecretU64,
+    RouteError, RouteOutcome, TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
+    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
+    WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2089,6 +2091,32 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             )
             .await?;
         Ok(ProtoCommunityGetCommentThreadResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Writes one comment to an item's public thread, `Community.PostCommentToThread#1`.
+    ///
+    /// This is the write half of the same community thread family [`Self::published_file_comments`] reads:
+    /// the same locked schema path owns it, and the request and response are the bounded codecs in
+    /// `sc-proto`. The body is carried no further than the request body; it is never logged or retained.
+    pub async fn published_file_post_comment(
+        &mut self,
+        request: &ProtoCommunityPostCommentToThreadRequest,
+    ) -> Result<ProtoCommunityPostCommentToThreadResponse, AsyncCmClientError> {
+        if request.feature_id == 0 || request.steam_id == 0 || request.text.is_empty() {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "Community.PostCommentToThread#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoCommunityPostCommentToThreadResponse::decode(
             &response.body,
             self.config.proto_limits,
         )?)
@@ -4862,6 +4890,7 @@ mod tests {
                 published_file_ids: vec![1_513_497_429],
                 include_tags: true,
                 include_votes: false,
+                include_children: false,
                 app_id: Some(431_960),
             })
             .await
@@ -5081,6 +5110,86 @@ mod tests {
             Some("A synthetic comment")
         );
         assert_eq!(response.total_count, Some(1));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_writes_a_comment_through_the_community_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected standard service protobuf request")
+            };
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("Community.PostCommentToThread#1")
+            );
+            let decoded = super::super::ProtoCommunityPostCommentToThreadRequest::decode(
+                request.body,
+                limits.proto_limits,
+            )
+            .unwrap();
+            assert_eq!(decoded.steam_id, 76_561_197_999_999_999);
+            assert_eq!(decoded.feature_id, 1_513_497_429);
+            assert_eq!(decoded.text, "A synthetic comment");
+            assert_eq!(decoded.parent_comment_id, None);
+
+            let body = super::super::ProtoCommunityPostCommentToThreadResponse { comment_id: 7 }
+                .encode(limits.proto_limits)
+                .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("Community.PostCommentToThread#1".to_owned()),
+                    result: Some(1),
+                    ..ProtoHeaderFields::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .published_file_post_comment(&super::super::ProtoCommunityPostCommentToThreadRequest {
+                steam_id: 76_561_197_999_999_999,
+                comment_thread_type: super::super::COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+                feature_id: 1_513_497_429,
+                feature_id2: super::super::COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
+                text: "A synthetic comment".to_owned(),
+                parent_comment_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.comment_id, 7);
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
     }

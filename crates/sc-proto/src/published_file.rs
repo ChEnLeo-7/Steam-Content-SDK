@@ -19,6 +19,7 @@ use crate::generated::authentication::{
     cpublished_file_query_files_response as query_files_response,
     cpublished_file_subscribe_request as subscribe_request,
     epublished_file_query_type as query_type, published_file_details as details,
+    published_file_details_child as details_child,
 };
 use crate::{
     push_bool, push_fixed64, push_i32, push_message, push_string, push_u32, push_u64, read_bool,
@@ -45,6 +46,14 @@ pub const QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS: i32 =
     query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTOTALUNIQUESUBSCRIPTIONS;
 /// The service's trend ranking.
 pub const QUERY_TYPE_RANKED_BY_TREND: i32 = query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYTREND;
+/// The most up-voted first.
+pub const QUERY_TYPE_RANKED_BY_VOTES_UP: i32 = query_type::K_PUBLISHEDFILEQUERYTYPE_RANKEDBYVOTESUP;
+/// The items the caller's friends favourited, most recently published first.
+pub const QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_FAVORITEDBYFRIENDSRANKEDBYPUBLICATIONDATE;
+/// The items the caller's friends created, most recently published first.
+pub const QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE: i32 =
+    query_type::K_PUBLISHEDFILEQUERYTYPE_CREATEDBYFRIENDSRANKEDBYPUBLICATIONDATE;
 
 /// `PublishedFile.GetDetails#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -55,6 +64,8 @@ pub struct PublishedFileGetDetailsRequest {
     pub include_tags: bool,
     /// Whether the service should include the caller's vote state.
     pub include_votes: bool,
+    /// Whether the service should include each item's child list.
+    pub include_children: bool,
     /// The App the items belong to, when the caller knows it.
     pub app_id: Option<u32>,
 }
@@ -82,6 +93,14 @@ impl ProtoMessage for PublishedFileGetDetailsRequest {
         if self.include_votes {
             push_bool(&mut output, get_details_request::INCLUDEVOTES, true, limits)?;
         }
+        if self.include_children {
+            push_bool(
+                &mut output,
+                get_details_request::INCLUDECHILDREN,
+                true,
+                limits,
+            )?;
+        }
         if let Some(app_id) = self.app_id {
             push_u32(&mut output, get_details_request::APPID, app_id, limits)?;
         }
@@ -98,11 +117,64 @@ impl ProtoMessage for PublishedFileGetDetailsRequest {
                 }
                 get_details_request::INCLUDETAGS => request.include_tags = read_bool(field)?,
                 get_details_request::INCLUDEVOTES => request.include_votes = read_bool(field)?,
+                get_details_request::INCLUDECHILDREN => {
+                    request.include_children = read_bool(field)?
+                }
                 get_details_request::APPID => request.app_id = Some(read_u32(field)?),
                 _ => {}
             }
         }
         Ok(request)
+    }
+}
+
+/// One child of a collection, as the published-file service reports it.
+///
+/// Only the two fields the seam uses are modelled: the child's identity and the service's own ordering
+/// number. The child's `file_type` is not consumed, so it is read as an unknown number and skipped rather
+/// than carried as a meaning this build cannot justify.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileChild {
+    /// The child item's identity.
+    pub published_file_id: u64,
+    /// The service's ordering number for this child within its collection.
+    pub sort_order: u32,
+}
+
+impl ProtoMessage for PublishedFileChild {
+    const FULL_NAME: &'static str = "PublishedFileDetails.Child";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        push_u64(
+            &mut output,
+            details_child::PUBLISHEDFILEID,
+            self.published_file_id,
+            limits,
+        )?;
+        push_u32(
+            &mut output,
+            details_child::SORTORDER,
+            self.sort_order,
+            limits,
+        )?;
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut child = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                // `publishedfileid` is declared `uint64` on this record, so it is a varint here and not the
+                // `fixed64` the item's own identity uses on `PublishedFileDetails`.
+                details_child::PUBLISHEDFILEID => child.published_file_id = read_u64(field)?,
+                details_child::SORTORDER => child.sort_order = read_u32(field)?,
+                _ => {}
+            }
+        }
+        Ok(child)
     }
 }
 
@@ -144,10 +216,14 @@ pub struct PublishedFileDetails {
     pub visibility: u32,
     /// Whether the item is banned.
     pub banned: bool,
+    /// How many accounts have viewed the item.
+    pub views: u32,
     /// How many accounts subscribe to the item.
     pub subscriptions: u32,
     /// How many accounts have favourited the item.
     pub favorited: u32,
+    /// The collection's children, in the order the service reported them.
+    pub children: Vec<PublishedFileChild>,
 }
 
 impl ProtoMessage for PublishedFileDetails {
@@ -216,6 +292,9 @@ impl ProtoMessage for PublishedFileDetails {
         if self.banned {
             push_bool(&mut output, details::BANNED, true, limits)?;
         }
+        if self.views != 0 {
+            push_u32(&mut output, details::VIEWS, self.views, limits)?;
+        }
         if self.subscriptions != 0 {
             push_u32(
                 &mut output,
@@ -226,6 +305,10 @@ impl ProtoMessage for PublishedFileDetails {
         }
         if self.favorited != 0 {
             push_u32(&mut output, details::FAVORITED, self.favorited, limits)?;
+        }
+        repeated_count(self.children.len(), limits)?;
+        for child in &self.children {
+            push_message(&mut output, details::CHILDREN, child, limits)?;
         }
         Ok(output)
     }
@@ -250,6 +333,7 @@ impl ProtoMessage for PublishedFileDetails {
                 details::TIME_CREATED => item.time_created = read_u32(field)?,
                 details::VISIBILITY => item.visibility = read_u32(field)?,
                 details::BANNED => item.banned = read_bool(field)?,
+                details::VIEWS => item.views = read_u32(field)?,
                 details::SUBSCRIPTIONS => item.subscriptions = read_u32(field)?,
                 details::FAVORITED => item.favorited = read_u32(field)?,
                 details::TIME_UPDATED => item.time_updated = read_u32(field)?,
@@ -257,6 +341,12 @@ impl ProtoMessage for PublishedFileDetails {
                 details::TAGS => {
                     reserve_repeated(&mut item.tags, limits)?;
                     item.tags.push(read_string(field)?);
+                }
+                details::CHILDREN => {
+                    reserve_repeated(&mut item.children, limits)?;
+                    // The service's own order is preserved; the seam orders by `sort_order` when it
+                    // projects the list, so a reordering decision lives in one place rather than here.
+                    item.children.push(read_nested(field, limits)?);
                 }
                 // A field this SDK does not consume, or one the service added after the schema was locked.
                 _ => {}
@@ -719,6 +809,7 @@ mod tests {
             published_file_ids: vec![1_513_497_429],
             include_tags: true,
             include_votes: false,
+            include_children: false,
             app_id: Some(431_960),
         };
         let encoded = request.encode(limits()).expect("encodes");
@@ -747,6 +838,65 @@ mod tests {
     }
 
     #[test]
+    fn the_details_request_asks_for_children_and_an_item_carries_views_and_children() {
+        // The request writes `includechildren` as field 4, beside `includeadditionalpreviews` at 3, which
+        // this seam does not set.
+        let request = PublishedFileGetDetailsRequest {
+            published_file_ids: vec![1_513_497_429],
+            include_children: true,
+            ..PublishedFileGetDetailsRequest::default()
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        assert_eq!(&encoded[9..11], &[0x20, 0x01]);
+        assert_eq!(
+            PublishedFileGetDetailsRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+
+        // `views` is field 42 and `children` field 53, and the children keep the service's own order: the
+        // seam is what orders them by `sortorder`, so a reordering decision is not hidden in the codec.
+        let item = PublishedFileDetails {
+            result: 1,
+            published_file_id: 1_513_497_429,
+            views: 4_242,
+            children: vec![
+                PublishedFileChild {
+                    published_file_id: 1_513_497_430,
+                    sort_order: 7,
+                },
+                PublishedFileChild {
+                    published_file_id: 1_513_497_431,
+                    sort_order: 2,
+                },
+            ],
+            ..PublishedFileDetails::default()
+        };
+        let body = item.encode(limits()).expect("encodes");
+        let decoded = PublishedFileDetails::decode(&body, limits()).expect("decodes");
+        assert_eq!(decoded.views, 4_242);
+        assert_eq!(decoded.children, item.children);
+        assert_eq!(
+            decoded
+                .children
+                .iter()
+                .map(|child| child.published_file_id)
+                .collect::<Vec<_>>(),
+            vec![1_513_497_430, 1_513_497_431],
+            "the codec preserves the service's own child order"
+        );
+
+        // The child record's `publishedfileid` is declared `uint64`, so its key is the varint wire type
+        // `0x08` and not the `fixed64` `0x09` the item's own identity uses.
+        let child = PublishedFileChild {
+            published_file_id: 1_513_497_429,
+            sort_order: 2,
+        };
+        let encoded = child.encode(limits()).expect("encodes");
+        assert_eq!(encoded[0], 0x08);
+        assert_eq!(&encoded[encoded.len() - 2..], &[0x10, 0x02]);
+    }
+
+    #[test]
     fn an_item_decodes_the_consumed_fields_and_skips_the_rest() {
         // A response holding one item, then a field number no reading consumes, which must be skipped
         // rather than rejected: the service may add fields after the schema was locked.
@@ -767,8 +917,19 @@ mod tests {
             tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
             visibility: 0,
             banned: false,
+            views: 4_242,
             subscriptions: 12,
             favorited: 3,
+            children: vec![
+                PublishedFileChild {
+                    published_file_id: 1_513_497_430,
+                    sort_order: 1,
+                },
+                PublishedFileChild {
+                    published_file_id: 1_513_497_431,
+                    sort_order: 0,
+                },
+            ],
         };
         let response = PublishedFileGetDetailsResponse {
             published_file_details: vec![item],
@@ -956,6 +1117,8 @@ mod tests {
         // The codec above is only as trustworthy as this link: these are the generated constants, so a
         // schema change that moved a field would change them and fail this test.
         assert_eq!(get_details_request::PUBLISHEDFILEIDS, 1);
+        assert_eq!(get_details_request::INCLUDEADDITIONALPREVIEWS, 3);
+        assert_eq!(get_details_request::INCLUDECHILDREN, 4);
         assert_eq!(get_details_request::APPID, 14);
         assert_eq!(get_details_response::PUBLISHEDFILEDETAILS, 1);
         assert_eq!(details::PUBLISHEDFILEID, 2);
@@ -963,5 +1126,17 @@ mod tests {
         assert_eq!(details::TITLE, 16);
         assert_eq!(details::SUBSCRIPTIONS, 36);
         assert_eq!(details::FAVORITED, 37);
+        assert_eq!(details::VIEWS, 42);
+        assert_eq!(details::CHILDREN, 53);
+        assert_eq!(details_child::PUBLISHEDFILEID, 1);
+        assert_eq!(details_child::SORTORDER, 2);
+        assert_eq!(details_child::FILE_TYPE, 3);
+        // The three rankings the seam completes map to generated members, never to written numbers.
+        assert_eq!(QUERY_TYPE_RANKED_BY_VOTES_UP, 11);
+        assert_eq!(
+            QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+            4
+        );
+        assert_eq!(QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE, 5);
     }
 }

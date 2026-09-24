@@ -45,6 +45,12 @@ pub mod workshop_capability {
     /// appears in a provider mask; it appears in `abi` and `known` because it is a call this ABI release can
     /// make, and a host that gates on `provider & abi` therefore does not read it as an advertisement.
     pub const RESOLVE: u64 = 1 << 7;
+    /// Writes one comment to a Workshop item's public thread (ADR 0033).
+    ///
+    /// The provider mask does advertise this one: the installed provider either can write the comment thread
+    /// or cannot, and the core's capability matrix carries the matching entry, so a host gating on
+    /// `provider & abi` learns whether the write is available before it offers it.
+    pub const POST_COMMENT: u64 = 1 << 8;
 }
 
 /// Every operation ordinal this ABI release defines.
@@ -55,7 +61,8 @@ const KNOWN: u64 = workshop_capability::DETAILS
     | workshop_capability::COMMENTS
     | workshop_capability::SET_SUBSCRIBED
     | workshop_capability::SET_FAVORITED
-    | workshop_capability::RESOLVE;
+    | workshop_capability::RESOLVE
+    | workshop_capability::POST_COMMENT;
 
 /// Operations this ABI release can actually call.
 ///
@@ -63,8 +70,9 @@ const KNOWN: u64 = workshop_capability::DETAILS
 /// `abi = 0` until an operation call exists, rather than a capability that promises a call nobody can make.
 /// `details`, `search`, `author_items`, `personal_items`, and `comments` join the two mutations here in the
 /// same release that lands each call, so the mask never advertises an operation the library cannot serve.
-/// `RESOLVE` joins them in the release that lands `sc_workshop_resolve`, so `abi` and `known` stay equal:
-/// every ordinal this release defines is one it can call.
+/// `RESOLVE` joins them in the release that lands `sc_workshop_resolve`, and `POST_COMMENT` in the release
+/// that lands `sc_workshop_post_comment`, so `abi` and `known` stay equal: every ordinal this release defines
+/// is one it can call.
 const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
     | workshop_capability::SEARCH
     | workshop_capability::AUTHOR_ITEMS
@@ -72,7 +80,8 @@ const ABI_OPERATIONS: u64 = workshop_capability::DETAILS
     | workshop_capability::COMMENTS
     | workshop_capability::SET_SUBSCRIBED
     | workshop_capability::SET_FAVORITED
-    | workshop_capability::RESOLVE;
+    | workshop_capability::RESOLVE
+    | workshop_capability::POST_COMMENT;
 
 /// A versioned report of what the Workshop family can do on one engine.
 #[repr(C)]
@@ -207,6 +216,10 @@ pub unsafe extern "C" fn sc_workshop_capabilities(
             (
                 WorkshopCapability::Favorite,
                 workshop_capability::SET_FAVORITED,
+            ),
+            (
+                WorkshopCapability::PostComment,
+                workshop_capability::POST_COMMENT,
             ),
         ] {
             if report.supports(capability) {
@@ -607,6 +620,12 @@ pub mod workshop_sort {
     pub const MOST_SUBSCRIBED: u32 = 4;
     pub const MOST_FAVORITED: u32 = 5;
     pub const MOST_POPULAR: u32 = 6;
+    /// The ranking by total up-votes (ADR 0033).
+    pub const TOTAL_VOTES: u32 = 7;
+    /// The items the caller's friends favourited (ADR 0033).
+    pub const FRIENDS_FAVORITED: u32 = 8;
+    /// The items the caller's friends created (ADR 0033).
+    pub const FRIENDS_CREATED: u32 = 9;
 }
 
 /// The trend window a browse or search request asks for, as an interval before now.
@@ -693,11 +712,13 @@ pub mod workshop_item_field {
     pub const VISIBILITY: u32 = 14;
     pub const SUBSCRIBED: u32 = 15;
     pub const FAVOURITED: u32 = 16;
+    /// The item's view count, readable on a page row as well as on a details result (ADR 0033).
+    pub const VIEWS: u32 = 17;
 }
 
 /// Every field ordinal this release defines, for the module's own contiguity test.
 #[cfg(test)]
-const ITEM_FIELD_ORDINALS: [u32; 16] = [
+const ITEM_FIELD_ORDINALS: [u32; 17] = [
     workshop_item_field::ITEM,
     workshop_item_field::APP,
     workshop_item_field::CONTENT_TYPE,
@@ -714,6 +735,7 @@ const ITEM_FIELD_ORDINALS: [u32; 16] = [
     workshop_item_field::VISIBILITY,
     workshop_item_field::SUBSCRIBED,
     workshop_item_field::FAVOURITED,
+    workshop_item_field::VIEWS,
 ];
 
 /// One comment's fields, in the order [`WorkshopComment`] declares them and ADR 0029 fixes them.
@@ -794,10 +816,13 @@ mod tests {
         // `RESOLVE` is appended after the read-and-write surface the core's matrix already names, so the
         // provider mask never carries it while `abi` and `known` do.
         assert_eq!(workshop_capability::RESOLVE, 1 << 7);
+        // `POST_COMMENT` is the next free ordinal and the one appended operation the provider mask does carry,
+        // because the core's matrix has a matching entry for it.
+        assert_eq!(workshop_capability::POST_COMMENT, 1 << 8);
         // The whole operation mask, so a host reading the device harness line and a host reading this test
-        // agree on one number: the eight ordinals are one byte's worth of bits.
-        assert_eq!(KNOWN, 0xff);
-        assert_eq!(ABI_OPERATIONS, 0xff);
+        // agree on one number: the nine ordinals are one more than a byte's worth of bits.
+        assert_eq!(KNOWN, 0x1ff);
+        assert_eq!(ABI_OPERATIONS, 0x1ff);
         // The read surface is complete: every operation this release defines is one it can call, so a host
         // gating on `provider & abi` is never refused by a missing read on a provider that advertises it.
         assert_eq!(ABI_OPERATIONS, KNOWN);
@@ -885,12 +910,14 @@ mod tests {
     }
 
     /// The `details` field ordinals are published before the first read uses them, so they are data rather
-    /// than a later decision: sixteen rows, one-based and contiguous.
+    /// than a later decision: seventeen rows, one-based and contiguous, with `VIEWS` the one row past
+    /// `UPDATED_AT` a page item can also answer.
     #[test]
     fn the_item_field_ordinals_are_the_adr_table_in_order() {
         for (index, field) in ITEM_FIELD_ORDINALS.iter().enumerate() {
             assert_eq!(*field, u32::try_from(index + 1).unwrap());
         }
+        assert_eq!(workshop_item_field::VIEWS, 17);
         // The copy ordinals are a second, independent numbering the ADR fixes alongside this one: the item
         // table's text entries are ordinals 4, 11, and 6, while the copy ordinal is 1, 2, or 3.
         assert_eq!(workshop_item_field::TITLE, 4);
@@ -920,6 +947,9 @@ mod tests {
             workshop_sort::MOST_SUBSCRIBED,
             workshop_sort::MOST_FAVORITED,
             workshop_sort::MOST_POPULAR,
+            workshop_sort::TOTAL_VOTES,
+            workshop_sort::FRIENDS_FAVORITED,
+            workshop_sort::FRIENDS_CREATED,
         ];
         for (index, sort) in sorts.iter().enumerate() {
             assert_eq!(*sort, u32::try_from(index + 1).unwrap());
@@ -1123,6 +1153,99 @@ unsafe fn interaction(
             )
         };
         ScStatus::Ok
+    })
+}
+
+/// Writes one comment to a Workshop item's public thread (ADR 0033).
+///
+/// This is the family's first write that changes account-visible state on an item the caller may not own. The
+/// text is a bounded caller-owned buffer borrowed only for the call: it is never logged, retained, or reported
+/// in an error, and the diagnostic a refusal carries names the shape of the input rather than its bytes. A
+/// zero item or thread owner, an empty body, a non-UTF-8 body, and a body past this SDK's ceiling are all
+/// caller errors before any provider is consulted. The thread is the public published-file thread the comments
+/// read uses, addressed by the same kind and second key, and the service's answer names the comment it created.
+///
+/// Reports `SC_STATUS_UNSUPPORTED` when the engine has no Workshop provider, and a typed failure when the
+/// provider refuses the write - never a silent success.
+///
+/// # Safety
+/// `text` must be readable for `text_length` bytes when `text_length` is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_post_comment(
+    engine: u64,
+    item_id: u64,
+    owner_id: u64,
+    text: *const u8,
+    text_length: usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if item_id == 0 || owner_id == 0 {
+            set_error("a workshop comment needs a non-zero item and thread owner");
+            return ScStatus::InvalidArgument;
+        }
+        // The body is borrowed for this call only; nothing below copies it anywhere but the request.
+        let bytes = match unsafe { caller_slice(text, text_length, "workshop comment text") } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        if bytes.is_empty() {
+            set_error("a workshop comment needs a non-empty body");
+            return ScStatus::InvalidArgument;
+        }
+        let body = match std::str::from_utf8(bytes) {
+            Ok(body) => body,
+            Err(_) => {
+                set_error("the workshop comment text is not valid UTF-8");
+                return ScStatus::InvalidArgument;
+            }
+        };
+        if body.len() > sc_content::MAX_COMMENT_BYTES {
+            set_error("the workshop comment text exceeds the byte ceiling");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let client = engine_entry.engine.workshop();
+        if client.capabilities().is_err() {
+            set_error("this engine has no Workshop provider");
+            return ScStatus::Unsupported;
+        }
+        let post = sc_content::CommentPost {
+            item_id: sc_content::WorkshopId::new(item_id),
+            owner_id: sc_content::AccountId::new(owner_id),
+            body: sc_types::Utf8Text::new(body),
+        };
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        // A write is network work, so it runs on the library runtime and the caller waits on a channel,
+        // exactly like the reads and the two mutations.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = client.post_comment(post).await;
+            let _ = sender.send(answer);
+        });
+        let answer = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the workshop comment write did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        match answer {
+            Ok(_) => ScStatus::Ok,
+            Err(error) => {
+                // The core's diagnostic names the refusal and never an input, so no body byte reaches it.
+                set_error(error.to_string());
+                ScStatus::Internal
+            }
+        }
     })
 }
 
@@ -1456,6 +1579,14 @@ fn summary_field(
             });
             reading
         }
+        // The one row past `UPDATED_AT` a page item can answer. Appending it here, rather than only in the
+        // details half, is deliberate: a page row that could not report views would make the detail header
+        // depend on which call produced the item.
+        workshop_item_field::VIEWS => {
+            let mut reading = FieldReading::new();
+            reading.set(&summary.views, response_source, |views| Some(*views));
+            reading
+        }
         _ => {
             set_error("workshop field ordinal is not defined by this release");
             return Err(ScStatus::InvalidArgument);
@@ -1615,6 +1746,139 @@ pub unsafe extern "C" fn sc_workshop_text_copy(
             return invalid_handle("workshop result");
         };
         let text = field_text_for(&entry.detail, field_ordinal);
+        copy_text(text, buffer, capacity, out_length)
+    })
+}
+
+/// Reports how many ordered children a resolved collection states (ADR 0033).
+///
+/// A collection's children are part of the same details response the item is resolved from, so this reads the
+/// details result handle rather than opening a second kind. The count is the length of the list the response
+/// stated, ordered by the service's own `sortorder` ascending; an item whose response stated no children
+/// reports zero, and an item that is not a collection reports zero too, because a repeated field the response
+/// did not carry is empty rather than unknown.
+///
+/// # Safety
+/// `out_count` must point to writable storage for one `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_result_child_count(
+    result: u64,
+    out_count: *mut u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_count.is_null() {
+            set_error("workshop child count output is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The guard is held only for the read, so nothing the host supplied runs while a registry lock is
+        // held.
+        let guard = match lock(workshop_results(), "workshop result") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&result) else {
+            return invalid_handle("workshop result");
+        };
+        let count = match &entry.detail.children {
+            Field::Value { value, .. } => match u32::try_from(value.len()) {
+                Ok(count) => count,
+                Err(_) => {
+                    set_error("workshop child count cannot be represented");
+                    return ScStatus::Internal;
+                }
+            },
+            _ => 0,
+        };
+        unsafe { *out_count = count };
+        ScStatus::Ok
+    })
+}
+
+/// Reads one child identity of a resolved collection (ADR 0033).
+///
+/// The child is reported as the identity the collection lists it under; the order is the one
+/// [`sc_workshop_result_child_count`] bounds, ordered by the response's own `sortorder` ascending. An index
+/// outside the stated list is a caller error, exactly as a page item index is, and the count is what tells a
+/// host how many are readable.
+///
+/// # Safety
+/// `out_value` must point to writable storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_result_child_read(
+    result: u64,
+    index: u32,
+    out_value: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_value.is_null() {
+            set_error("workshop child output is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The guard is held only for the read, so nothing the host supplied runs while a registry lock is
+        // held.
+        let guard = match lock(workshop_results(), "workshop result") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&result) else {
+            return invalid_handle("workshop result");
+        };
+        let Field::Value { value, .. } = &entry.detail.children else {
+            return invalid_child_index(index, 0);
+        };
+        let Some(child) = value.get(index as usize) else {
+            return invalid_child_index(index, value.len());
+        };
+        unsafe { *out_value = child.get() };
+        ScStatus::Ok
+    })
+}
+
+/// Copies one tag of a resolved item into caller-owned memory (ADR 0033).
+///
+/// The count is the row [`workshop_item_field::TAG_COUNT`] reports; this is the text half of that ordinal, so
+/// a page whose rows report a tag count can also read the tag strings rather than only the number. The two
+/// tags are never joined into one delimiter string: a host that needs a single string joins the copies itself.
+/// This is the same two-pass rule [`sc_workshop_text_copy`] follows, and the tag list is read in the order the
+/// service reported it. An index outside the stated list is a caller error, and an item that stated no tags has
+/// no index at all.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to writable
+/// storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_result_tag_text_copy(
+    result: u64,
+    tag_index: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("workshop tag text length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if capacity != 0 && buffer.is_null() {
+            set_error("workshop tag text buffer is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The guard is held only for the copy, so nothing the host supplied runs while a registry lock is
+        // held.
+        let guard = match lock(workshop_results(), "workshop result") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&result) else {
+            return invalid_handle("workshop result");
+        };
+        let text = match &entry.detail.summary.tags {
+            Field::Value { value, .. } => match value.get(tag_index as usize) {
+                Some(tag) => Some(tag.as_str()),
+                None => return invalid_tag_index(tag_index, value.len()),
+            },
+            _ => return invalid_tag_index(tag_index, 0),
+        };
         copy_text(text, buffer, capacity, out_length)
     })
 }
@@ -2686,6 +2950,62 @@ pub unsafe extern "C" fn sc_workshop_page_text_copy(
     })
 }
 
+/// Copies one tag of one item in a resolved page into caller-owned memory (ADR 0033).
+///
+/// This is the page half of the tag text [`sc_workshop_result_tag_text_copy`] copies, so a row's
+/// [`workshop_item_field::TAG_COUNT`] and its tag strings are read through the same numbering and the same
+/// two-pass rule. The tag list is read in the order the service reported it, a tag is never joined with
+/// another into one string, an item index outside the page's count is a caller error, and a tag index outside
+/// the item's stated list is a caller error. A page that holds comments is refused, because a comment has no
+/// tags.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must point to writable
+/// storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_page_tag_text_copy(
+    page: u64,
+    item_index: u32,
+    tag_index: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() {
+            set_error("workshop page tag text length output is null");
+            return ScStatus::InvalidArgument;
+        }
+        if capacity != 0 && buffer.is_null() {
+            set_error("workshop page tag text buffer is null");
+            return ScStatus::InvalidArgument;
+        }
+        // The guard is held only for the copy, so nothing the host supplied runs while a registry lock is
+        // held.
+        let guard = match lock(workshop_pages(), "workshop page") {
+            Ok(registry) => registry,
+            Err(status) => return status,
+        };
+        let Some(entry) = guard.get(&page) else {
+            return invalid_handle("workshop page");
+        };
+        let Some(items) = entry.items.summaries() else {
+            return not_a_summary_page();
+        };
+        let Some(summary) = items.get(item_index as usize) else {
+            return invalid_index(item_index, items.len());
+        };
+        let text = match &summary.tags {
+            Field::Value { value, .. } => match value.get(tag_index as usize) {
+                Some(tag) => Some(tag.as_str()),
+                None => return invalid_tag_index(tag_index, value.len()),
+            },
+            _ => return invalid_tag_index(tag_index, 0),
+        };
+        copy_text(text, buffer, capacity, out_length)
+    })
+}
+
 /// Reads one field of one comment in a resolved comment page.
 ///
 /// The ordinal is the [`workshop_comment_field`] space ADR 0029 fixes, because a comment is not a summary and
@@ -2833,6 +3153,25 @@ fn invalid_index(index: u32, count: usize) -> ScStatus {
     ScStatus::InvalidArgument
 }
 
+/// Reports an index outside an item's stated tag list, naming the count that bounds it.
+///
+/// A tag that does not exist is a caller error rather than an absent string: the item's own tag count is the
+/// reading that says how many tags there are, and a host that read it would not ask for this index.
+fn invalid_tag_index(index: u32, count: usize) -> ScStatus {
+    set_error(format!(
+        "workshop tag index {index} is outside the item's {count} tags"
+    ));
+    ScStatus::InvalidArgument
+}
+
+/// Reports an index outside a collection's stated children, naming the count that bounds it.
+fn invalid_child_index(index: u32, count: usize) -> ScStatus {
+    set_error(format!(
+        "workshop child index {index} is outside the item's {count} children"
+    ));
+    ScStatus::InvalidArgument
+}
+
 /// Reports a summary-item read of a page that holds comments.
 ///
 /// The two item types have separate field spaces, so answering a comment page from the summary table would
@@ -2969,6 +3308,9 @@ fn sort_from_ordinal(ordinal: u32) -> Option<sc_content::WorkshopSort> {
         workshop_sort::MOST_SUBSCRIBED => WorkshopSort::MostSubscribed,
         workshop_sort::MOST_FAVORITED => WorkshopSort::MostFavorited,
         workshop_sort::MOST_POPULAR => WorkshopSort::MostPopular,
+        workshop_sort::TOTAL_VOTES => WorkshopSort::TotalVotes,
+        workshop_sort::FRIENDS_FAVORITED => WorkshopSort::FriendsFavorited,
+        workshop_sort::FRIENDS_CREATED => WorkshopSort::FriendsCreated,
         _ => return None,
     })
 }
@@ -3054,6 +3396,7 @@ fn capability_ordinal(capability: WorkshopCapability) -> u32 {
         WorkshopCapability::Comments => workshop_capability::COMMENTS as u32,
         WorkshopCapability::Subscribe => workshop_capability::SET_SUBSCRIBED as u32,
         WorkshopCapability::Favorite => workshop_capability::SET_FAVORITED as u32,
+        WorkshopCapability::PostComment => workshop_capability::POST_COMMENT as u32,
     }
 }
 
@@ -3145,6 +3488,10 @@ mod read_tests {
                     source: sc_content::DataSource::WebApi,
                     authorization: AuthorizationRequirement::SignedIn,
                 },
+                views: Field::Value {
+                    value: 4_242,
+                    source: sc_content::DataSource::WebApi,
+                },
                 updated_at_unix_ms: Field::Value {
                     value: 1_700_000_000_000,
                     source: sc_content::DataSource::WebApi,
@@ -3175,6 +3522,17 @@ mod read_tests {
                     value: false,
                     source: sc_content::DataSource::WebApi,
                 },
+            },
+            // The seam orders a collection's children by the response's `sortorder`; the ABI is a pass-through
+            // of that list, so this fixture carries an already-ordered list and the child read reports it in
+            // the same order.
+            children: Field::Value {
+                value: vec![
+                    WorkshopId::new(11),
+                    WorkshopId::new(21),
+                    WorkshopId::new(31),
+                ],
+                source: sc_content::DataSource::WebApi,
             },
         }
     }
@@ -3380,6 +3738,12 @@ mod read_tests {
         assert_eq!(value.state, workshop_field::VALUE);
         assert_eq!(value.value, 0);
 
+        // `VIEWS` is the row appended past `UPDATED_AT`, and it is a real decoded counter rather than a zero.
+        let value = read(result, workshop_item_field::VIEWS);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::WEB_API);
+        assert_eq!(value.value, 4_242);
+
         // The three text fields report a byte length, and the absent one reports the unknown state with no
         // bytes rather than an empty value that looks present.
         let value = read(result, workshop_item_field::TITLE);
@@ -3516,6 +3880,366 @@ mod read_tests {
         assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
     }
 
+    /// A detail whose summary carries a stated tag list, so the tag text copy has something to copy.
+    fn with_tags(tags: &[&str]) -> WorkshopDetail {
+        let mut detail = detail();
+        detail.summary.tags = Field::Value {
+            value: tags
+                .iter()
+                .map(|tag| sc_content::WorkshopTag::new(*tag).expect("synthetic tag"))
+                .collect(),
+            source: sc_content::DataSource::WebApi,
+        };
+        detail
+    }
+
+    /// The measure/allocate/copy round trip for one tag of one resolved item.
+    fn copy_tag(result: u64, tag_index: u32) -> String {
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    tag_index,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        let mut buffer = vec![0_u8; usize::try_from(length).expect("length")];
+        let mut written = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    tag_index,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(written, length);
+        String::from_utf8(buffer).expect("utf8")
+    }
+
+    /// A collection's children are read from the details result handle that already exists, in the order the
+    /// seam stated, and an index outside that list is a caller error.
+    #[test]
+    fn child_reads_report_the_ordered_list_and_refuse_an_index_outside_it() {
+        let result = register_result_for_test(detail(), workshop_source::SYNTHETIC);
+        let mut count = u32::MAX;
+        assert_eq!(
+            unsafe { sc_workshop_result_child_count(result, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(count, 3);
+        for (index, expected) in [(0_u32, 11_u64), (1, 21), (2, 31)] {
+            let mut child = 0_u64;
+            assert_eq!(
+                unsafe { sc_workshop_result_child_read(result, index, &mut child) },
+                ScStatus::Ok
+            );
+            assert_eq!(child, expected, "the seam's order is a pass-through");
+        }
+        // An index at the count is outside the list, exactly as a page item index is.
+        let mut child = 0_u64;
+        assert_eq!(
+            unsafe { sc_workshop_result_child_read(result, 3, &mut child) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(child, 0);
+        // A null output, a null count, and a retired handle are the same caller errors the other result
+        // readers report.
+        assert_eq!(
+            unsafe { sc_workshop_result_child_read(result, 0, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_result_child_count(result, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_workshop_result_child_count(result, &mut count) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(
+            unsafe { sc_workshop_result_child_read(result, 0, &mut child) },
+            ScStatus::InvalidHandle
+        );
+
+        // An item whose children are not a stated list has none to read, so the count is zero and every index
+        // is outside it rather than a fabricated identity.
+        let unknown = register_result_for_test(
+            with_children(Field::Unknown {
+                source: sc_content::DataSource::Community,
+            }),
+            workshop_source::SYNTHETIC,
+        );
+        assert_eq!(
+            unsafe { sc_workshop_result_child_count(unknown, &mut count) },
+            ScStatus::Ok
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            unsafe { sc_workshop_result_child_read(unknown, 0, &mut child) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_workshop_result_release(unknown) }, ScStatus::Ok);
+    }
+
+    /// The same fixture with its children replaced, so both the stated and the unavailable readings are
+    /// exercised without a second fixture function.
+    fn with_children(children: Field<Vec<WorkshopId>>) -> WorkshopDetail {
+        let mut detail = detail();
+        detail.children = children;
+        detail
+    }
+
+    /// Tag text is two-pass and caller-owned like every other copy in this module, and it is never joined
+    /// into one delimiter string.
+    #[test]
+    fn result_tag_text_copy_is_two_pass_and_never_truncates_silently() {
+        let result = register_result_for_test(
+            with_tags(&["Synthetic", "Scene"]),
+            workshop_source::SYNTHETIC,
+        );
+        assert_eq!(copy_tag(result, 0), "Synthetic".to_owned());
+        assert_eq!(copy_tag(result, 1), "Scene".to_owned());
+
+        // A buffer below the tag's length copies what fits but reports the full length and refuses, rather
+        // than silently truncating.
+        let mut short = [0_u8; 4];
+        let mut reported = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    0,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    &mut reported,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(reported, 9);
+        // A tag index outside the item's stated list is a caller error rather than an absent string.
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    2,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    &mut reported,
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        // A null length output, a non-zero capacity with a null buffer, and a retired handle are caller errors.
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    0,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    std::ptr::null_mut(),
+                )
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(result, 0, std::ptr::null_mut(), 4, &mut reported)
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe {
+                sc_workshop_result_tag_text_copy(
+                    result,
+                    0,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    &mut reported,
+                )
+            },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    /// A page row reports a tag count and its tag strings through the same numbering, and a page that holds
+    /// comments has no tags to copy at all.
+    #[test]
+    fn page_tag_text_copy_reads_a_rows_tags() {
+        let mut tagged = summary(4242, "a title");
+        tagged.tags = Field::Value {
+            value: vec![
+                sc_content::WorkshopTag::new("Synthetic").expect("tag"),
+                sc_content::WorkshopTag::new("Scene").expect("tag"),
+            ],
+            source: sc_content::DataSource::WebApi,
+        };
+        let page = register_page_for_test(
+            vec![tagged, summary(4343, "another title")],
+            workshop_source::SYNTHETIC,
+        );
+        assert_eq!(read_page(page, 0, workshop_item_field::TAG_COUNT).value, 2);
+
+        let mut length = u64::MAX;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_tag_text_copy(page, 0, 1, std::ptr::null_mut(), 0, &mut length)
+            },
+            ScStatus::InvalidArgument
+        );
+        let mut buffer = vec![0_u8; usize::try_from(length).expect("length")];
+        let mut written = 0_u64;
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_tag_text_copy(
+                    page,
+                    0,
+                    1,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(String::from_utf8(buffer).expect("utf8"), "Scene");
+        // The second item stated no tags, so every tag index is outside its list; an item index outside the
+        // page is a caller error too.
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_tag_text_copy(page, 1, 0, std::ptr::null_mut(), 0, &mut length)
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_tag_text_copy(page, 2, 0, std::ptr::null_mut(), 0, &mut length)
+            },
+            ScStatus::InvalidArgument
+        );
+
+        // A comment page has no tags, so the summary tag copy refuses it rather than answering a space whose
+        // numbers mean something else.
+        let comments = register_comment_page_for_test(
+            vec![sc_content::WorkshopComment {
+                id: sc_content::CommentId::new(11),
+                item_id: WorkshopId::new(4242),
+                author_id: Field::Value {
+                    value: AccountId::new(2),
+                    source: sc_content::DataSource::Community,
+                },
+                body: Field::Value {
+                    value: Utf8Text::new("a synthetic comment"),
+                    source: sc_content::DataSource::Community,
+                },
+                created_at_unix_ms: Field::Unknown {
+                    source: sc_content::DataSource::Community,
+                },
+                updated_at_unix_ms: Field::Unknown {
+                    source: sc_content::DataSource::Community,
+                },
+            }],
+            workshop_source::COMMUNITY,
+            None,
+            None,
+            0,
+        );
+        assert_eq!(
+            unsafe {
+                sc_workshop_page_tag_text_copy(comments, 0, 0, std::ptr::null_mut(), 0, &mut length)
+            },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { sc_workshop_page_release(comments) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+    }
+
+    /// The appended `VIEWS` row is the same reading on a page row and on a details result, which is what keeps
+    /// a detail header from depending on which call produced the item.
+    #[test]
+    fn the_views_ordinal_reads_on_a_page_row_and_on_a_result() {
+        let page = register_page_for_test(summary_page(), workshop_source::SYNTHETIC);
+        let value = read_page(page, 0, workshop_item_field::VIEWS);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::WEB_API);
+        assert_eq!(value.value, 4_242);
+        let second = read_page(page, 1, workshop_item_field::VIEWS);
+        assert_eq!(second.value, 4_242);
+        assert_eq!(unsafe { sc_workshop_page_release(page) }, ScStatus::Ok);
+
+        let result = register_result_for_test(detail(), workshop_source::SYNTHETIC);
+        assert_eq!(read(result, workshop_item_field::VIEWS).value, 4_242);
+        assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+    }
+
+    /// A comment write refuses a zero identity, an empty body, a non-UTF-8 body, an over-ceiling body, and a
+    /// null buffer before any provider is consulted, and an unknown engine after that.
+    #[test]
+    fn a_comment_write_validates_its_arguments_before_the_provider() {
+        let body = b"a synthetic comment";
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 0, 2, body.as_ptr(), body.len()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 1, 0, body.as_ptr(), body.len()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 1, 2, std::ptr::null(), 0) },
+            ScStatus::InvalidArgument
+        );
+        // A non-zero length with a null pointer is a caller error rather than a dereference.
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 1, 2, std::ptr::null(), body.len()) },
+            ScStatus::InvalidArgument
+        );
+        // A body that is not UTF-8 is refused with the same status the neighbouring text readers use.
+        let invalid = [0xff_u8, 0xfe];
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 1, 2, invalid.as_ptr(), invalid.len()) },
+            ScStatus::InvalidArgument
+        );
+        // A body past this SDK's ceiling is refused the same way.
+        let oversized = vec![b'x'; sc_content::MAX_COMMENT_BYTES + 1];
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(1, 1, 2, oversized.as_ptr(), oversized.len()) },
+            ScStatus::InvalidArgument
+        );
+        // A well-formed request with an unknown engine is a handle error, and nothing was sent.
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(999_999, 1, 2, body.as_ptr(), body.len()) },
+            ScStatus::InvalidHandle
+        );
+        // A well-formed request on an engine that has no Workshop provider is the same typed refusal the
+        // other operations report, rather than a silent success.
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        assert_eq!(
+            unsafe { sc_workshop_post_comment(token, 1, 2, body.as_ptr(), body.len()) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
     /// An item as a browse or search page reports it: the same summary the details read reports, with its
     /// own presence state per field. This is the first item of every page fixture below.
     fn summary(id: u64, title: &str) -> WorkshopSummary {
@@ -3553,6 +4277,12 @@ mod read_tests {
             favorites: Field::Denied {
                 source: sc_content::DataSource::WebApi,
                 authorization: AuthorizationRequirement::SignedIn,
+            },
+            // The one row past `UPDATED_AT` a page item can answer, so a page-row read and a details read
+            // report the same counter for the same item.
+            views: Field::Value {
+                value: 4_242,
+                source: sc_content::DataSource::WebApi,
             },
             updated_at_unix_ms: Field::Value {
                 value: 1_700_000_000_000,
@@ -4918,6 +5648,13 @@ mod read_tests {
             'a,
             WorkshopResult<Sourced<sc_content::WorkshopPage<sc_content::WorkshopComment>>>,
         > {
+            resolve_unsupported()
+        }
+
+        fn post_comment<'a>(
+            &'a self,
+            _post: sc_content::CommentPost,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::CommentId>>> {
             resolve_unsupported()
         }
 

@@ -74,6 +74,31 @@ pub mod get_comment_thread_response {
     pub const TOTAL_COUNT: u32 = 7;
 }
 
+/// `CCommunity_PostCommentToThread_Request` field numbers, from the locked community schema.
+///
+/// The numbers are hand-written for the same reason the read's are: this family has no generator unit. Note
+/// the gap at `5`, which a hand-written codec can silently fill with the wrong field.
+pub mod post_comment_to_thread_request {
+    /// `steamid`, a `fixed64`: the account that owns the item's comment thread.
+    pub const STEAMID: u32 = 1;
+    /// `comment_thread_type`, an `ECommentThreadType` member.
+    pub const COMMENT_THREAD_TYPE: u32 = 2;
+    /// `gidfeature`, a `fixed64`: the item whose thread is written.
+    pub const GIDFEATURE: u32 = 3;
+    /// `gidfeature2`, a `fixed64`: the second thread key.
+    pub const GIDFEATURE2: u32 = 4;
+    /// `text`, a `string`: the comment's body. `5` is not a field of this message.
+    pub const TEXT: u32 = 6;
+    /// `gidparentcomment`, a `fixed64`: the comment this one replies to, when it is a reply.
+    pub const GIDPARENTCOMMENT: u32 = 7;
+}
+
+/// `CCommunity_PostCommentToThread_Response` field numbers, from the locked community schema.
+pub mod post_comment_to_thread_response {
+    /// `gidcomment`, a `fixed64`: the identity of the comment the service created.
+    pub const GIDCOMMENT: u32 = 1;
+}
+
 /// `Community.GetCommentThread#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommunityGetCommentThreadRequest {
@@ -184,6 +209,149 @@ impl ProtoMessage for CommunityGetCommentThreadRequest {
             }
         }
         Ok(request)
+    }
+}
+
+/// `Community.PostCommentToThread#1`'s request, bounded to the fields this SDK sets.
+///
+/// This is the write half of the thread family the comments read uses: the same thread kind and the same
+/// `-1` second key address the same thread, and the body is the only free-form field. `parent_comment_id`
+/// is absent for a top-level comment and carries the comment being replied to otherwise.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CommunityPostCommentToThreadRequest {
+    /// The account that owns the thread; for a Workshop item, its author.
+    pub steam_id: u64,
+    /// The thread kind, a [`COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC`] member for a Workshop item.
+    pub comment_thread_type: i32,
+    /// The item whose thread is written.
+    pub feature_id: u64,
+    /// The second thread key, [`COMMENT_THREAD_FEATURE2_PUBLISHED_FILE`] for a Workshop item.
+    pub feature_id2: u64,
+    /// The comment's body.
+    pub text: String,
+    /// The comment this one replies to, when it is a reply.
+    pub parent_comment_id: Option<u64>,
+}
+
+impl ProtoMessage for CommunityPostCommentToThreadRequest {
+    const FULL_NAME: &'static str = "CCommunity_PostCommentToThread_Request";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.steam_id != 0 {
+            push_fixed64(
+                &mut output,
+                post_comment_to_thread_request::STEAMID,
+                self.steam_id,
+                limits,
+            )?;
+        }
+        if self.comment_thread_type != 0 {
+            push_i32(
+                &mut output,
+                post_comment_to_thread_request::COMMENT_THREAD_TYPE,
+                self.comment_thread_type,
+                limits,
+            )?;
+        }
+        if self.feature_id != 0 {
+            push_fixed64(
+                &mut output,
+                post_comment_to_thread_request::GIDFEATURE,
+                self.feature_id,
+                limits,
+            )?;
+        }
+        if self.feature_id2 != 0 {
+            push_fixed64(
+                &mut output,
+                post_comment_to_thread_request::GIDFEATURE2,
+                self.feature_id2,
+                limits,
+            )?;
+        }
+        if !self.text.is_empty() {
+            push_string(
+                &mut output,
+                post_comment_to_thread_request::TEXT,
+                &self.text,
+                limits,
+            )?;
+        }
+        if let Some(parent) = self.parent_comment_id {
+            push_fixed64(
+                &mut output,
+                post_comment_to_thread_request::GIDPARENTCOMMENT,
+                parent,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut request = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                // The two thread keys are `fixed64`, so they are eight little-endian bytes each rather than
+                // varints; the locked descriptor records that type and these lines follow it.
+                post_comment_to_thread_request::STEAMID => request.steam_id = read_fixed64(field)?,
+                post_comment_to_thread_request::COMMENT_THREAD_TYPE => {
+                    request.comment_thread_type = read_i32(field)?;
+                }
+                post_comment_to_thread_request::GIDFEATURE => {
+                    request.feature_id = read_fixed64(field)?;
+                }
+                post_comment_to_thread_request::GIDFEATURE2 => {
+                    request.feature_id2 = read_fixed64(field)?;
+                }
+                post_comment_to_thread_request::TEXT => request.text = read_string(field)?,
+                // `gidparentcomment` is a `fixed64` too, and its absence means a top-level comment.
+                post_comment_to_thread_request::GIDPARENTCOMMENT => {
+                    request.parent_comment_id = Some(read_fixed64(field)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// `Community.PostCommentToThread#1`'s response: the identity of the comment the service created.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommunityPostCommentToThreadResponse {
+    /// The new comment's identity.
+    pub comment_id: u64,
+}
+
+impl ProtoMessage for CommunityPostCommentToThreadResponse {
+    const FULL_NAME: &'static str = "CCommunity_PostCommentToThread_Response";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if self.comment_id != 0 {
+            push_fixed64(
+                &mut output,
+                post_comment_to_thread_response::GIDCOMMENT,
+                self.comment_id,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut response = Self::default();
+        while let Some(field) = reader.next()? {
+            if field.number == post_comment_to_thread_response::GIDCOMMENT {
+                response.comment_id = read_fixed64(field)?;
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -363,6 +531,68 @@ mod tests {
         crate::push_u32(&mut extended, 99, 7, limits()).unwrap();
         assert_eq!(
             CommunityGetCommentThreadResponse::decode(&extended, limits()).expect("decodes"),
+            response
+        );
+    }
+
+    #[test]
+    fn the_post_comment_request_round_trips_and_keeps_the_gap_at_field_five() {
+        let request = CommunityPostCommentToThreadRequest {
+            steam_id: 76_561_197_999_999_999,
+            comment_thread_type: COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
+            feature_id: 1_513_497_429,
+            feature_id2: COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
+            text: "A synthetic comment".to_owned(),
+            parent_comment_id: None,
+        };
+        let encoded = request.encode(limits()).expect("encodes");
+        // Field 1 `steamid` is `fixed64`; field 2 `comment_thread_type` is the thread kind; fields 3 and 4 are
+        // the two `fixed64` thread keys and the second one is the two's-complement sentinel.
+        assert_eq!(encoded[0], 0x09);
+        assert_eq!(&encoded[9..11], &[0x10, 0x05]);
+        assert_eq!(encoded[11], 0x19);
+        assert_eq!(encoded[20], 0x21);
+        assert_eq!(&encoded[21..29], &[0xff; 8]);
+        // Field 6 `text` is a length-delimited string, and the key proves the gap: `(6 << 3) | 2` is `0x32`,
+        // not the `0x2a` a codec that had filled field 5 would write.
+        assert_eq!(encoded[29], 0x32);
+        assert_eq!(encoded[30], 19);
+        assert_eq!(&encoded[31..50], b"A synthetic comment");
+        assert_eq!(encoded.len(), 50);
+        assert!(!encoded.contains(&0x2a));
+        assert_eq!(
+            CommunityPostCommentToThreadRequest::decode(&encoded, limits()).expect("decodes"),
+            request
+        );
+
+        // Field 7 `gidparentcomment` carries a reply's parent and is absent for a top-level comment.
+        let reply = CommunityPostCommentToThreadRequest {
+            parent_comment_id: Some(1_513_497_428),
+            ..request
+        };
+        let encoded = reply.encode(limits()).expect("encodes");
+        assert_eq!(encoded[50], 0x39);
+        assert_eq!(
+            u64::from_le_bytes(encoded[51..59].try_into().unwrap()),
+            1_513_497_428
+        );
+        assert_eq!(
+            CommunityPostCommentToThreadRequest::decode(&encoded, limits()).expect("decodes"),
+            reply
+        );
+    }
+
+    #[test]
+    fn the_post_comment_response_reports_the_created_comment() {
+        let response = CommunityPostCommentToThreadResponse {
+            comment_id: 1_513_497_429,
+        };
+        let encoded = response.encode(limits()).expect("encodes");
+        // Field 1 `gidcomment` is `fixed64`.
+        assert_eq!(encoded[0], 0x09);
+        assert_eq!(encoded.len(), 9);
+        assert_eq!(
+            CommunityPostCommentToThreadResponse::decode(&encoded, limits()).expect("decodes"),
             response
         );
     }

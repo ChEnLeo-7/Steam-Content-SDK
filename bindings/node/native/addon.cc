@@ -1115,6 +1115,26 @@ napi_value workshop_set_favorited(napi_env env, napi_callback_info info) {
   return workshop_interaction(env, info, true);
 }
 
+// Writes one comment to an item's public thread (ADR 0033). The body is copied out of the JS string into
+// storage owned here for the call only, so the C ABI never retains it; nothing is logged or returned.
+napi_value workshop_post_comment(napi_env env, napi_callback_info info) {
+  napi_value args[4];
+  if (!get_args(env, info, 4, args)) return nullptr;
+  std::uint64_t engine;
+  std::uint64_t item_id;
+  std::uint64_t owner_id;
+  if (!get_u64(env, args[0], &engine) || !get_u64(env, args[1], &item_id) ||
+      !get_u64(env, args[2], &owner_id)) {
+    return nullptr;
+  }
+  std::vector<std::uint8_t> text;
+  if (!get_text_field(env, args[3], "text", &text)) return nullptr;
+  const sc_status status =
+      sc_workshop_post_comment(engine, item_id, owner_id, text.empty() ? nullptr : text.data(),
+                               text.size());
+  return status == SC_STATUS_OK ? undefined(env) : throw_status(env, status);
+}
+
 // Resolves one item into a result handle whose fields are read one at a time. The handle is a reading of
 // the engine's provider, so it dies with the engine as well as on release.
 napi_value workshop_details(napi_env env, napi_callback_info info) {
@@ -1343,6 +1363,60 @@ napi_value workshop_text_copy(napi_env env, napi_callback_info info) {
   return copy_workshop_text(env, [&](std::uint8_t* buffer, std::size_t capacity,
                                      std::uint64_t* out_length) {
     return sc_workshop_text_copy(result, field_ordinal, buffer, capacity, out_length);
+  });
+}
+
+// A collection's children are read from the same details result handle, so this opens no second kind.
+napi_value workshop_result_child_count(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!get_args(env, info, 1, args)) return nullptr;
+  std::uint64_t result;
+  if (!get_u64(env, args[0], &result)) return nullptr;
+  std::uint32_t count = 0;
+  const sc_status status = sc_workshop_result_child_count(result, &count);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  napi_value output;
+  napi_create_uint32(env, count, &output);
+  return output;
+}
+
+napi_value workshop_result_child_read(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t result;
+  std::uint32_t index;
+  if (!get_u64(env, args[0], &result) || !get_u32(env, args[1], &index)) return nullptr;
+  std::uint64_t child = 0;
+  const sc_status status = sc_workshop_result_child_read(result, index, &child);
+  if (status != SC_STATUS_OK) return throw_status(env, status);
+  return make_u64(env, child);
+}
+
+napi_value workshop_result_tag_text_copy(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t result;
+  std::uint32_t tag_index;
+  if (!get_u64(env, args[0], &result) || !get_u32(env, args[1], &tag_index)) return nullptr;
+  return copy_workshop_text(env, [&](std::uint8_t* buffer, std::size_t capacity,
+                                     std::uint64_t* out_length) {
+    return sc_workshop_result_tag_text_copy(result, tag_index, buffer, capacity, out_length);
+  });
+}
+
+napi_value workshop_page_tag_text_copy(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!get_args(env, info, 3, args)) return nullptr;
+  std::uint64_t page;
+  std::uint32_t index;
+  std::uint32_t tag_index;
+  if (!get_u64(env, args[0], &page) || !get_u32(env, args[1], &index) ||
+      !get_u32(env, args[2], &tag_index)) {
+    return nullptr;
+  }
+  return copy_workshop_text(env, [&](std::uint8_t* buffer, std::size_t capacity,
+                                     std::uint64_t* out_length) {
+    return sc_workshop_page_tag_text_copy(page, index, tag_index, buffer, capacity, out_length);
   });
 }
 
@@ -1661,10 +1735,14 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "workshopCapabilities", workshop_capabilities);
   export_function(env, exports, "workshopSetSubscribed", workshop_set_subscribed);
   export_function(env, exports, "workshopSetFavorited", workshop_set_favorited);
+  export_function(env, exports, "workshopPostComment", workshop_post_comment);
   export_function(env, exports, "workshopDetails", workshop_details);
   export_function(env, exports, "workshopResolve", workshop_resolve);
   export_function(env, exports, "workshopFieldRead", workshop_field_read);
   export_function(env, exports, "workshopTextCopy", workshop_text_copy);
+  export_function(env, exports, "workshopResultChildCount", workshop_result_child_count);
+  export_function(env, exports, "workshopResultChildRead", workshop_result_child_read);
+  export_function(env, exports, "workshopResultTagTextCopy", workshop_result_tag_text_copy);
   export_function(env, exports, "workshopResultRelease", handle_call<sc_workshop_result_release>);
   export_function(env, exports, "workshopSearch", workshop_search);
   export_function(env, exports, "workshopAuthorItems", workshop_author_items);
@@ -1674,6 +1752,7 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "workshopPageState", workshop_page_state);
   export_function(env, exports, "workshopPageField", workshop_page_field_read);
   export_function(env, exports, "workshopPageText", workshop_page_text_copy);
+  export_function(env, exports, "workshopPageTagText", workshop_page_tag_text_copy);
   export_function(env, exports, "workshopPageCommentField", workshop_page_comment_field_read);
   export_function(env, exports, "workshopPageCommentText", workshop_page_comment_text_copy);
   export_function(env, exports, "workshopPageRelease", handle_call<sc_workshop_page_release>);

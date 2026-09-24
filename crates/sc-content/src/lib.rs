@@ -41,14 +41,14 @@ pub use sc_types::{
 pub use sc_workshop::{
     AccountId, AuthorQuery, Authorization, AuthorizationRequirement,
     CapabilityDescriptor as WorkshopCapabilityDescriptor,
-    CapabilityReport as WorkshopCapabilityReport, CommentId, CommentQuery, CommentSort, DataSource,
-    Degradation, DegradationReason, Field, InteractionRequest, InteractionResult, PageRequest,
-    PersonalList, PersonalQuery, RateLimitGate, RetryAdvice,
+    CapabilityReport as WorkshopCapabilityReport, CommentId, CommentPost, CommentQuery,
+    CommentSort, DataSource, Degradation, DegradationReason, Field, InteractionRequest,
+    InteractionResult, PageRequest, PersonalList, PersonalQuery, RateLimitGate, RetryAdvice,
     RetryDecision as WorkshopRetryDecision, SourceCapabilities, SourceReport, Sourced,
     StopReason as WorkshopStopReason, VisibilityFilter, WorkshopCapability, WorkshopComment,
     WorkshopContentType, WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopFilter,
     WorkshopInteraction, WorkshopPage, WorkshopProvider, WorkshopQuery, WorkshopResult,
-    WorkshopRetryPolicy, WorkshopSort, WorkshopSummary, WorkshopTag,
+    WorkshopRetryPolicy, WorkshopSort, WorkshopSummary, WorkshopTag, MAX_COMMENT_BYTES,
 };
 use std::fmt;
 use std::future::Future;
@@ -1278,6 +1278,20 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_comments")) })
     }
 
+    /// Writes one comment to an item's public thread through the community service.
+    ///
+    /// The write half of the same community thread family the comments read uses. The default reports an
+    /// unsupported operation, so a session that predates this call keeps compiling and a Workshop facade
+    /// built over it reports the operation as missing instead of inventing an answer. The body is never
+    /// logged, retained, or reported in an error.
+    fn published_file_post_comment<'a>(
+        &'a self,
+        _request: sc_protocol::ProtoCommunityPostCommentToThreadRequest,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoCommunityPostCommentToThreadResponse, SessionError>>
+    {
+        Box::pin(async { Err(unsupported_read("published_file_post_comment")) })
+    }
+
     /// Reads the product-info facts a Workshop depot resolution needs, as typed values.
     ///
     /// This is the operational product-info read: for a consumer App it returns the depot the App declares
@@ -1690,6 +1704,25 @@ impl WorkshopClient {
             .map_err(ContentError::Workshop)
     }
 
+    /// Writes one comment to an item's public thread, answering the identity the service created.
+    ///
+    /// The body is an `Utf8Text` that exists only for this call; it is never logged, retained, or reported in
+    /// an error.
+    pub async fn post_comment(
+        &self,
+        post: CommentPost,
+    ) -> Result<Sourced<CommentId>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop post comment", Capability::WorkshopControlPlane)
+            })?
+            .post_comment(post)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
     pub async fn set_subscribed(
         &self,
         request: InteractionRequest,
@@ -1901,6 +1934,7 @@ impl ContentEngine {
                         WorkshopCapability::Comments,
                         WorkshopCapability::Subscribe,
                         WorkshopCapability::Favorite,
+                        WorkshopCapability::PostComment,
                     ]
                     .into_iter()
                     .any(|capability| report.supports(capability))
@@ -2254,6 +2288,7 @@ mod tests {
                         subscribed: workshop_value(false),
                         favorited: workshop_value(false),
                     },
+                    children: workshop_value(Vec::new()),
                 }))
             })
         }
@@ -2295,6 +2330,13 @@ mod tests {
             _query: CommentQuery,
         ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopComment>>>>
         {
+            unsupported_workshop()
+        }
+
+        fn post_comment<'a>(
+            &'a self,
+            _post: CommentPost,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<CommentId>>> {
             unsupported_workshop()
         }
 
@@ -2479,6 +2521,13 @@ mod tests {
             unsupported_workshop()
         }
 
+        fn post_comment<'a>(
+            &'a self,
+            _post: CommentPost,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<CommentId>>> {
+            unsupported_workshop()
+        }
+
         fn set_subscribed<'a>(
             &'a self,
             _request: InteractionRequest,
@@ -2559,6 +2608,7 @@ mod tests {
             tags: workshop_value(Vec::new()),
             subscriptions: workshop_value(0),
             favorites: workshop_value(0),
+            views: workshop_value(0),
             updated_at_unix_ms: workshop_value(1),
         }
     }

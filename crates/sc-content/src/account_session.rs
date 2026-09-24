@@ -12,6 +12,7 @@ use sc_protocol::{
     CmClientConfig, CmClientCounters, CmDiscovery, DiscoveryConnectPolicy,
     PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
+    ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
     ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
@@ -2423,9 +2424,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         let request = PublishedFileGetDetailsRequest {
             published_file_ids: published_file_ids.to_vec(),
-            // Tags and the caller's own vote state are the two optional parts the seam's model uses.
+            // Tags and the caller's own vote state are the two optional parts the seam's model uses. The
+            // children list is asked for unconditionally because one details response serves both the item
+            // and, when it is a collection, its ordered children.
             include_tags: true,
             include_votes: true,
+            include_children: true,
             app_id,
         };
         self.note_service_stage("client_lock");
@@ -2535,6 +2539,32 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
         match client.published_file_comments(&request).await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(published_file_call_error(error)),
+        }
+    }
+
+    /// Writes one comment to an item's public thread through the community service.
+    ///
+    /// This is the same thread the comments read addresses, addressed by the item's owner and its own
+    /// identity, and it is the only call in this file that writes account-visible text on an item. The body
+    /// exists only for the call: it is never logged, retained, or turned into a fixture.
+    pub async fn post_published_file_comment(
+        &self,
+        request: ProtoCommunityPostCommentToThreadRequest,
+    ) -> Result<ProtoCommunityPostCommentToThreadResponse, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self.begin_operation("post_published_file_comment").await;
+        if self.state() != ConnectionState::Authenticated
+            || request.steam_id == 0
+            || request.feature_id == 0
+            || request.text.is_empty()
+        {
+            return Err(published_file_guard_error());
+        }
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.published_file_post_comment(&request).await {
             Ok(response) => Ok(response),
             Err(error) => Err(published_file_call_error(error)),
         }
@@ -3752,6 +3782,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn published_file_post_comment<'a>(
+        &'a self,
+        request: ProtoCommunityPostCommentToThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityPostCommentToThreadResponse, SessionError>> {
+        Box::pin(async move {
+            self.post_published_file_comment(request)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn published_file_set_subscribed<'a>(
         &'a self,
         published_file_id: u64,
@@ -4446,6 +4487,12 @@ pub trait PublishedFileSource: Send + Sync {
         request: ProtoCommunityGetCommentThreadRequest,
     ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>>;
 
+    /// Writes one comment to an item's public thread through the community service.
+    fn published_file_post_comment<'a>(
+        &'a self,
+        request: ProtoCommunityPostCommentToThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityPostCommentToThreadResponse, AccountContentProbeError>>;
+
     /// Asks whether the account could subscribe to one item.
     fn published_file_can_subscribe<'a>(
         &'a self,
@@ -4505,6 +4552,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>>
     {
         Box::pin(async move { self.read_published_file_comments(request).await })
+    }
+
+    fn published_file_post_comment<'a>(
+        &'a self,
+        request: ProtoCommunityPostCommentToThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityPostCommentToThreadResponse, AccountContentProbeError>>
+    {
+        Box::pin(async move { self.post_published_file_comment(request).await })
     }
 
     fn published_file_can_subscribe<'a>(
