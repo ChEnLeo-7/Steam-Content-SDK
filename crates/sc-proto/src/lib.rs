@@ -18,6 +18,8 @@ mod player;
 
 mod published_file;
 
+mod published_file_relationship;
+
 pub mod generated {
     pub mod authentication;
 }
@@ -48,12 +50,17 @@ pub use published_file::{
     PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
     PublishedFileGetUserFilesRequest, PublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse, PublishedFileSubscribeRequest,
-    QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
+    PublishedFileUserFilesType, QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
     QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE, QUERY_TYPE_RANKED_BY_VOTES_UP,
 };
+
+/// The published-file service's app-relationship codecs: the calls behind the favourite mutation. Their
+/// field numbers are hand-written because `tools/schema/generator-lock.json` selects neither message, so
+/// each constant traces to the locked `steam/steammessages_publishedfile.steamclient.proto` by hand.
+pub use published_file_relationship::{PublishedFileAppRelationshipRequest, FAVORITE_RELATIONSHIP};
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(160);

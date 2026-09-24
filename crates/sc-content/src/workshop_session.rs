@@ -2,14 +2,24 @@
 //!
 //! This is the composition root's Workshop provider: it holds an injected [`PublishedFileSource`] rather than
 //! a concrete session, maps its typed reads onto the seam's model, and states honestly which operations it
-//! does not implement. `details`, `search`, `comments` and `subscribe` are implemented; author, personal and
-//! favorite operations report [`WorkshopErrorCode::Unsupported`], and the capability report advertises the
-//! same matrix, so a caller learns what is missing before it asks.
+//! does not implement. Every operation the family advertises is implemented: `details`, `search`,
+//! `author_items`, `personal_items`, `comments`, `post_comment`, `set_subscribed` and `set_favorited`, and the
+//! capability report advertises that same matrix.
+//!
+//! `author_items` and `personal_items` are the same `PublishedFile.GetUserFiles#1` read `search` does not use:
+//! the author read is addressed by the creator's account and the `myfiles` selector the old path sent, and a
+//! personal read is addressed by the signed-in account and the selector the seam's list names. Both the App
+//! and the ordering are optional in that call, so a caller that names no App gets the service's own scope
+//! rather than a substituted one.
 //!
 //! `comments` is the one read that is not a published-file call: a Workshop item's comment thread lives on
 //! the community service, so the provider resolves the item's author from its details and then reads
 //! `Community.GetCommentThread#1`. The seam's query carries only the item, and the provider does not widen
 //! it: the owner is read, never asked for from the host.
+//!
+//! `set_favorited` is the published-file service's app-relationship call
+//! (`PublishedFile.AddAppRelationship#1` / `PublishedFile.RemoveAppRelationship#1`), not a vote and not the
+//! item's `favorited` count, which is a count of accounts rather than this account's state.
 //!
 //! Two refusals are deliberate rather than incidental:
 //!
@@ -31,6 +41,7 @@ use sc_protocol::{
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
     ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
+    ProtoPublishedFileUserFilesType as PublishedFileUserFilesType,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
@@ -83,6 +94,55 @@ fn query_type_for(sort: WorkshopSort, searching: bool) -> Option<u32> {
 fn comment_oldest_first(sort: CommentSort) -> bool {
     // The service's flag is exactly the seam's older-first state; the other state is its own default.
     sort == CommentSort::OldestFirst
+}
+
+/// Narrows one seam page window to the service's one-based page number and page size.
+///
+/// The service counts whole pages, so a window that starts inside one cannot be asked for: rounding it down
+/// would return different entries than the caller requested. Every paged read this provider serves shares
+/// this rule, so it is written once instead of repeated per arm.
+fn user_page_numbers(page: PageRequest) -> WorkshopResult<(u32, u32)> {
+    if page.limit == 0 || page.offset % page.limit != 0 {
+        return Err(WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the page window must start on a page boundary",
+            RetryAdvice::Never,
+        ));
+    }
+    let num_per_page = u32::try_from(page.limit).map_err(|_| {
+        WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the page size cannot be represented",
+            RetryAdvice::Never,
+        )
+    })?;
+    let page_number = u32::try_from(page.offset / page.limit).map_err(|_| {
+        WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the page number cannot be represented",
+            RetryAdvice::Never,
+        )
+    })?;
+    // The service numbers pages from one, while the seam counts entries from zero.
+    Ok((page_number.saturating_add(1), num_per_page))
+}
+
+/// Narrows a seam filter's App to the service's `u32`, or zero when the caller named none.
+///
+/// The author and personal reads are `GetUserFiles` calls whose `appid` is optional, so a caller that names
+/// no App gets the service's own scope rather than a substituted App. The search arm still requires an App,
+/// because `QueryFiles` is addressed per App; that refusal stays in `request_for`.
+fn app_id_for(filter: &sc_workshop::WorkshopFilter) -> WorkshopResult<u32> {
+    match filter.app_id {
+        Some(app_id) => u32::try_from(app_id.get()).map_err(|_| {
+            WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "the application identity cannot be represented",
+                RetryAdvice::Never,
+            )
+        }),
+        None => Ok(0),
+    }
 }
 
 /// Maps one published-file failure onto the seam's error.
@@ -203,19 +263,33 @@ impl PublishedFileSource for SessionPublishedFileSource {
         })
     }
 
+    fn published_file_set_favorited<'a>(
+        &'a self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> crate::BoxFuture<'a, Result<(), AccountContentProbeError>> {
+        Box::pin(async move {
+            self.session
+                .published_file_set_favorited(published_file_id, favorited)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
     fn published_file_user_files<'a>(
         &'a self,
         steam_id: u64,
         app_id: u32,
         page: u32,
         num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
     ) -> crate::BoxFuture<
         'a,
         Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
     > {
         Box::pin(async move {
             self.session
-                .published_file_user_files(steam_id, app_id, page, num_per_page)
+                .published_file_user_files(steam_id, app_id, page, num_per_page, user_files_type)
                 .await
                 .map_err(probe_error)
         })
@@ -303,14 +377,18 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                         true,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
+                    // The author read is addressed by the account named in the query and authorized by the
+                    // host-supplied session, so, like details and search, it needs nothing from the caller.
                     descriptor(
                         WorkshopCapability::AuthorItems,
-                        false,
-                        sc_workshop::AuthorizationRequirement::SignedIn,
+                        true,
+                        sc_workshop::AuthorizationRequirement::None,
                     ),
+                    // A personal list is read as the signed-in account and for that same account, so the
+                    // caller must be signed in; the seam client refuses a query that targets another account.
                     descriptor(
                         WorkshopCapability::PersonalItems,
-                        false,
+                        true,
                         sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                     descriptor(
@@ -325,6 +403,8 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                         true,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
+                    // Both mutations act on the signed-in account the caller names; the session is the
+                    // account, so neither needs the caller to prove ownership of a target beyond that id.
                     descriptor(
                         WorkshopCapability::Subscribe,
                         true,
@@ -332,8 +412,8 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                     ),
                     descriptor(
                         WorkshopCapability::Favorite,
-                        false,
-                        sc_workshop::AuthorizationRequirement::AccountOwner,
+                        true,
+                        sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                 ],
             }],
@@ -369,33 +449,10 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 RetryAdvice::Never,
             )
         })?;
-        // The service counts whole pages, so a window that starts inside one cannot be asked for. Refusing it
-        // is the only honest answer: rounding down would return different entries than the caller requested.
-        if page.limit == 0 || page.offset % page.limit != 0 {
-            return Err(WorkshopError::new(
-                WorkshopErrorCode::InvalidInput,
-                "the page window must start on a page boundary",
-                RetryAdvice::Never,
-            ));
-        }
-        let num_per_page = u32::try_from(page.limit).map_err(|_| {
-            WorkshopError::new(
-                WorkshopErrorCode::InvalidInput,
-                "the page size cannot be represented",
-                RetryAdvice::Never,
-            )
-        })?;
-        let page_number = u32::try_from(page.offset / page.limit).map_err(|_| {
-            WorkshopError::new(
-                WorkshopErrorCode::InvalidInput,
-                "the page number cannot be represented",
-                RetryAdvice::Never,
-            )
-        })?;
+        let (page_number, num_per_page) = user_page_numbers(page)?;
         let request = QueryFilesRequest {
             query_type: i32::try_from(query_type).unwrap_or(0),
-            // The service numbers pages from one, while the seam counts entries from zero.
-            page: page_number.saturating_add(1),
+            page: page_number,
             num_per_page,
             app_id: u32::try_from(app_id.get()).unwrap_or(0),
             search_text: query.text.map(|text| text.into_string()),
@@ -411,19 +468,22 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
         Ok((request, page))
     }
 
-    /// Maps one service page onto the seam's page, including the next window when more items remain.
-    fn page_from_response(
+    /// Maps one service page of published-file entries onto the seam's page, including the next window.
+    ///
+    /// `search`, `author_items` and `personal_items` share this mapping, so the three reads cannot drift in
+    /// how they paginate, which entries they drop, or how they report a degraded page.
+    fn summary_page_from_items(
         &self,
-        response: sc_protocol::ProtoPublishedFileQueryFilesResponse,
+        details: &[ProtoPublishedFileDetails],
+        total: u32,
         request: PageRequest,
     ) -> Sourced<WorkshopPage<WorkshopSummary>> {
         // The service's own item count decides where the next window starts, so an entry this provider drops
         // still advances pagination; the page the caller sees holds only items the service answered about.
-        let returned = u64::try_from(response.published_file_details.len()).unwrap_or(u64::MAX);
+        let returned = u64::try_from(details.len()).unwrap_or(u64::MAX);
         let mut dropped = false;
         let mut banned = false;
-        let items: Vec<WorkshopSummary> = response
-            .published_file_details
+        let items: Vec<WorkshopSummary> = details
             .iter()
             .filter(|item| {
                 if item.result == 1 {
@@ -438,7 +498,7 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
             })
             .map(|item| summary_from_published_file(item).value)
             .collect();
-        let total = u64::from(response.total);
+        let total = u64::from(total);
         let more = request
             .offset
             .checked_add(returned)
@@ -453,8 +513,7 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
         // field, and a page whose first item carried an unavailable field says so once.
         let degraded = dropped
             || banned
-            || response
-                .published_file_details
+            || details
                 .first()
                 .is_some_and(|item| !summary_from_published_file(item).report.degraded.is_empty());
         Sourced {
@@ -626,23 +685,93 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
                 .published_file_search(request)
                 .await
                 .map_err(workshop_error)?;
-            Ok(self.page_from_response(response, page))
+            Ok(
+                self.summary_page_from_items(
+                    &response.published_file_details,
+                    response.total,
+                    page,
+                ),
+            )
         })
     }
 
     fn author_items<'a>(
         &'a self,
-        _query: AuthorQuery,
+        query: AuthorQuery,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>> {
-        Box::pin(async move { Err(unsupported()) })
+        Box::pin(async move {
+            // The author read is the same `GetUserFiles` call the personal lists use, addressed by the
+            // creator's account and the "myfiles" selector the old path sent for a creator's items. The
+            // service's own count and the shared page mapping keep paging identical to `search`.
+            let app_id = app_id_for(&query.filter)?;
+            let (page_number, num_per_page) = user_page_numbers(query.page)?;
+            let response = self
+                .source
+                .published_file_user_files(
+                    query.author_id.get(),
+                    app_id,
+                    page_number,
+                    num_per_page,
+                    PublishedFileUserFilesType::Published,
+                )
+                .await
+                .map_err(workshop_error)?;
+            Ok(self.summary_page_from_items(
+                &response.published_file_details,
+                response.total,
+                query.page,
+            ))
+        })
     }
 
     fn personal_items<'a>(
         &'a self,
-        _authorization: Authorization,
-        _query: PersonalQuery,
+        authorization: Authorization,
+        query: PersonalQuery,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopPage<WorkshopSummary>>>> {
-        Box::pin(async move { Err(unsupported()) })
+        Box::pin(async move {
+            // The seam client refuses a query that targets an account other than the authorized one; the
+            // provider repeats that check because it can be called directly.
+            if authorization.account_id != query.account_id {
+                return Err(WorkshopError::new(
+                    WorkshopErrorCode::AccessDenied,
+                    "a personal read must target the authorized account",
+                    RetryAdvice::Never,
+                ));
+            }
+            // A zero identity is nobody, never an account, so the read is refused here with the same taxonomy
+            // the session source's own guard produces for an unauthenticated or zero-account call.
+            if query.account_id.is_zero() {
+                return Err(WorkshopError::new(
+                    WorkshopErrorCode::InvalidInput,
+                    "a personal read needs a non-zero account",
+                    RetryAdvice::Never,
+                ));
+            }
+            let selector = match query.list {
+                PersonalList::Published => PublishedFileUserFilesType::Published,
+                PersonalList::Subscribed => PublishedFileUserFilesType::Subscribed,
+                PersonalList::Favorited => PublishedFileUserFilesType::Favorited,
+            };
+            let app_id = app_id_for(&query.filter)?;
+            let (page_number, num_per_page) = user_page_numbers(query.page)?;
+            let response = self
+                .source
+                .published_file_user_files(
+                    query.account_id.get(),
+                    app_id,
+                    page_number,
+                    num_per_page,
+                    selector,
+                )
+                .await
+                .map_err(workshop_error)?;
+            Ok(self.summary_page_from_items(
+                &response.published_file_details,
+                response.total,
+                query.page,
+            ))
+        })
     }
 
     fn comments<'a>(
@@ -751,9 +880,29 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
 
     fn set_favorited<'a>(
         &'a self,
-        _request: InteractionRequest,
+        request: InteractionRequest,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<InteractionResult>>> {
-        Box::pin(async move { Err(unsupported()) })
+        Box::pin(async move {
+            // The favourite is the published-file service's app relationship, not a vote and not the item's
+            // `favorited` count, so it goes through the source's app-relationship call. The answer carries no
+            // fields, so, as with subscribe, the confirmed state is the state that was requested, reported
+            // from the same source as every read.
+            self.source
+                .published_file_set_favorited(request.item_id.get(), request.enabled)
+                .await
+                .map_err(workshop_error)?;
+            Ok(Sourced {
+                value: InteractionResult {
+                    item_id: request.item_id,
+                    account_id: request.authorization.account_id,
+                    enabled: request.enabled,
+                },
+                report: SourceReport {
+                    source: DataSource::UnifiedMessages,
+                    degraded: Vec::new(),
+                },
+            })
+        })
     }
 }
 
@@ -782,6 +931,16 @@ mod tests {
     use sc_workshop::{AccountId, CommentId};
     use std::sync::Mutex;
 
+    /// One recorded `GetUserFiles` request: the account, App, page window and selector.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct UserFileRequest {
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        selector: PublishedFileUserFilesType,
+    }
+
     /// A synthetic source: fixed items, pages and comments, and a recorded request log.
     struct SyntheticSource {
         details: Vec<ProtoPublishedFileDetails>,
@@ -790,6 +949,8 @@ mod tests {
         comment_total: Option<i32>,
         failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
+        user_file_requests: Mutex<Vec<UserFileRequest>>,
+        favorites: Mutex<Vec<(u64, bool)>>,
         comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
         comment_posts: Mutex<Vec<ProtoCommunityPostCommentToThreadRequest>>,
     }
@@ -807,6 +968,8 @@ mod tests {
                 comment_total: None,
                 failure: None,
                 requests: Mutex::new(Vec::new()),
+                user_file_requests: Mutex::new(Vec::new()),
+                favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
             }
@@ -820,6 +983,8 @@ mod tests {
                 comment_total: None,
                 failure: Some(cause),
                 requests: Mutex::new(Vec::new()),
+                user_file_requests: Mutex::new(Vec::new()),
+                favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
             }
@@ -881,21 +1046,51 @@ mod tests {
             })
         }
 
+        fn published_file_set_favorited<'a>(
+            &'a self,
+            published_file_id: u64,
+            favorited: bool,
+        ) -> crate::BoxFuture<'a, Result<(), AccountContentProbeError>> {
+            Box::pin(async move {
+                self.favorites
+                    .lock()
+                    .expect("lock")
+                    .push((published_file_id, favorited));
+                match self.failure {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(()),
+                }
+            })
+        }
+
         fn published_file_user_files<'a>(
             &'a self,
-            _steam_id: u64,
-            _app_id: u32,
-            _page: u32,
-            _num_per_page: u32,
+            steam_id: u64,
+            app_id: u32,
+            page: u32,
+            num_per_page: u32,
+            selector: PublishedFileUserFilesType,
         ) -> crate::BoxFuture<
             'a,
             Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
         > {
             Box::pin(async move {
+                // The account is recorded as the source received it, so a test can prove the read was
+                // addressed to the account the query named rather than to the host's own.
+                self.user_file_requests
+                    .lock()
+                    .expect("lock")
+                    .push(UserFileRequest {
+                        steam_id,
+                        app_id,
+                        page,
+                        num_per_page,
+                        selector,
+                    });
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(sc_protocol::ProtoPublishedFileGetUserFilesResponse {
-                        total: u32::try_from(self.details.len()).unwrap_or(u32::MAX),
+                        total: self.page.total,
                         start_index: 0,
                         published_file_details: self.details.clone(),
                     }),
@@ -988,23 +1183,40 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_report_advertises_what_is_implemented_and_what_is_not() {
+    fn the_capability_report_advertises_every_operation_the_provider_serves() {
+        // Every operation the family defines is implemented now, so the matrix advertises all eight rather
+        // than claiming an operation is missing. This assertion was deliberately flipped with the three arms
+        // below; the previous expectation was that AuthorItems, PersonalItems and Favorite were false.
         let capabilities = provider(SyntheticSource::new(Vec::new(), 0)).capabilities();
-        assert!(capabilities.supports(WorkshopCapability::Details));
-        assert!(capabilities.supports(WorkshopCapability::Search));
-        assert!(capabilities.supports(WorkshopCapability::Subscribe));
-        assert!(capabilities.supports(WorkshopCapability::Comments));
-        assert!(capabilities.supports(WorkshopCapability::PostComment));
-        for missing in [
+        for served in [
+            WorkshopCapability::Details,
+            WorkshopCapability::Search,
             WorkshopCapability::AuthorItems,
             WorkshopCapability::PersonalItems,
+            WorkshopCapability::Comments,
+            WorkshopCapability::PostComment,
+            WorkshopCapability::Subscribe,
             WorkshopCapability::Favorite,
         ] {
             assert!(
-                !capabilities.supports(missing),
-                "{missing:?} is not implemented and must not be advertised"
+                capabilities.supports(served),
+                "{served:?} must be advertised"
             );
         }
+        // The author read takes nothing from the caller beyond the account in the query, while the personal
+        // read and both mutations act as the caller-named signed-in account.
+        assert_eq!(
+            capabilities.authorization_for(WorkshopCapability::AuthorItems),
+            Some(sc_workshop::AuthorizationRequirement::None)
+        );
+        assert_eq!(
+            capabilities.authorization_for(WorkshopCapability::PersonalItems),
+            Some(sc_workshop::AuthorizationRequirement::SignedIn)
+        );
+        assert_eq!(
+            capabilities.authorization_for(WorkshopCapability::Favorite),
+            Some(sc_workshop::AuthorizationRequirement::SignedIn)
+        );
     }
 
     #[test]
@@ -1541,25 +1753,37 @@ mod tests {
             })
         );
 
-        // A capability the provider does not advertise is refused by the client before the provider runs.
-        let refused = block_on(client.author_items(sc_workshop::AuthorQuery {
-            author_id: AccountId::new(1),
+        // The author read is advertised now, so the client reaches the provider instead of refusing the
+        // capability. The seam client checks that every returned item names the queried author, and the
+        // synthetic item's creator is that account.
+        let source = Arc::new(SyntheticSource::new(vec![item(1), item(2)], 5));
+        let client = sc_workshop::WorkshopClient::new(Arc::new(SessionWorkshopProvider::new(
+            Arc::clone(&source),
+        )));
+        let author_page = block_on(client.author_items(sc_workshop::AuthorQuery {
+            author_id: AccountId::new(76_561_197_999_999_999),
             sort: WorkshopSort::Relevance,
             filter: sc_workshop::WorkshopFilter::default(),
             page: PageRequest::new(0, 10).expect("page"),
         }))
-        .expect_err("unadvertised capability");
-        assert_eq!(refused.code, WorkshopErrorCode::Unsupported);
+        .expect("client author items");
+        assert_eq!(author_page.value.items.len(), 2);
+        assert_eq!(author_page.report.source, DataSource::UnifiedMessages);
+        assert_eq!(
+            source.user_file_requests.lock().expect("lock")[0].steam_id,
+            76_561_197_999_999_999
+        );
     }
 
     #[test]
-    fn the_seam_client_accepts_a_subscription_change_and_refuses_a_favorite_one() {
+    fn the_seam_client_accepts_both_interaction_changes() {
         // The client validates that the confirmed state matches the request and that the selected source
-        // advertises the capability, so a subscription driven through it is checked against the seam.
-        let client = sc_workshop::WorkshopClient::new(Arc::new(provider(SyntheticSource::new(
-            vec![item(7)],
-            1,
-        ))));
+        // advertises the capability, so both mutations driven through it are checked against the seam. This
+        // assertion was deliberately flipped: the favourite half previously expected `Unsupported`.
+        let source = Arc::new(SyntheticSource::new(vec![item(7)], 1));
+        let client = sc_workshop::WorkshopClient::new(Arc::new(SessionWorkshopProvider::new(
+            Arc::clone(&source),
+        )));
         let account = AccountId::new(1);
         let authorization = Authorization {
             account_id: account,
@@ -1580,61 +1804,131 @@ mod tests {
         );
         assert_eq!(subscribed.report.source, DataSource::UnifiedMessages);
 
-        // No favorite RPC in the locked schema maps onto this operation, so the seam refuses it rather than
-        // reporting a favourite state nothing changed.
+        // The favourite goes through the app-relationship mutation and confirms exactly the requested state.
         let favorite = block_on(client.set_favorited(InteractionRequest {
             item_id: WorkshopId::new(1_513_497_429),
             authorization,
             enabled: true,
         }))
-        .expect_err("favorite is not implemented");
-        assert_eq!(favorite.code, WorkshopErrorCode::Unsupported);
+        .expect("favorite");
+        assert_eq!(
+            favorite.value,
+            InteractionResult {
+                item_id: WorkshopId::new(1_513_497_429),
+                account_id: account,
+                enabled: true,
+            }
+        );
+        assert_eq!(favorite.report.source, DataSource::UnifiedMessages);
+        assert_eq!(
+            source.favorites.lock().expect("lock").clone(),
+            vec![(1_513_497_429, true)]
+        );
     }
 
     #[test]
-    fn every_unimplemented_operation_reports_unsupported() {
-        let provider = provider(SyntheticSource::new(vec![item(1)], 1));
-        let account = AccountId::new(1);
+    fn the_completed_reads_and_mutation_reach_their_source() {
+        // This test replaces `every_unimplemented_operation_reports_unsupported`: there is no longer an
+        // unimplemented operation to report, so each of the three arms is driven and its source call checked.
+        let source = Arc::new(SyntheticSource::new(vec![item(1), item(2)], 5));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let account = AccountId::new(76_561_197_999_999_999);
         let authorization = Authorization {
             account_id: account,
         };
-        let interaction = InteractionRequest {
-            item_id: WorkshopId::new(1),
-            authorization,
-            enabled: true,
-        };
+
+        // The author read is addressed by the queried account and the creator selector, and it maps the
+        // service's page through the same pagination and source report as `search`.
+        let author = block_on(provider.author_items(AuthorQuery {
+            author_id: account,
+            sort: WorkshopSort::MostRecent,
+            filter: sc_workshop::WorkshopFilter {
+                app_id: Some(sc_types::AppId::new(900_001)),
+                ..sc_workshop::WorkshopFilter::default()
+            },
+            page: PageRequest::new(0, 2).expect("page"),
+        }))
+        .expect("author items");
+        assert_eq!(author.value.items.len(), 2);
         assert_eq!(
-            block_on(provider.author_items(AuthorQuery {
-                author_id: account,
-                sort: WorkshopSort::Relevance,
-                filter: sc_workshop::WorkshopFilter::default(),
-                page: PageRequest::new(0, 10).expect("page"),
-            }))
-            .expect_err("author items")
-            .code,
-            WorkshopErrorCode::Unsupported
+            author.value.total,
+            Field::Value {
+                value: 5,
+                source: DataSource::UnifiedMessages
+            }
         );
         assert_eq!(
-            block_on(provider.personal_items(
+            author.value.next,
+            Some(PageRequest {
+                offset: 2,
+                limit: 2
+            })
+        );
+        assert_eq!(author.report.source, DataSource::UnifiedMessages);
+
+        // Each personal list passes its own selector through, and every read targets the signed-in account.
+        for (list, selector) in [
+            (
+                sc_workshop::PersonalList::Published,
+                PublishedFileUserFilesType::Published,
+            ),
+            (
+                sc_workshop::PersonalList::Subscribed,
+                PublishedFileUserFilesType::Subscribed,
+            ),
+            (
+                sc_workshop::PersonalList::Favorited,
+                PublishedFileUserFilesType::Favorited,
+            ),
+        ] {
+            let page = block_on(provider.personal_items(
                 authorization,
                 sc_workshop::PersonalQuery {
                     account_id: account,
-                    list: sc_workshop::PersonalList::Published,
+                    list,
                     sort: WorkshopSort::Relevance,
                     filter: sc_workshop::WorkshopFilter::default(),
-                    page: PageRequest::new(0, 10).expect("page"),
-                }
+                    page: PageRequest::new(0, 2).expect("page"),
+                },
             ))
-            .expect_err("personal items")
-            .code,
-            WorkshopErrorCode::Unsupported
-        );
-        // Subscribe is implemented; favorite is not, and the refusal comes from the provider rather than
-        // from the client's capability check when the provider is called directly.
+            .expect("personal items");
+            assert_eq!(page.value.items.len(), 2);
+            assert_eq!(
+                source
+                    .user_file_requests
+                    .lock()
+                    .expect("lock")
+                    .last()
+                    .expect("recorded")
+                    .selector,
+                selector
+            );
+        }
+
+        let records = source.user_file_requests.lock().expect("lock").clone();
+        assert_eq!(records.len(), 4);
+        for record in &records {
+            assert_eq!(record.steam_id, 76_561_197_999_999_999);
+            // The service numbers pages from one while the seam counts entries from zero.
+            assert_eq!(record.page, 1);
+            assert_eq!(record.num_per_page, 2);
+        }
+        assert_eq!(records[0].selector, PublishedFileUserFilesType::Published);
+        assert_eq!(records[0].app_id, 900_001);
         assert_eq!(
-            block_on(provider.set_subscribed(interaction))
-                .expect("subscribe")
-                .value,
+            records[1].app_id, 0,
+            "a personal read that names no App uses the service's own scope"
+        );
+
+        // The favourite mutation reaches the source and reports the state that was requested.
+        let favorited = block_on(provider.set_favorited(InteractionRequest {
+            item_id: WorkshopId::new(1),
+            authorization,
+            enabled: true,
+        }))
+        .expect("favorite");
+        assert_eq!(
+            favorited.value,
             InteractionResult {
                 item_id: WorkshopId::new(1),
                 account_id: account,
@@ -1642,10 +1936,68 @@ mod tests {
             }
         );
         assert_eq!(
-            block_on(provider.set_favorited(interaction))
-                .expect_err("favorite")
-                .code,
-            WorkshopErrorCode::Unsupported
+            source.favorites.lock().expect("lock").clone(),
+            vec![(1, true)]
         );
+    }
+
+    #[test]
+    fn a_personal_read_for_a_zero_account_is_refused_as_input() {
+        // A zero identity is nobody, never an account, so the provider refuses it before the source is
+        // consulted; the session source refuses it the same way, with the same taxonomy.
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let zero = Authorization {
+            account_id: AccountId::new(0),
+        };
+        let refused = block_on(provider.personal_items(
+            zero,
+            sc_workshop::PersonalQuery {
+                account_id: AccountId::new(0),
+                list: sc_workshop::PersonalList::Subscribed,
+                sort: WorkshopSort::Relevance,
+                filter: sc_workshop::WorkshopFilter::default(),
+                page: PageRequest::new(0, 10).expect("page"),
+            },
+        ))
+        .expect_err("zero account");
+        assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
+        assert!(!refused.retry.is_automatic());
+        assert!(source.user_file_requests.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_personal_read_for_another_account_is_refused() {
+        // The seam client refuses this pair; the provider repeats the check because it can be called directly.
+        let provider = provider(SyntheticSource::new(vec![item(1)], 1));
+        let refused = block_on(provider.personal_items(
+            Authorization {
+                account_id: AccountId::new(7),
+            },
+            sc_workshop::PersonalQuery {
+                account_id: AccountId::new(8),
+                list: sc_workshop::PersonalList::Favorited,
+                sort: WorkshopSort::Relevance,
+                filter: sc_workshop::WorkshopFilter::default(),
+                page: PageRequest::new(0, 10).expect("page"),
+            },
+        ))
+        .expect_err("another account");
+        assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn an_author_page_window_that_starts_inside_a_page_is_refused() {
+        // The user-files reads share the search arm's page-boundary rule, so a window that cannot be asked
+        // for is refused rather than rounded down.
+        let provider = provider(SyntheticSource::new(vec![item(1)], 1));
+        let refused = block_on(provider.author_items(AuthorQuery {
+            author_id: AccountId::new(76_561_197_999_999_999),
+            sort: WorkshopSort::Relevance,
+            filter: sc_workshop::WorkshopFilter::default(),
+            page: PageRequest::new(3, 4).expect("page"),
+        }))
+        .expect_err("partial window");
+        assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
     }
 }

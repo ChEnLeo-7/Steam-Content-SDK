@@ -590,20 +590,54 @@ impl ProtoMessage for PublishedFileSubscribeRequest {
     }
 }
 
+/// The `type` selector a `PublishedFile.GetUserFiles#1` read sends.
+///
+/// The locked schema names the field (`type`, number 6) but not its accepted string vocabulary. These three
+/// values are the ones the approved development route records for the account-collection lists
+/// (`docs/schema-review-request-workshop.md`, Path A: `myfiles` / `myfavorites` / `mysubscriptions`), and
+/// they are what the Android product's own `GetUserFiles` calls send (`docs/android-workshop-adapter-spec.md`
+/// §2). The fourth value the review note records, `myvotes`, has no seam list and is deliberately absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishedFileUserFilesType {
+    /// The account's own published files.
+    Published,
+    /// The account's favourited files.
+    Favorited,
+    /// The account's subscriptions.
+    Subscribed,
+}
+
+impl PublishedFileUserFilesType {
+    /// The `type` string the service expects for this selection.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Published => "myfiles",
+            Self::Favorited => "myfavorites",
+            Self::Subscribed => "mysubscriptions",
+        }
+    }
+}
+
 /// `PublishedFile.GetUserFiles#1`'s request, bounded to the fields this SDK sets.
 ///
-/// `type` and `sortmethod` are strings whose accepted vocabulary is not in the locked schema, so this codec
-/// omits both and the service applies its own documented defaults (`myfiles` and `lastupdated`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// `sortmethod` is a string whose accepted vocabulary is not in the locked schema, so this codec omits it and
+/// the service applies its own documented default (`lastupdated`), which is the ordering the Android path
+/// sent. `type` (field 6) is carried because the three selectors this SDK sends - the account's own files,
+/// its favourites, and its subscriptions - are named by the approved development route rather than guessed;
+/// see [`PublishedFileUserFilesType`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileGetUserFilesRequest {
     /// The account whose files are requested.
     pub steam_id: u64,
-    /// The App whose Workshop is queried.
+    /// The App whose Workshop is queried, or zero for the service's own scope.
     pub app_id: u32,
     /// One-based page of results.
     pub page: u32,
     /// How many items one page may hold.
     pub num_per_page: u32,
+    /// The `type` selector, one of the strings [`PublishedFileUserFilesType`] names, or `None` for the
+    /// service's documented default (`myfiles`).
+    pub user_files_type: Option<String>,
 }
 
 impl ProtoMessage for PublishedFileGetUserFilesRequest {
@@ -639,6 +673,14 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 limits,
             )?;
         }
+        if let Some(user_files_type) = &self.user_files_type {
+            push_string(
+                &mut output,
+                get_user_files_request::TYPE,
+                user_files_type,
+                limits,
+            )?;
+        }
         Ok(output)
     }
 
@@ -651,6 +693,11 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 get_user_files_request::APPID => request.app_id = read_u32(field)?,
                 get_user_files_request::PAGE => request.page = read_u32(field)?,
                 get_user_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
+                // `sortmethod` (field 7) is not named here: this codec never writes it and the service's own
+                // default applies, so a value read back would be one this build did not ask for.
+                get_user_files_request::TYPE => {
+                    request.user_files_type = Some(read_string(field)?);
+                }
                 _ => {}
             }
         }
@@ -1055,25 +1102,59 @@ mod tests {
     }
 
     #[test]
-    fn the_user_files_pair_round_trips_and_omits_the_unlocked_strings() {
+    fn the_user_files_pair_round_trips_and_carries_only_the_named_type_selector() {
         let request = PublishedFileGetUserFilesRequest {
             steam_id: 76_561_197_999_999_999,
             app_id: 431_960,
             page: 1,
             num_per_page: 8,
+            user_files_type: Some(PublishedFileUserFilesType::Favorited.as_str().to_owned()),
         };
         let encoded = request.encode(limits()).expect("encodes");
         assert_eq!(
             PublishedFileGetUserFilesRequest::decode(&encoded, limits()).expect("decodes"),
             request
         );
-        // `type` and `sortmethod` are not written: the service's documented defaults apply instead of a
-        // string vocabulary this build cannot justify.
+        // Field 6 `type` is a length-delimited string: its key is `(6 << 3) | 2` = `0x32`, and the value is
+        // the selector the caller named. Field 7 `sortmethod` is still not written, because its accepted
+        // vocabulary is not in the locked schema and the service's documented default applies instead.
         assert_eq!(get_user_files_request::TYPE, 6);
         assert_eq!(get_user_files_request::SORTMETHOD, 7);
-        assert!(!encoded
-            .iter()
-            .any(|byte| (*byte as u32) == 6 || (*byte as u32) == 7));
+        assert_eq!(
+            PublishedFileUserFilesType::Published.as_str(),
+            "myfiles",
+            "the schema's own default for field 6"
+        );
+        assert_eq!(
+            PublishedFileUserFilesType::Favorited.as_str(),
+            "myfavorites"
+        );
+        assert_eq!(
+            PublishedFileUserFilesType::Subscribed.as_str(),
+            "mysubscriptions"
+        );
+        assert_eq!(encoded[0], 0x09);
+        let selector_key = encoded
+            .windows(2)
+            .position(|pair| pair == [0x32_u8, 10].as_slice())
+            .expect("field 6 key and length");
+        assert_eq!(
+            &encoded[selector_key + 2..selector_key + 12],
+            b"myfavorites"
+        );
+        assert!(!encoded.contains(&0x3a));
+
+        // Omitting the selector leaves field 6 unwritten too, so the service's own `myfiles` default applies.
+        let defaulted = PublishedFileGetUserFilesRequest {
+            user_files_type: None,
+            ..request
+        };
+        let encoded = defaulted.encode(limits()).expect("encodes");
+        assert!(!encoded.contains(&0x32));
+        assert_eq!(
+            PublishedFileGetUserFilesRequest::decode(&encoded, limits()).expect("decodes"),
+            defaulted
+        );
 
         let response = PublishedFileGetUserFilesResponse {
             total: 3,

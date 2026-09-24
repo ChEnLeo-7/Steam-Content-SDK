@@ -1968,7 +1968,13 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
             match resolved_steam_id {
                 Some(resolved) => match provider
-                    .read_published_file_user_files(resolved, 431_960, 1, 8)
+                    .read_published_file_user_files(
+                        resolved,
+                        431_960,
+                        1,
+                        8,
+                        sc_protocol::ProtoPublishedFileUserFilesType::Published,
+                    )
                     .await
                 {
                     Ok(response) => print_user_files(resolved, &response),
@@ -2121,7 +2127,13 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         let resolved = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
         match resolved {
             Some(resolved) => match provider
-                .read_published_file_user_files(resolved, 431_960, 1, 8)
+                .read_published_file_user_files(
+                    resolved,
+                    431_960,
+                    1,
+                    8,
+                    sc_protocol::ProtoPublishedFileUserFilesType::Published,
+                )
                 .await
             {
                 Ok(response) => print_user_files(resolved, &response),

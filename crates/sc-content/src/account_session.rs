@@ -19,8 +19,9 @@ use sc_protocol::{
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse,
     ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest,
-    ProtoPublishedFileQueryFilesResponse, ProtoSecretString, SessionPersistence,
-    QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    ProtoPublishedFileQueryFilesResponse,
+    ProtoPublishedFileUserFilesType as PublishedFileUserFilesType, ProtoSecretString,
+    SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -2463,8 +2464,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
 
     /// Subscribes to or unsubscribes from one Workshop item.
     ///
-    /// This is the one operation in this file that changes account state, so nothing calls it without a
-    /// caller that asked for the change.
+    /// This is one of the two operations in this file that change account state, so nothing calls it without
+    /// a caller that asked for the change.
     pub async fn set_published_file_subscribed(
         &self,
         published_file_id: u64,
@@ -2484,22 +2485,49 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
-    /// Lists one account's Workshop files for one App.
+    /// Adds or removes one item's favourite through the published-file service.
     ///
-    /// `type` and `sortmethod` are deliberately not sent: the accepted vocabulary for both is a string set
-    /// that the locked schema does not name, so the service's own documented defaults apply instead of a
-    /// guessed value.
+    /// The favourite is an app relationship, not a vote or the item's `favorited` count, so it goes through
+    /// `PublishedFile.AddAppRelationship#1` / `PublishedFile.RemoveAppRelationship#1`. Like subscribe, it is
+    /// a state change and is called only by a caller that asked for it.
+    pub async fn set_published_file_favorited(
+        &self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> Result<(), AccountContentProbeError> {
+        let _operation = self.begin_operation("set_published_file_favorited").await;
+        if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
+            return Err(published_file_guard_error());
+        }
+        let mut client = self.client.lock().await;
+        match client
+            .published_file_set_favorited(published_file_id, favorited)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(published_file_call_error(error)),
+        }
+    }
+
+    /// Lists one account's Workshop files.
+    ///
+    /// `type` is sent as the caller's selection (the account's own files, its favourites, or its
+    /// subscriptions), so the service answers the list that was asked for rather than its own default.
+    /// `sortmethod` is still not sent: the accepted vocabulary for that string is not named by the locked
+    /// schema, so the service's own documented default applies instead of a guessed value. A zero `app_id`
+    /// omits the App field, which is the service's own scope rather than a guessed App; the author and
+    /// personal reads are addressed that way when the host names no App.
     pub async fn read_published_file_user_files(
         &self,
         steam_id: u64,
         app_id: u32,
         page: u32,
         num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
         let _operation = self.begin_operation("read_published_file_user_files").await;
         if self.state() != ConnectionState::Authenticated
             || steam_id == 0
-            || app_id == 0
             || !search_bounds_are_valid(page, num_per_page)
         {
             return Err(published_file_guard_error());
@@ -2509,6 +2537,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             app_id,
             page,
             num_per_page,
+            user_files_type: Some(user_files_type.as_str().to_owned()),
         };
         let mut client = self.client.lock().await;
         match client.published_file_get_user_files(&request).await {
@@ -3826,11 +3855,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         app_id: u32,
         page: u32,
         num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, SessionError>> {
         Box::pin(async move {
-            self.read_published_file_user_files(steam_id, app_id, page, num_per_page)
-                .await
-                .map_err(|error| session_error_for(error.cause))
+            self.read_published_file_user_files(
+                steam_id,
+                app_id,
+                page,
+                num_per_page,
+                user_files_type,
+            )
+            .await
+            .map_err(|error| session_error_for(error.cause))
         })
     }
 
@@ -3863,6 +3899,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             self.set_published_file_subscribed(published_file_id, subscribed)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_set_favorited<'a>(
+        &'a self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            self.set_published_file_favorited(published_file_id, favorited)
                 .await
                 .map_err(|error| session_error_for(error.cause))
         })
@@ -4584,13 +4632,21 @@ pub trait PublishedFileSource: Send + Sync {
         subscribed: bool,
     ) -> BoxFuture<'a, Result<(), AccountContentProbeError>>;
 
-    /// Lists one account's Workshop files for one App.
+    /// Adds or removes one item's favourite through the app-relationship calls.
+    fn published_file_set_favorited<'a>(
+        &'a self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> BoxFuture<'a, Result<(), AccountContentProbeError>>;
+
+    /// Lists one account's Workshop files, selected by the caller's `type`.
     fn published_file_user_files<'a>(
         &'a self,
         steam_id: u64,
         app_id: u32,
         page: u32,
         num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>;
 
     /// Reads one item's comment thread through the community service.
@@ -4644,17 +4700,35 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn published_file_set_favorited<'a>(
+        &'a self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> BoxFuture<'a, Result<(), AccountContentProbeError>> {
+        Box::pin(async move {
+            self.set_published_file_favorited(published_file_id, favorited)
+                .await
+        })
+    }
+
     fn published_file_user_files<'a>(
         &'a self,
         steam_id: u64,
         app_id: u32,
         page: u32,
         num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>
     {
         Box::pin(async move {
-            self.read_published_file_user_files(steam_id, app_id, page, num_per_page)
-                .await
+            self.read_published_file_user_files(
+                steam_id,
+                app_id,
+                page,
+                num_per_page,
+                user_files_type,
+            )
+            .await
         })
     }
 
@@ -5132,16 +5206,34 @@ mod tests {
             provider.read_published_file_can_subscribe(1_513_497_429)
         )));
         assert!(refusal(futures_block_on(
-            provider.read_published_file_user_files(76_561_197_999_999_999, 431_960, 1, 8)
+            provider.read_published_file_user_files(
+                76_561_197_999_999_999,
+                431_960,
+                1,
+                8,
+                PublishedFileUserFilesType::Published,
+            )
         )));
         assert!(refusal(futures_block_on(
-            provider.read_published_file_user_files(0, 431_960, 1, 8)
+            provider.read_published_file_user_files(
+                0,
+                431_960,
+                1,
+                8,
+                PublishedFileUserFilesType::Favorited,
+            )
         )));
         assert!(refusal(futures_block_on(
             provider.set_published_file_subscribed(1_513_497_429, true)
         )));
         assert!(refusal(futures_block_on(
             provider.set_published_file_subscribed(0, true)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.set_published_file_favorited(1_513_497_429, true)
+        )));
+        assert!(refusal(futures_block_on(
+            provider.set_published_file_favorited(0, false)
         )));
     }
 

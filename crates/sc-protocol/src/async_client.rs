@@ -15,14 +15,15 @@ use super::{
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
     ProtoPicsProductPackageInfoRequest, ProtoPlayerGetOwnedGamesRequest,
     ProtoPlayerGetOwnedGamesResponse, ProtoPlayerGetPlayerLinkDetailsRequest,
-    ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileCanSubscribeRequest,
-    ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
-    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
-    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
-    ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscribeRequest, ProtoSecretU64,
-    RouteError, RouteOutcome, TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
-    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
-    WireJobId, MAX_DISCOVERY_CANDIDATES,
+    ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileAppRelationshipRequest,
+    ProtoPublishedFileCanSubscribeRequest, ProtoPublishedFileCanSubscribeResponse,
+    ProtoPublishedFileGetDetailsRequest, ProtoPublishedFileGetDetailsResponse,
+    ProtoPublishedFileGetUserFilesRequest, ProtoPublishedFileGetUserFilesResponse,
+    ProtoPublishedFileQueryFilesRequest, ProtoPublishedFileQueryFilesResponse,
+    ProtoPublishedFileSubscribeRequest, ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError,
+    TypedCmMessage, TypedMessage, TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
+    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, FAVORITE_RELATIONSHIP,
+    MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2027,11 +2028,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     }
 
     /// Lists one account's Workshop files through `PublishedFile.GetUserFiles#1`.
+    ///
+    /// A zero `app_id` omits the App field, which is the service's own scope rather than a guessed App;
+    /// this is how the author and personal reads are addressed when the host names no App.
     pub async fn published_file_get_user_files(
         &mut self,
         request: &ProtoPublishedFileGetUserFilesRequest,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AsyncCmClientError> {
-        if request.steam_id == 0 || request.app_id == 0 || request.num_per_page == 0 {
+        if request.steam_id == 0 || request.num_per_page == 0 {
             return Err(AsyncCmClientError::InvalidServiceMethodName);
         }
         let body = request.encode(self.config.proto_limits)?;
@@ -2046,6 +2050,41 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &response.body,
             self.config.proto_limits,
         )?)
+    }
+
+    /// Adds or removes one item's app relationship - the favourite mutation.
+    ///
+    /// `PublishedFile.AddAppRelationship#1` and `PublishedFile.RemoveAppRelationship#1` share a request body,
+    /// so the direction is which method is called, exactly as subscribe and unsubscribe do. The relationship
+    /// value comes from the locked published-file schema's own codec constant. The `appid` field is
+    /// deliberately not set: the seam's interaction request carries no App and this SDK is App-agnostic, so
+    /// the service's own scope applies rather than a number this build would have to invent. The response
+    /// carries no fields, so a success is the empty answer.
+    pub async fn published_file_set_favorited(
+        &mut self,
+        published_file_id: u64,
+        favorited: bool,
+    ) -> Result<(), AsyncCmClientError> {
+        if published_file_id == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let request = ProtoPublishedFileAppRelationshipRequest {
+            published_file_id,
+            relationship: FAVORITE_RELATIONSHIP,
+        };
+        let body = request.encode(self.config.proto_limits)?;
+        let method = if favorited {
+            "PublishedFile.AddAppRelationship#1"
+        } else {
+            "PublishedFile.RemoveAppRelationship#1"
+        };
+        self.service_method_standard(
+            method,
+            &body,
+            EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Asks whether the account could subscribe to one item, through `PublishedFile.CanSubscribe#1`.
@@ -5250,6 +5289,80 @@ mod tests {
         assert_eq!(response.comment_id, 7);
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_mutates_a_favorite_through_the_app_relationship_methods() {
+        // The direction is which method is called, not a field, so both directions are driven here and the
+        // body the service receives is decoded and checked against the locked field numbers.
+        for (favorited, method) in [
+            (true, "PublishedFile.AddAppRelationship#1"),
+            (false, "PublishedFile.RemoveAppRelationship#1"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let limits = config();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected standard service protobuf request")
+                };
+                assert_eq!(fields.target_job_name.as_deref(), Some(method));
+                let decoded = super::super::ProtoPublishedFileAppRelationshipRequest::decode(
+                    request.body,
+                    limits.proto_limits,
+                )
+                .unwrap();
+                assert_eq!(decoded.published_file_id, 1_513_497_429);
+                assert_eq!(decoded.relationship, super::super::FAVORITE_RELATIONSHIP);
+
+                // The relationship response carries no fields, so the empty body is the whole answer.
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        target_job_name: Some(method.to_owned()),
+                        result: Some(1),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &[],
+                    limits.message_limits,
+                )
+                .unwrap();
+                stream
+                    .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+            });
+
+            let endpoint = CmEndpoint::new(
+                address.ip().to_string(),
+                address.port(),
+                super::super::CmTransport::Tcp,
+            )
+            .unwrap();
+            let channel =
+                AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+            let mut client = AsyncCmClient::new(channel, config()).unwrap();
+            client.connect(&endpoint).await.unwrap();
+            client
+                .published_file_set_favorited(1_513_497_429, favorited)
+                .await
+                .unwrap();
+            assert_eq!(client.pending_len(), 0);
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

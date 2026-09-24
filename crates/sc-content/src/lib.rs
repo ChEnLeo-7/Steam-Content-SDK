@@ -1267,13 +1267,18 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_search")) })
     }
 
-    /// Lists one account's Workshop files through the published-file service.
+    /// Lists one account's Workshop files, selected by the caller's `type`.
+    ///
+    /// A zero `app_id` omits the App field, which is the service's own scope rather than a guessed App. The
+    /// default reports an unsupported operation, so a session that predates this read keeps compiling and a
+    /// Workshop facade built over it reports the operation as missing instead of inventing an answer.
     fn published_file_user_files<'a>(
         &'a self,
         _steam_id: u64,
         _app_id: u32,
         _page: u32,
         _num_per_page: u32,
+        _user_files_type: sc_protocol::ProtoPublishedFileUserFilesType,
     ) -> BoxFuture<'a, Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, SessionError>>
     {
         Box::pin(async { Err(unsupported_read("published_file_user_files")) })
@@ -1286,6 +1291,18 @@ pub trait SessionProvider: Send + Sync {
         _subscribed: bool,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async { Err(unsupported_read("published_file_set_subscribed")) })
+    }
+
+    /// Adds or removes one item's favourite through the published-file app-relationship calls.
+    ///
+    /// The default reports an unsupported operation, so a session that predates this call keeps compiling
+    /// and a Workshop facade built over it reports the operation as missing instead of inventing a state.
+    fn published_file_set_favorited<'a>(
+        &'a self,
+        _published_file_id: u64,
+        _favorited: bool,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(unsupported_read("published_file_set_favorited")) })
     }
 
     /// Asks whether the account could subscribe to one item.
