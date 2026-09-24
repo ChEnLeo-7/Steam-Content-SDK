@@ -16,6 +16,9 @@
 //! Only the fields this SDK consumes are modelled. A field the response carries and this file does not
 //! name is read as an unknown number and skipped, which is what protobuf prescribes, so a service that
 //! adds fields does not break the read.
+//!
+//! A `PlayerLinkDetails` entry whose `public_data` is absent is dropped on decode, because the account's
+//! own id lives inside `public_data` and an entry without it cannot be identified by any caller.
 
 use crate::{
     push_bool, push_bytes_field, push_fixed64, push_i32, push_message, push_string, push_u32,
@@ -259,7 +262,12 @@ impl ProtoMessage for PlayerGetPlayerLinkDetailsResponse {
         while let Some(field) = reader.next()? {
             if field.number == get_player_link_details_response::ACCOUNTS {
                 reserve_repeated(&mut response.accounts, limits)?;
-                response.accounts.push(read_nested(field, limits)?);
+                let account: PlayerLinkDetails = read_nested(field, limits)?;
+                // An entry without the public half carries no id this codec can report, so it is dropped
+                // rather than surfaced as an account no caller could identify.
+                if account.public_data.is_some() {
+                    response.accounts.push(account);
+                }
             }
         }
         Ok(response)
@@ -456,13 +464,22 @@ mod tests {
             steam_ids: vec![SYNTHETIC_ACCOUNT],
         };
         let encoded = request.encode(limits()).expect("encodes");
-        // Field 1 `steamids` is `repeated uint64`, so the key is `0x08` and the value is a varint - not
-        // the eight fixed bytes a `fixed64` would write.
+        // Field 1 `steamids` is `repeated uint64`, so the key byte is `0x08`: field 1 with wire type 0, a
+        // varint. The synthetic identity needs nine varint bytes, so the request is ten bytes - longer
+        // than the nine a `fixed64` would write - which is why a length assertion cannot prove the wire
+        // type. The control below writes the same field and value as `fixed64`, under the `0x09` key of
+        // wire type 1, and only the wire type differs, so the two encodings must differ.
         assert_eq!(encoded[0], 0x08);
-        assert!(
-            encoded.len() < 9,
-            "a varint identity is shorter than fixed64"
-        );
+        let mut fixed = Vec::new();
+        push_fixed64(
+            &mut fixed,
+            get_player_link_details_request::STEAMIDS,
+            SYNTHETIC_ACCOUNT,
+            limits(),
+        )
+        .expect("encodes");
+        assert_eq!(fixed[0], 0x09);
+        assert_ne!(encoded, fixed);
         assert_eq!(
             PlayerGetPlayerLinkDetailsRequest::decode(&encoded, limits()).expect("decodes"),
             request
