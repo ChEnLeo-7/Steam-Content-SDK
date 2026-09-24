@@ -64,7 +64,9 @@ The SDK exposes a **player family** with exactly the two readings the product ne
 - The ABI grows one capability bit (`capability::PLAYER`, bit 7, the first free bit after the Workshop
   family's bit 6) and a handle kind (`5` in `sc_handle_release`, after engine, task, stream, and manifest
   files). Both are additive: no existing signature, ordinal, or struct changes, so the session, content,
-  download, and range evidence already gathered stays valid.
+  download, and range evidence already gathered stays valid. The minor moves 17 -> 18, after the Workshop
+  completion change of ADR 0033 takes 16 -> 17; if the two land in the same release the minor reaches 18
+  and both families are advertised from that release.
 - Two more Steam methods need hand-written proto messages and the same per-call guard, error mapping,
   and test treatment the Workshop methods have, including a synthetic provider test that never contacts
   Steam.
