@@ -900,8 +900,10 @@ mod tests {
             ..ScPlayerFieldValue::default()
         };
         let mut count = 0_u32;
+        // The handle counter is process-global and tests run in parallel, so the neighbour of a live
+        // handle can belong to another test. A value the counter can never reach is the only safe probe.
         assert_eq!(
-            unsafe { sc_player_profiles_count(handle + 1, &mut count) },
+            unsafe { sc_player_profiles_count(u64::MAX, &mut count) },
             ScStatus::InvalidHandle
         );
         assert_eq!(
@@ -925,7 +927,7 @@ mod tests {
             ScStatus::InvalidArgument
         );
         assert_eq!(
-            unsafe { sc_player_profiles_release(handle + 1) },
+            unsafe { sc_player_profiles_release(u64::MAX) },
             ScStatus::InvalidHandle
         );
         assert_eq!(
