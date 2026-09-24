@@ -29,6 +29,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const ROOTS_ENV: &str = "SC_STEAM_ROOTS_PEM";
+/// ADR 0031: the host owns the device identity Steam's logons carry. This smoke host uses one fixed seed
+/// so repeated runs look like the same device rather than a new one on every invocation.
+const HARNESS_DEVICE_SEED: &[u8] = b"sc-auth-live-smoke-device-seed-0001";
 const DEFAULT_ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 // Steam3 channel encryption uses protocol version 1 separately. ClientHello/ClientLogon use the
 // current client protocol version on the encrypted CM connection.
@@ -2510,6 +2513,8 @@ fn abi_settings(
         cm_proxy_length: 0,
         cm_proxy_authorization: std::ptr::null(),
         cm_proxy_authorization_length: 0,
+        device_seed: HARNESS_DEVICE_SEED.as_ptr(),
+        device_seed_length: HARNESS_DEVICE_SEED.len(),
     }
 }
 
