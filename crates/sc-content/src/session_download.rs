@@ -425,7 +425,8 @@ impl CdnContentSourceFactory {
 
 impl ContentChunkSourceFactory for CdnContentSourceFactory {
     fn open(&self, target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
-        let (identity, _manifest, depot_key, candidates, authorizations) = target.parts_ref();
+        let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
+            target.parts_ref();
         let http = sc_cdn::TlsHttpClient::from_pem_bundle(
             self.trust_roots_pem.as_slice(),
             sc_cdn::TlsHttpClientConfig::default(),
@@ -436,7 +437,7 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             depot_id: identity.depot_id,
             manifest_id: identity.manifest_id,
             depot_key,
-            manifest_request_code: 0,
+            manifest_request_code,
             candidates,
             candidate_authorizations: authorizations,
         };
@@ -539,6 +540,7 @@ mod tests {
             ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
             manifest,
             [0x11; 32],
+            12,
             Vec::new(),
             Vec::new(),
         )
@@ -561,6 +563,7 @@ mod tests {
                     identity,
                     manifest,
                     [0x11; 32],
+                    12,
                     Vec::new(),
                     Vec::new(),
                 ))

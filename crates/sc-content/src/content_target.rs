@@ -2,7 +2,8 @@
 //!
 //! The diagnostics probes in `account_session` deliberately return *facts about* a run - counts, shapes,
 //! redacted labels - because their output is evidence. A download needs the material itself: the decoded
-//! manifest, the Depot key, and the authorized CDN candidates. This module is that operational counterpart.
+//! manifest, the Depot key, the Manifest Request Code Steam issued for it, and the authorized CDN candidates.
+//! This module is that operational counterpart.
 //!
 //! Nothing here formats its own material. [`ContentTarget`] implements `Debug` by hand so a log line, a panic
 //! message, or a test failure can print a target without printing a key, a host, or a token. The pieces a CDN
@@ -65,13 +66,40 @@ impl ContentResolutionStage {
     }
 }
 
-/// Why a content resolution stopped. Carries a stage and Steam's result code, never material.
+/// The redacted shape of a CDN request failure a resolution stopped on.
+///
+/// A CDN node's answer is the one part of a refusal a Steam call cannot state, and it is also the only party
+/// that can say whether the request itself was refused or never arrived. It is carried as a short word plus
+/// the node's own status and nothing else: no URL, host, token, or request code can reach a host through it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CdnFailure {
+    /// Short, stable word naming the kind of failure - the CDN error's variant, or the local step that failed.
+    pub kind: &'static str,
+    /// The HTTP status a CDN node answered with, when it answered at all.
+    pub http_status: Option<u16>,
+}
+
+impl fmt::Display for CdnFailure {
+    /// One flat, parseable token: the kind, then the node's status after a slash when it answered. The same
+    /// shape the diagnostics probes use, so a receipt and a host's own line read alike.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.http_status {
+            Some(status) => write!(formatter, "{}/{status}", self.kind),
+            None => formatter.write_str(self.kind),
+        }
+    }
+}
+
+/// Why a content resolution stopped. Carries a stage, Steam's result code, and the redacted CDN answer when
+/// there was one - never material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ContentResolutionError {
     /// The stage that failed.
     pub stage: ContentResolutionStage,
     /// Steam's `EResult` when the failure answered with one.
     pub result: Option<i32>,
+    /// The redacted CDN answer when the stage failed on a CDN request rather than on Steam's own reply.
+    pub cdn: Option<CdnFailure>,
 }
 
 impl fmt::Display for ContentResolutionError {
@@ -81,8 +109,11 @@ impl fmt::Display for ContentResolutionError {
             "content resolution failed at {}",
             self.stage.as_str()
         )?;
-        match self.result {
-            Some(result) => write!(formatter, " (result={result})"),
+        if let Some(result) = self.result {
+            write!(formatter, " (result={result})")?;
+        }
+        match self.cdn {
+            Some(cdn) => write!(formatter, " (cdn={cdn})"),
             None => Ok(()),
         }
     }
@@ -95,6 +126,9 @@ pub struct ContentTarget {
     identity: ContentId,
     manifest: DepotManifest,
     depot_key: [u8; 32],
+    /// The code Steam issued for this exact manifest identity, which a CDN client's own validation needs
+    /// even when it is only ever asked for chunks.
+    manifest_request_code: u64,
     candidates: Vec<CdnCandidate>,
     authorizations: Vec<CandidateAuthorization>,
 }
@@ -104,6 +138,7 @@ impl ContentTarget {
         identity: ContentId,
         manifest: DepotManifest,
         depot_key: [u8; 32],
+        manifest_request_code: u64,
         candidates: Vec<CdnCandidate>,
         authorizations: Vec<CandidateAuthorization>,
     ) -> Self {
@@ -111,6 +146,7 @@ impl ContentTarget {
             identity,
             manifest,
             depot_key,
+            manifest_request_code,
             candidates,
             authorizations,
         }
@@ -167,6 +203,7 @@ impl ContentTarget {
         ContentId,
         &DepotManifest,
         [u8; 32],
+        u64,
         Vec<CdnCandidate>,
         Vec<CandidateAuthorization>,
     ) {
@@ -174,6 +211,7 @@ impl ContentTarget {
             self.identity,
             &self.manifest,
             self.depot_key,
+            self.manifest_request_code,
             self.candidates.clone(),
             self.authorizations.clone(),
         )
@@ -241,6 +279,7 @@ mod tests {
             content_identity(431_960, 431_961, 7),
             manifest(),
             [0xAB; 32],
+            12,
             Vec::new(),
             Vec::new(),
         )
@@ -266,6 +305,21 @@ mod tests {
             !text.contains("171") && !text.contains("ab") && !text.contains("AB"),
             "a target must not print key bytes: {text}"
         );
+        assert!(
+            !text.contains("request_code"),
+            "a target must not print the Manifest Request Code: {text}"
+        );
+    }
+
+    #[test]
+    fn a_target_carries_the_request_code_a_cdn_client_validates() {
+        // A CDN client is built from the target's own material, and its constructor refuses Depot access whose
+        // request code is zero even when the client will only ever be asked for chunks. A target that dropped
+        // the code could therefore never open a source, so the code travels with the rest of the material and
+        // stays behind the crate-internal parts boundary with the Depot key.
+        let target = target();
+        let (_, _, _, request_code, _, _) = target.parts_ref();
+        assert_eq!(request_code, 12);
     }
 
     #[test]
@@ -273,12 +327,48 @@ mod tests {
         let error = ContentResolutionError {
             stage: ContentResolutionStage::ManifestDecode,
             result: Some(9),
+            cdn: None,
         };
         assert_eq!(
             error.to_string(),
             "content resolution failed at manifest_decode (result=9)"
         );
         assert_eq!(error.stage.as_str(), "manifest_decode");
+    }
+
+    #[test]
+    fn a_cdn_failure_reports_only_its_kind_and_status() {
+        // The one reading a Steam-side reply cannot give: what the CDN node itself answered. The word and the
+        // status are the whole report - a host prints the line and still holds no host, token, or code.
+        assert_eq!(
+            CdnFailure {
+                kind: "unauthorized",
+                http_status: Some(403),
+            }
+            .to_string(),
+            "unauthorized/403"
+        );
+        // A failure where no node answered - a transport failure or a local client step - states its kind only.
+        assert_eq!(
+            CdnFailure {
+                kind: "transport",
+                http_status: None,
+            }
+            .to_string(),
+            "transport"
+        );
+        let error = ContentResolutionError {
+            stage: ContentResolutionStage::ManifestFetch,
+            result: None,
+            cdn: Some(CdnFailure {
+                kind: "unauthorized",
+                http_status: Some(403),
+            }),
+        };
+        assert_eq!(
+            error.to_string(),
+            "content resolution failed at manifest_fetch (cdn=unauthorized/403)"
+        );
     }
 
     #[test]

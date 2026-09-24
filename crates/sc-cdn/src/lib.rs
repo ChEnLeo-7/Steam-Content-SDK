@@ -800,17 +800,29 @@ impl<H, T, A> CdnClient<H, T, A> {
                     self.telemetry.authorization_refreshes =
                         checked_add(self.telemetry.authorization_refreshes, 1)?;
                     let candidate_id = self.candidates[index].candidate.id.clone();
-                    let Some(authorization) =
-                        self.refresher.refresh(&self.access, &candidate_id)?
-                    else {
-                        return Err(CdnError::Unauthorized {
-                            status,
-                            candidate: candidate_id,
-                        });
-                    };
-                    self.access
-                        .replace_authorization(&candidate_id, authorization)?;
-                    attempted[index] = false;
+                    match self.refresher.refresh(&self.access, &candidate_id)? {
+                        Some(authorization) => {
+                            self.access
+                                .replace_authorization(&candidate_id, authorization)?;
+                            attempted[index] = false;
+                        }
+                        // A rejection with no replacement authorization is still a candidate failure -
+                        // `Unauthorized` declares itself a failover class - so the remaining candidates are
+                        // tried with the authorizations they were granted rather than the whole fetch ending
+                        // on the first node that refuses. A client built with `NoAuthorizationRefresh`, which
+                        // is what the operational resolution uses, is exactly this case.
+                        None => {
+                            self.candidates[index].failures = self.candidates[index]
+                                .failures
+                                .checked_add(1)
+                                .ok_or(CdnError::ArithmeticOverflow)?;
+                            self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
+                            last_failure = Some(CdnError::Unauthorized {
+                                status,
+                                candidate: candidate_id,
+                            });
+                        }
+                    }
                 }
                 Err(error) if error.retry_class() == Some(RetryClass::FailoverCandidate) => {
                     self.candidates[index].failures = self.candidates[index]
@@ -1700,6 +1712,57 @@ mod tests {
         ));
         assert_eq!(client.refresher.calls, 1);
         assert_eq!(client.http.requests.len(), 2);
+    }
+
+    #[test]
+    fn a_rejected_candidate_without_a_replacement_token_fails_over() {
+        // A 403 on the first node is one candidate's answer, not the whole fetch's: `Unauthorized` declares
+        // itself a failover class, and a client whose refresher supplies no replacement - the operational
+        // resolution's `NoAuthorizationRefresh` - still has every other candidate's own authorization to try.
+        // Live content produced exactly this shape: one node answered 403 while another answered the same
+        // request, and a fetch that stopped at the first answer could report no manifest at all.
+        let http = FakeClient::new([
+            Ok((403, Some(0), Vec::new())),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+        ]);
+        let candidates = vec![
+            candidate("first", "one.example", 0),
+            candidate("second", "two.example", 1),
+        ];
+        let mut material = access(candidates);
+        material.candidate_authorizations = vec![
+            CandidateAuthorization::new(
+                "first",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "second",
+                Some(Secret::new("token-two").unwrap()),
+                Some(200),
+            )
+            .unwrap(),
+        ];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert!(client.http.requests[0].url.contains("one.example"));
+        assert!(client.http.requests[1].url.contains("two.example"));
+        // Each attempt still carries the authorization bound to its own candidate.
+        assert_eq!(
+            client.http.requests[1]
+                .authorization
+                .as_ref()
+                .map(Secret::expose),
+            Some("token-two")
+        );
+        assert_eq!(client.refresher.calls, 1);
+        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(
+            client.telemetry.last_successful_candidate.as_deref(),
+            Some("second")
+        );
     }
 
     #[test]

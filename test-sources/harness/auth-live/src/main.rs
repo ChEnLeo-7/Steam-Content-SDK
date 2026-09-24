@@ -101,7 +101,14 @@ enum AccountProbe {
     AccountIdentity,
     PicsDiagnosis,
     /// Resolves an App/Depot into an operational target, which is what a download needs.
-    ResolveContent { app_id: u32, depot_id: u32 },
+    ///
+    /// A supplied manifest is the identity a published-file download fetches - the item's own content file -
+    /// which the App's product info cannot state, so a Workshop target can only be resolved with one.
+    ResolveContent {
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: Option<u64>,
+    },
     /// Resolves a Workshop item to the content identity the download family consumes.
     ResolveWorkshop { item_id: u64 },
     SessionLiveness,
@@ -509,11 +516,36 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 .ok_or("depot id is required")?
                 .parse::<u32>()
                 .map_err(|_| "depot id must be a number")?;
-            let transport = parse_transport(&mut arguments)?;
+            // A caller that already holds the item's own manifest names it; without one the App's product info
+            // is the fallback, which is the same rule the download family applies. Only that identity lets a
+            // parity run reach a Workshop depot, whose product info declares no manifest for itself.
+            let next = arguments.next();
+            let (manifest_id, transport) = match next {
+                Some(flag) if flag == "--manifest" => {
+                    let id = arguments
+                        .next()
+                        .ok_or("--manifest requires an id")?
+                        .parse::<u64>()
+                        .map_err(|_| "manifest id must be a number")?;
+                    if id == 0 {
+                        return Err("a supplied manifest id must be non-zero".into());
+                    }
+                    (Some(id), parse_transport(&mut arguments)?)
+                }
+                Some(flag) => (
+                    None,
+                    parse_transport(&mut std::iter::once(flag).chain(arguments))?,
+                ),
+                None => (None, Transport::Tcp),
+            };
             Mode::Account {
                 account,
                 transport,
-                probe: AccountProbe::ResolveContent { app_id, depot_id },
+                probe: AccountProbe::ResolveContent {
+                    app_id,
+                    depot_id,
+                    manifest_id,
+                },
             }
         }
         Some("workshop-content") => {
@@ -1729,11 +1761,19 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         }
     }
 
-    if let AccountProbe::ResolveContent { app_id, depot_id } = probe {
-        // The operational resolution: app/depot in, a target out. Only its shape is printed.
+    if let AccountProbe::ResolveContent {
+        app_id,
+        depot_id,
+        manifest_id,
+    } = probe
+    {
+        // The operational resolution: app/depot in, a target out. A success prints only the target's shape; a
+        // failure prints the core's own redacted line, which carries the CDN's kind and status when the stage
+        // was a CDN request. Neither line can carry a URL, a token, a key, or a request code.
         let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
+        let roots = fs::read(&roots_path)?;
         match provider
-            .resolve_content_target(app_id, depot_id, &roots_path)
+            .resolve_content_target_with_manifest(app_id, depot_id, manifest_id, &roots)
             .await
         {
             Ok(target) => println!(
@@ -1746,9 +1786,10 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 target.candidate_count(),
             ),
             Err(error) => println!(
-                "SC_RESOLVE_CONTENT_FAILED stage={} result={:?}",
+                "SC_RESOLVE_CONTENT_FAILED stage={} result={:?} diagnostic={}",
                 error.stage.as_str(),
-                error.result
+                error.result,
+                error
             ),
         }
     }

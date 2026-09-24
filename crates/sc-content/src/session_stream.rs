@@ -215,6 +215,7 @@ mod tests {
                     content,
                     manifest,
                     [0x11; 32],
+                    12,
                     Vec::new(),
                     Vec::new(),
                 ))

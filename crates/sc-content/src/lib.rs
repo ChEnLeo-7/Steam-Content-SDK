@@ -103,7 +103,9 @@ pub use session_bootstrap::{
     DEFAULT_PROTOCOL_VERSION,
 };
 
-pub use content_target::{ContentResolutionError, ContentResolutionStage, ContentTarget};
+pub use content_target::{
+    CdnFailure, ContentResolutionError, ContentResolutionStage, ContentTarget,
+};
 
 pub use manifest_files::{list_manifest_files, ManifestFileSummary, ManifestFilesError};
 
@@ -2139,6 +2141,7 @@ impl ContentEngine {
         let failure = |stage| ContentResolutionError {
             stage,
             result: None,
+            cdn: None,
         };
         self.lifecycle
             .ensure_open()
@@ -2173,6 +2176,7 @@ impl ContentEngine {
             .map_err(|error| ContentResolutionError {
                 stage: resolution_stage_for_session(&error),
                 result: resolution_result_for_session(&error),
+                cdn: None,
             })?;
         // A missing fact is reported as the stage that needed it; it is never replaced by a zero identity.
         let depot_id = facts
@@ -4174,6 +4178,7 @@ mod tests {
                 Err(ContentResolutionError {
                     stage: ContentResolutionStage::WorkshopDepot,
                     result: None,
+                    cdn: None,
                 })
             );
 

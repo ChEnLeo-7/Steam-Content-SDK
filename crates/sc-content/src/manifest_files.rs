@@ -120,6 +120,7 @@ mod tests {
                     content,
                     manifest,
                     [0x11; 32],
+                    12,
                     Vec::new(),
                     Vec::new(),
                 ))
@@ -139,6 +140,7 @@ mod tests {
                 Err(ContentResolutionError {
                     stage: ContentResolutionStage::SessionUnavailable,
                     result: None,
+                    cdn: None,
                 })
             })
         }

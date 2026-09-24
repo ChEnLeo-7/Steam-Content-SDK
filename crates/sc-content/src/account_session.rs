@@ -2118,12 +2118,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(crate::ContentResolutionError {
                 stage: crate::ContentResolutionStage::NotAuthenticated,
                 result: None,
+                cdn: None,
             });
         }
         let Ok(bundle) = std::fs::read(ca_bundle_path) else {
+            // The bundle is the one ManifestFetch input that is local: a failure here is a caller input, not a
+            // CDN answer, so the reason word says which of the two the stage means.
             return Err(crate::ContentResolutionError {
                 stage: crate::ContentResolutionStage::ManifestFetch,
                 result: None,
+                cdn: Some(crate::CdnFailure {
+                    kind: "trust_bundle_unreadable",
+                    http_status: None,
+                }),
             });
         };
         self.resolve_content_target_with_roots(app_id, depot_id, &bundle)
@@ -2166,13 +2173,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         trust_roots_pem: &[u8],
     ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
         use crate::content_target::{
-            ContentResolutionError as Failure, ContentResolutionStage as Stage,
+            CdnFailure, ContentResolutionError as Failure, ContentResolutionStage as Stage,
         };
         let _operation = self.begin_operation("resolve_content_target").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(Failure {
                 stage: Stage::NotAuthenticated,
                 result: None,
+                cdn: None,
             });
         }
         let mut client = self.client.lock().await;
@@ -2191,6 +2199,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             error,
                         )
                         .result,
+                        cdn: None,
                     })
                 }
             }
@@ -2199,6 +2208,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(Failure {
                 stage: Stage::ProductInfo,
                 result: None,
+                cdn: None,
             });
         };
         let request_code = match client
@@ -2214,6 +2224,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         error,
                     )
                     .result,
+                    cdn: None,
                 })
             }
         };
@@ -2227,6 +2238,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         error,
                     )
                     .result,
+                    cdn: None,
                 })
             }
         };
@@ -2240,6 +2252,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         error,
                     )
                     .result,
+                    cdn: None,
                 })
             }
         };
@@ -2259,6 +2272,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             error,
                         )
                         .result,
+                        cdn: None,
                     })
                 }
             };
@@ -2300,6 +2314,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(Failure {
                 stage: Stage::ContentServers,
                 result: None,
+                cdn: None,
             });
         }
 
@@ -2307,9 +2322,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             trust_roots_pem,
             sc_cdn::TlsHttpClientConfig::default(),
         ) else {
+            // No node was reached, so the reason names the local step that refused the same bundle the
+            // session already connected with, rather than reporting an indistinguishable empty stage.
             return Err(Failure {
                 stage: Stage::ManifestFetch,
                 result: None,
+                cdn: Some(CdnFailure {
+                    kind: "trust_bundle",
+                    http_status: None,
+                }),
             });
         };
         let access = sc_cdn::DepotAccess {
@@ -2337,14 +2358,32 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             return Err(Failure {
                 stage: Stage::ManifestFetch,
                 result: None,
+                cdn: Some(CdnFailure {
+                    kind: "cdn_client",
+                    http_status: None,
+                }),
             });
         };
         let bytes = match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
             Ok(Ok(value)) => value,
-            _ => {
+            // The CDN's own answer is the one fact Steam's replies cannot carry and the one a refusal is read
+            // for, so it travels with the failure as a short word plus the node's status and nothing else.
+            Ok(Err(error)) => {
+                let (kind, http_status, _) = describe_cdn_error(&error);
                 return Err(Failure {
                     stage: Stage::ManifestFetch,
                     result: None,
+                    cdn: Some(CdnFailure { kind, http_status }),
+                });
+            }
+            Err(_) => {
+                return Err(Failure {
+                    stage: Stage::ManifestFetch,
+                    result: None,
+                    cdn: Some(CdnFailure {
+                        kind: "blocking_task_failed",
+                        http_status: None,
+                    }),
                 })
             }
         };
@@ -2357,6 +2396,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let decode_failed = Failure {
             stage: Stage::ManifestDecode,
             result: None,
+            cdn: None,
         };
         let Ok(container) = sc_depot::extract_manifest_container(
             &bytes,
@@ -2378,6 +2418,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             crate::content_target::content_identity(app_id, depot_id, manifest_id),
             manifest,
             depot_key,
+            request_code,
             candidates,
             authorizations,
         ))
