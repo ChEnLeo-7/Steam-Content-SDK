@@ -162,7 +162,7 @@ impl HttpClient for TlsHttpClient {
             Some((host, port)) => (host.as_str(), *port),
             None => (target.host.as_str(), target.port),
         };
-        let stream = connect_tcp(
+        let mut stream = connect_tcp(
             connect_host,
             connect_port,
             connect_deadline,
@@ -200,9 +200,17 @@ impl HttpClient for TlsHttpClient {
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
         if target.tls {
             let server_name =
-                ServerName::try_from(target.host.clone()).map_err(|_| HttpError::Other)?;
-            let connection = ClientConnection::new(self.client_config.clone(), server_name)
-                .map_err(|_| HttpError::Other)?;
+                ServerName::try_from(target.host.clone()).map_err(|_| HttpError::TlsFailure)?;
+            let mut connection = ClientConnection::new(self.client_config.clone(), server_name)
+                .map_err(|_| HttpError::TlsFailure)?;
+            // Drive the handshake on the plain socket first, so a certificate, name, or protocol
+            // failure is placed at the TLS layer instead of surfacing later as a generic I/O error
+            // that a redacted reading cannot tell apart from a socket failure.
+            while connection.is_handshaking() {
+                connection
+                    .complete_io(&mut stream)
+                    .map_err(|_| HttpError::TlsFailure)?;
+            }
             let mut stream = StreamOwned::new(connection, stream);
             exchange(
                 &mut stream,
@@ -218,7 +226,6 @@ impl HttpClient for TlsHttpClient {
         } else {
             // A node that advertises plain HTTP only is reached without TLS. The candidate scheme and the
             // receipt's plain_http_candidates both make that explicit rather than implicit.
-            let mut stream = stream;
             exchange(
                 &mut stream,
                 &socket,
@@ -464,7 +471,7 @@ fn connect_tcp(
         Some(address) => vec![SocketAddr::new(address, port)],
         None => (host, port)
             .to_socket_addrs()
-            .map_err(|_| HttpError::Other)?
+            .map_err(|_| HttpError::DnsFailure)?
             .collect(),
     };
     if prefer_ipv4 {
@@ -490,7 +497,7 @@ fn connect_tcp(
             Err(_) => continue,
         }
     }
-    Err(HttpError::ConnectionClosed)
+    Err(HttpError::ConnectFailure)
 }
 
 fn deadline(start: Instant, duration: Duration) -> Result<Instant, HttpError> {

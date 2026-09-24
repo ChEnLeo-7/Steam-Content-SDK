@@ -3326,7 +3326,13 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
         CdnError::HttpStatus {
             status, failure, ..
         } => ("http_status", Some(*status), Some(format!("{failure:?}"))),
-        CdnError::Transport { failure, .. } => ("transport", None, Some(format!("{failure:?}"))),
+        CdnError::Transport { failure, .. } => match error.transport_stage_word() {
+            // The host client placed the failure at a named network layer - name resolution, the
+            // connection, or the TLS handshake - so the redacted word says which one instead of the
+            // coarse `transport` a reading cannot act on.
+            Some(word) => (word, None, None),
+            None => ("transport", None, Some(format!("{failure:?}"))),
+        },
         CdnError::Unauthorized { status, .. } => ("unauthorized", Some(*status), None),
         CdnError::Malformed { reason, .. } => {
             ("malformed_response", None, Some((*reason).to_owned()))
@@ -5338,6 +5344,35 @@ mod tests {
             !text.contains("431") && !text.contains("ca-bundle"),
             "a resolution failure must not echo its inputs: {text}"
         );
+    }
+
+    #[test]
+    fn a_transport_failure_reports_the_network_layer_it_stopped_at() {
+        // The coarse `transport` word covered a name that did not resolve, a connection nothing
+        // accepted and a failed TLS handshake, so a device reading could not say which layer to act
+        // on. The finer word is a fixed constant and carries no name, address, or URL. Synthetic
+        // values only.
+        for (stage, expected) in [
+            (sc_cdn::TransportStage::Dns, "transport_dns"),
+            (sc_cdn::TransportStage::Connect, "transport_connect"),
+            (sc_cdn::TransportStage::Tls, "transport_tls"),
+            (sc_cdn::TransportStage::Other, "transport"),
+        ] {
+            let error = sc_cdn::CdnError::Transport {
+                candidate: "cdn-0-https".to_owned(),
+                failure: sc_cdn::RetryFailure::ConnectionClosed,
+                stage,
+            };
+            let (word, status, _) = describe_cdn_error(&error);
+            assert_eq!(word, expected);
+            assert_eq!(status, None);
+            // The token the host actually reads is the redacted failure, not the error's own text.
+            let printed = crate::content_target::CdnFailure {
+                kind: word,
+                http_status: None,
+            };
+            assert_eq!(printed.to_string(), expected);
+        }
     }
 
     #[test]

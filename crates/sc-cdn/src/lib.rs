@@ -14,9 +14,9 @@ pub mod pem;
 pub use pem::{pem_certificates, PemError};
 
 use sc_download::{ChunkSource, DownloadError};
+pub use sc_transport::RetryFailure;
 use sc_transport::{
-    BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass, RetryFailure,
-    TimeoutPolicy,
+    BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass, TimeoutPolicy,
 };
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId};
 use std::fmt;
@@ -559,6 +559,12 @@ pub enum HttpError {
     ConnectionClosed,
     /// Connection was reset.
     ConnectionReset,
+    /// Name resolution produced no usable address.
+    DnsFailure,
+    /// No resolved address accepted a connection.
+    ConnectFailure,
+    /// The TLS handshake failed before any HTTP exchange.
+    TlsFailure,
     /// Proxy setup or forwarding failed.
     ProxyFailure,
     /// Request was cancelled.
@@ -567,6 +573,23 @@ pub enum HttpError {
     Other,
     /// A response this client refused to read, with a short word naming the check.
     MalformedResponse(&'static str),
+}
+
+/// The network layer a CDN request stopped at, when the host HTTP client can place it.
+///
+/// The layer is a fixed category and never a name, address, or URL: it exists so a redacted reading
+/// can tell a name that did not resolve from a connection nothing accepted and from a TLS handshake
+/// that failed, which a coarse transport word cannot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportStage {
+    /// Name resolution produced no usable address.
+    Dns,
+    /// No resolved address accepted a TCP connection.
+    Connect,
+    /// The TLS handshake failed before any HTTP exchange.
+    Tls,
+    /// Any other transport failure, or one the host client cannot place.
+    Other,
 }
 
 /// HTTP response body type returned by an injected client.
@@ -1030,35 +1053,58 @@ impl<H, T, A> CdnClient<H, T, A> {
             HttpError::Other => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::InvalidResponse,
+                stage: TransportStage::Other,
             },
             HttpError::MalformedResponse(reason) => CdnError::Malformed { candidate, reason },
+            HttpError::DnsFailure => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::InvalidResponse,
+                stage: TransportStage::Dns,
+            },
+            HttpError::ConnectFailure => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::ConnectionClosed,
+                stage: TransportStage::Connect,
+            },
+            HttpError::TlsFailure => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::InvalidResponse,
+                stage: TransportStage::Tls,
+            },
             HttpError::ConnectTimeout => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::ConnectTimeout,
+                stage: TransportStage::Connect,
             },
             HttpError::HeadersTimeout => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::HeadersTimeout,
+                stage: TransportStage::Other,
             },
             HttpError::FirstByteTimeout => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::FirstByteTimeout,
+                stage: TransportStage::Other,
             },
             HttpError::NoProgressTimeout => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::NoProgressTimeout,
+                stage: TransportStage::Other,
             },
             HttpError::TotalDeadlineExceeded => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::TotalDeadlineExceeded,
+                stage: TransportStage::Other,
             },
             HttpError::ConnectionClosed => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::ConnectionClosed,
+                stage: TransportStage::Other,
             },
             HttpError::ConnectionReset => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::ConnectionReset,
+                stage: TransportStage::Other,
             },
         }
     }
@@ -1258,6 +1304,8 @@ pub enum CdnError {
     Transport {
         candidate: String,
         failure: RetryFailure,
+        /// The network layer the host client placed the failure at, when it could place it.
+        stage: TransportStage,
     },
     /// Proxy processing failed.
     Proxy { candidate: String },
@@ -1279,9 +1327,12 @@ pub enum CdnError {
 impl CdnError {
     fn retry_class(&self) -> Option<RetryClass> {
         match self {
-            Self::Transport { failure, .. } | Self::HttpStatus { failure, .. } => {
-                Some(failure.class())
-            }
+            // A transport failure belongs to one candidate, so it always fails over to the next one.
+            // `RetryFailure::InvalidResponse` is a permanent class on its own, and taking it here made
+            // the first node whose socket or handshake failed end the whole fetch before any other
+            // candidate - or the same record's other scheme - was tried.
+            Self::Transport { .. } => Some(RetryClass::FailoverCandidate),
+            Self::HttpStatus { failure, .. } => Some(failure.class()),
             Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
             Self::Malformed { .. } => Some(RetryClass::FailoverCandidate),
             Self::Unauthorized { .. } => Some(RetryClass::FailoverCandidate),
@@ -1295,6 +1346,27 @@ impl CdnError {
             | Self::Cancelled { .. }
             | Self::ArithmeticOverflow
             | Self::AuthorizationRefreshFailed => None,
+        }
+    }
+
+    /// A fixed word naming the network layer a transport failure stopped at, when the host client
+    /// placed it. `None` keeps the caller's coarse `transport` word for a failure this client cannot
+    /// place. The word is a constant and never carries a name, address, or URL.
+    pub fn transport_stage_word(&self) -> Option<&'static str> {
+        match self {
+            Self::Transport {
+                stage: TransportStage::Dns,
+                ..
+            } => Some("transport_dns"),
+            Self::Transport {
+                stage: TransportStage::Connect,
+                ..
+            } => Some("transport_connect"),
+            Self::Transport {
+                stage: TransportStage::Tls,
+                ..
+            } => Some("transport_tls"),
+            _ => None,
         }
     }
 }
@@ -1330,7 +1402,9 @@ impl fmt::Display for CdnError {
                 formatter,
                 "CDN candidate {candidate} returned HTTP status {status}"
             ),
-            Self::Transport { candidate, failure } => {
+            Self::Transport {
+                candidate, failure, ..
+            } => {
                 write!(
                     formatter,
                     "CDN candidate {candidate} transport failed: {failure:?}"
@@ -1797,6 +1871,41 @@ mod tests {
     }
 
     #[test]
+    fn a_transport_failure_with_a_permanent_retry_word_still_fails_over() {
+        // Name resolution and the TLS handshake surfaced as `HttpError::Other`, whose
+        // `RetryFailure::InvalidResponse` retry word is a permanent class; taking that class ended the
+        // whole fetch on the first node whose socket or handshake failed instead of trying the next
+        // candidate. A transport failure belongs to one candidate whatever its retry word. Synthetic
+        // values only.
+        for http_error in [
+            HttpError::Other,
+            HttpError::DnsFailure,
+            HttpError::TlsFailure,
+        ] {
+            let http = FakeClient::new([Err(http_error), Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+            let mut client = CdnClient::new(
+                http,
+                Trust,
+                Refresher::default(),
+                access(vec![
+                    candidate("first", "one.example", 0),
+                    candidate("second", "two.example", 1),
+                ]),
+                config(8),
+            )
+            .unwrap();
+            assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+            assert!(client.http.requests[0].url.contains("one.example"));
+            assert!(client.http.requests[1].url.contains("two.example"));
+            assert_eq!(client.telemetry.failovers, 1);
+            assert_eq!(
+                client.telemetry.last_successful_candidate.as_deref(),
+                Some("second")
+            );
+        }
+    }
+
+    #[test]
     fn failover_uses_the_authorization_bound_to_each_candidate() {
         let http = FakeClient::new([
             Err(HttpError::ConnectionReset),
@@ -1931,6 +2040,68 @@ mod tests {
                 total: Duration::from_secs(13),
             }
         );
+    }
+
+    #[test]
+    fn a_transport_failure_names_the_network_layer_it_stopped_at() {
+        // The host client's typed failure is the only place the layer survives, and the redacted word
+        // has to say which one: a name that did not resolve, a connection nothing accepted and a
+        // failed TLS handshake all read as the same `transport` otherwise. Synthetic values only.
+        for (http_error, expected_stage, expected_word, expected_failure) in [
+            (
+                HttpError::DnsFailure,
+                TransportStage::Dns,
+                "transport_dns",
+                RetryFailure::InvalidResponse,
+            ),
+            (
+                HttpError::ConnectFailure,
+                TransportStage::Connect,
+                "transport_connect",
+                RetryFailure::ConnectionClosed,
+            ),
+            (
+                HttpError::ConnectTimeout,
+                TransportStage::Connect,
+                "transport_connect",
+                RetryFailure::ConnectTimeout,
+            ),
+            (
+                HttpError::TlsFailure,
+                TransportStage::Tls,
+                "transport_tls",
+                RetryFailure::InvalidResponse,
+            ),
+            (
+                HttpError::ConnectionClosed,
+                TransportStage::Other,
+                "transport",
+                RetryFailure::ConnectionClosed,
+            ),
+        ] {
+            let http = FakeClient::new([Err(http_error)]);
+            let mut client = CdnClient::new(
+                http,
+                Trust,
+                Refresher::default(),
+                access(vec![candidate("edge", "cdn.example", 0)]),
+                config(8),
+            )
+            .unwrap();
+            let error = client.fetch_manifest().unwrap_err();
+            assert_eq!(
+                error.transport_stage_word().unwrap_or("transport"),
+                expected_word
+            );
+            assert_eq!(
+                error,
+                CdnError::Transport {
+                    candidate: "edge".to_owned(),
+                    failure: expected_failure,
+                    stage: expected_stage,
+                }
+            );
+        }
     }
 
     #[test]
