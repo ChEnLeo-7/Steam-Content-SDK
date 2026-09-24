@@ -51,7 +51,7 @@ use sc_types::WorkshopId;
 use sc_workshop::{
     AuthorQuery, Authorization, CapabilityDescriptor, CapabilityReport, CommentId, CommentPost,
     CommentQuery, CommentSort, DataSource, Degradation, DegradationReason, Field,
-    InteractionRequest, InteractionResult, PageRequest, PersonalQuery, RetryAdvice,
+    InteractionRequest, InteractionResult, PageRequest, PersonalList, PersonalQuery, RetryAdvice,
     SourceCapabilities, SourceReport, Sourced, TagMatch, WorkshopCapability, WorkshopComment,
     WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopPage, WorkshopProvider,
     WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
