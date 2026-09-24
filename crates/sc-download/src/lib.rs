@@ -2965,10 +2965,15 @@ mod tests {
 
         let interrupted = engine.run(&request, &mut source, &control).unwrap();
         assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
+        // A crash leaves no open handle behind, so the resumed run gets a fresh engine. That is also what
+        // rewriting the checkpoint needs: Windows refuses to truncate a file another handle still holds.
+        drop(engine);
         let mut journal = fs::read(&request.checkpoint_path).unwrap();
         *journal.last_mut().unwrap() ^= 1;
         fs::write(&request.checkpoint_path, journal).unwrap();
         control.resume();
+        let engine =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default());
 
         let error = engine.run(&request, &mut source, &control).unwrap_err();
         assert_eq!(error.code(), ErrorCode::CheckpointInvalid);
@@ -3005,11 +3010,16 @@ mod tests {
         let interrupted = engine.run(&request, &mut source, &control).unwrap();
         assert_eq!(interrupted.outcome, DownloadOutcome::Cancelled);
 
-        // Simulate a crash that left a partially written trailing record.
+        // Simulate a crash that left a partially written trailing record. The engine is dropped first
+        // because a crash leaves no open handle behind - and because Windows refuses to truncate the
+        // checkpoint while the storage that wrote it still holds it open.
+        drop(engine);
         let mut journal = fs::read(&request.checkpoint_path).unwrap();
         journal.extend_from_slice(&[0x20, 0x00, 0x00, 0x00, 0xAA]);
         fs::write(&request.checkpoint_path, journal).unwrap();
         control.resume();
+        let engine =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default());
 
         let resumed = engine.run(&request, &mut source, &control).unwrap();
         assert_eq!(resumed.outcome, DownloadOutcome::Completed);
