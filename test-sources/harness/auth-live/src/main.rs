@@ -1769,7 +1769,10 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     {
         // The operational resolution: app/depot in, a target out. A success prints only the target's shape; a
         // failure prints the core's own redacted line, which carries the CDN's kind and status when the stage
-        // was a CDN request. Neither line can carry a URL, a token, a key, or a request code.
+        // was a CDN request. `filter` is the core's redacted word for the candidate filter's fallback: `None`
+        // when the filter kept a record or the directory was empty, and a rule name when it excluded every
+        // record and the resolution continued on the whole directory. Neither line can carry a URL, a token, a
+        // key, or a request code.
         let roots_path = env::var(ROOTS_ENV).unwrap_or_else(|_| DEFAULT_ROOTS_PATH.to_owned());
         let roots = fs::read(&roots_path)?;
         match provider
@@ -1777,19 +1780,21 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .await
         {
             Ok(target) => println!(
-                "SC_RESOLVE_CONTENT_OK app={} depot={} files={} chunks={} total_bytes={} candidates={}",
+                "SC_RESOLVE_CONTENT_OK app={} depot={} files={} chunks={} total_bytes={} candidates={} filter={:?}",
                 u64::from(target.identity().app_id),
                 u64::from(target.identity().depot_id),
                 target.files(),
                 target.chunks(),
                 target.total_bytes(),
                 target.candidate_count(),
+                provider.content_server_filter_fallback(),
             ),
             Err(error) => println!(
-                "SC_RESOLVE_CONTENT_FAILED stage={} result={:?} diagnostic={}",
+                "SC_RESOLVE_CONTENT_FAILED stage={} result={:?} diagnostic={} filter={:?}",
                 error.stage.as_str(),
                 error.result,
-                error
+                error,
+                provider.content_server_filter_fallback(),
             ),
         }
     }

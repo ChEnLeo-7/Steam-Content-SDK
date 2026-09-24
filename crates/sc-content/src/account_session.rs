@@ -317,6 +317,13 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     service_wait: Arc<std::sync::Mutex<ServiceWaitRecord>>,
     /// Which operation currently holds the session's operation lock, if any.
     operation_holder: Arc<std::sync::Mutex<Option<(&'static str, Instant)>>>,
+    /// The redacted word naming why the last content resolution used the unfiltered content-server list.
+    ///
+    /// The candidate filter is a preference, not a gate, so a directory it excludes entirely is still
+    /// resolved; this records which rule emptied the eligible set so a reading taken after the resolution can
+    /// tell that fallback from one where the filter kept records. It is a plain mutex for the same reason the
+    /// service-progress record is: a host reads it without taking the client's own lock.
+    content_filter_fallback: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// Which call holds the session's operation lock, and since when.
@@ -407,6 +414,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             identity: AsyncMutex::new(None),
             service_wait,
             operation_holder: Arc::new(std::sync::Mutex::new(None)),
+            content_filter_fallback: std::sync::Mutex::new(None),
         })
     }
 
@@ -2176,6 +2184,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             CdnFailure, ContentResolutionError as Failure, ContentResolutionStage as Stage,
         };
         let _operation = self.begin_operation("resolve_content_target").await;
+        // Clear the previous run's fallback word before this resolution records its own (or fails before the
+        // content-server stage), so a reading never attributes an old filter decision to a later attempt.
+        self.record_content_filter_fallback(None);
         if self.state() != ConnectionState::Authenticated {
             return Err(Failure {
                 stage: Stage::NotAuthenticated,
@@ -2258,7 +2269,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         };
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
-        for index in eligible_content_server_indices(&servers, app_id)? {
+        // The selection's redacted fallback word is recorded before anything else can fail, so a reading
+        // taken after this resolution - including after one that succeeded on the unfiltered list - can tell
+        // that the filter excluded every record and the whole directory was used instead.
+        let (indices, filter_fallback) = eligible_content_server_indices(&servers, app_id);
+        self.record_content_filter_fallback(filter_fallback);
+        for index in indices {
             let server = &servers[index];
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
@@ -2312,10 +2328,20 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
         if candidates.is_empty() {
+            // A directory that yielded no record at all is the genuine failure the resolution always reported,
+            // and it keeps its own word. The filter's fallback word is used only when the filter itself emptied
+            // the eligible set, so a reading separates "filtered to nothing but continued" from a directory
+            // that yielded nothing. A directory the filter accepted but that still built no candidate keeps the
+            // stage with no CDN word, exactly as it did before the filter existed.
+            let kind =
+                filter_fallback.or_else(|| servers.is_empty().then_some("no_eligible_candidate"));
             return Err(Failure {
                 stage: Stage::ContentServers,
                 result: None,
-                cdn: None,
+                cdn: kind.map(|kind| CdnFailure {
+                    kind,
+                    http_status: None,
+                }),
             });
         }
 
@@ -3670,6 +3696,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         Arc::clone(&self.service_wait)
     }
 
+    /// The redacted word naming why the last content resolution used the unfiltered content-server list.
+    ///
+    /// The filter is a preference, not a gate: a directory whose every record it excludes is still resolved
+    /// against the whole directory, and the word recorded here says which rule emptied the eligible set. It is
+    /// `None` when the filter kept at least one record, when the directory itself was empty (a genuine
+    /// failure, not a fallback), or when no resolution has run since the session was built. Only the word is
+    /// reported - never a record, host, or count.
+    pub fn content_server_filter_fallback(&self) -> Option<&'static str> {
+        self.content_filter_fallback
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+    }
+
+    /// Records the redacted fallback word of the current content resolution.
+    fn record_content_filter_fallback(&self, fallback: Option<&'static str>) {
+        if let Ok(mut slot) = self.content_filter_fallback.lock() {
+            *slot = fallback;
+        }
+    }
+
     /// The CM counters this session has observed.
     pub async fn counters(&self) -> CmClientCounters {
         self.client.lock().await.counters()
@@ -4679,41 +4726,62 @@ fn resolution_manifest_identity(
 
 /// The positions of the ContentServerDirectory records that may serve this App, in the order they arrived.
 ///
-/// A record is skipped when it is a proxy, when its allowed-App set excludes this App, or when it does not
-/// advertise the HTTPS port its candidates are reached on: the content-access precedent in `sc-services`
-/// and the Android backend both make that decision, and a proxy record answers for other nodes rather than
-/// for this App. A skipped record is not a failure while another record remains; a directory that yields
-/// none is the same `ContentServers` failure the resolution reported before, with a redacted word saying
-/// why. The redacted word and the surviving-candidate count are the only things a host may read: no record,
-/// host, or count is printed, and a skipped record is never named.
+/// Two rules are applied, both of them the ones the Android backend that works for this product applies: a
+/// record that advertises itself as a proxy is skipped, because it answers for other nodes rather than for
+/// this App, and a record whose non-empty allowed-App set excludes this App is skipped, because the set is
+/// the service stating which Apps the node serves. The advertised-port rule the `sc-services` content-access
+/// path applies in its own context is deliberately *not* applied here: the working Android backend does not
+/// require an advertised port, this file's own manifest probe does not either, and a record whose
+/// `https_support` says `mandatory` (or says nothing) does not contain a port number, so requiring one
+/// excludes records that are reachable. A record this filter drops is left to the CDN client's own refusal
+/// classification and to the bounded per-record failover instead.
+///
+/// Filtering is a preference, not a gate. When the rules exclude every record of a non-empty directory, the
+/// unfiltered list is returned with a redacted word naming the rule responsible, so the resolution continues
+/// on the whole directory and a reading taken afterwards can tell that fallback from a directory that yielded
+/// nothing. The word and the surviving-candidate count are the only things a host may read: no record, host,
+/// or count is printed, and a skipped record is never named.
+///
+/// The word is `None` when at least one record survived, or when the directory itself is empty - an empty
+/// directory is a genuine failure, not a fallback, and keeps the failure the resolution reported before. When
+/// every excluded record was excluded by the same rule, the word names it; when several rules were
+/// responsible, the word is the generic `no_eligible_candidate_fallback`.
 fn eligible_content_server_indices(
     servers: &[sc_protocol::ProtoContentServerInfo],
     app_id: u32,
-) -> Result<Vec<usize>, crate::ContentResolutionError> {
+) -> (Vec<usize>, Option<&'static str>) {
     let mut eligible = Vec::new();
+    // Counted rather than remembered per record, so the responsible rule is named only when one rule
+    // accounts for every exclusion and a mixed directory is reported as such instead of blaming a rule
+    // that removed only some of the records.
+    let mut excluded_as_proxy = 0_usize;
+    let mut excluded_for_app = 0_usize;
     for (index, server) in servers.iter().enumerate() {
-        let app_excluded =
-            !server.allowed_app_ids.is_empty() && !server.allowed_app_ids.contains(&app_id);
-        let advertises_https = server
-            .https_support
-            .as_deref()
-            .is_some_and(|value| value.contains("443"));
-        if server.use_as_proxy == Some(true) || app_excluded || !advertises_https {
+        if server.use_as_proxy == Some(true) {
+            excluded_as_proxy = excluded_as_proxy.saturating_add(1);
+            continue;
+        }
+        if !server.allowed_app_ids.is_empty() && !server.allowed_app_ids.contains(&app_id) {
+            excluded_for_app = excluded_for_app.saturating_add(1);
             continue;
         }
         eligible.push(index);
     }
-    if eligible.is_empty() {
-        return Err(crate::ContentResolutionError {
-            stage: crate::ContentResolutionStage::ContentServers,
-            result: None,
-            cdn: Some(crate::CdnFailure {
-                kind: "no_eligible_candidate",
-                http_status: None,
-            }),
-        });
+    if !eligible.is_empty() || servers.is_empty() {
+        return (eligible, None);
     }
-    Ok(eligible)
+    // One rule emptied the eligible set exactly when the other rule excluded nothing; otherwise more than one
+    // rule was responsible and the generic fallback word is used rather than blaming a rule that removed only
+    // some of the records. Every word ends in `fallback`, so a failure line that carries one cannot be misread
+    // as the filter refusing the directory rather than falling back to it.
+    let fallback = if excluded_for_app == 0 {
+        "no_eligible_candidate_proxy_fallback"
+    } else if excluded_as_proxy == 0 {
+        "no_eligible_candidate_allowed_app_fallback"
+    } else {
+        "no_eligible_candidate_fallback"
+    };
+    ((0..servers.len()).collect(), Some(fallback))
 }
 
 /// The session-level error that stands for one probe cause.
@@ -5275,62 +5343,107 @@ mod tests {
     #[test]
     fn only_a_directory_record_that_serves_the_app_becomes_a_candidate() {
         // Three synthetic records: one is a proxy for other nodes, one is allowed only for a different App,
-        // and one serves every App over the advertised HTTPS port. Only the last may be offered, and the
-        // selection reports its position rather than any record content.
+        // and one serves every App. Only the last may be offered, and the selection reports its position
+        // rather than any record content. The eligible record advertises no HTTPS port on purpose - the
+        // working backend does not require one, so a record that states none is still a candidate.
         const REQUESTED_APP: u32 = 7;
         const OTHER_APP: u32 = 8;
         let servers = vec![
             sc_protocol::ProtoContentServerInfo {
                 use_as_proxy: Some(true),
-                https_support: Some("443".to_owned()),
                 ..sc_protocol::ProtoContentServerInfo::default()
             },
             sc_protocol::ProtoContentServerInfo {
-                https_support: Some("443".to_owned()),
                 allowed_app_ids: vec![OTHER_APP],
                 ..sc_protocol::ProtoContentServerInfo::default()
             },
-            sc_protocol::ProtoContentServerInfo {
-                https_support: Some("443".to_owned()),
-                ..sc_protocol::ProtoContentServerInfo::default()
-            },
+            sc_protocol::ProtoContentServerInfo::default(),
         ];
-        assert_eq!(
-            eligible_content_server_indices(&servers, REQUESTED_APP).unwrap(),
-            vec![2]
-        );
+        let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
+        assert_eq!(indices, vec![2]);
+        assert_eq!(fallback, None);
     }
 
     #[test]
-    fn a_directory_with_no_eligible_record_keeps_the_content_servers_failure() {
-        // Every record is excluded for one of the three reasons, so the resolution stops at the same
-        // `ContentServers` failure it reported before instead of building an empty candidate set or
-        // panicking on it, and the redacted word says the directory yielded no record this App may use.
+    fn a_directory_the_filter_excludes_entirely_falls_back_to_every_record() {
+        // Filtering is a preference, not a gate. Every record is excluded - one as a proxy, one for another
+        // App - so the whole directory comes back in its arrival order with a redacted word recording that
+        // the fallback happened, instead of failing the resolution the way a directory that yielded nothing
+        // does. No record, host, or count is named.
         const REQUESTED_APP: u32 = 7;
         const OTHER_APP: u32 = 8;
         let servers = vec![
             sc_protocol::ProtoContentServerInfo {
                 use_as_proxy: Some(true),
-                https_support: Some("443".to_owned()),
                 ..sc_protocol::ProtoContentServerInfo::default()
             },
             sc_protocol::ProtoContentServerInfo {
-                https_support: Some("443".to_owned()),
                 allowed_app_ids: vec![OTHER_APP],
                 ..sc_protocol::ProtoContentServerInfo::default()
             },
+        ];
+        let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
+        assert_eq!(indices, vec![0, 1]);
+        assert_eq!(fallback, Some("no_eligible_candidate_fallback"));
+    }
+
+    #[test]
+    fn a_directory_of_proxies_names_the_proxy_rule_in_the_fallback() {
+        // When one rule accounts for every exclusion the fallback word names it, so a reading says which
+        // rule emptied the eligible set rather than only that one did.
+        const REQUESTED_APP: u32 = 7;
+        let servers = vec![
             sc_protocol::ProtoContentServerInfo {
-                https_support: Some("80".to_owned()),
+                use_as_proxy: Some(true),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                use_as_proxy: Some(true),
                 ..sc_protocol::ProtoContentServerInfo::default()
             },
         ];
-        let failure = eligible_content_server_indices(&servers, REQUESTED_APP)
-            .expect_err("a directory with no eligible record must fail");
-        assert_eq!(failure.stage, crate::ContentResolutionStage::ContentServers);
-        assert_eq!(
-            failure.cdn.map(|cdn| cdn.kind),
-            Some("no_eligible_candidate")
-        );
+        let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
+        assert_eq!(indices, vec![0, 1]);
+        assert_eq!(fallback, Some("no_eligible_candidate_proxy_fallback"));
+    }
+
+    #[test]
+    fn a_directory_allowed_only_for_other_apps_names_the_allowed_app_rule() {
+        const REQUESTED_APP: u32 = 7;
+        const OTHER_APP: u32 = 8;
+        let servers = vec![sc_protocol::ProtoContentServerInfo {
+            allowed_app_ids: vec![OTHER_APP],
+            ..sc_protocol::ProtoContentServerInfo::default()
+        }];
+        let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
+        assert_eq!(indices, vec![0]);
+        assert_eq!(fallback, Some("no_eligible_candidate_allowed_app_fallback"));
+    }
+
+    #[test]
+    fn a_record_that_advertises_no_https_port_is_still_eligible() {
+        // The advertised-port rule the content-access path applies in its own context is deliberately not
+        // applied here: the working backend does not require one, and a real record's support field states
+        // `mandatory` or nothing rather than a port. A record that states no port must remain a candidate,
+        // and the bounded per-record HTTPS-then-HTTP failover decides what the node actually answers.
+        const REQUESTED_APP: u32 = 7;
+        let servers = vec![sc_protocol::ProtoContentServerInfo {
+            https_support: Some("mandatory".to_owned()),
+            ..sc_protocol::ProtoContentServerInfo::default()
+        }];
+        let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
+        assert_eq!(indices, vec![0]);
+        assert_eq!(fallback, None);
+    }
+
+    #[test]
+    fn an_empty_directory_is_not_a_filter_fallback() {
+        // An empty directory is a genuine failure, not a preference: it names no rule, so the resolution
+        // keeps the `ContentServers` failure it reported before rather than reporting a fallback that never
+        // happened.
+        let (indices, fallback) = eligible_content_server_indices(&[], 7);
+        assert!(indices.is_empty());
+        assert_eq!(fallback, None);
     }
 
     #[test]
