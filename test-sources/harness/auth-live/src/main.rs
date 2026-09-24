@@ -23,6 +23,7 @@ use sc_session::SecretText;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2464,8 +2465,15 @@ fn read_hidden_secret(prompt: &str) -> Result<SecretText, Box<dyn std::error::Er
     Ok(SecretText::new(value))
 }
 
+/// Disables console echo for exactly one secret read, and restores it on drop.
+///
+/// Unix asks `stty`; Windows has no `stty`, so it clears `ENABLE_ECHO_INPUT` through the console API.
+/// The Win32 declarations are written out rather than pulling in a windows binding crate: this is the
+/// only Windows API the harness needs, and dependencies carry a supply-chain review here.
+#[cfg(unix)]
 struct TerminalEchoGuard;
 
+#[cfg(unix)]
 impl TerminalEchoGuard {
     fn disable() -> Result<Self, Box<dyn std::error::Error>> {
         let status = Command::new("stty").arg("-echo").status()?;
@@ -2476,9 +2484,70 @@ impl TerminalEchoGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TerminalEchoGuard {
     fn drop(&mut self) {
         let _ = Command::new("stty").arg("echo").status();
+    }
+}
+
+#[cfg(windows)]
+mod console_echo {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
+    }
+
+    /// `STD_INPUT_HANDLE`, as the Win32 header defines it.
+    const STD_INPUT_HANDLE: u32 = -10_i32 as u32;
+    /// `ENABLE_ECHO_INPUT`: the bit a typed secret must not have set.
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+    pub struct Guard {
+        handle: *mut c_void,
+        original: u32,
+    }
+
+    pub fn disable() -> Result<Guard, Box<dyn std::error::Error>> {
+        // SAFETY: the two calls take the standard input handle the process already owns and a mode word
+        // they write only on success; nothing is dereferenced by this code.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0_u32;
+            if handle.is_null() || GetConsoleMode(handle, &mut mode) == 0 {
+                return Err("this console has no readable input mode; run the harness in a terminal".into());
+            }
+            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return Err("failed to disable terminal echo".into());
+            }
+            Ok(Guard {
+                handle,
+                original: mode,
+            })
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: the same handle the guard disabled echo on, with the mode it read.
+            unsafe {
+                let _ = SetConsoleMode(self.handle, self.original);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+type TerminalEchoGuard = console_echo::Guard;
+
+#[cfg(windows)]
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, Box<dyn std::error::Error>> {
+        console_echo::disable()
     }
 }
 
