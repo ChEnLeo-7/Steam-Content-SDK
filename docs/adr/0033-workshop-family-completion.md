@@ -59,6 +59,13 @@ reads.
 - The ABI minor moves 16 -> 17 for this change, and the player family of ADR 0032 follows it at 17 -> 18.
   The Kotlin and Node bindings move in the same change, as ADR 0024 requires.
 
+The field numbers this rests on, read from the locked schema at the pinned commit
+(`steam/steammessages_publishedfile.steamclient.proto`): the request's `includechildren` is `4` and
+`includeadditionalpreviews` is `3`; the details message's `views` is `42` and `children` is `53`; and the
+child record is `publishedfileid = 1`, `sortorder = 2`, `file_type = 3`. `Community.PostCommentToThread#1`
+takes `steamid = 1`, `comment_thread_type = 2`, `gidfeature = 3`, `gidfeature2 = 4`, `text = 6` - note the
+gap at `5`, which a hand-written codec can silently get wrong - and answers `gidcomment = 1`.
+
 ## Consequences
 
 - The app adapter loses three of its four GAP placeholders and can fill item tags, the detail view count,
