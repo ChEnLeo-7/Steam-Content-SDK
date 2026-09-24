@@ -66,6 +66,8 @@ enum Mode {
     SessionAbiAnonymous,
     /// Drives the session family through the exported C ABI with a real account.
     SessionAbiAccount { account: String },
+    /// Logs on, then restores a second session from the token the SDK retained, in one process.
+    SessionAbiRestore { account: String },
     /// Drives the session family through the ABI using a host-supplied CM route instead of discovery.
     SessionAbiRoute { transport: Transport },
     /// Logs in locally and downloads one depot through the ABI, then prints the published tree.
@@ -192,6 +194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
         }
         Mode::SessionAbiAccount { account } => run_session_abi_account(&account, &roots_path).await,
+        Mode::SessionAbiRestore { account } => {
+            run_session_abi_restore(&account, &roots_path).await
+        }
         Mode::Account {
             account,
             transport,
@@ -306,6 +311,17 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 return Err("account name is invalid".into());
             }
             Mode::SessionAbiAccount { account }
+        }
+        Some("session-abi-restore") => {
+            let flag = arguments.next().ok_or("session-abi-restore requires --account")?;
+            if flag != "--account" {
+                return Err("session-abi-restore requires --account <name>".into());
+            }
+            let account = arguments.next().ok_or("account name is required")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is invalid".into());
+            }
+            Mode::SessionAbiRestore { account }
         }
         Some("bootstrap-anonymous") => {
             let transport = parse_transport(&mut arguments)?;
@@ -2831,6 +2847,101 @@ async fn run_session_abi_account(
     let _ = unsafe { sc_content_ffi::sc_session_release(session) };
     let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
     Ok(())
+}
+
+/// Logs on, then restores a second session from the token the SDK retained, in one process.
+///
+/// This is the path the Android app uses: a logon mints a token, the host keeps it, and a later restore
+/// presents it. Measuring it here separates "the SDK cannot restore" from "the token the host supplied was
+/// refused". The token never leaves this process: it is read through the ABI, used once, and not printed.
+async fn run_session_abi_restore(
+    account: &str,
+    roots_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let (engine, session, _available) = unsafe { abi_open_engine(&trust_roots_pem, 2)? };
+    abi_login(session, account)?;
+    let token = abi_retained_token(session)?;
+    println!(
+        "SC_SESSION_ABI_RESTORE_TOKEN_PRESENT bytes={}",
+        token.expose_secret().len()
+    );
+    // A restore is what a later process does, so the authenticated session is released first and a fresh
+    // one presents the token.
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
+    let mut restored = 0_u64;
+    let status = unsafe { sc_content_ffi::sc_session_create(engine, &mut restored) };
+    if status != ScStatus::Ok {
+        return Err(format!(
+            "second session creation failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
+    }
+    let account_bytes = account.as_bytes();
+    let token_bytes = token.expose_secret().as_bytes();
+    let status = unsafe {
+        sc_content_ffi::sc_session_restore(
+            restored,
+            account_bytes.as_ptr(),
+            account_bytes.len(),
+            token_bytes.as_ptr(),
+            token_bytes.len(),
+        )
+    };
+    if status != ScStatus::Ok {
+        return Err(
+            format!("restore did not start: {status:?} ({})", abi_library_error()).into(),
+        );
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    abi_wait_for_state(restored, 4, deadline, |kind| {
+        // A restore should not need a Guard answer; reporting it keeps the reading unambiguous instead of
+        // hiding a prompt inside it.
+        println!("SC_SESSION_ABI_RESTORE_CHALLENGE kind={kind}");
+        Err("the restore asked for a challenge answer".into())
+    })?;
+    println!("SC_SESSION_ABI_RESTORE_OK state=authenticated");
+    let _ = unsafe { sc_content_ffi::sc_session_release(restored) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
+}
+
+/// Reads the token the session retained after a logon, through the ABI's two-pass rule.
+fn abi_retained_token(session: u64) -> Result<SecretText, Box<dyn std::error::Error>> {
+    let mut length = 0_usize;
+    let status = unsafe {
+        sc_content_ffi::sc_session_refresh_token(session, std::ptr::null_mut(), 0, &mut length)
+    };
+    if status == ScStatus::NoEvent || length == 0 {
+        return Err("the session retained no token after the logon".into());
+    }
+    if status != ScStatus::BufferTooSmall && status != ScStatus::Ok {
+        return Err(format!(
+            "retained token sizing failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
+    }
+    let mut buffer = vec![0_u8; length];
+    let mut written = 0_usize;
+    let status = unsafe {
+        sc_content_ffi::sc_session_refresh_token(
+            session,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut written,
+        )
+    };
+    if status != ScStatus::Ok {
+        return Err(format!(
+            "retained token read failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
+    }
+    buffer.truncate(written);
+    Ok(SecretText::new(String::from_utf8(buffer)?))
 }
 
 /// Logs in with a locally entered password and Guard answer, through the exported ABI only.
