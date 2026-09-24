@@ -179,3 +179,31 @@ failure: either the SDK becomes the session owner and the content credential com
 platform re-issues a token for the SDK path from the live session. Until one of those lands, the SDK arms
 can reach Steam but cannot authenticate, and the parity readings still wait on it.
 
+## Running the live harness on the Windows worker (2026-09-24)
+
+The LXC has no sshd and the harness reads its secrets from an echo-disabled TTY prompt, so an
+operator-entered account logon runs on the Windows box, where `steam` is running and
+`cm0.steampowered.com:27017`, `cm0.steampowered.com:443`, and `api.steampowered.com:443` are all
+reachable. Three things had to be fixed before it would start, all of them the same class - a
+standalone harness crate that no check compiles:
+
+- `abi_settings` built `ScEngineSettings` as a full literal and never set the two fields ABI 16
+  appended (`device_seed`, `device_seed_length`): the crate no longer compiled. It now passes a fixed
+  seed, which is what ADR 0031 asks a host to persist.
+- The harness printed only a bare `InvalidArgument` when engine creation failed. It now reads and
+  prints the library's own redacted last-error message, which is what turned the failure into a
+  diagnosis (and that reader had to accept the sizing pass's `InvalidArgument`, not `BufferTooSmall`).
+- Its trust bundle could not be the Windows root store: `sc-cdn::pem` bounds a bundle at
+  `MAX_CERTIFICATES = 512` and `MAX_BUNDLE_BYTES = 4 MiB`, and this machine's store holds **522**
+  roots. The harness prints `session bootstrap trust roots are not a usable PEM bundle` for that,
+  which does not say "too many" - the PEM error has a `TooManyCertificates` variant that
+  `session_bootstrap` folds into `InvalidTrustRoots`, so the diagnostic could be sharper.
+  A 121-certificate Mozilla bundle is accepted and is what the logon run uses.
+
+With a bundle that fits, engine creation succeeds and the account engine advertises what it should:
+
+    SC_SESSION_ABI_ENGINE session_capability=true engine_state=0 available=0x1fb known=0x1ff
+
+`available=0x1fb` has bit 3 set, which is the account-login capability the harness checks before it
+prompts. The Android platform store is far below the certificate bound, so the bound is a harness
+input problem here, not a product one.
