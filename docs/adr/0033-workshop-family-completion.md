@@ -56,6 +56,19 @@ reads.
 - The three reads need no operation bit of their own: the field reading already answers whether a value is
   present, unknown, or absent, and a host that sees `absent` for a tag string is being told the truth about
   that item rather than about the family.
+- **The ranking vocabulary is completed too, because three of the app's seven sorts have no member.** The
+  product's sorts map onto `EPublishedFileQueryType` as trend `3`, publication date `1`, vote `0`, votes-up
+  `11`, unique subscriptions `9`, friends-favourited `4`, friends-created `5`. The family's `WorkshopSort`
+  can express the first, second, third, fifth, and trend, and refuses favourites; votes-up and the two
+  friends rankings do not exist as members at all, so a host asking for them today is answered with
+  relevance instead of the ordering it asked for. `workshop_sort` gains `TOTAL_VOTES`, `FRIENDS_FAVORITED`,
+  and `FRIENDS_CREATED` as appended members, the provider maps each to its generated `EPublishedFileQueryType`
+  member, and the AAR publishes the same three constants. `MOST_FAVORITED` stays a published member that the
+  provider refuses: no member names a favourites ranking, and answering with a different ordering would be
+  worse than saying so.
+- Personal lists and the two interactions need the **acting account**, which no app model carries and the
+  AAR deliberately does not take from a credential. That reading is decided in ADR 0034: the session
+  reports the signed-in account id, and the adapter stops deriving it from a stored token.
 - The ABI minor moves 16 -> 17 for this change, and the player family of ADR 0032 follows it at 17 -> 18.
   The Kotlin and Node bindings move in the same change, as ADR 0024 requires.
 
