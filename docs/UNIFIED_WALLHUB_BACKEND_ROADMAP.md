@@ -8,7 +8,7 @@ the dependency order the goal fixed:
 
 | Family | State | Frame |
 | --- | --- | --- |
-| Session | live through the ABI; anonymous logon measured at 1.9 s, account logon pending an operator-entered run | ADR 0025 |
+| Session | live through the ABI; anonymous logon measured at 1.9 s and an **account logon with a locally entered password measured on 2026-09-24** (`SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true`, no Guard challenge on that run) | ADR 0025 |
 | Resolution, manifest, download control | complete, including a host-chosen destination, pause/resume, and a resume that reuses the durable journal | ADR 0026 |
 | Range streaming | complete: one manifest file of one authorized depot, read through the same chunk source and cache as downloads | ADR 0028 |
 | Manifest file listing | complete: one resolved content identity lists its decoded manifest's files (path, size, flags, chunk count) through the same data plane the range family gates on | ADR 0030 |

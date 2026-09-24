@@ -207,3 +207,27 @@ With a bundle that fits, engine creation succeeds and the account engine adverti
 `available=0x1fb` has bit 3 set, which is the account-login capability the harness checks before it
 prompts. The Android platform store is far below the certificate bound, so the bound is a harness
 input problem here, not a product one.
+
+### The account logon reading (2026-09-24)
+
+With a trust bundle that fits and the harness's Windows gaps fixed, the operator entered the password at
+the echo-disabled prompt and the SDK answered for itself:
+
+    SC_SESSION_ABI_ENGINE session_capability=true engine_state=0 available=0x1fb known=0x1ff
+    Steam password:
+    SC_SESSION_ABI_ACCOUNT_OK state=authenticated account_present=true
+
+What that settles, and what it moves:
+
+- The SDK's own account logon works end to end: engine creation, CM discovery, session bootstrap, the
+  password auth session, and the access-token logon that follows it. This is the first account logon
+  reading in this repository; before it, only the anonymous path had been measured.
+- It needed no Guard challenge for this account on this machine, so the interactive challenge path is
+  still unexercised - that stays the manual-Guard question rather than a proven need.
+- It also rules out an SDK-side logon-field gap as the cause of the Android app's
+  `AccessTokenLogon cause=RemoteClosed`: the same engine and the same protocol authenticate fine with a
+  password. What differs in the app is the **credential**: the download and range arms restore with
+  kSteam's live refresh token, and that token is what the peer refuses. The fix follows from the
+  evidence rather than from a guess - let the SDK own the session (its logon retains its own token, which
+  `SteamContentSdkSessionBackend.persistRetainedToken` already persists) and read the content credential
+  from that store instead of from kSteam.
