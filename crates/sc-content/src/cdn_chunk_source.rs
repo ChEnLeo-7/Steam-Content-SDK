@@ -80,6 +80,19 @@ impl<H, T, A> DecodingCdnSource<H, T, A> {
     }
 }
 
+/// The same source through the owned reader trait, so a factory whose caller holds a `Box<dyn ChunkSource>`
+/// (the range-stream plane) can hand out decoded payloads too.
+impl<H, T, A> ChunkSource for DecodingCdnSource<H, T, A>
+where
+    H: HttpClient + Send,
+    T: TrustProvider + Send,
+    A: AuthorizationRefresher + Send,
+{
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        SharedChunkSource::fetch(self, chunk)
+    }
+}
+
 impl<H, T, A> SharedChunkSource for DecodingCdnSource<H, T, A>
 where
     H: HttpClient + Send,

@@ -584,22 +584,29 @@ fn engine_options_with_session(
                 // the download arm and the stream arm because both resolve the same identity.
                 let resolver: Arc<dyn sc_content::ContentResolver> =
                     Arc::new(sc_content::CachedResolver::new(resolver));
-                let mut sources =
+                let mut download_sources =
                     sc_content::CdnContentSourceFactory::from_pem(wiring.trust_roots_pem.clone());
-                if let Some((host, port)) = wiring.cdn_proxy {
-                    sources = sources.with_proxy(host, port);
+                // A streaming reader validates a chunk against the manifest's own checksum, which covers the
+                // decompressed payload, so its source decodes; the download engine decodes what it fetches, so
+                // its source stays encoded. Both are otherwise the same factory over one trust bundle and one
+                // proxy route.
+                let mut stream_sources = sc_content::CdnContentSourceFactory::decoding_from_pem(
+                    wiring.trust_roots_pem.clone(),
+                );
+                if let Some((host, port)) = wiring.cdn_proxy.clone() {
+                    download_sources = download_sources.with_proxy(host.clone(), port);
+                    stream_sources = stream_sources.with_proxy(host, port);
                 }
-                // The same factory and the same trust bundle serve downloads and streams: one route, one trust
-                // input, two consumers.
-                let sources: Arc<dyn sc_content::ContentChunkSourceFactory> = Arc::new(sources);
+                let download_sources: Arc<dyn sc_content::ContentChunkSourceFactory> =
+                    Arc::new(download_sources);
                 let plane = Arc::new(StreamPlane {
                     resolver: Arc::clone(&resolver),
-                    sources: Arc::clone(&sources),
+                    sources: Arc::new(stream_sources),
                     trust_roots_pem: wiring.trust_roots_pem.clone(),
                 });
                 let provider = sc_content::SessionDownloadProvider::new(
                     resolver,
-                    sources,
+                    download_sources,
                     Arc::new(sc_content::DepotDirectoryLayout::new(wiring.storage_root)),
                     wiring.trust_roots_pem,
                 );
@@ -1665,9 +1672,13 @@ pub unsafe extern "C" fn sc_stream_read(
                         state.cancelled = true;
                         ScStatus::Closed
                     }
-                    Err(_) => {
-                        // The reader's own diagnostic is redacted by construction and never carries a URL or token.
-                        set_error("the range stream could not serve that read");
+                    Err(error) => {
+                        // The reader's own diagnostic is redacted by construction and never carries a URL or
+                        // token, and it is the only reading of *why* a read failed: without it a manifest
+                        // shape, a decode, and a CDN refusal all read the same.
+                        set_error(format!(
+                            "the range stream could not serve that read: {error}"
+                        ));
                         ScStatus::Internal
                     }
                 }

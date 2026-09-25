@@ -346,14 +346,33 @@ impl DownloadProvider for SessionDownloadProvider {
 pub struct CdnContentSourceFactory {
     trust_roots_pem: Arc<Vec<u8>>,
     proxy: Option<(String, u16)>,
+    /// Whether the sources it opens hand out decoded payloads.
+    ///
+    /// The download engine decodes what it fetches, so it takes the encoded source; a streaming reader
+    /// validates a chunk against the manifest's own checksum, which covers the decompressed payload, so it
+    /// needs the decoding one. Handing a stream the encoded source made its first read fail the length check -
+    /// the device reading `the range stream could not serve that read`.
+    decoding: bool,
 }
 
 impl CdnContentSourceFactory {
-    /// Creates a factory that trusts exactly the supplied bundle.
+    /// Creates a factory that trusts exactly the supplied bundle and hands out encoded payloads.
     pub fn from_pem(trust_roots_pem: impl Into<Vec<u8>>) -> Self {
         Self {
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             proxy: None,
+            decoding: false,
+        }
+    }
+
+    /// Creates the same factory for a reader that needs decoded payloads.
+    ///
+    /// The trust input, the proxy, and the client construction are the same; only the payload the source
+    /// hands back differs, which is the one thing a streaming reader and the download engine disagree about.
+    pub fn decoding_from_pem(trust_roots_pem: impl Into<Vec<u8>>) -> Self {
+        Self {
+            decoding: true,
+            ..Self::from_pem(trust_roots_pem)
         }
     }
 
@@ -382,6 +401,14 @@ impl CdnContentSourceFactory {
         self.proxy
             .as_ref()
             .map(|(host, port)| (host.as_str(), *port))
+    }
+
+    /// Whether the sources this factory opens hand out decoded payloads.
+    ///
+    /// A host wires two of these over one trust bundle - one per arm - so this is what says which arm it got,
+    /// exactly as [`Self::proxy`] says which route.
+    pub const fn decodes_payloads(&self) -> bool {
+        self.decoding
     }
 }
 
@@ -429,8 +456,14 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
                 "the CDN client could not be built",
             )
         })?;
-        // The download engine decodes what it fetches, so this source hands it the encoded payload; the
-        // streaming reader's decoded source is a different type on purpose.
+        // Which payload the source hands back is the only difference between the two arms: the download engine
+        // decodes what it fetches, and a streaming reader needs the decoded bytes because the manifest's
+        // checksum covers them.
+        if self.decoding {
+            return Ok(Box::new(crate::cdn_chunk_source::DecodingCdnSource::new(
+                client, depot_key,
+            )));
+        }
         let source = crate::cdn_chunk_source::EncodedCdnSource::new(client);
         Ok(Box::new(source))
     }
@@ -439,6 +472,22 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One trust bundle, two arms: the download factory hands out encoded payloads and the streaming one
+    /// decoded, which is the single difference between them.
+    #[test]
+    fn the_two_arms_differ_only_in_the_payload_they_hand_back() {
+        let download = CdnContentSourceFactory::from_pem(vec![1_u8, 2]);
+        let stream = CdnContentSourceFactory::decoding_from_pem(vec![1_u8, 2]);
+        assert!(!download.decodes_payloads());
+        assert!(stream.decodes_payloads());
+        assert_eq!(download.proxy(), None);
+        assert_eq!(stream.proxy(), None);
+        assert_eq!(
+            download.with_proxy("127.0.0.1", 8_080).proxy(),
+            stream.with_proxy("127.0.0.1", 8_080).proxy()
+        );
+    }
+
     use sc_types::{
         AppId, ChunkCompression, ChunkId, DepotId, DepotManifest, ManifestChunk, ManifestFile,
         ManifestId, RelativePath,
