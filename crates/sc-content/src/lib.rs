@@ -665,6 +665,8 @@ pub struct DownloadRequest {
     /// The provider pauses at a durable chunk boundary; a paused run ends with its journal in place, so a
     /// resume is a new run over the same request rather than a continuation of the old one.
     pub control: Option<crate::TaskControl>,
+    /// How many chunks this run may keep in flight, or zero for the engine's own order.
+    pub chunk_concurrency: u32,
 }
 
 impl DownloadRequest {
@@ -674,6 +676,7 @@ impl DownloadRequest {
             content,
             destination: None,
             control: None,
+            chunk_concurrency: 0,
         }
     }
 
@@ -686,6 +689,12 @@ impl DownloadRequest {
     /// Attaches the control a host drives to pause and resume this task.
     pub fn with_control(mut self, control: crate::TaskControl) -> Self {
         self.control = Some(control);
+        self
+    }
+
+    /// Sets how many chunks this run may keep in flight, or zero for the engine's own order.
+    pub fn with_chunk_concurrency(mut self, chunk_concurrency: u32) -> Self {
+        self.chunk_concurrency = chunk_concurrency;
         self
     }
 }
@@ -1308,6 +1317,29 @@ pub trait SessionProvider: Send + Sync {
         _published_file_ids: &'a [u64],
     ) -> BoxFuture<'a, Result<Vec<sc_protocol::ProtoPublishedFileDetails>, SessionError>> {
         Box::pin(async { Err(unsupported_read("published_file_details")) })
+    }
+
+    /// Asks whether this account's subscription list holds one item.
+    ///
+    /// The default reports an unsupported operation, so a session that predates this read keeps compiling and
+    /// a Workshop facade built over it leaves the item's own state unknown rather than inventing one. This is
+    /// deliberately *not* a silent `Ok(None)`: a face that cannot answer must say so, and the provider above
+    /// turns that into an `Unknown` row.
+    fn published_file_subscription_state<'a>(
+        &'a self,
+        _app_id: u32,
+        _published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>, SessionError>> {
+        Box::pin(async { Err(unsupported_read("published_file_subscription_state")) })
+    }
+
+    /// Reads one item's app relationships, which is where this account's favourite travels.
+    fn published_file_app_relationships<'a>(
+        &'a self,
+        _published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Vec<sc_protocol::ProtoPublishedFileAppRelationship>, SessionError>>
+    {
+        Box::pin(async { Err(unsupported_read("published_file_app_relationships")) })
     }
 
     /// Searches one App's Workshop through the published-file service.

@@ -11,7 +11,7 @@ use crate::events::{publish, ContentEvent};
 use crate::DownloadResult;
 use sc_download::{
     ChunkSource, DownloadConfig, DownloadEngine, DownloadError, DownloadPlan, DownloadRequest,
-    SharedChunkSource, TaskControl,
+    SchedulePolicy, SharedChunkSource, TaskControl,
 };
 use sc_runtime::EventBus;
 use sc_storage::FileStorage;
@@ -37,6 +37,14 @@ pub struct DepotDownloadRequest {
     pub checkpoint_path: PathBuf,
     /// Stage budgets and decode limits the run obeys.
     pub config: DownloadConfig,
+    /// How many chunks one run may keep in flight at once, or zero for the engine's own serial order.
+    ///
+    /// The product's own "chunks in parallel per item" setting is this budget: a non-zero value runs the plan
+    /// through the fair, interleaved schedule that keeps up to this many fetches in flight in front of the
+    /// serial commit path, and zero keeps the plan's own order, which is what every caller got before this
+    /// field existed. The schedule's durability is the same either way: a chunk is journalled before the next
+    /// one is reported, so an interrupted run never claims more than it wrote.
+    pub chunk_concurrency: u32,
     /// Depot key the run decrypts each fetched chunk with.
     ///
     /// A CDN payload is encrypted, so a run without the key cannot decode a single chunk: the engine sniffs
@@ -60,6 +68,9 @@ impl DepotDownloadRequest {
             destination: destination.into(),
             checkpoint_path: checkpoint_path.into(),
             config: DownloadConfig::default(),
+            // The engine's own order, which is what a caller that says nothing about concurrency has always
+            // run: a host opts in by naming a budget.
+            chunk_concurrency: 0,
             decode_key: None,
         }
     }
@@ -67,6 +78,12 @@ impl DepotDownloadRequest {
     /// Replaces the engine configuration.
     pub fn with_config(mut self, config: DownloadConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Sets how many chunks one run may keep in flight, or zero for the engine's own order.
+    pub fn with_chunk_concurrency(mut self, chunk_concurrency: u32) -> Self {
+        self.chunk_concurrency = chunk_concurrency;
         self
     }
 
@@ -98,7 +115,17 @@ pub fn download_depot<S: ChunkSource>(
         None => DownloadRequest::new(plan, request.destination, request.checkpoint_path)?,
     };
     let engine = DownloadEngine::new(storage, request.config);
-    let result = engine.run(&download, source, control)?;
+    let result = if request.chunk_concurrency == 0 {
+        engine.run(&download, source, control)?
+    } else {
+        // One budget for the whole run, so the concurrency the host asked for is the concurrency the engine
+        // holds in flight - never one budget per file.
+        let schedule = download.plan.schedule(SchedulePolicy {
+            max_in_flight: request.chunk_concurrency,
+            ..SchedulePolicy::default()
+        })?;
+        engine.run_with_schedule(&download, source, control, &schedule)?
+    };
     publish(
         events,
         ContentEvent::DownloadFinished {

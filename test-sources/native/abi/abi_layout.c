@@ -319,6 +319,8 @@ _Static_assert(offsetof(sc_stream_request, retry_limit) == 56,
                "sc_stream_request.retry_limit offset changed");
 
 _Static_assert(sizeof(sc_download_request) == 48, "sc_download_request layout changed");
+_Static_assert(offsetof(sc_download_request, chunk_concurrency) == 4,
+               "sc_download_request.chunk_concurrency offset changed");
 _Static_assert(offsetof(sc_download_request, app_id) == 8, "sc_download_request.app_id offset changed");
 _Static_assert(offsetof(sc_download_request, depot_id) == 16,
                "sc_download_request.depot_id offset changed");

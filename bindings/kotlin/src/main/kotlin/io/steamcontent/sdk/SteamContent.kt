@@ -735,16 +735,26 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * three-argument form (the conformance harness does) still compiles.
      */
     @JvmOverloads
+    @JvmOverloads
     fun startDownload(
         appId: Long,
         depotId: Long,
         manifestId: Long = 0L,
         destination: String? = null,
+        chunkConcurrency: Int = 0,
     ): SteamDownloadTask {
         require(appId > 0 && depotId > 0) { "a download needs a positive app and depot" }
+        require(chunkConcurrency >= 0) { "a download needs a non-negative chunk concurrency" }
         val relative = destination?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
         return SteamDownloadTask(
-            NativeBindings.downloadStart(requireOpen(), appId, depotId, manifestId, relative)
+            NativeBindings.downloadStart(
+                requireOpen(),
+                appId,
+                depotId,
+                manifestId,
+                relative,
+                chunkConcurrency,
+            )
         )
     }
 
@@ -1889,6 +1899,7 @@ internal object NativeBindings {
         depotId: Long,
         manifestId: Long,
         destination: ByteArray?,
+        chunkConcurrency: Int,
     ): Long
     @JvmSynthetic external fun taskGetStatus(task: Long): LongArray
     @JvmSynthetic external fun taskPollEvent(task: Long, timeoutMs: Int): LongArray?

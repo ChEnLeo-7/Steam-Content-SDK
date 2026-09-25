@@ -1616,9 +1616,10 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
 JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_downloadStart(JNIEnv* env, jobject instance, jlong engine,
                                                        jlong app_id, jlong depot_id,
-                                                       jlong manifest_id, jbyteArray destination) {
+                                                       jlong manifest_id, jbyteArray destination,
+                                                       jint chunk_concurrency) {
   (void)instance;
-  if (engine <= 0 || app_id <= 0 || depot_id <= 0) {
+  if (engine <= 0 || app_id <= 0 || depot_id <= 0 || chunk_concurrency < 0) {
     throw_argument(env, "download start needs a positive engine, app, and depot");
     return 0;
   }
@@ -1635,6 +1636,7 @@ Java_io_steamcontent_sdk_NativeBindings_downloadStart(JNIEnv* env, jobject insta
   }
   sc_download_request request = {0};
   request.struct_size = (uint32_t)sizeof(request);
+  request.chunk_concurrency = (uint32_t)chunk_concurrency;
   request.app_id = (uint64_t)app_id;
   request.depot_id = (uint64_t)depot_id;
   request.manifest_id = (uint64_t)manifest_id;

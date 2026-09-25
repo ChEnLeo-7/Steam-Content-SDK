@@ -40,7 +40,8 @@ use crate::published_file_model::{
 use sc_protocol::{
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
-    ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
+    ProtoPublishedFileAppRelationship, ProtoPublishedFileDetails,
+    ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
     ProtoPublishedFileUserFilesType as PublishedFileUserFilesType, PublishedFileResultFields,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
@@ -230,6 +231,34 @@ impl PublishedFileSource for SessionPublishedFileSource {
         Box::pin(async move {
             self.session
                 .published_file_details(app_id, published_file_ids)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_subscription_state<'a>(
+        &'a self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> crate::BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
+        Box::pin(async move {
+            self.session
+                .published_file_subscription_state(app_id, published_file_id)
+                .await
+                .map_err(probe_error)
+        })
+    }
+
+    fn published_file_app_relationships<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<Vec<ProtoPublishedFileAppRelationship>, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_app_relationships(published_file_id)
                 .await
                 .map_err(probe_error)
         })
@@ -670,7 +699,50 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
                 )
             })?;
         ensure_success(item)?;
-        Ok(detail_from_published_file(item))
+        let mut detail = detail_from_published_file(item);
+        // The item's details state how many accounts subscribe to it, never whether *this* account does, so the
+        // two rows that answer the caller's own state are read here: the subscription list for one, and the
+        // item's app relationships - of which one value is the favourite - for the other. Each is the same call
+        // the removed Android path made. A read that fails, or a service that answers about another item, leaves
+        // its row `Unknown` rather than inventing a state: a wrong "subscribed" is worse than an absent one,
+        // because the product's toggle derives the state it asks for from this row.
+        let item_id = item_id.get();
+        let app_for_state = match app_id {
+            Some(app_id) => Some(app_id),
+            None => match detail.value.summary.app_id {
+                Field::Value { value, .. } => u32::try_from(value.get()).ok(),
+                _ => None,
+            },
+        };
+        if let Some(app_id) = app_for_state {
+            if let Ok(Some(subscribed)) = provider
+                .source
+                .published_file_subscription_state(app_id, item_id)
+                .await
+            {
+                detail.value.interaction.subscribed = Field::Value {
+                    value: subscribed,
+                    source: DataSource::UnifiedMessages,
+                };
+            }
+        }
+        if let Ok(relationships) = provider
+            .source
+            .published_file_app_relationships(item_id)
+            .await
+        {
+            // Without a known App the item's own relationship still answers for the App the relationship names,
+            // which is the only App this read can be about.
+            let favorited = relationships.iter().any(|entry| {
+                entry.relationship == sc_protocol::FAVORITE_RELATIONSHIP
+                    && app_for_state.is_none_or(|app_id| entry.app_id == app_id)
+            });
+            detail.value.interaction.favorited = Field::Value {
+                value: favorited,
+                source: DataSource::UnifiedMessages,
+            };
+        }
+        Ok(detail)
     })
 }
 
@@ -987,6 +1059,16 @@ mod tests {
         failure: Option<AccountContentProbeCause>,
         /// One entry per details read: the App it named, or `None` for the unscoped question.
         detail_app_ids: Mutex<Vec<Option<u32>>>,
+        /// One entry per subscription-state read: the App it was scoped to.
+        state_app_ids: Mutex<Vec<u32>>,
+        /// What the subscription read answers: `Some(true)`/`Some(false)` for this item, `None` for a service
+        /// that answered about a different item.
+        subscription_state: Option<bool>,
+        /// The app relationships the favourite read answers with.
+        favorite_relationships: Vec<(u32, u32)>,
+        /// When set, only the two account-state reads fail: the details read still answers, so the rows an
+        /// unanswered read leaves alone are observable.
+        state_failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         user_file_requests: Mutex<Vec<UserFileRequest>>,
         favorites: Mutex<Vec<(u64, bool)>>,
@@ -1007,6 +1089,10 @@ mod tests {
                 comment_total: None,
                 failure: None,
                 detail_app_ids: Mutex::new(Vec::new()),
+                state_app_ids: Mutex::new(Vec::new()),
+                subscription_state: None,
+                favorite_relationships: Vec::new(),
+                state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
@@ -1023,6 +1109,10 @@ mod tests {
                 comment_total: None,
                 failure: Some(cause),
                 detail_app_ids: Mutex::new(Vec::new()),
+                state_app_ids: Mutex::new(Vec::new()),
+                subscription_state: None,
+                favorite_relationships: Vec::new(),
+                state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
@@ -1055,6 +1145,43 @@ mod tests {
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(self.details.clone()),
+                }
+            })
+        }
+
+        fn published_file_subscription_state<'a>(
+            &'a self,
+            app_id: u32,
+            published_file_id: u64,
+        ) -> crate::BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
+            Box::pin(async move {
+                self.state_app_ids.lock().expect("lock").push(app_id);
+                let _ = published_file_id;
+                match self.state_failure.or(self.failure) {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(self.subscription_state),
+                }
+            })
+        }
+
+        fn published_file_app_relationships<'a>(
+            &'a self,
+            _published_file_id: u64,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<Vec<ProtoPublishedFileAppRelationship>, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                match self.state_failure.or(self.failure) {
+                    Some(cause) => Err(error(cause)),
+                    None => Ok(self
+                        .favorite_relationships
+                        .iter()
+                        .map(|(app_id, relationship)| ProtoPublishedFileAppRelationship {
+                            app_id: *app_id,
+                            relationship: *relationship,
+                        })
+                        .collect()),
                 }
             })
         }
@@ -1423,6 +1550,107 @@ mod tests {
             block_on(provider(SyntheticSource::new(vec![refused], 0)).details(WorkshopId::new(7)))
                 .expect_err("must be refused");
         assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    /// A details read answers *this account's* own state, which the item's counts cannot: the subscription
+    /// list supplies the subscribe row and the item's app relationships the favourite row, and both are read
+    /// with the App the details read named.
+    #[test]
+    fn details_answer_the_callers_own_subscription_and_favorite_state() {
+        let mut fixture = SyntheticSource::new(vec![item(7)], 0);
+        fixture.subscription_state = Some(true);
+        fixture.favorite_relationships =
+            vec![(431_960, sc_protocol::FAVORITE_RELATIONSHIP), (480, 2)];
+        let source = Arc::new(fixture);
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let detail =
+            block_on(provider.details_in_app(WorkshopId::new(7), sc_types::AppId::new(431_960)))
+                .expect("details");
+        assert_eq!(
+            detail.value.interaction.subscribed,
+            Field::Value {
+                value: true,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        assert_eq!(
+            detail.value.interaction.favorited,
+            Field::Value {
+                value: true,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        // The subscription question is App-scoped, so the App the read named is the one it asked about.
+        assert_eq!(
+            source.state_app_ids.lock().expect("lock").clone(),
+            vec![431_960]
+        );
+
+        // An unscoped read still asks about the App the item's own details name, because the subscription
+        // question cannot be answered without one.
+        let mut fixture = SyntheticSource::new(vec![item(7)], 0);
+        fixture.subscription_state = Some(false);
+        let source = Arc::new(fixture);
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let detail = block_on(provider.details(WorkshopId::new(7))).expect("details");
+        assert_eq!(
+            source.state_app_ids.lock().expect("lock").clone(),
+            vec![431_960]
+        );
+        assert_eq!(
+            detail.value.interaction.subscribed,
+            Field::Value {
+                value: false,
+                source: DataSource::UnifiedMessages
+            }
+        );
+        // The favourite read answered with no favourite relationship at all, which is an answer - not the
+        // same reading as a read that failed.
+        assert_eq!(
+            detail.value.interaction.favorited,
+            Field::Value {
+                value: false,
+                source: DataSource::UnifiedMessages
+            }
+        );
+    }
+
+    /// A state the service does not answer, or a read that fails, leaves its row unknown: the product derives
+    /// the state its toggle asks for from these rows, so a guessed one would ask for the wrong thing.
+    #[test]
+    fn a_state_the_service_does_not_answer_stays_unknown() {
+        // The service answered about a different item, so the subscribe row has no answer for this one; the
+        // favourite read answered with no relationship at all, which is an answer - not favourited.
+        let source = Arc::new(SyntheticSource::new(vec![item(7)], 0));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let detail = block_on(provider.details(WorkshopId::new(7))).expect("details");
+        assert!(matches!(
+            detail.value.interaction.subscribed,
+            Field::Unknown { .. }
+        ));
+        assert_eq!(
+            detail.value.interaction.favorited,
+            Field::Value {
+                value: false,
+                source: DataSource::UnifiedMessages
+            }
+        );
+
+        // A read that fails leaves its own row alone rather than failing the item: a details read is still
+        // worth answering when the account-state reads cannot be served.
+        let mut fixture = SyntheticSource::new(vec![item(7)], 0);
+        fixture.state_failure = Some(AccountContentProbeCause::RemoteClosed);
+        let provider = SessionWorkshopProvider::new(Arc::new(fixture));
+        let detail = block_on(provider.details(WorkshopId::new(7))).expect("details");
+        assert!(matches!(
+            detail.value.interaction.subscribed,
+            Field::Unknown { .. }
+        ));
+        assert!(matches!(
+            detail.value.interaction.favorited,
+            Field::Unknown { .. }
+        ));
+        assert_eq!(detail.value.summary.id, WorkshopId::new(7));
     }
 
     #[test]

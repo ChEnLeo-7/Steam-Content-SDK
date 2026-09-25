@@ -16,14 +16,16 @@ use super::{
     ProtoPicsProductPackageInfoRequest, ProtoPlayerGetOwnedGamesRequest,
     ProtoPlayerGetOwnedGamesResponse, ProtoPlayerGetPlayerLinkDetailsRequest,
     ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileAppRelationshipRequest,
+    ProtoPublishedFileAppRelationshipsRequest, ProtoPublishedFileAppRelationshipsResponse,
     ProtoPublishedFileCanSubscribeRequest, ProtoPublishedFileCanSubscribeResponse,
     ProtoPublishedFileGetDetailsRequest, ProtoPublishedFileGetDetailsResponse,
     ProtoPublishedFileGetUserFilesRequest, ProtoPublishedFileGetUserFilesResponse,
     ProtoPublishedFileQueryFilesRequest, ProtoPublishedFileQueryFilesResponse,
-    ProtoPublishedFileSubscribeRequest, ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError,
-    TypedCmMessage, TypedMessage, TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
-    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, FAVORITE_RELATIONSHIP,
-    MAX_DISCOVERY_CANDIDATES,
+    ProtoPublishedFileSubscribeRequest, ProtoPublishedFileSubscriptionListRequest,
+    ProtoPublishedFileSubscriptionListResponse, ProtoSecretU64, RouteError, RouteOutcome,
+    TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
+    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
+    WireJobId, FAVORITE_RELATIONSHIP, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2042,6 +2044,58 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     ///
     /// A zero `app_id` omits the App field, which is the service's own scope rather than a guessed App;
     /// this is how the author and personal reads are addressed when the host names no App.
+    /// Asks whether the account's own list holds the named items.
+    ///
+    /// `PublishedFileDetails` carries counts of other accounts, never the caller's own state, so this is the
+    /// call that answers "is this item in my subscriptions?". The list is named by the request's own
+    /// `listtype`, and the answer is one record per requested item, so a caller reads exactly the items it
+    /// asked about and never a default.
+    pub async fn published_file_subscription_list(
+        &mut self,
+        request: &ProtoPublishedFileSubscriptionListRequest,
+    ) -> Result<ProtoPublishedFileSubscriptionListResponse, AsyncCmClientError> {
+        if request.published_file_ids.is_empty() {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.AreFilesInSubscriptionList#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileSubscriptionListResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Reads the app relationships one item has, which is where this account's favourite travels.
+    ///
+    /// The request names only the item; each entry in the answer names the App and the relationship, so the
+    /// caller decides which App's favourite it is reading rather than this call assuming one.
+    pub async fn published_file_app_relationships(
+        &mut self,
+        request: &ProtoPublishedFileAppRelationshipsRequest,
+    ) -> Result<ProtoPublishedFileAppRelationshipsResponse, AsyncCmClientError> {
+        if request.published_file_id == 0 {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard(
+                "PublishedFile.GetAppRelationships#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+            )
+            .await?;
+        Ok(ProtoPublishedFileAppRelationshipsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
     pub async fn published_file_get_user_files(
         &mut self,
         request: &ProtoPublishedFileGetUserFilesRequest,

@@ -58,7 +58,13 @@ pub mod task_state {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScDownloadRequest {
     pub struct_size: u32,
-    pub reserved: u32,
+    /// How many chunks one run may keep in flight, or zero for the engine's own serial order.
+    ///
+    /// This reuses the struct's spare word, so the layout is unchanged and a caller that leaves it zero asks
+    /// exactly the run it asked for before. The value is the product's own "chunks in parallel per item"
+    /// setting: a non-zero budget runs the plan through the SDK's fair, interleaved schedule, which keeps up
+    /// to that many fetches in flight in front of the same serial commit path.
+    pub chunk_concurrency: u32,
     pub app_id: u64,
     pub depot_id: u64,
     pub manifest_id: u64,
@@ -77,7 +83,7 @@ pub struct ScDownloadRequest {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ScDownloadRequestPrefix {
     struct_size: u32,
-    reserved: u32,
+    chunk_concurrency: u32,
     app_id: u64,
     depot_id: u64,
     manifest_id: u64,
@@ -341,7 +347,9 @@ pub unsafe extern "C" fn sc_download_start(
                 Some(destination) => DownloadRequest::new(content).with_destination(destination),
                 None => DownloadRequest::new(content),
             };
-            request.with_control(control.clone())
+            request
+                .with_control(control.clone())
+                .with_chunk_concurrency(prefix.chunk_concurrency)
         };
         let task = match start_provider_run(&engine_entry, content_request.clone()) {
             Ok(task) => task,
@@ -899,7 +907,7 @@ mod tests {
     fn request() -> ScDownloadRequest {
         ScDownloadRequest {
             struct_size: FULL_REQUEST_SIZE,
-            reserved: 0,
+            chunk_concurrency: 0,
             app_id: 7,
             depot_id: 8,
             manifest_id: 9,

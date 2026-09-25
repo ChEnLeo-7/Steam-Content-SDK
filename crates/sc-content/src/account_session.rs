@@ -14,12 +14,13 @@ use sc_protocol::{
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
     ProtoPlayerGetOwnedGamesRequest, ProtoPlayerGetOwnedGamesResponse, ProtoPlayerLinkDetails,
+    ProtoPublishedFileAppRelationship, ProtoPublishedFileAppRelationshipsRequest,
     ProtoPublishedFileDetails,
     ProtoPublishedFileGetDetailsRequest as PublishedFileGetDetailsRequest,
     ProtoPublishedFileGetUserFilesRequest as PublishedFileGetUserFilesRequest,
     ProtoPublishedFileGetUserFilesResponse,
     ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest,
-    ProtoPublishedFileQueryFilesResponse,
+    ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscriptionListRequest,
     ProtoPublishedFileUserFilesType as PublishedFileUserFilesType, ProtoSecretString,
     PublishedFileResultFields, SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
@@ -2568,6 +2569,60 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// The published file's own identity, the `workshopdepot` the App names for its UGC, and each depot's
     /// manifest source are reported as identities and reason words. No document text, key, token or content
     /// reaches the receipt.
+    /// Asks whether this account's subscription list holds one item.
+    ///
+    /// One item per call: the answer is read by identity, so a service that answers about another item is
+    /// reported as "no answer for this one" rather than being taken as this item's state.
+    pub async fn read_published_file_subscription_state(
+        &self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> Result<Option<bool>, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self
+            .begin_operation("read_published_file_subscription_state")
+            .await;
+        if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
+            return Err(published_file_guard_error());
+        }
+        let request = ProtoPublishedFileSubscriptionListRequest {
+            app_id,
+            published_file_ids: vec![published_file_id],
+            list_type: sc_protocol::SUBSCRIPTION_LIST_TYPE,
+        };
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.published_file_subscription_list(&request).await {
+            Ok(response) => Ok(response
+                .files
+                .into_iter()
+                .find(|answer| answer.published_file_id == published_file_id)
+                .map(|answer| answer.in_list)),
+            Err(error) => Err(published_file_call_error(error)),
+        }
+    }
+
+    /// Reads one item's app relationships, which is where this account's favourite travels.
+    pub async fn read_published_file_app_relationships(
+        &self,
+        published_file_id: u64,
+    ) -> Result<Vec<ProtoPublishedFileAppRelationship>, AccountContentProbeError> {
+        self.note_service_stage("operation_lock");
+        let _operation = self
+            .begin_operation("read_published_file_app_relationships")
+            .await;
+        if self.state() != ConnectionState::Authenticated || published_file_id == 0 {
+            return Err(published_file_guard_error());
+        }
+        let request = ProtoPublishedFileAppRelationshipsRequest { published_file_id };
+        self.note_service_stage("client_lock");
+        let mut client = self.client.lock().await;
+        match client.published_file_app_relationships(&request).await {
+            Ok(response) => Ok(response.relationships),
+            Err(error) => Err(published_file_call_error(error)),
+        }
+    }
+
     /// Reads one or more Workshop items and returns the service's own item model.
     ///
     /// This is the typed read the Workshop seam is built on. The receipt-returning probe below wraps it, so
@@ -4073,6 +4128,29 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn published_file_subscription_state<'a>(
+        &'a self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_subscription_state(app_id, published_file_id)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
+    fn published_file_app_relationships<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileAppRelationship>, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_app_relationships(published_file_id)
+                .await
+                .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn published_file_search<'a>(
         &'a self,
         request: PublishedFileQueryFilesRequest,
@@ -5037,6 +5115,23 @@ pub trait PublishedFileSource: Send + Sync {
         published_file_ids: &'a [u64],
     ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>;
 
+    /// Asks whether this account's subscription list holds one item.
+    ///
+    /// The answer is `Some(true)` when the list holds it, `Some(false)` when the service answered that it does
+    /// not, and `None` when the service answered about a different item - never a guess. A details response
+    /// carries counts of other accounts, so this is the only read that answers the caller's own state.
+    fn published_file_subscription_state<'a>(
+        &'a self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>>;
+
+    /// Reads one item's app relationships, which is where this account's favourite travels.
+    fn published_file_app_relationships<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileAppRelationship>, AccountContentProbeError>>;
+
     /// Searches one App's Workshop.
     fn published_file_search<'a>(
         &'a self,
@@ -5096,6 +5191,28 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>> {
         Box::pin(async move {
             self.read_published_file_details(app_id, published_file_ids)
+                .await
+        })
+    }
+
+    fn published_file_subscription_state<'a>(
+        &'a self,
+        app_id: u32,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
+        Box::pin(async move {
+            self.read_published_file_subscription_state(app_id, published_file_id)
+                .await
+        })
+    }
+
+    fn published_file_app_relationships<'a>(
+        &'a self,
+        published_file_id: u64,
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileAppRelationship>, AccountContentProbeError>>
+    {
+        Box::pin(async move {
+            self.read_published_file_app_relationships(published_file_id)
                 .await
         })
     }

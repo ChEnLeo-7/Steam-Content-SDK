@@ -17,6 +17,7 @@ mod community;
 mod player;
 
 mod published_file;
+mod published_file_state;
 
 mod published_file_relationship;
 
@@ -62,6 +63,12 @@ pub use published_file::{
 /// field numbers are hand-written because `tools/schema/generator-lock.json` selects neither message, so
 /// each constant traces to the locked `steam/steammessages_publishedfile.steamclient.proto` by hand.
 pub use published_file_relationship::{PublishedFileAppRelationshipRequest, FAVORITE_RELATIONSHIP};
+pub use published_file_state::{
+    PublishedFileAppRelationship, PublishedFileAppRelationshipsRequest,
+    PublishedFileAppRelationshipsResponse, PublishedFileSubscriptionList,
+    PublishedFileSubscriptionListRequest, PublishedFileSubscriptionListResponse,
+    SUBSCRIPTION_LIST_TYPE,
+};
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(160);

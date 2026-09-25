@@ -61,7 +61,10 @@ pub use sc_proto::{
     PlayerGetPlayerLinkDetailsResponse as ProtoPlayerGetPlayerLinkDetailsResponse,
     PlayerLinkDetails as ProtoPlayerLinkDetails, PlayerOwnedGame as ProtoPlayerOwnedGame,
     PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoError, ProtoLimits,
-    ProtoMessage, PublishedFileAppRelationshipRequest as ProtoPublishedFileAppRelationshipRequest,
+    ProtoMessage, PublishedFileAppRelationship as ProtoPublishedFileAppRelationship,
+    PublishedFileAppRelationshipRequest as ProtoPublishedFileAppRelationshipRequest,
+    PublishedFileAppRelationshipsRequest as ProtoPublishedFileAppRelationshipsRequest,
+    PublishedFileAppRelationshipsResponse as ProtoPublishedFileAppRelationshipsResponse,
     PublishedFileCanSubscribeRequest as ProtoPublishedFileCanSubscribeRequest,
     PublishedFileCanSubscribeResponse as ProtoPublishedFileCanSubscribeResponse,
     PublishedFileChild as ProtoPublishedFileChild,
@@ -73,6 +76,9 @@ pub use sc_proto::{
     PublishedFileQueryFilesRequest as ProtoPublishedFileQueryFilesRequest,
     PublishedFileQueryFilesResponse as ProtoPublishedFileQueryFilesResponse,
     PublishedFileResultFields, PublishedFileSubscribeRequest as ProtoPublishedFileSubscribeRequest,
+    PublishedFileSubscriptionList as ProtoPublishedFileSubscriptionList,
+    PublishedFileSubscriptionListRequest as ProtoPublishedFileSubscriptionListRequest,
+    PublishedFileSubscriptionListResponse as ProtoPublishedFileSubscriptionListResponse,
     PublishedFileTag as ProtoPublishedFileTag,
     PublishedFileUserFilesType as ProtoPublishedFileUserFilesType,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
@@ -84,6 +90,7 @@ pub use sc_proto::{
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
     QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE, QUERY_TYPE_RANKED_BY_VOTES_UP,
+    SUBSCRIPTION_LIST_TYPE,
 };
 
 /// A CM message after its protobuf body has been decoded into the narrow typed protocol model.

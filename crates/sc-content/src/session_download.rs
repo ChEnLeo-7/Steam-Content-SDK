@@ -264,7 +264,8 @@ impl DownloadProvider for SessionDownloadProvider {
                 self.layout.checkpoint_path(content),
             )
             .with_config(self.config)
-            .with_decode_key(depot_key);
+            .with_decode_key(depot_key)
+            .with_chunk_concurrency(request.chunk_concurrency);
             drop(target);
 
             let mut source = BoxedChunkSource(source);

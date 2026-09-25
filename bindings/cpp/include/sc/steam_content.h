@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 23,
+  SC_ABI_MINOR = 24,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -235,7 +235,10 @@ typedef struct sc_engine_settings {
 /* Versioned download structs: the caller sets struct_size to its own sizeof. */
 typedef struct sc_download_request {
   uint32_t struct_size;
-  uint32_t reserved;
+  /* How many chunks one run may keep in flight, or zero for the engine's own serial order. This reuses the
+     struct's spare word, so the layout is unchanged and a caller that leaves it zero asks exactly the run it
+     asked for before. */
+  uint32_t chunk_concurrency;
   uint64_t app_id;
   uint64_t depot_id;
   /* Appended after the first release: an optional host-chosen relative destination directory under the engine's
