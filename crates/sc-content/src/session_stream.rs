@@ -388,7 +388,8 @@ mod tests {
             0,
         )
         .await
-        .expect_err("a refused resolution must not open a stream");
+        .err()
+        .expect("a refused resolution must not open a stream");
 
         let ContentError::Sdk(inner) = &error else {
             panic!("a refused resolution must be an SDK error: {error}");
