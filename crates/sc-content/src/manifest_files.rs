@@ -143,6 +143,7 @@ mod tests {
                     stage,
                     result: None,
                     cdn: None,
+                    manifest: None,
                 })
             })
         }

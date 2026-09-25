@@ -796,6 +796,7 @@ mod tests {
                         kind: "transport_dns",
                         http_status: None,
                     }),
+                    manifest: None,
                 },
             }),
             Arc::new(FixedFactory {

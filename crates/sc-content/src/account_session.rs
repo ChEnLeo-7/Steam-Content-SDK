@@ -2171,6 +2171,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 stage: crate::ContentResolutionStage::NotAuthenticated,
                 result: None,
                 cdn: None,
+                manifest: None,
             });
         }
         let Ok(bundle) = std::fs::read(ca_bundle_path) else {
@@ -2183,6 +2184,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     kind: "trust_bundle_unreadable",
                     http_status: None,
                 }),
+                manifest: None,
             });
         };
         self.resolve_content_target_with_roots(app_id, depot_id, &bundle)
@@ -2236,6 +2238,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 stage: Stage::NotAuthenticated,
                 result: None,
                 cdn: None,
+                manifest: None,
             });
         }
         let mut client = self.client.lock().await;
@@ -2255,6 +2258,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         )
                         .result,
                         cdn: None,
+                        manifest: None,
                     })
                 }
             }
@@ -2264,6 +2268,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 stage: Stage::ProductInfo,
                 result: None,
                 cdn: None,
+                manifest: None,
             });
         };
         let request_code = match client
@@ -2280,6 +2285,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     )
                     .result,
                     cdn: None,
+                    manifest: None,
                 })
             }
         };
@@ -2294,6 +2300,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     )
                     .result,
                     cdn: None,
+                    manifest: None,
                 })
             }
         };
@@ -2308,6 +2315,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     )
                     .result,
                     cdn: None,
+                    manifest: None,
                 })
             }
         };
@@ -2340,6 +2348,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         )
                         .result,
                         cdn: None,
+                        manifest: None,
                     })
                 }
             };
@@ -2387,6 +2396,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     kind,
                     http_status: None,
                 }),
+                manifest: None,
             });
         }
 
@@ -2403,6 +2413,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     kind: "trust_bundle",
                     http_status: None,
                 }),
+                manifest: None,
             });
         };
         let access = sc_cdn::DepotAccess {
@@ -2429,6 +2440,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     kind: "cdn_client",
                     http_status: None,
                 }),
+                manifest: None,
             });
         };
         let bytes = match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
@@ -2441,6 +2453,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     stage: Stage::ManifestFetch,
                     result: None,
                     cdn: Some(CdnFailure { kind, http_status }),
+                    manifest: None,
                 });
             }
             Err(_) => {
@@ -2451,6 +2464,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         kind: "blocking_task_failed",
                         http_status: None,
                     }),
+                    manifest: None,
                 })
             }
         };
@@ -2460,25 +2474,25 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             depot_id: sc_types::DepotId::new(u64::from(depot_id)),
             manifest_id: sc_types::ManifestId::new(manifest_id),
         };
-        let decode_failed = Failure {
-            stage: Stage::ManifestDecode,
-            result: None,
-            cdn: None,
-        };
-        let Ok(container) = sc_depot::extract_manifest_container(
+        // A decode failure names the local step that refused the document, as the same redaction-safe reason
+        // word the diagnostics probes already print for a downloaded manifest. The word is static and the
+        // failure carries nothing from the document: no byte, path, size, identity, key, or URL.
+        let container = match sc_depot::extract_manifest_container(
             &bytes,
             sc_depot::ManifestContainerLimits::default(),
-        ) else {
-            return Err(decode_failed);
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(manifest_decode_failure(error.into())),
         };
-        let Ok(validated) = sc_depot::decode_content_manifest_envelope_with_key(
+        let validated = match sc_depot::decode_content_manifest_envelope_with_key(
             identity,
             &container,
             sc_depot::ContentManifestDecodeLimits::default(),
             sc_depot::ContentManifestLimits::default(),
             Some(&depot_key),
-        ) else {
-            return Err(decode_failed);
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(manifest_decode_failure(error.into())),
         };
         let manifest = manifest_from_validated(&validated);
         Ok(crate::ContentTarget::new(
@@ -4421,6 +4435,25 @@ fn map_auth_client_error(
         stage,
         cause,
         result,
+    }
+}
+
+/// Builds the resolution failure for a fetched manifest the local decode chain refused.
+///
+/// The stage alone said only that decoding failed; which of the container, envelope, name, or structural
+/// rules refused the document was invisible. The reason word is the same redaction-safe descriptor the
+/// diagnostics probes report (`sc_depot::downloaded_manifest_rejection`), so a receipt line and a host line
+/// read alike and there is one mapping rather than two. It is a static word: nothing from the document -
+/// no byte, path, size, identity, key, or URL - travels with it.
+fn manifest_decode_failure(
+    error: sc_depot::DownloadedManifestError,
+) -> crate::content_target::ContentResolutionError {
+    use crate::content_target::{ContentResolutionError, ContentResolutionStage};
+    ContentResolutionError {
+        stage: ContentResolutionStage::ManifestDecode,
+        result: None,
+        cdn: None,
+        manifest: Some(sc_depot::downloaded_manifest_rejection(&error)),
     }
 }
 
@@ -6383,5 +6416,111 @@ mod tests {
         assert!(read.has_depots);
         assert_eq!(read.depot_section_keys, 3);
         assert_eq!(read.numeric_depot_keys, 2);
+    }
+
+    #[test]
+    fn a_decode_failure_names_the_step_that_refused_the_manifest() {
+        // The device read `content resolution failed at manifest_decode` and nothing else, so the next step
+        // could not be chosen from the reading. Each case here is one synthetic refusal - one per kind the
+        // decode chain can raise - and each asserts that the exact reason word reaches the line a host prints.
+        // The values are synthetic and carry no identity, path, size, key, or URL of their own.
+        use sc_depot::DownloadedManifestError as Rejected;
+        let cases: [(Rejected, &str); 15] = [
+            (
+                Rejected::Container(sc_depot::ManifestContainerError::InvalidZip(
+                    "missing local-file signature",
+                )),
+                "missing local-file signature",
+            ),
+            (
+                Rejected::Container(sc_depot::ManifestContainerError::UnexpectedEntryCount {
+                    count: 2,
+                    limit: 1,
+                }),
+                "container_entry_count",
+            ),
+            (
+                Rejected::Container(sc_depot::ManifestContainerError::UnsupportedMethod(12)),
+                "container_method",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::DecodeFailed),
+                "manifest_decode",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::DuplicateEnvelopeSection {
+                    section: "payload",
+                }),
+                "manifest_envelope_duplicate",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::MissingEnvelopeSection {
+                    section: "metadata",
+                }),
+                "manifest_envelope_missing",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::TruncatedEnvelope {
+                    field: "end marker",
+                }),
+                "manifest_envelope_truncated",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::FilenameDecryption(
+                    sc_depot::FilenameDecryptError::InvalidPadding,
+                )),
+                "manifest_filename_padding",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::MissingSignature),
+                "manifest_signature_missing",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::IdentityMismatch("depot id")),
+                "depot id",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::NonPortablePath { file: 3 }),
+                "manifest_non_portable_path",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::PathCollision { file: 1 }),
+                "manifest_path_collision",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::InvalidChunkLayout {
+                    file: 0,
+                    chunk: 0,
+                    reason: "beyond_file_size",
+                    file_size: 4,
+                    offset: 0,
+                    size_original: 8,
+                    size_compressed: 8,
+                }),
+                "beyond_file_size",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::UniqueChunkCountMismatch {
+                    expected: 1,
+                    actual: 2,
+                }),
+                "manifest_unique_chunk_count",
+            ),
+            (
+                Rejected::Manifest(sc_depot::ContentManifestError::ArithmeticOverflow),
+                "manifest_overflow",
+            ),
+        ];
+        for (error, expected) in cases {
+            let failure = manifest_decode_failure(error);
+            assert_eq!(failure.stage, crate::ContentResolutionStage::ManifestDecode);
+            assert_eq!(failure.manifest, Some(expected), "kind {expected}");
+            // The whole line a host reads, asserted rather than only the field, so a Display that stopped
+            // printing the token fails here.
+            assert_eq!(
+                failure.to_string(),
+                format!("content resolution failed at manifest_decode (manifest={expected})")
+            );
+        }
     }
 }

@@ -115,8 +115,8 @@ impl fmt::Display for CdnFailure {
     }
 }
 
-/// Why a content resolution stopped. Carries a stage, Steam's result code, and the redacted CDN answer when
-/// there was one - never material.
+/// Why a content resolution stopped. Carries a stage, Steam's result code, the redacted CDN answer when there
+/// was one, and the redacted local step a manifest was refused at - never material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ContentResolutionError {
     /// The stage that failed.
@@ -125,6 +125,13 @@ pub struct ContentResolutionError {
     pub result: Option<i32>,
     /// The redacted CDN answer when the stage failed on a CDN request rather than on Steam's own reply.
     pub cdn: Option<CdnFailure>,
+    /// The redacted reason word when [`ContentResolutionStage::ManifestDecode`] refused a fetched manifest.
+    ///
+    /// It is a short, stable word naming the local step - the container, envelope, name, or structural rule -
+    /// exactly as the diagnostics probes already report a downloaded-manifest rejection. It carries no byte,
+    /// path, size, identity, key, or URL from the document, which is what lets a host print the failing stage
+    /// and its reason without holding any of the material.
+    pub manifest: Option<&'static str>,
 }
 
 impl ContentResolutionError {
@@ -144,8 +151,11 @@ impl fmt::Display for ContentResolutionError {
         if let Some(result) = self.result {
             write!(formatter, " (result={result})")?;
         }
-        match self.cdn {
-            Some(cdn) => write!(formatter, " (cdn={cdn})"),
+        if let Some(cdn) = self.cdn {
+            write!(formatter, " (cdn={cdn})")?;
+        }
+        match self.manifest {
+            Some(kind) => write!(formatter, " (manifest={kind})"),
             None => Ok(()),
         }
     }
@@ -360,12 +370,41 @@ mod tests {
             stage: ContentResolutionStage::ManifestDecode,
             result: Some(9),
             cdn: None,
+            manifest: None,
         };
         assert_eq!(
             error.to_string(),
             "content resolution failed at manifest_decode (result=9)"
         );
         assert_eq!(error.stage.as_str(), "manifest_decode");
+    }
+
+    #[test]
+    fn a_manifest_token_is_printed_beside_the_stage_and_never_replaces_it() {
+        // The token is additive: the stage stays the first thing a reading states, so a host that already
+        // switches on `manifest_decode` keeps working while the reason becomes nameable.
+        let error = ContentResolutionError {
+            stage: ContentResolutionStage::ManifestDecode,
+            result: None,
+            cdn: None,
+            manifest: Some("manifest_path_collision"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "content resolution failed at manifest_decode (manifest=manifest_path_collision)"
+        );
+        // A resolution that failed somewhere else states no manifest token at all, so an old reading and a new
+        // one stay comparable. The kinds themselves are asserted where the descriptor maps them, per variant.
+        let elsewhere = ContentResolutionError {
+            stage: ContentResolutionStage::ManifestFetch,
+            result: None,
+            cdn: None,
+            manifest: None,
+        };
+        assert_eq!(
+            elsewhere.to_string(),
+            "content resolution failed at manifest_fetch"
+        );
     }
 
     #[test]
@@ -396,6 +435,7 @@ mod tests {
                 kind: "unauthorized",
                 http_status: Some(403),
             }),
+            manifest: None,
         };
         assert_eq!(
             error.to_string(),
@@ -463,6 +503,7 @@ mod tests {
             stage: ContentResolutionStage::ManifestFetch,
             result: None,
             cdn: None,
+            manifest: None,
         };
         assert_eq!(network.error_code(), ErrorCode::CdnUnavailable);
         assert!(network.error_code().default_retry_advice().is_automatic());

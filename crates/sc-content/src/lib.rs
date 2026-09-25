@@ -2164,6 +2164,7 @@ impl ContentEngine {
             stage,
             result: None,
             cdn: None,
+            manifest: None,
         };
         self.lifecycle
             .ensure_open()
@@ -2199,6 +2200,7 @@ impl ContentEngine {
                 stage: resolution_stage_for_session(&error),
                 result: resolution_result_for_session(&error),
                 cdn: None,
+                manifest: None,
             })?;
         // A missing fact is reported as the stage that needed it; it is never replaced by a zero identity.
         let depot_id = facts
@@ -4201,6 +4203,7 @@ mod tests {
                     stage: ContentResolutionStage::WorkshopDepot,
                     result: None,
                     cdn: None,
+                    manifest: None,
                 })
             );
 

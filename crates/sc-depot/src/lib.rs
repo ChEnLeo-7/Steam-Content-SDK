@@ -1492,6 +1492,17 @@ pub fn downloaded_manifest_rejection(error: &DownloadedManifestError) -> &'stati
             ContentManifestError::SizeLimitExceeded { .. } => "manifest_size_limit",
             ContentManifestError::MetadataMismatch { .. } => "manifest_metadata_mismatch",
             ContentManifestError::UniqueChunkCountMismatch { .. } => "manifest_unique_chunk_count",
+            // The envelope's own structural refusals. Naming each one separately is what lets a reading tell
+            // "this was not the envelope shape at all" from "one section was too long" without any byte of the
+            // document, so a single generic word would erase the distinction the reader needs.
+            ContentManifestError::DuplicateEnvelopeSection { .. } => "manifest_envelope_duplicate",
+            ContentManifestError::MissingEnvelopeSection { .. } => "manifest_envelope_missing",
+            ContentManifestError::TruncatedEnvelope { .. } => "manifest_envelope_truncated",
+            ContentManifestError::EnvelopeSectionTooLarge { .. } => {
+                "manifest_envelope_section_size"
+            }
+            ContentManifestError::EnvelopeTrailingBytes { .. } => "manifest_envelope_trailing",
+            ContentManifestError::ArithmeticOverflow => "manifest_overflow",
             // The remaining variants are structural rejections the descriptor already covers by stage.
             _ => "manifest_rejected",
         },
@@ -5435,5 +5446,325 @@ mod tests {
         assert_eq!(file.chunks[0].uncompressed_size, 4);
         assert_eq!(file.chunks[0].compressed_size, 5);
         assert_eq!(file.size, validated.files()[0].size());
+    }
+
+    /// The redaction-safe descriptor a decode failure travels as, asserted per rejection.
+    ///
+    /// A host reads the word this function returns as the whole reason a fetched manifest was refused, so a
+    /// variant without its own word - or a fall-through to the catch-all - has to fail here, not silently
+    /// report only that something was rejected.
+    #[test]
+    fn every_manifest_rejection_names_its_own_kind() {
+        let manifest_cases: [(ContentManifestError, &str); 32] = [
+            (ContentManifestError::InvalidLimits, "manifest_limits"),
+            (
+                ContentManifestError::InvalidDecodeLimits,
+                "manifest_decode_limits",
+            ),
+            (ContentManifestError::DecodeFailed, "manifest_decode"),
+            (
+                ContentManifestError::AllocationFailed,
+                "manifest_allocation",
+            ),
+            (
+                ContentManifestError::DecodedMemoryEstimateExceeded {
+                    requested: 1,
+                    limit: 0,
+                },
+                "manifest_memory",
+            ),
+            (
+                ContentManifestError::MissingMetadata("depot_id"),
+                "depot_id",
+            ),
+            (
+                ContentManifestError::MissingMetadata("manifest_id"),
+                "manifest_id",
+            ),
+            (
+                ContentManifestError::MissingSignature,
+                "manifest_signature_missing",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::InvalidKeyLength),
+                "manifest_filename_key",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::TooShort),
+                "manifest_filename_too_short",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::NotBlockAligned),
+                "manifest_filename_alignment",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::TooLong),
+                "manifest_filename_too_long",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::InvalidPadding),
+                "manifest_filename_padding",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::InvalidUtf8),
+                "manifest_filename_utf8",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::DecodedTooLong),
+                "manifest_filename_decoded_too_long",
+            ),
+            (
+                ContentManifestError::FilenameDecryption(FilenameDecryptError::InvalidBase64(
+                    StoredNameShape::default(),
+                )),
+                "manifest_filename_base64",
+            ),
+            (
+                ContentManifestError::IdentityMismatch("depot id"),
+                "depot id",
+            ),
+            (
+                ContentManifestError::FilenamesEncrypted,
+                "manifest_filenames_encrypted",
+            ),
+            (
+                ContentManifestError::TooManyFiles { count: 1, limit: 0 },
+                "manifest_too_many_files",
+            ),
+            (
+                ContentManifestError::TooManyChunks {
+                    file: 0,
+                    count: 1,
+                    limit: 0,
+                },
+                "manifest_too_many_chunks",
+            ),
+            (
+                ContentManifestError::TooManyTotalChunks { count: 1, limit: 0 },
+                "manifest_too_many_total_chunks",
+            ),
+            (
+                ContentManifestError::MissingFilename { file: 0 },
+                "manifest_missing_filename",
+            ),
+            (
+                ContentManifestError::MissingFileSize { file: 0 },
+                "manifest_missing_file_size",
+            ),
+            (
+                ContentManifestError::InvalidPath { file: 0 },
+                "manifest_invalid_path",
+            ),
+            (
+                ContentManifestError::PathCollision { file: 0 },
+                "manifest_path_collision",
+            ),
+            (
+                ContentManifestError::InvalidHash {
+                    file: 0,
+                    field: "content",
+                },
+                "manifest_invalid_hash",
+            ),
+            (
+                ContentManifestError::NonPortablePath { file: 0 },
+                "manifest_non_portable_path",
+            ),
+            (
+                ContentManifestError::UnsupportedLinkTarget { file: 0 },
+                "manifest_link_target",
+            ),
+            (
+                ContentManifestError::MissingChunkField {
+                    file: 0,
+                    chunk: 0,
+                    field: "crc",
+                },
+                "manifest_missing_chunk_field",
+            ),
+            (
+                ContentManifestError::InvalidChunkId {
+                    file: 0,
+                    chunk: 0,
+                    length: 0,
+                },
+                "manifest_invalid_chunk_id",
+            ),
+            (
+                ContentManifestError::InvalidChunkLayout {
+                    file: 0,
+                    chunk: 0,
+                    reason: "zero_size",
+                    file_size: 0,
+                    offset: 0,
+                    size_original: 0,
+                    size_compressed: 0,
+                },
+                "zero_size",
+            ),
+            (
+                ContentManifestError::SizeLimitExceeded {
+                    kind: SizeKind::Manifest,
+                    requested: 1,
+                    limit: 0,
+                },
+                "manifest_size_limit",
+            ),
+        ];
+        for (error, expected) in manifest_cases {
+            assert_eq!(
+                downloaded_manifest_rejection(&DownloadedManifestError::Manifest(error)),
+                expected
+            );
+        }
+
+        let more_manifest_cases: [(ContentManifestError, &str); 10] = [
+            (
+                ContentManifestError::MetadataMismatch {
+                    field: "gid_manifest",
+                    expected: 1,
+                    actual: 2,
+                },
+                "manifest_metadata_mismatch",
+            ),
+            (
+                ContentManifestError::UniqueChunkCountMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+                "manifest_unique_chunk_count",
+            ),
+            (
+                ContentManifestError::DuplicateEnvelopeSection { section: "payload" },
+                "manifest_envelope_duplicate",
+            ),
+            (
+                ContentManifestError::MissingEnvelopeSection { section: "payload" },
+                "manifest_envelope_missing",
+            ),
+            (
+                ContentManifestError::TruncatedEnvelope {
+                    field: "end marker",
+                },
+                "manifest_envelope_truncated",
+            ),
+            (
+                ContentManifestError::EnvelopeSectionTooLarge {
+                    section: "payload",
+                    length: 1,
+                    limit: 0,
+                },
+                "manifest_envelope_section_size",
+            ),
+            (
+                ContentManifestError::EnvelopeTrailingBytes { count: 1 },
+                "manifest_envelope_trailing",
+            ),
+            (
+                ContentManifestError::ArithmeticOverflow,
+                "manifest_overflow",
+            ),
+            (ContentManifestError::IdentityMismatch("app id"), "app id"),
+            (
+                ContentManifestError::IdentityMismatch("manifest id"),
+                "manifest id",
+            ),
+        ];
+        for (error, expected) in more_manifest_cases {
+            assert_eq!(
+                downloaded_manifest_rejection(&DownloadedManifestError::Manifest(error)),
+                expected
+            );
+        }
+
+        let container_cases: [(ManifestContainerError, &str); 17] = [
+            (
+                ManifestContainerError::InvalidZip("missing local-file signature"),
+                "missing local-file signature",
+            ),
+            (
+                ManifestContainerError::InvalidZip("encrypted or data-descriptor entry"),
+                "encrypted or data-descriptor entry",
+            ),
+            (
+                ManifestContainerError::InvalidZip("stored entry has unequal sizes"),
+                "stored entry has unequal sizes",
+            ),
+            (
+                ManifestContainerError::InvalidZip("deflate stream failed"),
+                "deflate stream failed",
+            ),
+            (
+                ManifestContainerError::InvalidZip("entry size does not match the header"),
+                "entry size does not match the header",
+            ),
+            (
+                ManifestContainerError::InvalidZip("missing end-of-central-directory record"),
+                "missing end-of-central-directory record",
+            ),
+            (
+                ManifestContainerError::InvalidZip("missing central directory"),
+                "missing central directory",
+            ),
+            (
+                ManifestContainerError::InvalidZip(
+                    "central directory name does not match the entry",
+                ),
+                "central directory name does not match the entry",
+            ),
+            (
+                ManifestContainerError::InvalidZip(
+                    "central directory CRC does not match the entry",
+                ),
+                "central directory CRC does not match the entry",
+            ),
+            (
+                ManifestContainerError::InvalidZip("trailing bytes after the end record"),
+                "trailing bytes after the end record",
+            ),
+            (
+                ManifestContainerError::InvalidZip("container structure rejected"),
+                "container structure rejected",
+            ),
+            (
+                ManifestContainerError::UnexpectedEntryCount { count: 2, limit: 1 },
+                "container_entry_count",
+            ),
+            (
+                ManifestContainerError::EntryLimitExceeded {
+                    requested: 1,
+                    limit: 0,
+                },
+                "container_entry_limit",
+            ),
+            (
+                ManifestContainerError::ContainerLimitExceeded {
+                    requested: 1,
+                    limit: 0,
+                },
+                "container_size_limit",
+            ),
+            (
+                ManifestContainerError::ZipCrcMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+                "container_crc",
+            ),
+            (
+                ManifestContainerError::ArithmeticOverflow,
+                "container_overflow",
+            ),
+            (
+                ManifestContainerError::UnsupportedMethod(12),
+                "container_method",
+            ),
+        ];
+        for (error, expected) in container_cases {
+            assert_eq!(
+                downloaded_manifest_rejection(&DownloadedManifestError::Container(error)),
+                expected
+            );
+        }
     }
 }
