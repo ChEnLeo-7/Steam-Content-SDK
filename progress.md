@@ -3233,3 +3233,30 @@ arm and a device reading. The cause is structural, not a mapping bug:
 Closing it is an ABI addition (an app id on the personal-items request, ABI minor 22), then the application
 passes the Wallpaper Engine App id and the tags arrive. It is worth doing for correctness as well as for
 parity: an unscoped personal read is not asking for the App's items, it is asking for the account's.
+
+### CD5c: One Root Cause Behind Both Remaining Failures (2026-09-25)
+
+The CM-source detail read failed again on the same build that had served it once before
+("Steam CM did not return this Workshop item", item `3792056955`, while item `3807553861` had resolved
+earlier). Reading the two paths side by side with the old Android path settles both this and the tag-less
+personal page:
+
+| Read | This SDK sends | The removed Android path sent |
+| --- | --- | --- |
+| `GetDetails` (one item) | `published_file_details(None, ...)` - `workshop_session.rs:663` | `appid = 431960` |
+| `GetUserFiles` (personal list) | `app_id_for(&query.filter)`, and the ABI's `ScWorkshopPersonalRequest` has no app-id field, so `0` | `appid = 431960` |
+
+Neither read is scoped to an App, and the service's answers show it: a personal page arrives with
+`first-tags=[]` (so no row can be typed, and the Library's video play action - gated on the type - never
+appears), and a details read can come back without the item at all. The search path, which the application
+*does* scope through its browse query, is the one that carries tags and types, which is exactly why the CM Home
+grid types correctly while the Library grid and the CM detail do not.
+
+So the last two device surfaces need one ABI change rather than two: an app id on the details request and on
+the personal-items request (ABI minor 22, both additive), the application passing the Wallpaper Engine App id
+at those two call sites, and then - with tags on a personal row - the Library's play action finally reaches the
+Range arm for a reading.
+
+What this round did settle on the device: the page-row size (621.3 MB / 20.4 MB read back exactly, from the
+service rather than from the application's own cache), the CM Home grid's types, the session and profile
+readings (1/239/0 and 1486 hours), and the Voted collection's empty-but-served state.
