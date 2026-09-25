@@ -17,7 +17,8 @@ use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileChild, ProtoPublished
 use sc_types::{ManifestId, Utf8Text, WorkshopId};
 use sc_workshop::{
     AccountId, CommentId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
-    WorkshopComment, WorkshopDetail, WorkshopInteraction, WorkshopSummary, WorkshopTag,
+    WorkshopComment, WorkshopContentType, WorkshopDetail, WorkshopInteraction, WorkshopSummary,
+    WorkshopTag,
 };
 
 /// The source every field of a published-file read reports.
@@ -94,23 +95,26 @@ fn children(values: &[ProtoPublishedFileChild]) -> Field<Vec<WorkshopId>> {
 
 /// Maps one published-file item to the seam's summary.
 ///
-/// `content_type` is [`Field::Unknown`] by decision: the service reports a file-type number and the enum that
-/// names those numbers is not in the approved schema closure.
+/// `content_type` is mapped through the vocabulary this SDK publishes (`WorkshopContentType::from_number`):
+/// the owner approved reading the service's file-type number that way on 2026-09-25, because the numbering is
+/// the one a content-type filter and a read already share and the Android Library needs the type to know an
+/// item is a video. A zero, or a number this release does not name, stays [`Field::Unknown`].
 pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<WorkshopSummary> {
     let tags = tags(&item.tags);
     let field = |value: Option<u64>| present(value);
-    // Every summary carries at least one unavailable field: the file-type meaning this build refuses to
-    // guess. An absent field and a refused tag are the same kind of unavailability, and the report is per
-    // source rather than per field, so one entry covers them. A banned item is degraded too, because this
-    // model has no field that says a service marked the item as banned.
-    let degraded = true;
     let summary = WorkshopSummary {
         id: WorkshopId::new(item.published_file_id),
         app_id: present(
             item.consumer_app_id
                 .map(|app_id| sc_types::AppId::new(u64::from(app_id))),
         ),
-        content_type: Field::Unknown { source: SOURCE },
+        content_type: match WorkshopContentType::from_number(item.file_type) {
+            Some(kind) => Field::Value {
+                value: kind,
+                source: SOURCE,
+            },
+            None => Field::Unknown { source: SOURCE },
+        },
         title: present(item.title.clone().map(Utf8Text::new)),
         author_id: present(item.creator.map(AccountId::new)),
         preview_url: present(item.preview_url.clone().map(Utf8Text::new)),
@@ -122,10 +126,32 @@ pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<
         file_size: present((item.file_size != 0).then_some(item.file_size)),
         updated_at_unix_ms: field(Some(u64::from(item.time_updated).saturating_mul(1_000))),
     };
+    // A summary is degraded when a field the response should have carried is unavailable: an absent field
+    // and a refused tag are the same kind of unavailability, and the report is per source rather than per
+    // field, so one entry covers them all.
+    let degraded = [
+        unavailable(&summary.app_id),
+        unavailable(&summary.content_type),
+        unavailable(&summary.title),
+        unavailable(&summary.author_id),
+        unavailable(&summary.preview_url),
+        unavailable(&summary.tags),
+        unavailable(&summary.subscriptions),
+        unavailable(&summary.favorites),
+        unavailable(&summary.views),
+        unavailable(&summary.file_size),
+    ]
+    .into_iter()
+    .any(|field| field);
     Sourced {
         value: summary,
         report: report(degraded),
     }
+}
+
+/// Whether a mapped field carries no value, whatever the reason it carries none.
+fn unavailable<T>(field: &Field<T>) -> bool {
+    !matches!(field, Field::Value { .. })
 }
 
 /// Maps one published-file item to the seam's detail.
@@ -297,16 +323,31 @@ mod tests {
             }
         );
         assert!(matches!(mapped.value.tags, Field::Value { .. }));
-        // The file-type number is carried no further than the codec.
+        // The file-type number is mapped through the vocabulary this SDK publishes, so the category the
+        // fixture states (9, a game-managed item) is the one the model reports.
         assert_eq!(
             mapped.value.content_type,
-            Field::Unknown {
+            Field::Value {
+                value: WorkshopContentType::GameManagedItem,
                 source: DataSource::UnifiedMessages
             }
         );
-        assert_eq!(mapped.report.degraded.len(), 1);
+        // Every summary field the response carried mapped to a value, so this item is not degraded: the
+        // report now depends on the response rather than on the file-type decision it used to carry.
+        assert!(mapped.report.degraded.is_empty());
+    }
+
+    #[test]
+    fn a_summary_missing_a_field_reports_the_degradation_it_represents() {
+        let muted = summary_from_published_file(&ProtoPublishedFileDetails {
+            result: 1,
+            published_file_id: 7,
+            // No title and no preview: two of the fields a page row shows.
+            ..ProtoPublishedFileDetails::default()
+        });
+        assert_eq!(muted.report.degraded.len(), 1);
         assert_eq!(
-            mapped.report.degraded[0].reason,
+            muted.report.degraded[0].reason,
             DegradationReason::FieldUnavailable
         );
     }
@@ -471,6 +512,36 @@ mod tests {
         assert!(mapped.value.updated_at_unix_ms.is_unknown());
         assert_eq!(mapped.report.source, DataSource::UnifiedMessages);
         assert_eq!(mapped.report.degraded.len(), 1);
+    }
+
+    #[test]
+    fn a_reported_file_type_names_the_category_and_an_unnamed_one_stays_unknown() {
+        // The service's own number 4 is a video, which is the reading the Android Library gates its play
+        // action on; the numbering is the one the ABI publishes for a content-type filter and a read.
+        let video = summary_from_published_file(&ProtoPublishedFileDetails {
+            file_type: 4,
+            ..ProtoPublishedFileDetails::default()
+        });
+        assert!(matches!(
+            video.value.content_type,
+            Field::Value {
+                value: WorkshopContentType::Video,
+                ..
+            }
+        ));
+
+        // Zero is the service stating nothing, and a number past the published table is not a category this
+        // release can name - neither may be invented.
+        for number in [0, 10, 999] {
+            let unknown = summary_from_published_file(&ProtoPublishedFileDetails {
+                file_type: number,
+                ..ProtoPublishedFileDetails::default()
+            });
+            assert!(
+                unknown.value.content_type.is_unknown(),
+                "file type {number} should stay unknown"
+            );
+        }
     }
 
     #[test]

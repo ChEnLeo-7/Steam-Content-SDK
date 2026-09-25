@@ -283,6 +283,47 @@ pub enum WorkshopContentType {
     GameManagedItem,
 }
 
+impl WorkshopContentType {
+    /// The number this category travels as, in the numbering a content-type filter and a read share.
+    ///
+    /// The locked schema names the request field and the response field but not the values they carry, so
+    /// this table is the vocabulary the ABI publishes (`workshop_content_type`, one-based and append-only)
+    /// and the values the service uses for both. Keeping the number here is what lets a read map what a
+    /// filter would send without a second table that could drift from it.
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::Item => 1,
+            Self::Collection => 2,
+            Self::Artwork => 3,
+            Self::Video => 4,
+            Self::Screenshot => 5,
+            Self::Guide => 6,
+            Self::IntegratedGuide => 7,
+            Self::ControllerBinding => 8,
+            Self::GameManagedItem => 9,
+        }
+    }
+
+    /// The category a service-reported number names, or `None` for a number this build does not define.
+    ///
+    /// Zero is "the service stated nothing" and every undefined number is likewise refused, so a caller can
+    /// report an unavailable field rather than invent a category.
+    pub const fn from_number(number: u32) -> Option<Self> {
+        match number {
+            1 => Some(Self::Item),
+            2 => Some(Self::Collection),
+            3 => Some(Self::Artwork),
+            4 => Some(Self::Video),
+            5 => Some(Self::Screenshot),
+            6 => Some(Self::Guide),
+            7 => Some(Self::IntegratedGuide),
+            8 => Some(Self::ControllerBinding),
+            9 => Some(Self::GameManagedItem),
+            _ => None,
+        }
+    }
+}
+
 /// Visibility filter independent of source-specific numeric values.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum VisibilityFilter {

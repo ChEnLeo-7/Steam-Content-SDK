@@ -3280,18 +3280,10 @@ fn comment_text_for(comment: &WorkshopComment, field_ordinal: u32) -> Option<&st
 /// `workshop_content_type` is append-only, so the two lists are written out here rather than derived by
 /// position: adding a variant to the core has to be a deliberate decision about its number.
 fn content_type_ordinal(kind: sc_content::WorkshopContentType) -> u64 {
-    use sc_content::WorkshopContentType;
-    u64::from(match kind {
-        WorkshopContentType::Item => workshop_content_type::ITEM,
-        WorkshopContentType::Collection => workshop_content_type::COLLECTION,
-        WorkshopContentType::Artwork => workshop_content_type::ARTWORK,
-        WorkshopContentType::Video => workshop_content_type::VIDEO,
-        WorkshopContentType::Screenshot => workshop_content_type::SCREENSHOT,
-        WorkshopContentType::Guide => workshop_content_type::GUIDE,
-        WorkshopContentType::IntegratedGuide => workshop_content_type::INTEGRATED_GUIDE,
-        WorkshopContentType::ControllerBinding => workshop_content_type::CONTROLLER_BINDING,
-        WorkshopContentType::GameManagedItem => workshop_content_type::GAME_MANAGED_ITEM,
-    })
+    // The core's own number is the ABI's ordinal: `workshop_content_type` publishes one-based values in
+    // declaration order, and `WorkshopContentType::number` is the same table, so reading one from the other
+    // cannot drift.
+    u64::from(kind.number())
 }
 
 /// Maps a `workshop_content_type` ordinal back to the core's content type, for a request's filter.

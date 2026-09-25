@@ -213,8 +213,11 @@ pub struct PublishedFileDetails {
     pub time_updated: u32,
     /// The service's own file-type number for the item.
     ///
-    /// The enum that names these values is outside the approved schema closure, so this codec carries the
-    /// number and no caller may translate it into a meaning by guessing.
+    /// The locked schema names this field but not the values it carries. The owner approved reading them
+    /// through this SDK's published `WorkshopContentType` vocabulary on 2026-09-25 (the same one-based
+    /// numbering a content-type filter and a read share), so the codec still carries the number and the
+    /// *mapping* lives in one place: `WorkshopContentType::from_number`, which refuses any number it does
+    /// not name.
     pub file_type: u32,
     /// The item's tags, when the service reports them.
     pub tags: Vec<String>,
