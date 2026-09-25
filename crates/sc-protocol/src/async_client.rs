@@ -1646,6 +1646,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     }
 
     /// Logs into the CM using an access token obtained from the Authentication service.
+    ///
+    /// The token is only ever obtained from a persistent auth session ([`SessionPersistence::Persistent`] on
+    /// `BeginAuthSessionViaCredentials`), and Steam pairs the two: the reference client sends the same
+    /// remember-password value it used for the auth session, and its sample states that a persistent session
+    /// "must" be matched here for the token logon to work correctly. Sending `false` next to a persistent
+    /// session is the one combination the reference never produces.
     pub async fn access_token_logon(
         &mut self,
         account_name: &str,
@@ -1660,7 +1666,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             cell_id,
             access_token: Some(access_token),
             machine_id,
-            should_remember_password: Some(false),
+            should_remember_password: Some(true),
             client_language: Some("english".to_owned()),
             supports_rate_limit_response: Some(true),
             ..super::ProtoClientLogon::anonymous(protocol_version)
@@ -5410,6 +5416,9 @@ mod tests {
             assert_eq!(logon.client_package_version, Some(1771));
             assert_eq!(logon.client_os_type, Some((-184_i32) as u32));
             assert_eq!(logon.supports_rate_limit_response, Some(true));
+            // The auth session that issued this token was persistent, and the reference keeps the two in step;
+            // a mismatch is the one logon shape neither the sample nor the downloader ever sends.
+            assert_eq!(logon.should_remember_password, Some(true));
             assert!(logon.access_token.is_some());
             assert!(logon.machine_id.is_some());
 
