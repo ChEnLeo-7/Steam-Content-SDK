@@ -735,7 +735,6 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * three-argument form (the conformance harness does) still compiles.
      */
     @JvmOverloads
-    @JvmOverloads
     fun startDownload(
         appId: Long,
         depotId: Long,
