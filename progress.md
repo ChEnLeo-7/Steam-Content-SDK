@@ -1,5 +1,8 @@
 # Steam Content SDK Progress
 
+> **换 session / 换 Agent 先读 [`docs/AGENT_HANDOVER.md`](docs/AGENT_HANDOVER.md)**: current state, the
+> latest campaign's changes, and the next steps in one place. This file is the evidence log.
+
 The complete dependency-ordered unattended queue is
 [`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md). This file records current evidence and
 the next executable slice; the TODO document records every remaining phase and exit gate, and

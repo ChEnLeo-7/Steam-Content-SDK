@@ -255,3 +255,32 @@ One arm stays POSIX-only and says so instead of pretending: the static-archive c
 `sc_*` definitions through `nm`, and a COFF archive next to Rust's Windows system libraries has no
 equivalent in that form (`SC_WIN_ABI_STATIC=SKIPPED`). The dynamic export table, which is what a C host
 actually links against, is checked in full.
+
+## The SDK-only AAR loop and the device reading channel (2026-09-25)
+
+The Android campaign settled into a loop that does not touch the app's Kotlin unless the app must change:
+rebuild the AAR on the worker, copy it back, bump the pin, rebuild the APK, install with `adb install -r`,
+and read logcat. The exact commands, and the log lines each step must produce, are in
+[`AGENT_HANDOVER.md`](AGENT_HANDOVER.md) §6; what follows is what this loop taught about the *reading* side.
+
+- **The app's own files are unreadable from this LXC.** The application is not debuggable, so `run-as` is
+  unavailable and the internal storage that holds the SDK's staging, journal, and published tree cannot be
+  listed. Anything that has to be *read* must reach logcat, which is why
+  `SteamContentSdkSessionBackend.record()` mirrors every session stage to `Log.i` and why the SDK's
+  `lastError()` text is carried into the classification line (`8d23de4`, `61655ae`). A build from before
+  those commits shows only `attempt failure class=<n> stage=restore`.
+- **`adb shell pm clear` is destructive here.** It wipes the encrypted credential store, so the operator must
+  sign in again; it was run twice early in this campaign and caused most of the confusion about login reuse.
+  Use `adb install -r`, which preserves data.
+- **A device reading can be driven without the operator** once a session is stored: force-stop, relaunch with
+  `monkey`, and tap the first card's download button. On this device (1080×2160) the button sits at
+  `adb shell input tap 315 1015`; the SDK's own download diagnostics are in the `WallHubDownload` tag.
+- **Confirm the pin reached the device** by hashing `lib/arm64-v8a/libsc_content_ffi.so` out of the APK and
+  out of the AAR before trusting any reading.
+- **A stall is not a failure.** The download worker logs `Worker result SUCCESS` to WorkManager's tag, so the
+  end of a run is read there (`WM-WorkerWrapper`) or in the app's own *completed* list, not from the absence
+  of new `WallHubDownload` lines.
+- **The live harness gained `session-abi-restore-token`** so the restore half can be probed from this LXC with
+  a token file (`--account`, `--token`, optional `--transport steam3|wss`) and no password prompt. A synthetic
+  JWT of any length answers `cause=RemoteResult (result=Some(5))`; a closed connection instead points at the
+  payload or the logon shape rather than at the credential.
