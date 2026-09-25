@@ -633,6 +633,21 @@ pub struct ManifestFile {
     pub chunks: Vec<ManifestChunk>,
 }
 
+/// The depot-file flag a manifest sets on an entry that describes a directory rather than content.
+///
+/// Steam's own `EDepotFileFlag` numbers it 64, and a real manifest states one entry per directory as well as
+/// one per file. Such an entry carries no chunks and no size, so it contributes nothing to a download - but it
+/// must not be *published* as a file either, because the path it names is a directory the run's own files
+/// already created.
+pub const DEPOT_FILE_FLAG_DIRECTORY: u32 = 64;
+
+impl ManifestFile {
+    /// Returns whether this entry describes a directory rather than content.
+    pub const fn is_directory(&self) -> bool {
+        self.flags & DEPOT_FILE_FLAG_DIRECTORY != 0
+    }
+}
+
 /// A parsed, versioned depot manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DepotManifest {

@@ -903,11 +903,31 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         }
         drop(sinks);
         phase(&mut task, TaskState::Committing);
-        let total_files = u32::try_from(published.len()).unwrap_or(u32::MAX);
-        let already_committed =
-            u32::try_from(published.iter().filter(|done| **done).count()).unwrap_or(u32::MAX);
+        // A manifest states one entry per directory as well as one per file, and a directory entry is not
+        // published: the path it names is a directory the content entries below it already created, so
+        // publishing it would meet that directory and refuse the whole run. The reference filters the same
+        // entries for the same reason, and the count the run reports counts content only.
+        let content_files: Vec<(usize, &ManifestFile)> = request
+            .plan
+            .manifest
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.is_directory())
+            .collect();
+        let total_files = u32::try_from(content_files.len()).unwrap_or(u32::MAX);
+        let already_committed = u32::try_from(
+            published
+                .iter()
+                .enumerate()
+                .filter(|(index, done)| {
+                    **done && !request.plan.manifest.files[*index].is_directory()
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let mut published_now = 0_u32;
-        for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
+        for (file_index, file) in content_files {
             if published[file_index] {
                 continue;
             }
@@ -926,6 +946,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 return Err(DownloadError::PartialCommit {
                     published_files: committed,
                     total_files,
+                    file_index,
                     cause: Box::new(cause),
                 });
             }
@@ -1565,6 +1586,8 @@ pub enum DownloadError {
     PartialCommit {
         published_files: u32,
         total_files: u32,
+        /// Position in the manifest of the file that could not be published.
+        file_index: u32,
         cause: Box<StorageError>,
     },
 }
@@ -1577,10 +1600,12 @@ impl fmt::Display for DownloadError {
             Self::PartialCommit {
                 published_files,
                 total_files,
+                file_index,
                 cause,
             } => write!(
                 formatter,
-                "download committed {published_files} of {total_files} files before publication stopped: {cause}"
+                "download committed {published_files} of {total_files} files before publication stopped on \
+                 manifest file {file_index}: {cause}"
             ),
             Self::Decode(error) => error.fmt(formatter),
             Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
@@ -1670,7 +1695,7 @@ mod tests {
     use super::*;
     use sc_depot::adler32_checksum;
     use sc_storage::{AvailableSpace, FileSink, FileSource, FileStorage};
-    use sc_types::{AppId, ChunkCompression, DepotId, ManifestId};
+    use sc_types::{AppId, ChunkCompression, DepotId, ManifestId, DEPOT_FILE_FLAG_DIRECTORY};
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -1764,6 +1789,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_manifest_directory_entry_is_not_published_as_a_file() {
+        // A real manifest states one entry per directory beside one per file, with the directory flag set and
+        // no content. The run creates those directories by publishing the files below them, so publishing the
+        // entry itself meets a directory where it wants a file and stops the whole publication - which a device
+        // reading reported as `storage path is unsafe` after 108 of 886 files.
+        let root = root();
+        let (manifest, mut source) = fixture();
+        let mut files = manifest.files.clone();
+        files.push(ManifestFile {
+            path: RelativePath::new("nested").unwrap(),
+            size: 0,
+            flags: DEPOT_FILE_FLAG_DIRECTORY,
+            chunks: Vec::new(),
+        });
+        let manifest =
+            DepotManifest::new(AppId::new(1), DepotId::new(2), ManifestId::new(3), files);
+        let request = request(&root, manifest);
+        let storage = FileStorage::new(&root).unwrap();
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let result = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .expect("a directory entry must not stop publication");
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        assert!(root.join("output/nested/two.txt").is_file());
+        // The entry named a directory that the file below it already created, so the run leaves a directory.
+        assert!(root.join("output/nested").is_dir());
+        let _ = fs::remove_dir_all(root);
     }
 
     fn request(root: &Path, manifest: DepotManifest) -> DownloadRequest {
