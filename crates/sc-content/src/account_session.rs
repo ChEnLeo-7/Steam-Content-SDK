@@ -1497,8 +1497,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             if !mandates_https {
                 schemes.push(sc_cdn::CandidateScheme::Http);
             }
+            // The request authority is the record's vhost when it states a usable one; the token is still
+            // requested for the record's own host.
+            let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
             let (token, expiry) = stop_on!(
-                client.get_cdn_auth_token(app_id, depot_id, &host).await,
+                client
+                    .get_cdn_auth_token(app_id, depot_id, target.token_host)
+                    .await,
                 AccountContentProbeStage::PicsAccessToken
             );
             // A cross-check may substitute a token the pinned reference obtained for this exact node, so a
@@ -1531,18 +1536,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         format!("{id}-http")
                     }
                 };
-                let Ok(candidate) = sc_cdn::CdnCandidate::new(
-                    label.clone(),
-                    host.clone(),
-                    "",
+                let Some((candidate, authorization)) = target.candidate(
+                    &label,
                     u32::try_from(index).unwrap_or(u32::MAX),
-                )
-                .map(|candidate| candidate.with_scheme(scheme)) else {
-                    continue;
-                };
-                let Ok(authorization) =
-                    sc_cdn::CandidateAuthorization::new(label, Some(secret.clone()), Some(expiry))
-                else {
+                    scheme,
+                    secret.clone(),
+                    expiry,
+                ) else {
                     continue;
                 };
                 let matches_reference = matches!(
@@ -2323,7 +2323,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
                 continue;
             };
-            let (token, expiry) = match client.get_cdn_auth_token(app_id, depot_id, &host).await {
+            // The request authority is the record's vhost when it states a usable one; the token is still
+            // requested for the record's own host.
+            let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
+            let (token, expiry) = match client
+                .get_cdn_auth_token(app_id, depot_id, target.token_host)
+                .await
+            {
                 Ok(value) => value,
                 Err(error) => {
                     return Err(Failure {
@@ -2353,18 +2359,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
                     sc_cdn::CandidateScheme::Http => format!("cdn-{index}-http"),
                 };
-                let Ok(candidate) = sc_cdn::CdnCandidate::new(
-                    label.clone(),
-                    host.clone(),
-                    "",
+                let Some((candidate, authorization)) = target.candidate(
+                    &label,
                     u32::try_from(index).unwrap_or(u32::MAX),
-                )
-                .map(|candidate| candidate.with_scheme(scheme)) else {
-                    continue;
-                };
-                let Ok(authorization) =
-                    sc_cdn::CandidateAuthorization::new(label, Some(secret.clone()), Some(expiry))
-                else {
+                    scheme,
+                    secret.clone(),
+                    expiry,
+                ) else {
                     continue;
                 };
                 candidates.push(candidate);
@@ -4831,6 +4832,57 @@ fn eligible_content_server_indices(
     ((0..servers.len()).collect(), Some(fallback))
 }
 
+/// The two names one ContentServerDirectory record contributes to a CDN request.
+///
+/// Valve's records carry a `host` and sometimes a `vhost`. The CDN routes on the `vhost`, so a record that
+/// states a non-empty, usable one is *requested* through it - that is the authority the request URL is built
+/// from, which is what the pinned references do - while the CDN auth token is still requested for the
+/// record's own `host`, because the token is issued per host. A record that states no `vhost`, or states a
+/// name the candidate's own host validation rejects, falls back to its `host` for the request authority.
+/// The `sc-services` content-access handoff prefers the `vhost` the same way.
+struct CdnRequestTarget<'a> {
+    /// The record's own host: the name `GetCDNAuthToken` is requested for.
+    token_host: &'a str,
+    /// The request authority: the record's usable `vhost`, otherwise its `host`.
+    authority: &'a str,
+}
+
+impl<'a> CdnRequestTarget<'a> {
+    /// Resolves one record's request target, preferring a non-empty, usable `vhost`.
+    ///
+    /// Usability is exactly the host validation a candidate is built with, so the authority chosen here and
+    /// the candidate built from it cannot disagree about what a usable name is.
+    fn for_record(host: &'a str, vhost: Option<&'a str>) -> Self {
+        Self {
+            token_host: host,
+            authority: vhost
+                .filter(|value| !value.is_empty())
+                .filter(|value| sc_cdn::CdnCandidate::new("vhost", *value, "", 0).is_ok())
+                .unwrap_or(host),
+        }
+    }
+
+    /// Builds the candidate and its authorization over [`Self::authority`].
+    ///
+    /// Returns `None` when the chosen authority or the label is not usable, which is the same outcome the
+    /// callers had before: an unusable record contributes no candidate rather than an unvalidated name.
+    fn candidate(
+        &self,
+        label: &str,
+        rank: u32,
+        scheme: sc_cdn::CandidateScheme,
+        secret: sc_cdn::Secret,
+        expiry: u32,
+    ) -> Option<(sc_cdn::CdnCandidate, sc_cdn::CandidateAuthorization)> {
+        let candidate = sc_cdn::CdnCandidate::new(label, self.authority, "", rank)
+            .ok()?
+            .with_scheme(scheme);
+        let authorization =
+            sc_cdn::CandidateAuthorization::new(label, Some(secret), Some(expiry)).ok()?;
+        Some((candidate, authorization))
+    }
+}
+
 /// The session-level error that stands for one probe cause.
 ///
 /// A transport cause stays transport-shaped so a Workshop caller still sees a retryable failure; everything
@@ -5541,6 +5593,48 @@ mod tests {
         let (indices, fallback) = eligible_content_server_indices(&[], 7);
         assert!(indices.is_empty());
         assert_eq!(fallback, None);
+    }
+
+    #[test]
+    fn a_record_with_a_vhost_requests_through_it_and_tokens_its_host() {
+        // Valve's records carry both names. The CDN routes on the vhost, so the candidate's request authority
+        // is the vhost, while the CDN auth token is still requested for the record's own host. Synthetic
+        // names only; a build that reverted the authority to the host fails the candidate assertion.
+        let target = CdnRequestTarget::for_record("host.example", Some("vhost.example"));
+        assert_eq!(target.token_host, "host.example");
+        assert_eq!(target.authority, "vhost.example");
+        let (candidate, authorization) = target
+            .candidate(
+                "cdn-0-https",
+                0,
+                sc_cdn::CandidateScheme::Https,
+                sc_cdn::Secret::new("synthetic-token").expect("secret"),
+                99,
+            )
+            .expect("candidate");
+        assert_eq!(candidate.host(), "vhost.example");
+        assert_eq!(authorization.candidate_id(), "cdn-0-https");
+    }
+
+    #[test]
+    fn a_record_without_a_usable_vhost_falls_back_to_its_host() {
+        // No vhost, an empty one, and one the candidate's own host validation refuses all keep the record's
+        // host as the request authority, and the token is requested for that same host.
+        for vhost in [None, Some(""), Some("not a host"), Some("localhost")] {
+            let target = CdnRequestTarget::for_record("host.example", vhost);
+            assert_eq!(target.token_host, "host.example");
+            assert_eq!(target.authority, "host.example", "vhost {vhost:?}");
+            let (candidate, _) = target
+                .candidate(
+                    "cdn-0-https",
+                    0,
+                    sc_cdn::CandidateScheme::Https,
+                    sc_cdn::Secret::new("synthetic-token").expect("secret"),
+                    99,
+                )
+                .expect("candidate");
+            assert_eq!(candidate.host(), "host.example");
+        }
     }
 
     #[test]
