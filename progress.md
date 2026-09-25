@@ -3342,3 +3342,70 @@ the video play action that gates the Range arm), and the same tags on a search r
 Still open, and now with a way to see it: the CM detail read answered "Steam CM did not return this Workshop
 item" again on this build. That path is a record-level absence or refusal, not a tag decode, so the next
 reading names the SDK's own typed failure - the adapter now logs the message it used to swallow.
+
+### CD5f: The Tag Fix Landed, And The Range Arm Was Reached (2026-09-25, AAR 0.1.38)
+
+`AAR 0.1.38` (from `5f2dc5e`, the tag-record fix) + application `32d3fa9` were installed and every surface read
+again. The whole board changed, and two readings went the other way.
+
+**Fixed and read back on the device.**
+
+* The personal lists carry their own tags and types now. The page diagnostic reads
+  `workshop page rows=16 collection=FAVORITES first-id=2905017768 first-type=WEB first-size=651461388
+  first-tag-count=8 first-content-type=0 first-tags=[Web, Anime, Wallpaper, Audio responsive, Customizable,
+  Dynamic resolution, Approved, Everyone]` and `collection=SUBSCRIPTIONS ... first-type=SCENE ... first-tags=[Scene,
+  Landscape, Wallpaper, Audio responsive, Customizable, 3840 x 2160, Everyone, Approved]`. Every Library card
+  shows a real badge (网站 / 场景 / 视频) where arm A showed types and arm B showed only 壁纸.
+* The CM detail read resolves again: item `3723118336` opened with its title, preview, 简介 and author. The
+  earlier "Steam CM did not return this Workshop item" was the tag decode: a details response whose item carried
+  tags decoded them into control-character strings, so the read failed for exactly the items that had tags - which
+  is why it looked intermittent.
+* `first-content-type=0` on both rows: the service states no file type for this account's personal rows, so the
+  Library type comes from the tags alone. The ordinal fallback the adapter carries is inert for these items.
+
+**The Range arm is served by the SDK, and then fails inside the SDK.** The Library's video play action now
+appears (it needs the type), and tapping it reaches the SDK's range path:
+
+```text
+I/SteamVideoStream: playback served by=steam-content-sdk app=431960 depot=431960
+```
+
+That line is logged after `resolveWorkshop` and `manifestFiles` both succeeded, so the item resolved to its App,
+depot, and manifest and the manifest listed a streamable file. The stream open then failed, and the retry failed
+at a different stage:
+
+| Attempt | Reading |
+| --- | --- |
+| first | `depot_access_denied: content resolution failed at manifest_request_code` |
+| retry | `content resolution failed at workshop_details` |
+
+Two SDK-side causes are visible in the code, and the readings above name the stages that produce them:
+
+1. **The resolution chain still reads details unscoped.** `resolve_workshop_content` calls
+   `self.workshop().details(item)` (`crates/sc-content/src/lib.rs:2216`), so the chain that learns the item's App
+   asks the same unscoped question CD5c named. Fixing the app's detail page (`sc_workshop_details_in_app`) did not
+   touch it, and that is the stage the retry died at.
+2. **Nothing on the resolution path is reusable.** `open_content_range_stream` resolves the App/depot identity
+   with the same `ContentResolver` the caller just used (`crates/sc-content-ffi/src/lib.rs:1776`,
+   `session_download.rs:59`), and that resolver holds no cache, so the range open asks for a manifest request code
+   again. The first attempt's stage is exactly that call. Whether the service declined the second code because of
+   its own pacing is **not** established here - the reading is the stage, the empty-code characterisation
+   (`async_client.rs:1802` filters a zero code into `InvalidManifestRequestCode`), and the timing.
+
+**A reading that was wrong before, and the line that shows it.** The adapter now logs the typed failure it used to
+swallow, and the third personal read fails:
+
+```text
+W/WallHubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+```
+
+That is the Voted collection (its count stays 0). CD5a recorded the Voted list as "served but empty"; an empty
+contract answer cannot distinguish a failed read from an empty list, and with the failure visible it was a failed
+read all along. The selector and the ordinal are still the ones the owner-approved schema route names, so this is
+a read to fix, not a mapping to change.
+
+**Two observations about the environment.** The playback path needs the "SteamKit 在线分块播放" toggle, which
+defaults to off and was turned on for this reading (its label still names SteamKit although the implementation is
+the SDK's - a user-visible string to rename). And the first resolution took about two minutes
+(`content session reused=true` at 16:58:51 to `playback served` at 17:00:53), which is slower than the same
+item's download path was.
