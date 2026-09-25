@@ -11,14 +11,13 @@ use sc_content_ffi::{
     ScEngineInfo, ScEngineSettings, ScSessionCapabilities, ScSessionChallenge, ScSessionEvent,
     ScStatus,
 };
-use sc_runtime::EngineOptions;
-use sc_protocol::{
-    AsyncCmChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
-    AsyncWssChannel, AsyncWssChannelConfig, CmClientConfig, CmDiscovery, CmDirectoryLimits,
-    CmTransport, DiscoveryConnectPolicy, Steam3ChannelConfig, AsyncSteam3TcpChannel,
-    TcpEnvelopeLimits,
-};
 use sc_protocol::{fetch_cm_directory, AsyncCmDirectoryConfig};
+use sc_protocol::{
+    AsyncCmChannel, AsyncSteam3TcpChannel, AsyncTcpChannelConfig, AsyncTlsTcpChannelConfig,
+    AsyncWssChannel, AsyncWssChannelConfig, CmClientConfig, CmDirectoryLimits, CmDiscovery,
+    CmTransport, DiscoveryConnectPolicy, Steam3ChannelConfig, TcpEnvelopeLimits,
+};
+use sc_runtime::EngineOptions;
 use sc_session::SecretText;
 use std::env;
 use std::fs;
@@ -49,7 +48,9 @@ const DIAGNOSIS_TARGET_APP_ID: u32 = 431_960;
 const DIAGNOSIS_PUBLIC_APP_ID: u32 = 480;
 
 enum Mode {
-    Anonymous { transport: Transport },
+    Anonymous {
+        transport: Transport,
+    },
     Account {
         account: String,
         transport: Transport,
@@ -61,15 +62,29 @@ enum Mode {
         roots: RootCertStore,
     },
     /// Exercises the SDK-owned session bootstrap: the harness supplies only trust roots and a transport.
-    Bootstrap { transport: Transport },
+    Bootstrap {
+        transport: Transport,
+    },
     /// Drives the session family through the exported C ABI, anonymously.
     SessionAbiAnonymous,
     /// Drives the session family through the exported C ABI with a real account.
-    SessionAbiAccount { account: String },
+    SessionAbiAccount {
+        account: String,
+    },
     /// Logs on, then restores a second session from the token the SDK retained, in one process.
-    SessionAbiRestore { account: String },
+    SessionAbiRestore {
+        account: String,
+    },
+    /// Restores from a token read out of a local file, which is how the restore half is exercised alone.
+    SessionAbiRestoreToken {
+        account: String,
+        token_path: String,
+        transport: u32,
+    },
     /// Drives the session family through the ABI using a host-supplied CM route instead of discovery.
-    SessionAbiRoute { transport: Transport },
+    SessionAbiRoute {
+        transport: Transport,
+    },
     /// Logs in locally and downloads one depot through the ABI, then prints the published tree.
     SessionAbiDownload {
         account: String,
@@ -96,8 +111,12 @@ enum AccountProbe {
     WorkshopResolution,
     PublishedFileDetails,
     PublishedFileSearch,
-    PublishedFileUserFiles { steam_id: Option<u64> },
-    WorkshopSmoke { steam_id: Option<u64> },
+    PublishedFileUserFiles {
+        steam_id: Option<u64>,
+    },
+    WorkshopSmoke {
+        steam_id: Option<u64>,
+    },
     AccountIdentity,
     PicsDiagnosis,
     /// Resolves an App/Depot into an operational target, which is what a download needs.
@@ -110,7 +129,9 @@ enum AccountProbe {
         manifest_id: Option<u64>,
     },
     /// Resolves a Workshop item to the content identity the download family consumes.
-    ResolveWorkshop { item_id: u64 },
+    ResolveWorkshop {
+        item_id: u64,
+    },
     SessionLiveness,
     PicsEmesgProbe,
 }
@@ -151,7 +172,6 @@ impl Transport {
             Self::WebSocket => CmTransport::WebSocket,
         }
     }
-
 }
 
 #[tokio::main]
@@ -169,7 +189,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await
             }
-            Transport::WebSocket => run_anonymous(wss_channel(roots.clone())?, transport, roots).await,
+            Transport::WebSocket => {
+                run_anonymous(wss_channel(roots.clone())?, transport, roots).await
+            }
         },
         Mode::Bootstrap { transport } => run_bootstrap_anonymous(transport, &roots_path).await,
         Mode::SessionAbiAnonymous => run_session_abi_anonymous(&roots_path).await,
@@ -201,9 +223,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
         }
         Mode::SessionAbiAccount { account } => run_session_abi_account(&account, &roots_path).await,
-        Mode::SessionAbiRestore { account } => {
-            run_session_abi_restore(&account, &roots_path).await
-        }
+        Mode::SessionAbiRestore { account } => run_session_abi_restore(&account, &roots_path).await,
+        Mode::SessionAbiRestoreToken {
+            account,
+            token_path,
+            transport,
+        } => run_session_abi_restore_token(&account, &token_path, &roots_path, transport).await,
         Mode::Account {
             account,
             transport,
@@ -329,6 +354,36 @@ fn parse_mode() -> Result<Mode, Box<dyn std::error::Error>> {
                 return Err("account name is invalid".into());
             }
             Mode::SessionAbiRestore { account }
+        }
+        Some("session-abi-restore-token") => {
+            let mut account = None;
+            let mut token_path = None;
+            let mut transport = 0_u32;
+            while let Some(flag) = arguments.next() {
+                let value = arguments.next().ok_or("a flag needs a value")?;
+                match flag.as_str() {
+                    "--account" => account = Some(value),
+                    "--token" => token_path = Some(value),
+                    "--transport" => {
+                        transport = match value.as_str() {
+                            "steam3" | "tcp" => 0,
+                            "websocket" | "wss" => 1,
+                            other => return Err(format!("unknown transport: {other}").into()),
+                        }
+                    }
+                    other => return Err(format!("unexpected argument: {other}").into()),
+                }
+            }
+            let account = account.ok_or("session-abi-restore-token requires --account <name>")?;
+            if account.is_empty() || account.chars().any(char::is_control) {
+                return Err("account name is invalid".into());
+            }
+            Mode::SessionAbiRestoreToken {
+                account,
+                token_path: token_path
+                    .ok_or("session-abi-restore-token requires --token <file>")?,
+                transport,
+            }
         }
         Some("bootstrap-anonymous") => {
             let transport = parse_transport(&mut arguments)?;
@@ -780,9 +835,7 @@ fn tcp_config() -> AsyncTcpChannelConfig {
     }
 }
 
-fn wss_channel(
-    roots: RootCertStore,
-) -> Result<AsyncWssChannel, Box<dyn std::error::Error>> {
+fn wss_channel(roots: RootCertStore) -> Result<AsyncWssChannel, Box<dyn std::error::Error>> {
     let tls_config = tls_config(roots)?;
     Ok(AsyncWssChannel::new(AsyncWssChannelConfig::new(
         tls_config,
@@ -806,10 +859,7 @@ async fn discover_cm(
 ) -> Result<CmDiscovery, Box<dyn std::error::Error>> {
     let directory = fetch_cm_directory(
         0,
-        AsyncCmDirectoryConfig::new(
-            tls_config(roots.clone())?,
-            CmDirectoryLimits::default(),
-        )?,
+        AsyncCmDirectoryConfig::new(tls_config(roots.clone())?, CmDirectoryLimits::default())?,
     )
     .await?;
     println!(
@@ -852,7 +902,8 @@ async fn run_anonymous<C: AsyncCmChannel>(
             .map_err(|_| "anonymous CM connect timed out")??;
             client.send_client_hello(PROTOCOL_VERSION).await?;
             let endpoint = connected.endpoint().clone();
-            match tokio::time::timeout(PASS_TIMEOUT, client.anonymous_logon(PROTOCOL_VERSION)).await {
+            match tokio::time::timeout(PASS_TIMEOUT, client.anonymous_logon(PROTOCOL_VERSION)).await
+            {
                 Ok(Ok(result)) => {
                     connected_endpoint = Some(endpoint);
                     logon = Some(result);
@@ -897,12 +948,7 @@ async fn run_anonymous<C: AsyncCmChannel>(
             .map_err(|_| "anonymous CM heartbeat response timed out")??;
         let heartbeat_count = messages
             .iter()
-            .filter(|message| {
-                matches!(
-                    message.routed,
-                    sc_protocol::RouteOutcome::Heartbeat { .. }
-                )
-            })
+            .filter(|message| matches!(message.routed, sc_protocol::RouteOutcome::Heartbeat { .. }))
             .count();
         println!(
             "SC_ANONYMOUS_CM_HEARTBEAT pass={pass} messages={} heartbeat_responses={heartbeat_count}",
@@ -944,11 +990,7 @@ async fn run_workshop_metadata(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("/sharedfiles/filedetails/?id={item_id}");
     let mut channel = sc_protocol::AsyncTlsTcpChannel::new(tls_config(roots)?)?;
-    let endpoint = sc_protocol::CmEndpoint::new(
-        "steamcommunity.com",
-        443,
-        CmTransport::Tcp,
-    )?;
+    let endpoint = sc_protocol::CmEndpoint::new("steamcommunity.com", 443, CmTransport::Tcp)?;
     channel.connect(&endpoint).await?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: steamcommunity.com\r\nAccept: text/html\r\nConnection: close\r\nUser-Agent: steam-content-sdk/0.1\r\n\r\n"
@@ -1219,16 +1261,19 @@ fn service_wait_line<C: AsyncCmChannel + 'static>(
         None => "holder=none".to_owned(),
     };
     match provider.service_wait_progress().lock() {
-        Ok(progress) => format!(
-            "method={:?} stage={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
-            progress.method,
-            progress.stage,
-            progress.sent,
-            progress.waited_ms,
-            progress.messages,
-            progress.emsg_samples,
-            progress.timed_out
-        ) + " " + &holder,
+        Ok(progress) => {
+            format!(
+                "method={:?} stage={:?} sent={} waited_ms={} messages={} emsgs={:?} timed_out={}",
+                progress.method,
+                progress.stage,
+                progress.sent,
+                progress.waited_ms,
+                progress.messages,
+                progress.emsg_samples,
+                progress.timed_out
+            ) + " "
+                + &holder
+        }
         Err(_) => "unavailable=true".to_owned(),
     }
 }
@@ -1410,7 +1455,9 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     if let Err(error) = result {
         let _ = provider.logout().await;
         drain_account_events(&mut events);
-        return Err(format!("account authentication failed after {attempt} attempts: {error}").into());
+        return Err(
+            format!("account authentication failed after {attempt} attempts: {error}").into(),
+        );
     }
     if let Some(challenge_id) = drain_account_events(&mut events) {
         let answer = read_hidden_secret("Steam Guard answer (local only): ")?;
@@ -1450,7 +1497,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 // it runs, so a slow one is what a probe step waits behind.
                 let maintain_started = std::time::Instant::now();
                 let maintained = provider.maintain(AutoReconnectPolicy::Enabled).await;
-                let maintain_ms = u64::try_from(maintain_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let maintain_ms =
+                    u64::try_from(maintain_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if maintain_ms > 1_000 {
                     println!(
                         "SC_MAINTENANCE_SLOW call=maintain step={} elapsed_ms={maintain_ms}",
@@ -1541,7 +1589,11 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             })?;
         println!(
             "SC_PICS_EMESG step=control_before ok={} cause={:?}",
-            before.rounds.first().map(|round| round.succeeded).unwrap_or(false),
+            before
+                .rounds
+                .first()
+                .map(|round| round.succeeded)
+                .unwrap_or(false),
             before.rounds.first().and_then(|round| round.cause),
         );
         let empty = provider.probe_pics_empty_request().await.map_err(|error| {
@@ -1582,7 +1634,11 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             })?;
         println!(
             "SC_PICS_EMESG step=control_after ok={} cause={:?}",
-            after.rounds.first().map(|round| round.succeeded).unwrap_or(false),
+            after
+                .rounds
+                .first()
+                .map(|round| round.succeeded)
+                .unwrap_or(false),
             after.rounds.first().and_then(|round| round.cause),
         );
     }
@@ -1607,13 +1663,11 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .filter(|path| !path.is_empty());
         // An explicit outbound proxy may be configured by the operator. The SDK never reads the
         // environment itself, so the harness parses this and passes the endpoint in.
-        let proxy = std::env::var("SC_CDN_PROXY")
-            .ok()
-            .and_then(|value| {
-                let (host, port) = value.trim().rsplit_once(':')?;
-                let port = port.parse::<u16>().ok()?;
-                (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
-            });
+        let proxy = std::env::var("SC_CDN_PROXY").ok().and_then(|value| {
+            let (host, port) = value.trim().rsplit_once(':')?;
+            let port = port.parse::<u16>().ok()?;
+            (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
+        });
         // One CDN request only, so a run separates "what the request says" from "how many are made".
         let single_attempt = std::env::var("SC_MANIFEST_SINGLE")
             .ok()
@@ -1635,9 +1689,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .as_ref()
                 .map(|(source, token)| (*source, token.as_str())),
             url_out: url_out.as_deref(),
-            proxy: proxy
-                .as_ref()
-                .map(|(host, port)| (host.as_str(), *port)),
+            proxy: proxy.as_ref().map(|(host, port)| (host.as_str(), *port)),
             single_attempt,
         };
         // The depot loop below is the synchronous data plane: while it runs, nothing else drives the socket.
@@ -1809,7 +1861,10 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .with_session_workshop_provider(),
         )?;
         engine.start()?;
-        match engine.resolve_workshop_content(WorkshopId::new(item_id)).await {
+        match engine
+            .resolve_workshop_content(WorkshopId::new(item_id))
+            .await
+        {
             Ok(identity) => println!(
                 "SC_WORKSHOP_CONTENT_OK app={} depot={} manifest={}",
                 u64::from(identity.app_id),
@@ -1849,7 +1904,9 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
                 .await;
             if let Ok(receipt) = &resolution {
-                if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause)).await {
+                if recover_connection(&provider, "workshop", is_transport_cause(receipt.cause))
+                    .await
+                {
                     resolution = provider
                         .probe_workshop_resolution(431_960, WALLPAPER_ENGINE_ITEM)
                         .await;
@@ -2011,7 +2068,8 @@ async fn run_account<C: AsyncCmChannel + 'static>(
         if bounded_step("user_files", &provider, async {
             // The account's own files: the SteamID comes from the caller when given, and otherwise from what
             // the CM said about the account that just signed in.
-            let resolved_steam_id = steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
+            let resolved_steam_id =
+                steam_id.or_else(|| identity.as_ref().and_then(|id| id.steam_id));
             match resolved_steam_id {
                 Some(resolved) => match provider
                     .read_published_file_user_files(
@@ -2125,8 +2183,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
             .await;
         if let Ok(receipt) = &details {
-            if recover_connection(&provider, "published_file_details", is_transport_cause(receipt.cause))
-                .await
+            if recover_connection(
+                &provider,
+                "published_file_details",
+                is_transport_cause(receipt.cause),
+            )
+            .await
             {
                 details = provider
                     .probe_published_file_details(431_960, WALLPAPER_ENGINE_ITEM)
@@ -2149,8 +2211,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
             .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
             .await;
         if let Ok(receipt) = &search {
-            if recover_connection(&provider, "published_file_search", is_transport_cause(receipt.cause))
-                .await
+            if recover_connection(
+                &provider,
+                "published_file_search",
+                is_transport_cause(receipt.cause),
+            )
+            .await
             {
                 search = provider
                     .probe_published_file_search(431_960, SYNTHETIC_QUERY, 1, 8)
@@ -2299,14 +2365,14 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 format_unknown_shapes(&report.unknown_shapes, report.unknown_shape_count),
             );
         } else {
-        let pairs = report
-            .depot_package_ids
-            .iter()
-            .zip(report.depot_ids.iter())
-            .map(|(package, depot)| format!("{package}:{depot}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        println!(
+            let pairs = report
+                .depot_package_ids
+                .iter()
+                .zip(report.depot_ids.iter())
+                .map(|(package, depot)| format!("{package}:{depot}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
             "SC_PACKAGES_LIVE licenses={} packages={} requested={} returned={} buffers={} buffer_bytes={} depotids_sections={} missing_access={} depot_count={} package_depot=[{}] emsgs={} envelopes={}",
             report.license_count,
             report.package_count,
@@ -2457,18 +2523,12 @@ async fn run_account<C: AsyncCmChannel + 'static>(
     );
     let logout_result = provider.logout().await;
     logout_result.map_err(|_| "account logout failed")?;
-    println!(
-        "SC_AUTH_LIVE_OK logged_out=true probe={}",
-        probe.as_str()
-    );
+    println!("SC_AUTH_LIVE_OK logged_out=true probe={}", probe.as_str());
     Ok(())
 }
 
 /// Formats the bounded unmodelled-message shapes as `emsg:count/len/{fields}`.
-fn format_unknown_shapes(
-    shapes: &[sc_protocol::UnknownMessageShape],
-    count: u8,
-) -> String {
+fn format_unknown_shapes(shapes: &[sc_protocol::UnknownMessageShape], count: u8) -> String {
     shapes
         .iter()
         .take(usize::from(count))
@@ -2593,7 +2653,9 @@ mod console_echo {
             let handle = GetStdHandle(STD_INPUT_HANDLE);
             let mut mode = 0_u32;
             if handle.is_null() || GetConsoleMode(handle, &mut mode) == 0 {
-                return Err("this console has no readable input mode; run the harness in a terminal".into());
+                return Err(
+                    "this console has no readable input mode; run the harness in a terminal".into(),
+                );
             }
             if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
                 return Err("failed to disable terminal echo".into());
@@ -2631,13 +2693,23 @@ fn abi_settings(
     session_mode: u32,
     event_capacity: u32,
 ) -> ScEngineSettings {
+    abi_settings_with_transport(trust_roots_pem, session_mode, event_capacity, 0)
+}
+
+/// [`abi_settings`] with an explicit transport, so a probe can name the channel it uses.
+fn abi_settings_with_transport(
+    trust_roots_pem: &[u8],
+    session_mode: u32,
+    event_capacity: u32,
+    transport: u32,
+) -> ScEngineSettings {
     ScEngineSettings {
         struct_size: std::mem::size_of::<ScEngineSettings>() as u32,
         event_capacity,
         trust_roots_pem: trust_roots_pem.as_ptr(),
         trust_roots_length: trust_roots_pem.len(),
         session_mode,
-        transport: 0,
+        transport,
         protocol_version: 0,
         connect_attempts: 0,
         connect_timeout_ms: 0,
@@ -2666,11 +2738,24 @@ unsafe fn abi_open_engine(
     trust_roots_pem: &[u8],
     session_mode: u32,
 ) -> Result<(u64, u64, u64), Box<dyn std::error::Error>> {
-    let settings = abi_settings(trust_roots_pem, session_mode, 64);
+    abi_open_engine_with_transport(trust_roots_pem, session_mode, 0)
+}
+
+/// [`abi_open_engine`] with an explicit transport, so a probe can name the channel it uses.
+unsafe fn abi_open_engine_with_transport(
+    trust_roots_pem: &[u8],
+    session_mode: u32,
+    transport: u32,
+) -> Result<(u64, u64, u64), Box<dyn std::error::Error>> {
+    let settings = abi_settings_with_transport(trust_roots_pem, session_mode, 64, transport);
     let mut engine = 0_u64;
     let status = sc_content_ffi::sc_engine_create_with_settings(&settings, &mut engine);
     if status != ScStatus::Ok {
-        return Err(format!("engine creation failed: {status:?} ({})", abi_library_error()).into());
+        return Err(format!(
+            "engine creation failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
     }
     let mut info = ScEngineInfo {
         struct_size: std::mem::size_of::<ScEngineInfo>() as u32,
@@ -2683,7 +2768,11 @@ unsafe fn abi_open_engine(
     let mut session = 0_u64;
     let status = sc_content_ffi::sc_session_create(engine, &mut session);
     if status != ScStatus::Ok {
-        return Err(format!("session creation failed: {status:?} ({})", abi_library_error()).into());
+        return Err(format!(
+            "session creation failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
     }
     let mut capabilities = ScSessionCapabilities {
         struct_size: std::mem::size_of::<ScSessionCapabilities>() as u32,
@@ -2691,7 +2780,11 @@ unsafe fn abi_open_engine(
     };
     let status = sc_content_ffi::sc_session_get_capabilities(session, &mut capabilities);
     if status != ScStatus::Ok {
-        return Err(format!("session capabilities failed: {status:?} ({})", abi_library_error()).into());
+        return Err(format!(
+            "session capabilities failed: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
     }
     println!(
         "SC_SESSION_ABI_ENGINE session_capability={} engine_state={} available={:#x} known={:#x}",
@@ -2735,7 +2828,12 @@ fn abi_last_error(session: u64) -> String {
     let mut buffer = vec![0_u8; 512];
     let mut length = 0_usize;
     let status = unsafe {
-        sc_content_ffi::sc_session_last_error(session, buffer.as_mut_ptr(), buffer.len(), &mut length)
+        sc_content_ffi::sc_session_last_error(
+            session,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut length,
+        )
     };
     if status != ScStatus::Ok {
         return String::new();
@@ -2948,9 +3046,11 @@ async fn run_session_abi_restore(
         )
     };
     if status != ScStatus::Ok {
-        return Err(
-            format!("restore did not start: {status:?} ({})", abi_library_error()).into(),
-        );
+        return Err(format!(
+            "restore did not start: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     abi_wait_for_state(restored, 4, deadline, |kind| {
@@ -2961,6 +3061,60 @@ async fn run_session_abi_restore(
     })?;
     println!("SC_SESSION_ABI_RESTORE_OK state=authenticated");
     let _ = unsafe { sc_content_ffi::sc_session_release(restored) };
+    let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
+    Ok(())
+}
+
+/// Restores a session from a token read out of a local file, without ever prompting for a password.
+///
+/// This is the restore half of the token path on its own, so it can be exercised against Steam with a token
+/// the operator places in a file - including a deliberately unusable one, which is what makes the shape of
+/// Steam's answer readable: an EResult for a token it refused, or a closed connection for one it never
+/// finished reading.
+async fn run_session_abi_restore_token(
+    account: &str,
+    token_path: &str,
+    roots_path: &str,
+    transport: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trust_roots_pem = fs::read(roots_path)?;
+    let token = fs::read_to_string(token_path)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("the token file holds no token".into());
+    }
+    let (engine, session, _available) =
+        unsafe { abi_open_engine_with_transport(&trust_roots_pem, 2, transport)? };
+    let account_bytes = account.as_bytes();
+    let token_bytes = token.as_bytes();
+    println!(
+        "SC_SESSION_ABI_RESTORE_TOKEN_STARTED bytes={} transport={}",
+        token_bytes.len(),
+        transport
+    );
+    let status = unsafe {
+        sc_content_ffi::sc_session_restore(
+            session,
+            account_bytes.as_ptr(),
+            account_bytes.len(),
+            token_bytes.as_ptr(),
+            token_bytes.len(),
+        )
+    };
+    if status != ScStatus::Ok {
+        return Err(format!(
+            "restore did not start: {status:?} ({})",
+            abi_library_error()
+        )
+        .into());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    abi_wait_for_state(session, 4, deadline, |kind| {
+        println!("SC_SESSION_ABI_RESTORE_TOKEN_CHALLENGE kind={kind}");
+        Err("the restore asked for a challenge answer".into())
+    })?;
+    println!("SC_SESSION_ABI_RESTORE_TOKEN_OK state=authenticated");
+    let _ = unsafe { sc_content_ffi::sc_session_release(session) };
     let _ = unsafe { sc_content_ffi::sc_engine_release(engine) };
     Ok(())
 }
@@ -3304,7 +3458,9 @@ fn load_roots(path: &str) -> Result<RootCertStore, Box<dyn std::error::Error>> {
         roots.add(CertificateDer::from(pem))?;
     }
     if roots.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "PEM bundle has no certificates").into());
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "PEM bundle has no certificates").into(),
+        );
     }
     Ok(roots)
 }
@@ -3315,7 +3471,10 @@ fn split_pem_certificates(input: &[u8]) -> Vec<Vec<u8>> {
         .skip(1)
         .filter_map(|part| part.split("-----END CERTIFICATE-----").next())
         .filter_map(|body| {
-            let compact: String = body.chars().filter(|character| !character.is_whitespace()).collect();
+            let compact: String = body
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect();
             STANDARD.decode(compact).ok()
         })
         .collect()

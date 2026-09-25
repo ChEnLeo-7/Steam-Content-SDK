@@ -1652,6 +1652,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     /// remember-password value it used for the auth session, and its sample states that a persistent session
     /// "must" be matched here for the token logon to work correctly. Sending `false` next to a persistent
     /// session is the one combination the reference never produces.
+    ///
+    /// The common header always names an account, even when only the account *name* and the token are known -
+    /// see [`header_steam_id`].
     pub async fn access_token_logon(
         &mut self,
         account_name: &str,
@@ -1675,7 +1678,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             .send_typed_request_with_header(
                 &request,
                 ProtoHeaderFields {
-                    steam_id: steam_id.filter(|value| *value != 0),
+                    steam_id: Some(header_steam_id(steam_id)),
                     client_session_id: Some(0),
                     ..ProtoHeaderFields::default()
                 },
@@ -3078,6 +3081,23 @@ fn merge_pics_product_info(
     aggregate.response_pending = page.response_pending;
     Ok(())
 }
+
+/// The common-header SteamID a logon carries when the account's own id is not known.
+///
+/// The reference never leaves this field out: SteamKit builds the header from the logon details as
+/// `SteamID(AccountID, AccountInstance, Public, Individual)`, whose defaults are account id 0 and the desktop
+/// instance, and that is the value a logon that only knows a name and a token sends. `ClientLogon` has no
+/// account-id field for a token logon to fill, so a logon here would otherwise present a zero SteamID - and a
+/// device reading shows what that costs: the token that authenticates while the header names an account is
+/// answered with `InvalidPassword` when the header names nothing.
+fn header_steam_id(steam_id: Option<u64>) -> u64 {
+    steam_id
+        .filter(|value| *value != 0)
+        .unwrap_or(BLANK_ACCOUNT_STEAM_ID)
+}
+
+/// `SteamID(0, DesktopInstance, Public, Individual)` - the id the reference sends for an unknown account.
+const BLANK_ACCOUNT_STEAM_ID: u64 = 76_561_197_960_265_728;
 
 fn logon_result_from_message(
     message: &super::TypedCmMessage,
@@ -5383,6 +5403,19 @@ mod tests {
             assert_eq!(client.pending_len(), 0);
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn a_token_logon_header_always_names_an_account() {
+        // The reference computes the header SteamID from logon details whose account id defaults to 0, so a
+        // token logon - which has no account id to supply - still names the blank-account individual id
+        // rather than presenting a zero SteamID.
+        assert_eq!(header_steam_id(None), BLANK_ACCOUNT_STEAM_ID);
+        assert_eq!(header_steam_id(Some(0)), BLANK_ACCOUNT_STEAM_ID);
+        assert_eq!(
+            header_steam_id(Some(76_561_198_000_000_001)),
+            76_561_198_000_000_001
+        );
     }
 
     #[tokio::test]
