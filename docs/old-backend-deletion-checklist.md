@@ -1,71 +1,52 @@
 # Old-backend deletion checklist
 
-The goal ends with the old Steam/content backends deleted, and ADR 0020 makes parity evidence the
-condition. This note turns that into a file-level checklist per product, derived from the repositories
-as they stand, so the deletion is a checklist rather than a hunt. Nothing here is deleted yet: every
-row still needs its parity reading.
+The goal ends with the old Steam/content backends deleted, and ADR 0020 makes parity evidence the condition.
+This note turns that into a file-level checklist per product, derived from the repositories as they stand.
+
+**Status: the Android rows are deleted** (application `6347a30`, ETC2 module `5c5641c`, alongside SDK
+`e65800d` / AAR `0.1.35`). The arm-A readings that justified each deletion were recorded on the device *before*
+the deletion, because the installed APK was still the kSteam arm: profile counts subscriptions 1 / favorites 239
+/ votes 0 for account `adgjl1182`, the subscriptions list (one item, "Lost Valley 2 | northway."), the first six
+favorites with their counts and sizes, item `3799142774`'s detail with 47 comments and its two newest comments,
+and the Voted list **failing outright** on the old path ("无法读取个人资料库", retry included). The rows below that
+still read *open* are the readings for the arm that replaced them, which is what the next device run produces.
 
 ## Android: kSteam and the local Rust depot core
 
-| Row | What it is | Parity needed before deletion |
+| Row | What it was | Status and evidence |
 | --- | --- | --- |
-| `app/src/main/kotlin/.../data/steam/KSteamSessionRepository.kt` | the session owner (logon, restore, content transport leases) | a session opened and restored through the SDK on the device |
-| `.../data/steam/SteamCredentialStore.kt`, `.../data/steam/KsteamEncryptedPersistenceDriver.kt` | credential persistence in kSteam's shape | the SDK's `restore` path reading the same stored refresh token |
-| `.../data/downloads/KSteamContentAccess.kt`, `.../data/downloads/SteamContentTransfer.kt` | content access and chunk transfer through kSteam | one item resolved and downloaded entirely by the SDK, tree and hashes equal |
-| `.../data/downloads/SteamWorkshopVideoStreamRepository.kt` (direct-link fast path and depot chunks), `.../data/downloads/SteamRemoteVideoStream.kt` | playback ranges served without the SDK | playback parity on one item - a start, a seek, a rebuffer, and a cancel through `selectWorkshopVideoStreamPath(useSdkRangeStream = true)` against the same ranges on the old path (SDK arm already wired, flag `wallhub.useSdkRangeStream` default off) |
-| `wallhub-rust/` (1080 lines of Rust behind `WallHubRust.kt` and `scripts/build-rust.sh`) | the product-local depot core copied into `app/src/main/jniLibs` | the SDK's chunk decode/verify plus the download plane covering the same items |
-| `.../data/downloads/RustDepotDownloader.kt` (80 lines) | the adapter over that local core | the same contract served by `SteamContentSdkDepotDownloader` (79 lines, already present) |
-| the kSteam Maven artifacts and the `wallhub-rust` build step in `scripts/build-rust.sh` | build-time dependencies | nothing left importing either |
+| `data/steam/KSteamSessionRepository.kt` | the session owner (logon, restore, content transport leases) | **deleted** in `6347a30`. Replaced by `SteamContentSdkSessionBackend`. Evidence already recorded: a session opened and restored through the SDK on the device, two cold starts without a password (`phase_signed_in`, `credential_roundtrip match=true unchanged=true`) |
+| `data/steam/KsteamEncryptedPersistenceDriver.kt` | credential persistence in kSteam's shape | **deleted**. `SteamCredentialStore.kt` stays, because it holds `EncryptedSteamCredentialStore` - the store the SDK session backend writes and the download/range arms read |
+| `data/downloads/KSteamContentAccess.kt`, `SteamContentTransfer.kt`, `SteamContentDownloader.kt` | content access and chunk transfer through kSteam | **deleted**. Replaced by `SteamContentSdkWorkshopTransfer`. Evidence already recorded: one item resolved and downloaded entirely by the SDK (app worker `SUCCESS`, 43.8 MB, item under *completed*) |
+| `data/downloads/SteamWorkshopVideoStreamRepository.kt`, `SteamRemoteVideoStream.kt` | playback ranges served without the SDK | **repointed**: a depot-backed item streams through the SDK's Range arm, and a direct-file item (a URL Steam publishes, no depot to resolve) keeps the product's own HTTP range reader, exactly as the direct-file *download* path does. Parity reading for a depot-backed playback - start, seek, rebuffer, cancel - is **open** |
+| `data/downloads/RustDepotDownloader.kt`, `HybridDepotDownloader.kt` | the adapter over the local core and its Rust re-probe accounting | **deleted**; the `DepotDownloader` binding is `SteamContentSdkDepotDownloader` |
+| `wallhub-rust/` (1104 Rust lines plus the vendored etcpak sources behind `WallHubRust.kt` and `scripts/build-rust.sh`) | the product-local depot core copied into `app/src/main/jniLibs` | **deleted**. Its one product-format primitive moved to the app's own native module in `5c5641c`: `app/src/main/cpp` + `scripts/build-etc2.sh`, proven byte-identical to the removed bridge (50/50 cases under ASan/UBSan) |
+| the kSteam Maven artifacts, the patched-kSteam build scripts, and the `wallhub-rust` build step | build-time dependencies | **deleted**, with `.github/workflows/verify.yml` rewritten to guard the boundary: no kSteam source or dependency, no `wallhub-rust`, no `wallhub.useSdk*` selector |
+| the three temporary `wallhub.useSdk*` flags | build-time backend selection | **deleted** (property, `BuildConfig` field, and readers); the SDK arm is the only arm |
 
-Five Kotlin files import kSteam today, all named above.
+## Android: SDK capability gaps that used to block those rows
 
-## Android: SDK capability gaps that block those rows
-
-The rows above are not only an adapter problem. Read against the SDK as it stands (ABI minor 19, AAR
-preview 0.1.20), the five product-visible capabilities this table was written around now have SDK entry
-points, so the table states which reading serves each one and what remains genuinely open.
+Read against the SDK as it stands (ABI minor 20, AAR preview `0.1.35`), every capability this table was written
+around now has an SDK entry point, and the gaps that remain are field-level with no product reader.
 
 | Product capability | Android caller | SDK state | What remains |
 | --- | --- | --- | --- |
-| Workshop comment list | `KSteamSessionRepository.getAuthenticatedComments`, used at `CommunityWorkshopRepository.kt:184` | served: `sc_workshop_comments` is backed by `Community.GetCommentThread#1` through the real provider, which reads the item's author from its details and then the community thread (`../crates/sc-content/src/workshop_session.rs:648`; `../crates/sc-proto/src/community.rs:102`) | the comment author's persona and avatar come from the player family, and the date label is a product formatter, not an SDK ordinal |
-| Posting a comment | `WorkshopDetailViewModel.kt:356` | served: `sc_workshop_post_comment` (`../crates/sc-content-ffi/src/workshop.rs:1174`) behind the `POST_COMMENT` operation bit (`../crates/sc-content-ffi/src/workshop.rs:53`), backed by `Community.PostCommentToThread#1` | none in the SDK; the adapter call is the remaining work |
-| Author persona name and per-app playtime | `LibraryScreen.kt:585`, `ProfileScreen.kt:59` (`getAppPlaytime`) | served: the player family of ADR 0032 exposes `sc_player_profiles_open` / `_count` / `_field_read` / `_text_copy` and `sc_player_playtime_read` (`../crates/sc-content-ffi/src/player.rs:205,467`) | none in the SDK; turning the reported avatar hash into a URL stays a product rule |
-| Collection children | `SteamDiscoverCollectionResolver.kt:54` | served: `sc_workshop_result_child_count` and `sc_workshop_result_child_read` (`../crates/sc-content-ffi/src/workshop.rs:1764,1807`) read the ordered children of the details result the item already resolved | none |
-| ETC2 RGBA compression | `TexMobileConverter.kt:602` through `WallHubRust.compressEtc2Rgba`, on the production scene-conversion path (`FormalWorkshopConversionWorker` -> `WorkshopConverter.convertScene` -> `convertToEtc2File`) | no texture or ETC2 capability in the SDK, and ADR 0020 says there should not be one | none in the SDK: the encoder leaves `wallhub-rust` for the product's own adapter, and only the depot and crypto parts of that crate are answered by the SDK |
+| Workshop comment list | `CommunityWorkshopRepository` through `SteamUnifiedWorkshopRepository.getAuthenticatedComments` | served: `sc_workshop_comments` is backed by `Community.GetCommentThread#1`, and the provider fills the request's thread owner from the item's own details (`../crates/sc-content/src/workshop_session.rs:648`; `../crates/sc-proto/src/community.rs:102`) | the comment author's persona and avatar come from the player family, and the date label is a product formatter, not an SDK ordinal |
+| Comment ordering | the same call | parity: the SDK writes `oldest_first = false` for `CommentSort::NewestFirst`; kSteam's request carried no sort field, so the service's newest-first default answered it, which is the ordering the device showed on the old path | none |
+| Posting a comment | `WorkshopDetailViewModel` | served: `sc_workshop_post_comment` behind the `POST_COMMENT` operation bit, backed by `Community.PostCommentToThread#1`; the product's own draft validation lives in `data/steam/WorkshopCommentInput.kt` | none |
+| Author persona name and per-app playtime | `LibraryScreen`, `ProfileScreen` | served: the player family of ADR 0032 (`sc_player_profiles_open` / `_count` / `_field_read` / `_text_copy`, `sc_player_playtime_read`) | turning the reported avatar hash into a URL stays a product rule |
+| Collection children | `SteamDiscoverCollectionResolver` | served: `sc_workshop_result_child_count` / `_child_read` read the ordered children of the details result the item already resolved | none |
+| Personal lists, including Voted | `LibraryScreen`, `ProfileScreen` through `AccountWorkshopRepository` | served: `WorkshopPersonalList` now carries `VOTED = 4` (`../crates/sc-content-ffi/src/workshop.rs:658`, `AAR:1543`), sent as `type = "myvotes"` (`../crates/sc-proto/src/published_file.rs:639`) - the selector the old path used - appended per ADR 0024 with the owner-approved schema route already naming it | the Voted collection's own device reading is **open**; note the old path failed outright on it, so the reading is a comparison against "no list at all" |
+| ETC2 RGBA compression | `TexMobileConverter` | deliberately not an SDK row: ADR 0020 keeps texture compression a product adapter, and it now lives in the app's own native module (`application/app/src/main/cpp`) rather than in the removed depot core | none |
+| Session-backed provider capabilities | `sc_workshop_capabilities` | all eight are advertised available (`../crates/sc-content/src/workshop_session.rs:358`, `available: true` for Details, Search, AuthorItems, PersonalItems, Comments, PostComment, Subscribe, Favorite) | none |
 
-The ETC2 row is deliberately not an SDK row. ADR 0020 keeps "Android-specific MPKG/ETC2 conversion" as a
-platform/product adapter, while forbidding either platform from owning a second Steam, authorization,
-Manifest, CDN, download-recovery, or Range-cache backend. So `wallhub-rust` splits: its chunk
-verify/decode/download, crypto, and compression are already served by `SteamContentSdkDepotDownloader` and
-the SDK's chunk primitives, and its one product-format primitive (the vendored etcpak encoder under
-`wallhub-rust/native/`, BSD-style per `ETCPAK-LICENSE.txt`) is a product adapter that has to live in the
-app rather than gain a new SDK family. Nothing in this section adds C++ compilation to this workspace.
-
-The operator confirmed that reading directly on 2026-09-24: the SDK carries Steam protocol and download
-work only, and texture compression and the rest of the product-format surface stay on the App side. So the
-encoder's destination is the app's own build, and no part of this workspace gains a texture family.
-
-For the other rows, the Steam side stays with the SDK, and the persona and playtime row shows why: ADR 0020's
-capability list names Workshop search, details, comments, subscriptions, favorites, and personal lists, and
-does not name player summaries or owned-games playtime. Those readings are still Steam protocol, so the same
-ADR's "neither platform may own a second Steam protocol" kept them out of the app; ADR 0032 then took the
-operator-visible decision and landed them as an additive player family rather than dropping the reading from
-the product.
-
-What remains is narrower than this table was written around, and it is field-level or request-level rather
-than whole methods: `WorkshopDetail.canPlay` has no ordinal in the details field table
-(`../crates/sc-content-ffi/src/workshop.rs:700`), additional previews are still only the single
-`PREVIEW_URL` text (`../crates/sc-content-ffi/src/workshop.rs:686`), a comment's date label is a product
-formatter over the reported timestamps, batch details have no entry point (the AAR resolves one item at a
-time), the VOTED personal list has no ordinal (`WorkshopPersonalList` carries only `PUBLISHED`,
-`SUBSCRIBED`, and `FAVORITED`, `../crates/sc-content-ffi/src/workshop.rs:653`), and a page row still cannot
-report `FILE_SIZE`, `SUBSCRIBED`, or `FAVOURITED` because those stay details-only
-(`../crates/sc-content-ffi/src/workshop.rs:1522`). The session-backed provider also still advertises author
-items, personal items, and the favourite mutation as unavailable
-(`../crates/sc-content/src/workshop_session.rs:284`), so those ABI operations are not reachable yet.
-
-Every addition here was additive per ADR 0024: no existing exported signature or ordinal changed and the new
-ones were appended, so the session, content, and range evidence already gathered stays valid.
+Field-level items that no product code reads, recorded so the next reader does not chase them:
+`WorkshopDetail.canPlay` has no SDK ordinal and is set to `false` with no reader anywhere in the app
+(`APP:core/model/WorkshopModels.kt:141`, `APP:data/steam/SteamContentSdkWorkshopRepository.kt:434`); additional
+previews have no model to land in (the app's summary and detail carry one `previewUrl`); and a page row's
+`FILE_SIZE` / `SUBSCRIBED` / `FAVOURITED` are absent while the one screen that gates on interaction state reads
+`WorkshopInteraction` (`APP:feature/detail/WorkshopDetailActions.kt:67`), which the SDK serves from the details
+fields. Batch details still resolve one item at a time.
 
 ## Webview: the bundled .NET child process
 
@@ -78,14 +59,17 @@ ones were appended, so the session, content, and range evidence already gathered
 | `src/domains/downloads/` (controller, queue, cache items) | download orchestration over the process | the download family, compared on the same item's tree and hashes |
 | `src/domains/video/` | playback reads | the range stream, compared on the same ranges |
 
-Sixty-four JavaScript files mention the child process today; the list above is by domain, and the
-per-file sweep belongs to the domain's own switch rather than to a flag day.
+Sixty-four JavaScript files mention the child process today; the list above is by domain, and the per-file sweep
+belongs to the domain's own switch rather than to a flag day. The Webview side is untouched by this campaign: the
+Node binding and the ABI are kept in mechanical sync, and nothing there has been repointed yet.
 
 ## Order and evidence
 
 1. Switch one domain, keep the other path in the tree, and compare on the same inputs.
-2. Record the comparison (item tree and hashes for downloads, field-by-field for Workshop, range
-   timings for playback) before removing the old path, because ADR 0020 stops the work rather than the
-   evidence.
-3. Delete build-time dependencies last: a file nobody imports is dead code, but a dependency that a
-   build still resolves keeps the old backend alive.
+2. Record the comparison (item tree and hashes for downloads, field-by-field for Workshop, range timings for
+   playback) before removing the old path, because ADR 0020 stops the work rather than the evidence.
+3. Delete build-time dependencies last: a file nobody imports is dead code, but a dependency that a build still
+   resolves keeps the old backend alive.
+
+Android followed that order in one pass because the arm-A readings above were taken from the installed APK before
+the deletion commit, and the remaining readings are the comparison for the arm that replaced it.

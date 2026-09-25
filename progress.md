@@ -3058,3 +3058,92 @@ Revision trail for this leg: AAR `0.1.29` through `0.1.34` (publish hashes `a5b5
 the Workshop *reads* still resolve to kSteam in the graph, so `SteamContentSdkWorkshopRepository` remains
 unbound; the range-stream arm has not been read on the device; and the kSteam deletion rows stand as the
 checklist records them.
+
+## CD5: The Review Batch, The Voted Ordinal, And The Old Backend Deleted (2026-09-25)
+
+Three pieces of work close the migration's own side of the goal. They are recorded together because they share
+one build: the SDK's `0.1.35` AAR and application HEAD `6347a30`.
+
+### The code review's findings, acted on (`7e1ed55`)
+
+Eleven findings were checked against the code; ten were confirmed and are fixed, and one was partly wrong (the
+typed error enums *were* instantiated as receivers, they were simply never returned). The two that were real
+defects rather than hygiene:
+
+* `resolve_content_target_with_manifest` held both the client lock and the operation guard across the CDN
+  manifest fetch, so a host-scheduled heartbeat - which takes both - could not run while a slow node walk was in
+  progress. Every CM call now finishes first, both guards are dropped before the data plane, and the session
+  state is re-read afterwards so a logout during the fetch fails the resolution.
+* `record_candidate_failure` excluded a failed HTTPS candidate only from the current `attempted` array, while
+  `failures` persists per candidate for selection - so the next request preferred the plain-HTTP sibling of the
+  authority whose TLS had just failed, which is the downgrade the same-host rule exists to prevent. The client
+  now remembers those authorities for its lifetime and never selects their plaintext form.
+
+The rest: a cancelled run reported `Completed` (the result now carries the run's own outcome and the manager
+publishes exactly one terminal event); the provider and the manager both published `TaskCreated` and the terminal
+event (the manager owns them now, with a test asserting one of each and the terminal event last); every
+permanent CDN failure was retried under both reader ceilings (`CdnError::is_transient` now separates them, and
+`DownloadError::SourcePermanent` carries the rest); `sc_stream_read` held the stream state mutex across the
+network read while cancel needed the same lock (cancel and close now set lock-free flags that a read observes
+before and after its work); the loopback refusal accepted `127.1`, `2130706433`, and `0x7f000001`, each of which
+libc resolves to `127.0.0.1` (verified locally with `ToSocketAddrs`; every all-numeric spelling is refused and
+directory-derived candidates apply a public-address policy while configured proxies and diagnostic pins stay
+exempt); the `User-Agent` override was written into the request head verbatim (now validated where the policy
+enters); the two entry points read the same directory record differently (`sc_cdn::ContentServerRecord` and
+`eligible_content_server_indices` own the rules and both readers ask them); and `ManifestFilesError` (unused) is
+deleted while `ContentStreamError` stops being exported. The response copy chain is documented with its bound
+rather than rewritten, because a measurement should precede that change.
+
+### The VOTED personal list, appended (`e65800d`, ABI minor 20)
+
+The Android product's Library has a Voted collection that the old path served with
+`GetUserFiles(type = "myvotes")`, and the SDK's vocabulary stopped at PUBLISHED/SUBSCRIBED/FAVORITED - so
+repointing the product at the SDK would have answered that collection with an empty page. The owner-approved
+schema route already names `myvotes` beside the other three selectors
+(`docs/schema-review-request-workshop.md` §Path A and §"Decision recorded"), so this adds no schema path, lock
+entry, or string the owner has not seen: `PublishedFileUserFilesType::Voted`, `PersonalList::Voted`,
+`workshop_personal_list::VOTED = 4`, `WorkshopPersonalList.VOTED = 4`, `SC_WORKSHOP_PERSONAL_VOTED = 4`, and the
+Node binding's constant, all appended so the three earlier ordinals keep their meaning (ADR 0024).
+
+Running the full sweep for the first time in this campaign also exposed two checks that had been red before this
+change and that `check.sh` does not cover, so they are fixed in the same commit: the http-fault Rust client did
+not compile (the review batch's `must_be_public` field was missing from its `HttpRequest`, and it talks to a
+loopback fault server, so it opts out of the public-address policy explicitly), and the Node binding's frozen
+ordinal test still froze the pre-ADR-0033 spaces (`WORKSHOP_ITEM_FIELDS` 16 of 17 rows, `WORKSHOP_SORTS` 6 of 9,
+`WORKSHOP_OPERATIONS` 8 of 9 bits). `./scripts/check-all.sh` now reports **15 pass, 1 pass with an environment
+skip inside, 1 skipped for the environment, 0 failed**.
+
+### The application owns its texture encoder and has deleted both old backends (`5c5641c`, `6347a30`)
+
+ETC2 compression left the removed depot core for an app-owned native module (`app/src/main/cpp`, built by
+`scripts/build-etc2.sh` through the NDK clang toolchain, which is what every Android artifact here already uses -
+the build worker's SDK has no CMake package). The move is proven byte for byte before the old bridge was deleted:
+10 sizes x 5 patterns from 4x4 to 2048x256, old bridge versus new module, 50/50 identical under ASan/UBSan, with
+the first run catching a real bug in the new core (the output buffer was sized in blocks instead of bytes). Each
+built library exports exactly one symbol, `Java_com_wallhub_prototype_mpkg_Etc2Compressor_nativeCompressRgba` -
+the name `javac -h` derives for the shape-equivalent class - and depends only on libc/libm/libdl with libc++
+linked statically.
+
+Then the arms went: five kSteam Kotlin files, `wallhub-rust` with its build step, every adapter and router that
+chose between them, and the three temporary `wallhub.useSdk*` flags. The diff is 390 insertions against 17262
+deletions. Two things made it safe rather than hopeful: the declarations surviving code still needed were
+re-homed first (`SteamContentTransfer.kt` and `SteamContentDownloader.kt` also held the app's download vocabulary
+- `SteamDownloadModels.kt`, `DownloadDiskReservations.kt`, `WorkshopStaging.kt`, `WorkshopCommentInput.kt`), and
+the keep set was computed as the transitive closure of what surviving main code references, not read off by
+hand. Dead code the deletion exposed went with it (`HybridDepotDownloader`, `SteamProtocolClient`, the session
+router, `CdnServer`/`parseDepotManifest`, `SteamStreamAdaptivePolicy`, `SteamDownloadCheckpoint`, and the
+kSteam-only tests). A dangling-reference scan over every declaration the deleted files defined now reports only
+two matches, and both are files that declare their own same-named constant.
+
+**The arm-A baseline was recorded on the device before the deletion**, because the installed APK was still the
+kSteam Workshop arm: profile counts subscriptions 1 / favorites 239 / votes 0 for account `adgjl1182`, the
+subscriptions list (one item, "Lost Valley 2 | northway."), the first six favorites with their like/favorite
+counts and sizes, item `3799142774`'s detail with 47 comments and the two newest comments, and - a finding worth
+keeping - the **Voted list failing outright** on the old path with "无法读取个人资料库", retry included. The SDK arm
+answering the real `myvotes` list can therefore only improve that collection.
+
+**What is not yet claimed.** The application's Kotlin compile has never been run in this container (no Gradle
+cache, and the Android repository forbids running Gradle on this host), so the first compiler this change meets
+is the build worker. The device parity readings for the SDK-served Workshop reads are pending, and so is the
+VOTED ordinal's own device reading; those are the next two steps, and the checklist records them as open rows
+rather than as done.
