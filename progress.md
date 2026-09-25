@@ -2913,3 +2913,46 @@ deletion rows still stand as the checklist records them, the texture encoder sta
 these runs was stopped by pid and the temporary SMB password file removed, and the diagnostic subagents were left
 idle with no work in flight. The temporary `wallhub.useSdk*` flags remain in `gradle.properties` for the next
 reading and are reverted when the campaign closes.
+
+## CD4a: The Stored Session And The Logon Pairing (2026-09-25)
+
+The next device reading after `17ff9ba` (SDK 0.1.28, application HEAD `c78ece9`) changed the subject: content
+resolution reached `manifest_decode`, and the session question moved to the front. On startup the installed build
+printed `content credential selected=steam-content-sdk-store` and then, twice in one launch,
+`attempt failure class=2 stage=restore` (09:43:11 and 09:43:31). Class 2 is `AUTHENTICATION_FAILED`
+(`crates/sc-content-ffi/src/session.rs:63`), the ordinal of `SessionError::AuthenticationFailure`
+(`:269`), which that path produces for *any* non-OK CM logon EResult -
+`access_token_logon` returns the result and `complete_token_logon` converts every non-success into
+`cause=RemoteResult` (`crates/sc-content/src/account_session.rs:3860-3878`). Reading it only as a refused
+credential is therefore not yet justified: `InvalidPassword` (5), `AccessDenied` (15), `Revoked` (26), `Expired`
+(27), `TryAnotherCM` (48), `AlreadyLoggedInElsewhere` (50), and `RateLimitExceeded` (84) all land in the same class
+(`SteamKit2/SteamKit2/Base/Generated/SteamLanguage.cs:1750-1829`), and the SDK has no `TryAnotherCM` path at all,
+where the reference reconnects on it (`DepotDownloader/Steam3Session.cs:648-655`).
+
+What the app can already say about the same launch, from the code rather than from a reading: the app only reaches
+`restoreOnce` when the store held a *readable* credential (`SteamContentSdkSessionBackend.kt:230-261` - `Missing`
+publishes `SIGNED_OUT` and `Unreadable` publishes `FAILED` with `credential_read_failure`, and neither writes a
+`class=` line), so a stored token existed. Class 2 also maps to phase `FAILED`, not `EXPIRED`
+(`SteamContentSdkSessionPlatform.kt:182-188`), so the app does *not* delete the token: it re-presents the same one
+on every foreground (`onAppForegrounded` -> `restorePersistedSession`, `SteamContentSdkSessionBackend.kt:179-184`).
+That is the operator's report - a fresh install can log in, and the next launch cannot reuse it - reproduced as two
+failed restores in one capture.
+
+**The one divergence the reference states outright.** `BeginAuthSessionViaCredentials` asks for
+`SessionPersistence::Persistent` (`crates/sc-content/src/account_session.rs:4303`), so Steam mints a refresh token
+worth keeping, but the logon that presents it sent `should_remember_password = false`
+(`crates/sc-protocol/src/async_client.rs:1663`). The reference never produces that pair: SteamKit's authentication
+sample passes the same value to both and states "If you set IsPersistentSession to true, this also must be set to
+true for it to work correctly" (`Samples/000_Authentication/Program.cs:88`), and DepotDownloader hands one
+`RememberPassword` to `IsPersistentSession` (`Steam3Session.cs:454`, `:479`) and to `ShouldRememberPassword`
+(`ContentDownloader.cs:324`). The pairing is now corrected in `2acb280`; the CM logon response carries no refresh
+token (`ClientLogonResponse`, `crates/sc-proto/src/lib.rs:1945-1955`), so enabling the flag cannot rotate or
+invalidate the token the host stored.
+
+**The readings the next build adds** (application HEAD `8d23de4`, AAR still `0.1.28`): the stored credential's
+presence and coarse size bucket on load, the same bucket on the persist that follows a logon, the SDK's own
+redacted failure line under its own `sdk_detail` attribute (`authentication failed during AccessTokenLogon
+cause=RemoteResult (result=Some(N))`, the N is what decides between a refused token and a missing failover), and
+`credential_roundtrip match=...` - the token is read back from the app's encrypted store and compared byte for byte
+with the one the SDK retained, so a store that saves one token and loads another cannot hide behind the phase. All
+four record a boolean, a bucket, or text the SDK already sanitised; no token, account name, or endpoint is written.
