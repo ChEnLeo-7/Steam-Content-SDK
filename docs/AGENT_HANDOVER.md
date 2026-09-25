@@ -12,7 +12,7 @@ Read order for a new session:
 4. [`AGENT_DEVELOPMENT_GUIDE.md`](AGENT_DEVELOPMENT_GUIDE.md) — the standing implementation guide;
 5. [`build-and-device-notes.md`](build-and-device-notes.md) — how to build, install, and read.
 
-Last updated: **2026-09-25 ~04:10 UTC** (device time 12:05, UTC+8).
+Last updated: **2026-09-25 ~04:20 UTC** (device time 12:05, UTC+8).
 
 ---
 
@@ -20,8 +20,8 @@ Last updated: **2026-09-25 ~04:10 UTC** (device time 12:05, UTC+8).
 
 | Item | Value |
 | --- | --- |
-| SDK repo | `/root/pi/Wallhub-Release-2.0/Steam Content SDK`, HEAD `b5f1294`, working tree clean |
-| Android repo | `/root/pi/Wallhub-Release-2.0/WallHub for Android`, HEAD `bd8a2cb`, working tree clean |
+| SDK repo | `/root/pi/Wallhub-Release-2.0/Steam Content SDK`, working tree clean; HEAD is the newest commit (`git log --oneline -1`) |
+| Android repo | `/root/pi/Wallhub-Release-2.0/WallHub for Android`, working tree clean; HEAD is the newest commit |
 | Webview repo | untouched this campaign |
 | AAR pin | `io.steamcontent.sdk:sc-content-android-preview:0.1.34`, sha256 `2726946507a840c34b845eae16267a7096275e4721e715d6f7e996c1fc8d02cc` |
 | Installed APK | `/root/builds/wallhub-release-20260925T034728Z-1409418431.apk` (device install 11:47 device time) |

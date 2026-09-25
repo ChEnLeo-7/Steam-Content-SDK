@@ -1,5 +1,11 @@
 # Steam Content SDK Repository Guidelines
 
+## Current state
+
+Read [`docs/AGENT_HANDOVER.md`](docs/AGENT_HANDOVER.md) first when starting a new session: it is the snapshot
+of both repositories, the latest campaign's device-verified changes, the exact build/install/read commands,
+the traps, and the prioritized remaining work. `progress.md` stays the evidence log.
+
 ## Scope
 
 This is an independent, unreleased Rust workspace for an unofficial embeddable Steam content
