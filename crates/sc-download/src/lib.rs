@@ -50,13 +50,20 @@ pub struct DownloadPlan {
 
 impl DownloadPlan {
     /// Validates manifest layouts and creates the manifest-order plan.
+    ///
+    /// The order a file's chunks are listed in is not part of the format: the decode preflight accepts any
+    /// listing that covers the file exactly once and records why (a live manifest states a file's chunks as a
+    /// rotation of the offset order). Coverage is therefore checked the same way here - sort the ranges, then
+    /// walk them - and the document's own listing order is kept only as the fetch sequence. Requiring array
+    /// order here made a manifest the decode path had already accepted unplannable, which is what a device
+    /// reading reported as `invalid download plan: chunk layout is not contiguous`.
     pub fn new(manifest: DepotManifest) -> Result<Self, DownloadError> {
         let mut order = Vec::new();
         let mut total_bytes = 0_u64;
         for (file_index, file) in manifest.files.iter().enumerate() {
             let file_index = u32::try_from(file_index)
                 .map_err(|_| DownloadError::PlanInvalid("manifest has too many files"))?;
-            let mut expected_offset = 0_u64;
+            let mut ranges = Vec::with_capacity(file.chunks.len());
             for (chunk_index, chunk) in file.chunks.iter().enumerate() {
                 let chunk_index = u32::try_from(chunk_index)
                     .map_err(|_| DownloadError::PlanInvalid("file has too many chunks"))?;
@@ -67,16 +74,26 @@ impl DownloadPlan {
                     .offset
                     .checked_add(chunk.uncompressed_size)
                     .ok_or(DownloadError::ArithmeticOverflow)?;
-                if chunk.offset != expected_offset || end > file.size {
-                    return Err(DownloadError::PlanInvalid("chunk layout is not contiguous"));
+                if end > file.size {
+                    return Err(DownloadError::PlanInvalid("chunk extends past the file"));
                 }
-                expected_offset = end;
+                ranges.push((chunk.offset, end, chunk_index));
                 order.push(ChunkKey {
                     file_index,
                     chunk_index,
                 });
             }
-            if expected_offset != file.size {
+            ranges.sort_unstable_by_key(|(start, _, _)| *start);
+            let mut covered = 0_u64;
+            for (start, end, _) in &ranges {
+                if *start != covered {
+                    return Err(DownloadError::PlanInvalid(
+                        "file chunk ranges do not cover the file",
+                    ));
+                }
+                covered = *end;
+            }
+            if covered != file.size {
                 return Err(DownloadError::PlanInvalid(
                     "file layout does not cover file",
                 ));
@@ -1708,6 +1725,45 @@ mod tests {
         source.insert(ChunkId::from_bytes([2; 20]), second);
         source.insert(ChunkId::from_bytes([3; 20]), third);
         (manifest, source)
+    }
+
+    #[test]
+    fn a_file_whose_chunks_are_listed_out_of_offset_order_is_plannable() {
+        // The listing order of a file's chunks is not part of the format: the decode preflight accepts a
+        // rotation as long as the ranges cover the file exactly once, and a live manifest states one. The plan
+        // has to accept it too and keep the listing order only as the fetch sequence - requiring offset order
+        // here made a manifest the decode path had already accepted unplannable, which a device reading
+        // reported as `invalid download plan: chunk layout is not contiguous`.
+        let first = b"alpha";
+        let second = b"bravo!";
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![ManifestFile {
+                path: RelativePath::new("one.txt").unwrap(),
+                size: 11,
+                flags: 0,
+                chunks: vec![chunk(2, 5, second), chunk(1, 0, first)],
+            }],
+        );
+
+        let plan = DownloadPlan::new(manifest).expect("a rotated chunk listing covers the file");
+
+        assert_eq!(plan.total_bytes(), 11);
+        assert_eq!(
+            plan.order(),
+            vec![
+                ChunkKey {
+                    file_index: 0,
+                    chunk_index: 0,
+                },
+                ChunkKey {
+                    file_index: 0,
+                    chunk_index: 1,
+                },
+            ]
+        );
     }
 
     fn request(root: &Path, manifest: DepotManifest) -> DownloadRequest {
