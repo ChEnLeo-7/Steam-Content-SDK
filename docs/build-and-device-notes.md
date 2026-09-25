@@ -54,6 +54,11 @@ the isolated AAR device harness, which builds from the current sources and insta
 That proves the current native library loads and drives the engine, the session, and the data plane on
 real hardware; it is not a substitute for the app-level run, which is the remaining gap.
 
+Two reads must name the App they are about (ABI minor 22): `sc_workshop_details_in_app` for one item's
+details, and the personal request's `app_id`. An unscoped read still answers, so a missing App does not look
+like a failure - the service simply omits each row's own tags and file type, which surfaces as an untyped
+Library row and a missing video play action (`progress.md` §CD5b-§CD5d).
+
 ## Installing without opening the app
 
 `adb -s <serial> install -r <apk>` then, to cold-start and check the native load:
