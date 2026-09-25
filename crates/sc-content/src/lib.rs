@@ -19,6 +19,7 @@ mod manifest_files;
 mod player;
 mod product_info;
 mod published_file_model;
+mod resolution_cache;
 mod session_bootstrap;
 mod session_download;
 mod session_stream;
@@ -89,6 +90,7 @@ pub use product_info::{
     NodeValue, ProductInfoError, ProductInfoFingerprint, ProductInfoStructure, WorkshopDepotFacts,
 };
 pub use published_file_model::{detail_from_published_file, summary_from_published_file};
+pub use resolution_cache::{CachedResolver, MAX_CACHED_RESOLUTIONS, RESOLUTION_CACHE_WINDOW};
 /// The download engine's own vocabulary, re-exported so an application composes through this crate alone.
 pub use sc_download::{
     ChunkSource, DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource, TaskControl,
@@ -2203,6 +2205,21 @@ impl ContentEngine {
         &self,
         item: WorkshopId,
     ) -> Result<ContentId, ContentResolutionError> {
+        self.resolve_workshop_content_in_app(item, None).await
+    }
+
+    /// Resolves a Workshop item with the App it belongs to already known.
+    ///
+    /// A Workshop item is addressed within an App, and the service answers a details read within one: a read
+    /// that names none can come back without the item at all, which is a resolution that stops at
+    /// [`ContentResolutionStage::WorkshopDetails`] for an item that plainly exists. A caller that knows the App
+    /// names it here, and the chain then asks the scoped question; the App the item's own details state stays
+    /// the authority, and `app_id` is the fallback for an answer that states none.
+    pub async fn resolve_workshop_content_in_app(
+        &self,
+        item: WorkshopId,
+        app_id: Option<sc_types::AppId>,
+    ) -> Result<ContentId, ContentResolutionError> {
         let failure = |stage| ContentResolutionError {
             stage,
             result: None,
@@ -2212,15 +2229,19 @@ impl ContentEngine {
         self.lifecycle
             .ensure_open()
             .map_err(|_| failure(ContentResolutionStage::Closed))?;
-        let detail = self
-            .workshop()
-            .details(item)
-            .await
-            .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
+        let detail = match app_id {
+            Some(app_id) => self.workshop().details_in_app(item, app_id).await,
+            None => self.workshop().details(item).await,
+        }
+        .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
         let app_id = match detail.value.summary.app_id {
             Field::Value { value, .. } => value,
-            // Unknown, unsupported, and denied are the same answer here: this build has no App to read.
-            _ => return Err(failure(ContentResolutionStage::WorkshopDetails)),
+            // The item stated no App, so the one the caller named is what the depot lookup has to work with.
+            // Unknown, unsupported, and denied are otherwise the same answer here: this build has no App.
+            _ => match app_id {
+                Some(app_id) => app_id,
+                None => return Err(failure(ContentResolutionStage::WorkshopDetails)),
+            },
         };
         let Ok(app_raw) = u32::try_from(app_id.get()) else {
             return Err(failure(ContentResolutionStage::WorkshopDetails));

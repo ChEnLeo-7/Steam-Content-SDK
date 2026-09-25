@@ -68,3 +68,14 @@ becomes real exactly when the engine can authorize content.
 4. Live device evidence: Android reading a real depot file through this family is the remaining input,
    and it follows the same pattern as the download A/B - one item, one file, compared against the
    product's current playback path.
+
+## Clarification 2026-09-25: the stream open reuses the resolution it needs
+
+The device reading that reached this family logged
+`SteamVideoStream: playback served by=steam-content-sdk app=431960 depot=431960` and then failed at a
+resolution stage, because opening a stream resolves the identity again - and the adapter had already resolved
+it twice for the same playback (the item itself and the manifest listing). The stream open now shares one
+resolution per identity with the download arm through `CachedResolver` (ADR 0026, "One identity resolves once
+per operation"), so the Manifest Request Code is asked for once instead of three times. `sc_stream_open`
+itself is unchanged: a host still hands in an App, depot, manifest, and in-manifest path, and still receives a
+handle that carries no key, token, or URL.

@@ -62,6 +62,7 @@ mod tests {
     use crate::{BoxFuture, ContentResolutionError, ContentResolutionStage, ContentTarget};
     use sc_types::ErrorCode;
     use sc_types::{AppId, DepotId, DepotManifest, ManifestFile, ManifestId, RelativePath};
+    use std::sync::Arc;
 
     fn manifest() -> DepotManifest {
         let files = vec![
@@ -88,17 +89,17 @@ mod tests {
             &'a self,
             content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
             let manifest = manifest();
             Box::pin(async move {
-                Ok(ContentTarget::new(
+                Ok(Arc::new(ContentTarget::new(
                     content,
                     manifest,
                     [0x11; 32],
                     12,
                     Vec::new(),
                     Vec::new(),
-                ))
+                )))
             })
         }
     }
@@ -112,7 +113,7 @@ mod tests {
             &'a self,
             _content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
             let stage = self.stage;
             Box::pin(async move {
                 Err(ContentResolutionError {

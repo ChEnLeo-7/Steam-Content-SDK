@@ -60,9 +60,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
 // 20 appends the VOTED personal list ordinal, 21 lets a page row answer `FILE_SIZE` (the same ordinal a
-// details read already answered), and 22 adds an App-scoped details entry point plus the App field the
-// personal request's spare word now carries; no earlier signature or ordinal changed (ADR 0024).
-const ABI_MINOR: u16 = 22;
+// details read already answered), 22 adds an App-scoped details entry point plus the App field the
+// personal request's spare word now carries, and 23 lets the resolve request name the App its own details
+// read is scoped to (the same kind of spare word); no earlier signature or ordinal changed (ADR 0024).
+const ABI_MINOR: u16 = 23;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -576,6 +577,13 @@ fn engine_options_with_session(
                     set_error("this session cannot authorize content");
                     return Err(ScStatus::Unsupported);
                 };
+                // One identity is resolved once per operation. A host resolves a Workshop item, lists that
+                // identity's manifest files, and then opens a range stream over one of them, and every one of
+                // those calls would otherwise ask the service for its own Manifest Request Code - which it
+                // issues sparingly, and which a device reading stopped a playback on. The cache is shared by
+                // the download arm and the stream arm because both resolve the same identity.
+                let resolver: Arc<dyn sc_content::ContentResolver> =
+                    Arc::new(sc_content::CachedResolver::new(resolver));
                 let mut sources =
                     sc_content::CdnContentSourceFactory::from_pem(wiring.trust_roots_pem.clone());
                 if let Some((host, port)) = wiring.cdn_proxy {

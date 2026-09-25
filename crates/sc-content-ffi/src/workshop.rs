@@ -104,13 +104,17 @@ pub struct ScWorkshopCapabilityReport {
 ///
 /// The first release of this struct, so the whole size is required: a caller either knows this family or does
 /// not call it. `item_id` is the Workshop item the host already has and must be non-zero; resolution reads the
-/// App from that item's published-file details and the depot and manifest from the session's product-info
-/// read, so the request carries no App, depot, or branch of its own.
+/// depot and manifest from the session's product-info read, so the request carries no depot or branch of its
+/// own. `app_id` names the App the item belongs to, or zero to read it from the item's own details: a Workshop
+/// item is addressed within an App and the service answers a details read within one, so a read that names none
+/// can come back without the item at all. That field is the struct's spare word, so the layout is unchanged and
+/// a caller that leaves it zero asks exactly the question it asked before.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScWorkshopResolveRequest {
     pub struct_size: u32,
-    pub reserved: u32,
+    /// The App the item belongs to, or zero to read it from the item's own details.
+    pub app_id: u32,
     /// The Workshop item to resolve; must be non-zero.
     pub item_id: u64,
 }
@@ -341,7 +345,13 @@ pub unsafe extern "C" fn sc_workshop_resolve(
         let item_id = sc_content::WorkshopId::new(values.item_id);
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            let answer = engine_entry.engine.resolve_workshop_content(item_id).await;
+            let answer = engine_entry
+                .engine
+                .resolve_workshop_content_in_app(
+                    item_id,
+                    (values.app_id != 0).then(|| sc_types::AppId::new(u64::from(values.app_id))),
+                )
+                .await;
             let _ = sender.send(answer);
         });
         let answer = match receiver.recv() {
@@ -6035,7 +6045,7 @@ mod read_tests {
     fn resolve_request(item_id: u64) -> ScWorkshopResolveRequest {
         ScWorkshopResolveRequest {
             struct_size: std::mem::size_of::<ScWorkshopResolveRequest>() as u32,
-            reserved: 0,
+            app_id: 0,
             item_id,
         }
     }
@@ -6083,6 +6093,51 @@ mod read_tests {
         assert_eq!(response.app.source, workshop_source::WEB_API);
         assert_eq!(response.depot.source, workshop_source::WEB_API);
         assert_eq!(response.manifest.source, workshop_source::WEB_API);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// A request that names an App asks the scoped details question, and the App it named is what the chain
+    /// works with; leaving the field zero keeps the unscoped question.
+    ///
+    /// The fixture's scoped read reports the App it was asked about, so the response's own `app_id` is the
+    /// reading: it moves from the fixture's App to the requested one, which could only happen if the App
+    /// travelled through the request into the details read.
+    #[test]
+    fn a_resolve_request_names_the_app_it_was_given() {
+        let engine = engine_for_resolve(
+            Field::Value {
+                value: AppId::new(7),
+                source: DataSource::WebApi,
+            },
+            std::sync::Arc::new(ResolveSessionProvider {
+                state: SessionState::Authenticated,
+                supports_product_info: true,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(3_687_007_859_740_550_172)),
+                },
+            }),
+        );
+        let mut unscoped = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &resolve_request(1_513_497_429), &mut unscoped) },
+            ScStatus::Ok
+        );
+        assert_eq!(unscoped.app_id, 7);
+        assert_eq!(unscoped.depot_id, 431_961);
+
+        let mut scoped = resolve_response();
+        let request = ScWorkshopResolveRequest {
+            app_id: 431_960,
+            ..resolve_request(1_513_497_429)
+        };
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &request, &mut scoped) },
+            ScStatus::Ok
+        );
+        assert_eq!(scoped.app_id, 431_960);
+        assert_eq!(scoped.depot_id, 431_961);
+        assert_eq!(scoped.stage, workshop_resolve_stage::RESOLVED);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 

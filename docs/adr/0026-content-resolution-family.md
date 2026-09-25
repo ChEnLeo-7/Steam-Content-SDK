@@ -242,3 +242,27 @@ report RESOLUTION while `sc_download_start` and `sc_manifest_files_open` still n
 RANGE_STREAM, so a host gates the resolution reads on RESOLUTION and the data-plane calls on their own
 bits. The section above keeps its meaning as the description of the host entry; this only fixes which
 condition the coarse bit reports, and it is what the engine now does.
+
+## Clarification 2026-09-25: the App a resolution names, and reusing what it resolved
+
+Two additions came out of the first device reading of the Range arm, and both are recorded here because this
+family owns the chain they touch.
+
+**The request can name the App.** `ContentResolutionStage::WorkshopDetails` reads the item's own details, and
+a Workshop item is addressed within an App: the service answers a details read within one, and a read that
+names none can come back without the item at all - which is a resolution that stops on its first stage for an
+item that plainly exists. `sc_workshop_resolve_request`'s spare word is now `app_id`, so a host that knows the
+App names it and the chain asks the scoped question; zero keeps the unscoped one exactly as before, and the
+App the item's own details state stays the authority, with the named App as the fallback for an answer that
+states none. That is a minor bump on the existing family - no signature or ordinal moved - so the ABI minor
+becomes 23.
+
+**One identity resolves once per operation.** Resolving is not a once-per-run read: the Android adapter
+resolves a Workshop item, lists that identity's manifest files, and then opens a range stream over one of
+those files, which is three resolutions of the same identity in a row, each asking the service for its own
+Manifest Request Code - a code Steam issues per depot and manifest and expects to be reused, and the stage the
+first device reading died at. `CachedResolver` wraps the resolver the ABI installs on the data plane, so the
+download arm and the stream arm share one answer per identity: entries are bounded
+(`MAX_CACHED_RESOLUTIONS`), are dropped once `RESOLUTION_CACHE_WINDOW` passes, are never persisted, and are
+never logged (the target's own `Debug` is redacted). A refused resolution is not remembered, so a failure is
+never replayed as an answer, and a caller that wants every call to reach the service asks for a zero window.

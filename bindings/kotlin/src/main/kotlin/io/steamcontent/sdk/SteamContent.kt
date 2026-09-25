@@ -551,12 +551,16 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      * manifest, so the call needs both a Workshop provider and a session. A chain that could not establish a
      * value throws the native typed failure: the caller reads the refusal from the exception, which never
      * carries material. The identity itself is not material, so no Depot Key, CDN token, or URL crosses this
-     * call.
+     * call. [appId] names the App the item belongs to, and zero reads it from the item's own details; naming it
+     * is what keeps the resolution's own details read scoped, since the service answers a details read within
+     * an App and a read that names none can come back without the item.
      */
     @Synchronized
-    fun resolveWorkshop(itemId: Long): WorkshopResolveResponse {
+    @JvmOverloads
+    fun resolveWorkshop(itemId: Long, appId: Long = 0L): WorkshopResolveResponse {
         require(itemId > 0) { "a workshop resolution needs a positive item" }
-        val values = NativeBindings.workshopResolve(requireOpen(), itemId)
+        require(appId >= 0L) { "a workshop resolution needs a non-negative app" }
+        val values = NativeBindings.workshopResolve(requireOpen(), itemId, appId)
         check(values.size == WORKSHOP_RESOLVE_SLOTS) { "the native workshop resolution answer is malformed" }
         return WorkshopResolveResponse(
             itemId = values[0],
@@ -1782,7 +1786,7 @@ internal object NativeBindings {
     )
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
     @JvmSynthetic external fun workshopDetailsInApp(engine: Long, itemId: Long, appId: Long): Long
-    @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long): LongArray
+    @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long, appId: Long): LongArray
     @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
     @JvmSynthetic external fun workshopResultChildCount(result: Long): Int

@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 22,
+  SC_ABI_MINOR = 23,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -641,11 +641,14 @@ typedef struct sc_workshop_comments_request {
 
 /* Versioned request to resolve one Workshop item to a content identity. This is the first release of the
    struct, so the whole size is required. `item_id` is the item the host already has and must be non-zero;
-   resolution reads the App from that item's published-file details and the depot and manifest from the
-   session's product-info read, so the request carries no App, depot, or branch of its own. */
+   resolution reads the depot and manifest from the session's product-info read, so the request carries no
+   depot or branch of its own. `app_id` names the App the item belongs to, or zero to read it from the item's
+   own details: a Workshop item is addressed within an App and the service answers a details read within one,
+   so a read that names none can come back without the item at all. That field is the struct's spare word, so
+   the layout is unchanged and a caller that leaves it zero asks exactly the question it asked before. */
 typedef struct sc_workshop_resolve_request {
   uint32_t struct_size;
-  uint32_t reserved;
+  uint32_t app_id;
   uint64_t item_id;
 } sc_workshop_resolve_request;
 

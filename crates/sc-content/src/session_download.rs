@@ -30,11 +30,15 @@ use crate::{
 /// download provider knowing which one it holds.
 pub trait ContentResolver: Send + Sync {
     /// Resolves one depot identity into an authorized target.
+    ///
+    /// The answer is shared rather than owned so a resolver that already holds this identity's material can
+    /// hand out the same target again instead of asking the service for a second Manifest Request Code; see
+    /// [`crate::CachedResolver`].
     fn resolve<'a>(
         &'a self,
         content: ContentId,
         trust_roots_pem: &'a [u8],
-    ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>>;
+    ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>;
 }
 
 /// The App, depot, and manifest identity a content request asks the session to authorize.
@@ -61,7 +65,7 @@ where
         &'a self,
         content: ContentId,
         trust_roots_pem: &'a [u8],
-    ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+    ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
         Box::pin(async move {
             let (app_id, depot_id, manifest_id) = resolution_request_identity(content);
             self.resolve_content_target_with_manifest(
@@ -71,6 +75,7 @@ where
                 trust_roots_pem,
             )
             .await
+            .map(Arc::new)
         })
     }
 }
@@ -525,18 +530,18 @@ mod tests {
             &'a self,
             _content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
             let manifest = self.target.manifest().clone();
             let identity = self.target.identity();
             Box::pin(async move {
-                Ok(ContentTarget::new(
+                Ok(Arc::new(ContentTarget::new(
                     identity,
                     manifest,
                     [0x11; 32],
                     12,
                     Vec::new(),
                     Vec::new(),
-                ))
+                )))
             })
         }
     }
@@ -550,7 +555,7 @@ mod tests {
             &'a self,
             _content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
             let error = self.error;
             Box::pin(async move { Err(error) })
         }

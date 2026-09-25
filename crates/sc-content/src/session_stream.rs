@@ -162,6 +162,7 @@ mod tests {
         ManifestId, RelativePath,
     };
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn payload(id: u8, text: &[u8]) -> (ManifestChunk, Vec<u8>) {
         let size = u64::try_from(text.len()).unwrap();
@@ -204,18 +205,18 @@ mod tests {
             &'a self,
             content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> crate::BoxFuture<'a, Result<crate::ContentTarget, crate::ContentResolutionError>>
+        ) -> crate::BoxFuture<'a, Result<Arc<crate::ContentTarget>, crate::ContentResolutionError>>
         {
             let manifest = self.manifest.clone();
             Box::pin(async move {
-                Ok(crate::ContentTarget::new(
+                Ok(Arc::new(crate::ContentTarget::new(
                     content,
                     manifest,
                     [0x11; 32],
                     12,
                     Vec::new(),
                     Vec::new(),
-                ))
+                )))
             })
         }
     }
@@ -229,7 +230,7 @@ mod tests {
             &'a self,
             _content: ContentId,
             _trust_roots_pem: &'a [u8],
-        ) -> crate::BoxFuture<'a, Result<crate::ContentTarget, crate::ContentResolutionError>>
+        ) -> crate::BoxFuture<'a, Result<Arc<crate::ContentTarget>, crate::ContentResolutionError>>
         {
             let stage = self.stage;
             Box::pin(async move {
