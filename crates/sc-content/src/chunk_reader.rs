@@ -72,6 +72,8 @@ mod tests {
     struct FakeSource {
         payloads: HashMap<ChunkId, Vec<u8>>,
         failures: Mutex<HashMap<ChunkId, u32>>,
+        /// Identities answered with [`DownloadError::SourcePermanent`], which a retry ceiling must not repeat.
+        refused: Mutex<std::collections::HashSet<ChunkId>>,
         fetches: Arc<Mutex<u32>>,
     }
 
@@ -82,6 +84,7 @@ mod tests {
                 Self {
                     payloads: payloads.into_iter().collect(),
                     failures: Mutex::new(HashMap::new()),
+                    refused: Mutex::new(std::collections::HashSet::new()),
                     fetches: Arc::clone(&fetches),
                 },
                 fetches,
@@ -91,11 +94,19 @@ mod tests {
         fn fail_first(&self, id: ChunkId, times: u32) {
             self.failures.lock().unwrap().insert(id, times);
         }
+
+        /// Makes every fetch of `id` fail permanently, as a refused status or a malformed answer does.
+        fn refuse(&self, id: ChunkId) {
+            self.refused.lock().unwrap().insert(id);
+        }
     }
 
     impl SharedChunkSource for FakeSource {
         fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             *self.fetches.lock().unwrap() += 1;
+            if self.refused.lock().unwrap().contains(&chunk.id) {
+                return Err(DownloadError::SourcePermanent("status 404".to_owned()));
+            }
             let mut failures = self.failures.lock().unwrap();
             let remaining = failures.entry(chunk.id).or_insert(0);
             if *remaining > 0 {
@@ -230,6 +241,31 @@ mod tests {
         assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 8);
         assert_eq!(&bytes, b"wxyz0123");
         assert_eq!(count(&fetches), 2);
+    }
+
+    #[test]
+    fn a_permanent_source_failure_is_not_retried_under_the_ceiling() {
+        // A refused status or a malformed answer is the service's own answer: the CDN client already walked
+        // every candidate before returning it, so a fresh pass through this reader can only repeat the same
+        // four requests and delay the failure. Only a transient `Source` failure earns the ceiling.
+        let id = ChunkId::from_bytes([7; 20]);
+        let (source, fetches) = FakeSource::new([(id, b"abcd".to_vec())]);
+        source.refuse(id);
+        let manifest = file(vec![chunk(7, 0, b"abcd")], 4);
+        let mut reader = SourceChunkReader::new(source, 3);
+
+        let error = reader.read_chunk(&manifest.chunks[0]).unwrap_err();
+
+        assert!(
+            matches!(error, DownloadError::SourcePermanent(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            count(&fetches),
+            1,
+            "a permanent failure must be attempted once"
+        );
+        assert_eq!(reader.retries(), 0);
     }
 
     #[test]

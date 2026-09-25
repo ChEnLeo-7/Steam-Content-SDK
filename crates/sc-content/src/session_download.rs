@@ -12,12 +12,11 @@
 //! - [`DownloadLayout`] decides where a depot's files and journal live (the host owns its directories).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use sc_download::{ChunkFetch, ChunkSource, DownloadConfig, DownloadError};
+use sc_download::{ChunkFetch, ChunkSource, DownloadConfig, DownloadError, DownloadOutcome};
 use sc_runtime::{CancellationToken, EventBus};
-use sc_types::{ErrorCode, ManifestChunk, SdkError, TaskEvent, TaskId, TaskState};
+use sc_types::{ErrorCode, ManifestChunk, SdkError, TaskEvent, TaskState};
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
@@ -148,7 +147,6 @@ pub struct SessionDownloadProvider {
     layout: Arc<dyn DownloadLayout>,
     trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
-    next_task: AtomicU64,
 }
 
 impl SessionDownloadProvider {
@@ -165,7 +163,6 @@ impl SessionDownloadProvider {
             layout,
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
-            next_task: AtomicU64::new(1),
         }
     }
 
@@ -173,10 +170,6 @@ impl SessionDownloadProvider {
     pub fn with_config(mut self, config: DownloadConfig) -> Self {
         self.config = config;
         self
-    }
-
-    fn task_id(&self) -> TaskId {
-        TaskId::new(self.next_task.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -192,8 +185,9 @@ impl DownloadProvider for SessionDownloadProvider {
         events: EventBus<TaskEvent>,
     ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
         Box::pin(async move {
-            let task_id = self.task_id();
-            publish(&events, TaskEvent::TaskCreated { task_id });
+            // `TaskCreated` and the one terminal event belong to the manager that wrapped this provider; this
+            // provider publishes phases, progress, manifest, checkpoint, retry, challenge, and the paused
+            // outcome. Publishing a terminal event here as well is what gave a host two of them.
             publish(
                 &events,
                 TaskEvent::PhaseChanged {
@@ -201,8 +195,16 @@ impl DownloadProvider for SessionDownloadProvider {
                 },
             );
             if cancellation.is_cancelled() {
-                publish(&events, TaskEvent::Cancelled);
-                return Ok(DownloadResult::default());
+                publish(
+                    &events,
+                    TaskEvent::PhaseChanged {
+                        state: TaskState::Cancelled,
+                    },
+                );
+                return Ok(DownloadResult {
+                    committed_bytes: 0,
+                    outcome: DownloadOutcome::Cancelled,
+                });
             }
 
             let target = match self
@@ -215,12 +217,8 @@ impl DownloadProvider for SessionDownloadProvider {
                     // The failing stage's own family, not one constant: a DNS/TLS failure must not tell the
                     // host to re-authenticate, and the free-form message still names the stage.
                     let failure = SdkError::new(error.error_code(), error.to_string());
-                    publish(
-                        &events,
-                        TaskEvent::Failed {
-                            error: failure.clone(),
-                        },
-                    );
+                    // The typed failure is returned as it is: the manager that wrapped this provider publishes
+                    // the one terminal event for it.
                     return Err(failure);
                 }
             };
@@ -230,12 +228,6 @@ impl DownloadProvider for SessionDownloadProvider {
             let source = match self.sources.open(&target) {
                 Ok(source) => source,
                 Err(error) => {
-                    publish(
-                        &events,
-                        TaskEvent::Failed {
-                            error: error.clone(),
-                        },
-                    );
                     return Err(error);
                 }
             };
@@ -253,12 +245,6 @@ impl DownloadProvider for SessionDownloadProvider {
                         let failure = SdkError::new(
                             ErrorCode::InvalidInput,
                             "the download destination is not a safe relative path",
-                        );
-                        publish(
-                            &events,
-                            TaskEvent::Failed {
-                                error: failure.clone(),
-                            },
                         );
                         return Err(failure);
                     }
@@ -299,7 +285,7 @@ impl DownloadProvider for SessionDownloadProvider {
             watcher.abort();
 
             match run {
-                Ok(Ok(result)) if result.paused => {
+                Ok(Ok(result)) if result.paused() => {
                     // The run stopped for the host, not because it finished: the phase is published before the
                     // event so a polling host reads the paused state from its own status snapshot too.
                     publish(
@@ -318,46 +304,31 @@ impl DownloadProvider for SessionDownloadProvider {
                     Ok(result)
                 }
                 Ok(Ok(result)) => {
+                    // A cancelled run also stopped at a durable boundary, so it reports the same checkpoint; the
+                    // phase is the run's own outcome and the terminal event belongs to the manager.
                     publish(
                         &events,
                         TaskEvent::CheckpointCommitted {
                             committed_bytes: result.committed_bytes,
                         },
                     );
-                    publish(
-                        &events,
-                        TaskEvent::PhaseChanged {
-                            state: TaskState::Completed,
-                        },
-                    );
-                    publish(&events, TaskEvent::Completed);
+                    let state = match result.outcome {
+                        DownloadOutcome::Completed => TaskState::Completed,
+                        DownloadOutcome::Cancelled => TaskState::Cancelled,
+                        DownloadOutcome::Paused => TaskState::Paused,
+                    };
+                    publish(&events, TaskEvent::PhaseChanged { state });
                     Ok(result)
                 }
                 Ok(Err(error)) => {
                     // The pipeline already classified the failure - a storage, source, or decode family -
-                    // so its own `sdk_error` is what the task publishes rather than a flattened internal one.
-                    let failure = error.sdk_error();
-                    publish(
-                        &events,
-                        TaskEvent::Failed {
-                            error: failure.clone(),
-                        },
-                    );
-                    Err(failure)
+                    // so its own `sdk_error` is what travels to the manager, which publishes the terminal event.
+                    Err(error.sdk_error())
                 }
-                Err(_) => {
-                    let failure = SdkError::new(
-                        ErrorCode::InternalError,
-                        "the download worker did not finish",
-                    );
-                    publish(
-                        &events,
-                        TaskEvent::Failed {
-                            error: failure.clone(),
-                        },
-                    );
-                    Err(failure)
-                }
+                Err(_) => Err(SdkError::new(
+                    ErrorCode::InternalError,
+                    "the download worker did not finish",
+                )),
             }
         })
     }
@@ -469,6 +440,7 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -711,11 +683,15 @@ mod tests {
                 _ => "other",
             });
         }
-        assert!(kinds.contains(&"created"), "events: {kinds:?}");
+        assert!(kinds.contains(&"resolving"), "events: {kinds:?}");
         assert!(kinds.contains(&"manifest_resolved"), "events: {kinds:?}");
         assert!(kinds.contains(&"downloading"), "events: {kinds:?}");
+        assert!(kinds.contains(&"checkpoint"), "events: {kinds:?}");
+        // The run's own outcome is published as a phase, and the provider publishes no terminal event and no
+        // `TaskCreated`: the manager that wrapped it owns those, which is what stops a host seeing two.
         assert!(kinds.contains(&"completed"), "events: {kinds:?}");
-        assert!(kinds.contains(&"done"), "events: {kinds:?}");
+        assert!(!kinds.contains(&"created"), "events: {kinds:?}");
+        assert!(!kinds.contains(&"done"), "events: {kinds:?}");
 
         let published = root.join("7-8").join("one.txt");
         let written = std::fs::read(&published).expect("published file");

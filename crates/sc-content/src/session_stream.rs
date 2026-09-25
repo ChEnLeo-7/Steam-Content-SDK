@@ -53,12 +53,12 @@ pub type ContentRangeStream = RangeStream<SourceChunkReader<SharedOpenedSource>>
 
 /// Why a range stream could not be opened.
 ///
-/// The variants are stable and carry no host data, so a binding maps them to its own error type without parsing
-/// text.
+/// This is an internal catalogue, not a public error type: [`open_content_range_stream`] returns
+/// [`crate::ContentError`], and a binding matches on that. Each variant carries no host data and supplies the
+/// stable code and reason string the returned error is built from, so the words a host reads stay fixed even
+/// though the type it matches is the crate's own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentStreamError {
-    /// The resolver refused or failed to authorize the requested content.
-    Resolution,
     /// The manifest for the requested content does not describe the requested file.
     UnknownFile,
     /// The file path is not a safe relative path.
@@ -73,7 +73,6 @@ impl ContentStreamError {
     /// A redacted, stable reason string safe to surface in diagnostics.
     pub const fn reason(self) -> &'static str {
         match self {
-            Self::Resolution => "the content target could not be resolved",
             Self::UnknownFile => "the manifest does not describe the requested file",
             Self::UnsafePath => "the requested file path is not a safe relative path",
             Self::Source => "the chunk source could not be opened",
@@ -86,7 +85,6 @@ impl ContentStreamError {
         match self {
             Self::UnsafePath | Self::InvalidConfiguration => ErrorCode::InvalidInput,
             Self::UnknownFile => ErrorCode::ManifestUnavailable,
-            Self::Resolution => ErrorCode::AuthenticationRequired,
             Self::Source => ErrorCode::CdnUnavailable,
         }
     }

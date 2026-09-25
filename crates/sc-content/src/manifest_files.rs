@@ -8,7 +8,7 @@
 //! What the list means is deliberately not decided here. Choosing *which* file is a video, or the largest one,
 //! is a product rule; this module only names what the manifest contains.
 
-use sc_types::{ErrorCode, SdkError};
+use sc_types::SdkError;
 
 use crate::{ContentError, ContentId, ContentResolver};
 
@@ -23,31 +23,6 @@ pub struct ManifestFileSummary {
     pub flags: u32,
     /// How many chunks the file is made of.
     pub chunk_count: u32,
-}
-
-/// Why a manifest's file list could not be read.
-///
-/// The variants are stable and carry no host data, so a binding maps them without parsing text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManifestFilesError {
-    /// The resolver refused or failed to authorize the requested content.
-    Resolution,
-}
-
-impl ManifestFilesError {
-    /// A redacted, stable reason string safe to surface in diagnostics.
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::Resolution => "the content target could not be resolved",
-        }
-    }
-
-    /// The error code a binding should report for this failure.
-    pub const fn error_code(self) -> ErrorCode {
-        match self {
-            Self::Resolution => ErrorCode::AuthenticationRequired,
-        }
-    }
 }
 
 /// Resolves one content target and returns its decoded file list in manifest order.
@@ -85,6 +60,7 @@ pub async fn list_manifest_files(
 mod tests {
     use super::*;
     use crate::{BoxFuture, ContentResolutionError, ContentResolutionStage, ContentTarget};
+    use sc_types::ErrorCode;
     use sc_types::{AppId, DepotId, DepotManifest, ManifestFile, ManifestId, RelativePath};
 
     fn manifest() -> DepotManifest {

@@ -107,7 +107,7 @@ pub use content_target::{
     CdnFailure, ContentResolutionError, ContentResolutionStage, ContentTarget,
 };
 
-pub use manifest_files::{list_manifest_files, ManifestFileSummary, ManifestFilesError};
+pub use manifest_files::{list_manifest_files, ManifestFileSummary};
 
 /// The player family's core seam (ADR 0032).
 pub use player::{
@@ -115,9 +115,7 @@ pub use player::{
     MAX_PLAYER_ACCOUNT_IDS,
 };
 
-pub use session_stream::{
-    open_content_range_stream, ContentRangeStream, ContentStreamError, SharedOpenedSource,
-};
+pub use session_stream::{open_content_range_stream, ContentRangeStream, SharedOpenedSource};
 
 pub use session_download::{
     CdnContentSourceFactory, ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout,
@@ -691,12 +689,33 @@ impl DownloadRequest {
 }
 
 /// A summary returned after an injected provider finishes a download.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DownloadResult {
     /// Bytes that the provider reports as durably committed.
     pub committed_bytes: u64,
-    /// True when the run stopped at a durable boundary because the host asked it to pause.
-    pub paused: bool,
+    /// How the run ended.
+    ///
+    /// The full outcome, not a paused flag: a run the host cancelled is neither completed nor paused, and a host
+    /// that reads only `paused` cannot tell the two apart - which is how a cancelled download could be reported as
+    /// a successful one.
+    pub outcome: DownloadOutcome,
+}
+
+/// A default result reports a completed, zero-byte run, which is what a provider that had nothing to do answers.
+impl Default for DownloadResult {
+    fn default() -> Self {
+        Self {
+            committed_bytes: 0,
+            outcome: DownloadOutcome::Completed,
+        }
+    }
+}
+
+impl DownloadResult {
+    /// Returns whether the run stopped at a durable boundary because the host asked it to pause.
+    pub const fn paused(&self) -> bool {
+        matches!(self.outcome, DownloadOutcome::Paused)
+    }
 }
 
 /// An injected download data-plane implementation.
@@ -838,7 +857,7 @@ impl DownloadManager {
                 return Err(ContentError::Cancelled);
             }
             match result {
-                Ok(result) if result.paused => {
+                Ok(result) if result.paused() => {
                     // A paused run is not a completed one. The provider already published the paused phase and
                     // event, and the durable journal is what a resume continues from, so the manager only closes
                     // the bus and releases the handle.
@@ -847,7 +866,14 @@ impl DownloadManager {
                     Ok(result)
                 }
                 Ok(result) => {
-                    let _ = completion_events.publish(TaskEvent::Completed);
+                    // The one terminal event for this run. A cancelled run is published as cancelled: the manager
+                    // reads the run's own outcome, so a host can never be told a cancelled download completed.
+                    let terminal = match result.outcome {
+                        DownloadOutcome::Completed => TaskEvent::Completed,
+                        DownloadOutcome::Cancelled => TaskEvent::Cancelled,
+                        DownloadOutcome::Paused => TaskEvent::Paused,
+                    };
+                    let _ = completion_events.publish(terminal);
                     completion_events.close();
                     completion_handle.finish();
                     Ok(result)
@@ -2290,7 +2316,7 @@ mod tests {
                 }
                 Ok(DownloadResult {
                     committed_bytes: 12,
-                    paused: false,
+                    outcome: DownloadOutcome::Completed,
                 })
             })
         }
@@ -4725,8 +4751,89 @@ mod tests {
             while let Some(event) = task.next_event().await.unwrap() {
                 events.push(event);
             }
-            assert!(events.contains(&TaskEvent::Completed));
+            // A lifecycle the host can drive from events alone: one creation, one terminal event, and it is the
+            // last thing the run publishes. Duplicates here are what made a host run its completion step twice.
+            let terminals = [
+                TaskEvent::Completed,
+                TaskEvent::Failed {
+                    error: SdkError::new(ErrorCode::InternalError, "unused"),
+                },
+                TaskEvent::Cancelled,
+                TaskEvent::Paused,
+            ];
+            let created = events
+                .iter()
+                .filter(|event| matches!(event, TaskEvent::TaskCreated { .. }))
+                .count();
+            let terminal = events
+                .iter()
+                .filter(|event| terminals.iter().any(|candidate| candidate == *event))
+                .count();
+            assert_eq!(created, 1, "events: {events:?}");
+            assert_eq!(terminal, 1, "events: {events:?}");
+            assert!(matches!(
+                events.first(),
+                Some(TaskEvent::TaskCreated { .. })
+            ));
+            assert_eq!(events.last(), Some(&TaskEvent::Completed));
             assert_eq!(task.wait().await.unwrap().committed_bytes, 12);
+        });
+    }
+
+    /// Reports the one outcome a provider can answer that a paused flag used to erase: a cancelled run.
+    struct CancelledDownloadProvider;
+
+    impl DownloadProvider for CancelledDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                events
+                    .publish(TaskEvent::PhaseChanged {
+                        state: sc_types::TaskState::Cancelled,
+                    })
+                    .map_err(|_| SdkError::new(ErrorCode::InternalError, "event bus closed"))?;
+                Ok(DownloadResult {
+                    committed_bytes: 7,
+                    outcome: DownloadOutcome::Cancelled,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn a_provider_that_reports_a_cancelled_run_publishes_a_cancelled_terminal() {
+        runtime().block_on(async {
+            let options = ContentEngineOptions::default()
+                .with_download_provider(Arc::new(CancelledDownloadProvider));
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let mut task = engine.downloads().start(request()).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = task.next_event().await.unwrap() {
+                events.push(event);
+            }
+            // A cancelled download must never be reported as a completed one: the run's own outcome decides the
+            // terminal event, and the durable bytes it stopped at are still reported.
+            assert!(
+                !events.contains(&TaskEvent::Completed),
+                "events: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, TaskEvent::Cancelled))
+                    .count(),
+                1,
+                "events: {events:?}"
+            );
+            let result = task.wait().await.unwrap();
+            assert_eq!(result.committed_bytes, 7);
+            assert_eq!(result.outcome, DownloadOutcome::Cancelled);
+            assert!(!result.paused());
         });
     }
 

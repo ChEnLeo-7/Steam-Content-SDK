@@ -721,7 +721,7 @@ mod tests {
                 });
                 Ok(DownloadResult {
                     committed_bytes: 1024,
-                    paused: false,
+                    outcome: sc_content::DownloadOutcome::Completed,
                 })
             })
         }
@@ -760,7 +760,7 @@ mod tests {
                     let _ = events.publish(TaskEvent::Paused);
                     return Ok(DownloadResult {
                         committed_bytes: 0,
-                        paused: true,
+                        outcome: sc_content::DownloadOutcome::Paused,
                     });
                 }
                 let _ = events.publish(TaskEvent::PhaseChanged {
@@ -769,7 +769,7 @@ mod tests {
                 let _ = events.publish(TaskEvent::Completed);
                 Ok(DownloadResult {
                     committed_bytes: 7,
-                    paused: false,
+                    outcome: sc_content::DownloadOutcome::Completed,
                 })
             })
         }

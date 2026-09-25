@@ -55,7 +55,7 @@ use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, Runti
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
@@ -663,8 +663,50 @@ pub(crate) struct StreamPlane {
     trust_roots_pem: Vec<u8>,
 }
 
+/// Opens chunk sources that observe one stream's cancellation flag between fetches.
+struct CancellableSourceFactory {
+    inner: Arc<dyn sc_content::ContentChunkSourceFactory>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl sc_content::ContentChunkSourceFactory for CancellableSourceFactory {
+    fn open(
+        &self,
+        target: &sc_content::ContentTarget,
+    ) -> Result<Box<dyn sc_content::ChunkSource + Send>, sc_types::SdkError> {
+        Ok(Box::new(CancellableSource {
+            inner: self.inner.open(target)?,
+            cancelled: Arc::clone(&self.cancelled),
+        }))
+    }
+}
+
+/// A chunk source that stops asking once its stream was cancelled.
+struct CancellableSource {
+    inner: Box<dyn sc_content::ChunkSource + Send>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl sc_content::ChunkSource for CancellableSource {
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, sc_content::DownloadError> {
+        // Checked before every fetch, which covers the reader's retry attempts too: a cancelled read reports
+        // `Cancelled` instead of repeating the candidate walk the host just asked to abandon.
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(sc_content::DownloadError::Cancelled);
+        }
+        self.inner.fetch(chunk)
+    }
+}
+
 struct StreamEntry {
     state: Mutex<StreamState>,
+    /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
+    ///
+    /// The same flag is handed to the stream's chunk source (see `CancellableSource`), which is the only way a
+    /// read that is already inside a request can notice the decision: a synchronous C ABI read cannot be
+    /// interrupted inside one fetch, but it can stop before the next one and before each of its own retries.
+    cancelled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 }
 
 /// A versioned request for one depot-backed range stream.
@@ -1507,6 +1549,8 @@ pub unsafe extern "C" fn sc_stream_preview_create(
                 closed: false,
                 cancelled: false,
             }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
         });
         match lock(streams(), "stream") {
             Ok(mut registry) => registry.insert(token, entry),
@@ -1549,6 +1593,11 @@ pub unsafe extern "C" fn sc_stream_read(
             Some(entry) => entry,
             None => return invalid_handle("stream"),
         };
+        // Cancellation and close are honoured before the state lock is taken, so a host that cancels while
+        // another thread is reading is never blocked behind that read.
+        if entry.cancelled.load(Ordering::Acquire) || entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
         let mut state = match entry.state.lock() {
             Ok(value) => value,
             Err(_) => {
@@ -1559,7 +1608,7 @@ pub unsafe extern "C" fn sc_stream_read(
         if state.closed || state.cancelled {
             return ScStatus::Closed;
         }
-        match &mut state.body {
+        let status = match &mut state.body {
             StreamBody::Preview { bytes } => {
                 let position = match usize::try_from(position) {
                     Ok(position) => position,
@@ -1599,6 +1648,12 @@ pub unsafe extern "C" fn sc_stream_read(
                         state.cancelled = true;
                         ScStatus::Closed
                     }
+                    Err(_) if entry.cancelled.load(Ordering::Acquire) => {
+                        // The source stops before its next fetch when the flag is set, so a cancelled in-flight
+                        // read surfaces here as a closed stream rather than as an internal failure.
+                        state.cancelled = true;
+                        ScStatus::Closed
+                    }
                     Err(_) => {
                         // The reader's own diagnostic is redacted by construction and never carries a URL or token.
                         set_error("the range stream could not serve that read");
@@ -1606,7 +1661,14 @@ pub unsafe extern "C" fn sc_stream_read(
                     }
                 }
             }
+        };
+        // A cancel or close that arrived while the read was running must not be answered with bytes: the host
+        // asked to stop, so the read reports the closed stream and writes nothing.
+        if entry.cancelled.load(Ordering::Acquire) || entry.closed.load(Ordering::Acquire) {
+            unsafe { *written = 0 };
+            return ScStatus::Closed;
         }
+        status
     })
 }
 
@@ -1688,6 +1750,13 @@ pub unsafe extern "C" fn sc_stream_open(
                 values.cache_capacity_bytes
             },
         };
+        // This stream's own cancellation flag, created before the open because the source that observes it is
+        // built during the open: a cancel during a stalled read has to reach a fetch that is already running.
+        let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let sources = CancellableSourceFactory {
+            inner: Arc::clone(&plane.sources),
+            cancelled: Arc::clone(&cancelled_flag),
+        };
         let retry_limit = if values.retry_limit == 0 {
             DEFAULT_STREAM_RETRY_LIMIT
         } else {
@@ -1703,7 +1772,7 @@ pub unsafe extern "C" fn sc_stream_open(
         runtime.spawn(async move {
             let opened = sc_content::open_content_range_stream(
                 plane.resolver.as_ref(),
-                plane.sources.as_ref(),
+                &sources,
                 content,
                 &file_path,
                 plane.trust_roots_pem.as_slice(),
@@ -1737,6 +1806,8 @@ pub unsafe extern "C" fn sc_stream_open(
                 closed: false,
                 cancelled: false,
             }),
+            cancelled: cancelled_flag,
+            closed: Arc::new(AtomicBool::new(false)),
         });
         match lock(streams(), "stream") {
             Ok(mut registry) => registry.insert(token, entry),
@@ -1755,17 +1826,19 @@ fn stream_mark(stream: u64, close: bool) -> ScStatus {
     let Some(entry) = entry else {
         return invalid_handle("stream");
     };
-    let mut state = match entry.state.lock() {
-        Ok(value) => value,
-        Err(_) => {
-            set_error("stream state is poisoned");
-            return ScStatus::Internal;
-        }
-    };
+    // The flags are set without the state lock, so a cancel or a close returns while a read is still inside a
+    // request instead of waiting for it. The stream's own flags are set only when the lock is free; when a read
+    // holds it, the flags below are what both the read and the next one observe.
+    entry.cancelled.store(true, Ordering::Release);
     if close {
-        state.closed = true;
+        entry.closed.store(true, Ordering::Release);
     }
-    state.cancelled = true;
+    if let Ok(mut state) = entry.state.try_lock() {
+        if close {
+            state.closed = true;
+        }
+        state.cancelled = true;
+    }
     ScStatus::Ok
 }
 
@@ -2146,6 +2219,57 @@ mod tests {
             ScStatus::InvalidArgument
         );
         assert_eq!(unsafe { sc_engine_start(999_999) }, ScStatus::InvalidHandle);
+    }
+
+    #[test]
+    fn a_cancelled_stream_stops_asking_its_source() {
+        // The flag the stream's entry exposes is the same one its chunk source reads, so a cancel that arrives
+        // while a read is inside a fetch stops the read before its next one - and before each of the reader's own
+        // retry attempts - instead of walking the candidate set again. A synchronous C ABI read cannot be
+        // interrupted inside one request, which is exactly why the check sits at the fetch boundary.
+        struct CountingSource {
+            fetches: Arc<AtomicU64>,
+        }
+        impl sc_content::ChunkSource for CountingSource {
+            fn fetch(
+                &mut self,
+                _chunk: &ManifestChunk,
+            ) -> Result<Vec<u8>, sc_content::DownloadError> {
+                self.fetches.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+        }
+        let fetches = Arc::new(AtomicU64::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut source = CancellableSource {
+            inner: Box::new(CountingSource {
+                fetches: Arc::clone(&fetches),
+            }),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let chunk = ManifestChunk {
+            id: ChunkId::from_bytes([4; 20]),
+            offset: 0,
+            compressed_size: 0,
+            uncompressed_size: 0,
+            checksum: 0,
+            compression: ChunkCompression::Stored,
+        };
+
+        assert!(sc_content::ChunkSource::fetch(&mut source, &chunk).is_ok());
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+
+        cancelled.store(true, Ordering::Release);
+        let error = sc_content::ChunkSource::fetch(&mut source, &chunk).unwrap_err();
+        assert!(
+            matches!(error, sc_content::DownloadError::Cancelled),
+            "{error:?}"
+        );
+        assert_eq!(
+            fetches.load(Ordering::Relaxed),
+            1,
+            "a cancelled fetch must not reach the source"
+        );
     }
 
     #[test]

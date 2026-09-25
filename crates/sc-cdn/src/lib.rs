@@ -129,11 +129,32 @@ fn valid_label(value: &str, max_len: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Returns whether every label is a number in one of the spellings `inet_aton` accepts.
+///
+/// `127.1`, `2130706433`, and `0x7f000001` are not `IpAddr` literals, but the libc resolver reads each as
+/// `127.0.0.1`, so a name check that only rejects canonical literals lets them through to a loopback service.
+/// A directory record is a public DNS name, so any all-numeric spelling is refused.
+fn is_legacy_numeric_address(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        let lower = label.to_ascii_lowercase();
+        match lower.strip_prefix("0x") {
+            Some(hex) => !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            // A leading zero is octal to `inet_aton`, but it is still a number.
+            None => !lower.is_empty() && lower.bytes().all(|byte| byte.is_ascii_digit()),
+        }
+    })
+}
+
 fn valid_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     !host.is_empty()
         && host.len() <= 253
         && host.parse::<IpAddr>().is_err()
+        && !is_legacy_numeric_address(host)
         && lower != "localhost"
         && !lower.ends_with(".localhost")
         && !lower.ends_with(".local")
@@ -150,6 +171,18 @@ fn valid_host(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+/// Returns whether a value may be written as an HTTP header value.
+///
+/// A header value is a run of visible ASCII plus space and horizontal tab; CR, LF, NUL, and every other control
+/// character would end it or split the request, and non-ASCII bytes have no defined meaning in a header.
+fn valid_header_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t'))
 }
 
 fn valid_path_prefix(prefix: &str) -> bool {
@@ -413,6 +446,125 @@ impl CdnRequest {
     }
 }
 
+/// The candidate-relevant fields of one Steam ContentServerDirectory record.
+///
+/// Two callers read the same directory - the operational content path in `sc-content` and the schema-free
+/// handoff in `sc-services` - and they interpreted it differently: one applied the record's allowed-App list and
+/// read `https_support = "mandatory"` as "HTTPS only, otherwise both schemes", the other ignored the App list and
+/// required the field to name port 443. The same record therefore produced different candidates depending on the
+/// entry point. The rules live here, once, and every caller asks them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ContentServerRecord<'a> {
+    /// The record's own host name, which is also the name a CDN token is requested for.
+    pub host: &'a str,
+    /// The request authority the record may state instead of its host.
+    pub vhost: Option<&'a str>,
+    /// True when the record describes a proxy endpoint rather than a CDN node.
+    pub use_as_proxy: bool,
+    /// The record's own statement about HTTPS, verbatim.
+    pub https_support: Option<&'a str>,
+    /// The Apps this record may serve. Empty means the record names none.
+    pub allowed_app_ids: &'a [u32],
+    /// Relative load the directory reported.
+    pub load: Option<i32>,
+}
+
+/// The schemes a record is asked over when HTTPS is not mandatory, most preferred first.
+const SCHEMES_HTTPS_FIRST: [CandidateScheme; 2] = [CandidateScheme::Https, CandidateScheme::Http];
+/// The schemes a record is asked over when it states that HTTPS is mandatory.
+const SCHEMES_HTTPS_ONLY: [CandidateScheme; 1] = [CandidateScheme::Https];
+
+impl<'a> ContentServerRecord<'a> {
+    /// Returns whether the record may serve `app_id`.
+    ///
+    /// A record that names no Apps serves every App; one that names Apps serves only those. This is the rule a
+    /// caller applies before it asks the record for a token at all.
+    pub fn serves_app(&self, app_id: u32) -> bool {
+        self.allowed_app_ids.is_empty() || self.allowed_app_ids.contains(&app_id)
+    }
+
+    /// Returns whether the record states that HTTPS is mandatory.
+    pub fn mandates_https(&self) -> bool {
+        self.https_support
+            .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"))
+    }
+
+    /// Returns the request authority: a usable `vhost`, otherwise the record's host.
+    ///
+    /// Usability is exactly the host validation a candidate is built with, so the authority chosen here and the
+    /// candidate built from it cannot disagree about what a usable name is.
+    pub fn authority(&self) -> &'a str {
+        self.vhost
+            .filter(|value| !value.is_empty())
+            .filter(|value| CdnCandidate::new("vhost", *value, "", 0).is_ok())
+            .unwrap_or(self.host)
+    }
+
+    /// Returns the schemes this record is asked over, most preferred first.
+    pub fn schemes(&self) -> &'static [CandidateScheme] {
+        if self.mandates_https() {
+            &SCHEMES_HTTPS_ONLY
+        } else {
+            &SCHEMES_HTTPS_FIRST
+        }
+    }
+}
+
+/// Selects the records of one directory that may serve `app_id`, preferring the records the service states are
+/// eligible.
+///
+/// A record that describes a proxy endpoint is not a node, and a record that names Apps serves only those. When
+/// the rules exclude every record of a non-empty directory the unfiltered list is returned instead - filtering is
+/// a preference, not a gate - together with a word naming the rule responsible, so a reading can tell a fallback
+/// from a directory that yielded nothing. An empty directory keeps its own failure and reports no fallback word.
+///
+/// The word and the surviving count are the only things a host may read; no record, host, or count is printed.
+pub fn eligible_content_server_indices(
+    records: &[ContentServerRecord<'_>],
+    app_id: u32,
+) -> (Vec<usize>, Option<&'static str>) {
+    let mut eligible = Vec::new();
+    // Counted rather than remembered per record, so the responsible rule is named only when one rule accounts
+    // for every exclusion and a mixed directory is reported as such instead of blaming a rule that removed only
+    // some of the records. Every word ends in `fallback`, so a failure line carrying one cannot be misread as
+    // the filter refusing the directory rather than falling back to it.
+    let mut excluded_as_proxy = 0_usize;
+    let mut excluded_for_app = 0_usize;
+    for (index, record) in records.iter().enumerate() {
+        if record.use_as_proxy {
+            excluded_as_proxy = excluded_as_proxy.saturating_add(1);
+            continue;
+        }
+        if !record.serves_app(app_id) {
+            excluded_for_app = excluded_for_app.saturating_add(1);
+            continue;
+        }
+        eligible.push(index);
+    }
+    if !eligible.is_empty() || records.is_empty() {
+        return (eligible, None);
+    }
+    let fallback = if excluded_for_app == 0 {
+        "no_eligible_candidate_proxy_fallback"
+    } else if excluded_as_proxy == 0 {
+        "no_eligible_candidate_allowed_app_fallback"
+    } else {
+        "no_eligible_candidate_fallback"
+    };
+    ((0..records.len()).collect(), Some(fallback))
+}
+
+/// Which resolved addresses a request is allowed to connect to.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AddressPolicy {
+    /// Only addresses a public CDN record can legitimately have. This is the default, and it is what keeps a
+    /// directory record whose name resolves into loopback or a private range from reaching the local network.
+    #[default]
+    PublicOnly,
+    /// Any address, for a host that deliberately routes through its own bridge or a loopback fixture.
+    Any,
+}
+
 /// Host-selected proxy behavior. The CDN layer never reads process environment variables itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProxyPolicy {
@@ -515,6 +667,13 @@ pub struct HttpRequest {
     pub prefer_ipv4: bool,
     /// Sends the request to this address instead of resolving the name. Diagnostics only.
     pub address_override: Option<IpAddr>,
+    /// Refuses a name that resolves only into addresses a public CDN record must never reach.
+    ///
+    /// A candidate built from Steam's directory is always a public name, so a loopback, private, link-local,
+    /// unspecified, or multicast answer is refused rather than connected to. The two host-supplied address
+    /// inputs are exempt: a proxy endpoint is the host's own choice of hop, and a diagnostic pin names an
+    /// address rather than resolving one, so neither is filtered.
+    pub must_be_public: bool,
     /// Host proxy policy.
     pub proxy: ProxyPolicy,
     /// Sanitized trust profile identifier.
@@ -663,6 +822,8 @@ pub struct CdnConfig {
     pub body_limits: BodyLimits,
     /// Phase timeout policy.
     pub timeouts: TimeoutPolicy,
+    /// Which resolved addresses a candidate request may connect to.
+    pub address_policy: AddressPolicy,
     /// Host proxy policy. Defaults to [`ProxyPolicy::Direct`], the only policy the shipped
     /// `TlsHttpClient` executes; it never resolves platform or opaque proxy discovery itself.
     pub proxy: ProxyPolicy,
@@ -695,6 +856,7 @@ impl Default for CdnConfig {
         Self {
             body_limits: BodyLimits::default(),
             timeouts: TimeoutPolicy::default(),
+            address_policy: AddressPolicy::PublicOnly,
             proxy: ProxyPolicy::Direct,
             observed_throughput_bytes_per_second: 0,
             use_chunk_ranges: true,
@@ -714,6 +876,15 @@ pub struct CdnClient<H, T, A> {
     refresher: A,
     access: DepotAccess,
     candidates: Vec<CandidateState>,
+    /// Authorities whose HTTPS candidate failed at some layer during this client's lifetime.
+    ///
+    /// A plaintext sibling of such an authority is never selected again, in this operation or any later one.
+    /// The failure may have been the handshake, and a plaintext request to the same authority would carry the
+    /// CDN authorization token and the manifest request code in its query and would accept an unverified
+    /// manifest. The per-operation `attempted` array alone only held that line for the operation that saw the
+    /// failure: every fetch rebuilds it, and the sibling's own failure count is still zero, so the next
+    /// selection could prefer the plaintext form of the authority whose TLS just failed.
+    plaintext_excluded: std::collections::BTreeSet<String>,
     config: CdnConfig,
     telemetry: CdnTelemetry,
 }
@@ -739,6 +910,14 @@ impl<H, T, A> CdnClient<H, T, A> {
                 return Err(CdnError::InvalidPolicy("invalid proxy profile identifier"));
             }
         }
+        // A header value ends at CRLF: an override carrying CR, LF, or NUL could add headers or split the request
+        // in two. It is a host input rather than a directory value, but a public policy field is still validated
+        // where it enters, exactly as a candidate host and a proxy profile are.
+        if let Some(user_agent) = &config.user_agent_override {
+            if !valid_header_value(user_agent) {
+                return Err(CdnError::InvalidPolicy("invalid user agent override"));
+            }
+        }
         let candidates = access
             .candidates
             .iter()
@@ -755,6 +934,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             refresher,
             access,
             candidates,
+            plaintext_excluded: std::collections::BTreeSet::new(),
             config,
             telemetry: CdnTelemetry::default(),
         })
@@ -892,6 +1072,12 @@ impl<H, T, A> CdnClient<H, T, A> {
             .ok_or(CdnError::ArithmeticOverflow)?;
         self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
         let failed_host = self.candidates[index].candidate.host.clone();
+        if self.candidates[index].candidate.scheme == CandidateScheme::Https {
+            // Recorded for the client's whole lifetime, not only for this fetch: `attempted` is rebuilt per
+            // operation and the sibling's failure count is still zero, so without this the next selection would
+            // *prefer* the plaintext form of the authority whose HTTPS just failed.
+            self.plaintext_excluded.insert(failed_host.clone());
+        }
         for (other, state) in self.candidates.iter().enumerate() {
             if !attempted[other] && state.candidate.host == failed_host {
                 attempted[other] = true;
@@ -903,6 +1089,13 @@ impl<H, T, A> CdnClient<H, T, A> {
     fn select_candidate(&self, attempted: &[bool]) -> Option<usize> {
         (0..self.candidates.len())
             .filter(|index| !attempted[*index])
+            .filter(|index| {
+                let state = &self.candidates[*index];
+                // An authority that failed over HTTPS is only ever asked over HTTPS again, and if it has no
+                // HTTPS candidate left there is nothing left to ask: the fetch fails rather than downgrade.
+                !(state.candidate.scheme == CandidateScheme::Http
+                    && self.plaintext_excluded.contains(&state.candidate.host))
+            })
             .min_by_key(|index| {
                 let state = &self.candidates[*index];
                 (state.active, state.failures, state.candidate.rank, *index)
@@ -970,6 +1163,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             user_agent_override: self.config.user_agent_override.clone(),
             prefer_ipv4: self.config.prefer_ipv4,
             address_override: self.config.address_override,
+            must_be_public: matches!(self.config.address_policy, AddressPolicy::PublicOnly),
             range: match resource {
                 CdnRequest::Chunk {
                     expected_length, ..
@@ -1389,6 +1583,38 @@ impl CdnError {
         }
     }
 
+    /// Returns whether this failed operation is worth one more pass from a caller that can only repeat it.
+    ///
+    /// [`CdnClient::fetch`] already walked every candidate, so what a caller above can act on is the failure's
+    /// own nature rather than its candidate: a dropped socket, a timeout, or a node explicitly asking for a
+    /// later retry can clear, while a status, a malformed answer, an invalid range, or a refused authorization
+    /// is the service's answer and repeats identically. The reader ceilings that consume this exist for the
+    /// first group; repeating the second once per outer attempt multiplied requests and delayed playback.
+    pub const fn is_transient(&self) -> bool {
+        /// The failures that can clear on their own: a dropped or timed-out connection, or a node stating that
+        /// the same request may be made again later.
+        const fn clears(failure: RetryFailure) -> bool {
+            matches!(
+                failure,
+                RetryFailure::ConnectTimeout
+                    | RetryFailure::HeadersTimeout
+                    | RetryFailure::FirstByteTimeout
+                    | RetryFailure::NoProgressTimeout
+                    | RetryFailure::TotalDeadlineExceeded
+                    | RetryFailure::ConnectionClosed
+                    | RetryFailure::ConnectionReset
+                    | RetryFailure::TemporaryServer { .. }
+                    | RetryFailure::RateLimited
+            )
+        }
+        match self {
+            Self::Transport { failure, .. } | Self::HttpStatus { failure, .. } => clears(*failure),
+            // A proxy failure is the local transport, not the service's answer.
+            Self::Proxy { .. } => true,
+            _ => false,
+        }
+    }
+
     /// A fixed word naming the network layer a transport failure stopped at, when the host client
     /// placed it. `None` keeps the caller's coarse `transport` word for a failure this client cannot
     /// place. The word is a constant and never carries a name, address, or URL.
@@ -1620,6 +1846,7 @@ mod tests {
 
     fn config(max_body_bytes: u64) -> CdnConfig {
         CdnConfig {
+            address_policy: AddressPolicy::Any,
             body_limits: BodyLimits {
                 max_body_bytes,
                 max_chunk_bytes: max_body_bytes,
@@ -1646,6 +1873,103 @@ mod tests {
     }
 
     #[test]
+    fn the_record_rules_are_one_table_for_every_directory_reader() {
+        const APPS: [u32; 2] = [7, 9];
+        let record = |vhost: Option<&'static str>,
+                      proxy: bool,
+                      https: Option<&'static str>,
+                      app_ids: &'static [u32]| {
+            ContentServerRecord {
+                host: "cdn.example",
+                vhost,
+                use_as_proxy: proxy,
+                https_support: https,
+                allowed_app_ids: app_ids,
+                load: Some(1),
+            }
+        };
+
+        // `serves_app`: a record that names no Apps serves every App; one that names Apps serves only those.
+        assert!(record(None, false, None, &[]).serves_app(7));
+        assert!(record(None, false, None, &APPS).serves_app(9));
+        assert!(!record(None, false, None, &APPS).serves_app(8));
+
+        // `mandates_https`: only the record's own statement counts, and it is case-insensitive.
+        assert!(record(None, false, Some("MANDATORY"), &[]).mandates_https());
+        assert!(!record(None, false, Some("80,443"), &[]).mandates_https());
+        assert!(!record(None, false, None, &[]).mandates_https());
+
+        // `authority`: a usable `vhost` first, otherwise the record's own host.
+        assert_eq!(
+            record(Some("edge.example"), false, None, &[]).authority(),
+            "edge.example"
+        );
+        assert_eq!(
+            record(Some("edge..example"), false, None, &[]).authority(),
+            "cdn.example"
+        );
+        assert_eq!(record(None, false, None, &[]).authority(), "cdn.example");
+
+        // `schemes`: HTTPS first always, with the plain sibling only when the record does not mandate it.
+        assert_eq!(
+            record(None, false, Some("mandatory"), &[]).schemes(),
+            [CandidateScheme::Https]
+        );
+        assert_eq!(
+            record(None, false, Some("80,443"), &[]).schemes(),
+            [CandidateScheme::Https, CandidateScheme::Http]
+        );
+
+        // `eligible_content_server_indices`: the preference, its fallback, and the word that names the rule.
+        let mixed = [
+            record(None, true, None, &[]),
+            record(None, false, None, &APPS),
+            record(None, false, None, &[]),
+        ];
+        assert_eq!(eligible_content_server_indices(&mixed, 8), (vec![2], None));
+        assert_eq!(
+            eligible_content_server_indices(&mixed, 9),
+            (vec![1, 2], None)
+        );
+
+        let proxies = [record(None, true, None, &[]), record(None, true, None, &[])];
+        assert_eq!(
+            eligible_content_server_indices(&proxies, 8),
+            (vec![0, 1], Some("no_eligible_candidate_proxy_fallback"))
+        );
+        let wrong_app = [
+            record(None, false, None, &APPS),
+            record(None, false, None, &APPS),
+        ];
+        assert_eq!(
+            eligible_content_server_indices(&wrong_app, 8),
+            (
+                vec![0, 1],
+                Some("no_eligible_candidate_allowed_app_fallback")
+            )
+        );
+        let both = [
+            record(None, true, None, &[]),
+            record(None, false, None, &APPS),
+        ];
+        assert_eq!(
+            eligible_content_server_indices(&both, 8),
+            (vec![0, 1], Some("no_eligible_candidate_fallback"))
+        );
+        assert_eq!(eligible_content_server_indices(&[], 8), (Vec::new(), None));
+    }
+
+    #[test]
+    fn the_address_policy_is_public_only_by_default() {
+        // A directory record is a public name, so the default refuses an answer inside the local ranges; a host
+        // that deliberately routes through its own bridge states `Any` for that request.
+        assert_eq!(
+            CdnConfig::default().address_policy,
+            AddressPolicy::PublicOnly
+        );
+    }
+
+    #[test]
     fn validates_candidates_and_constructs_https_lowercase_chunk_urls() {
         for host in [
             "http://cdn.example",
@@ -1660,6 +1984,14 @@ mod tests {
             "service.localhost",
             "service.local",
             "service.internal",
+            // The libc resolver reads each of these as 127.0.0.1 while `IpAddr` cannot parse any of them, so a
+            // check that only rejected canonical literals let them through to a loopback service.
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.1",
+            "0177.0.0.1",
+            "127.0.1",
         ] {
             assert!(matches!(
                 CdnCandidate::new("edge", host, "", 0),
@@ -2009,6 +2341,129 @@ mod tests {
             client.telemetry.last_successful_candidate.as_deref(),
             Some("cdn-1-https")
         );
+    }
+
+    #[test]
+    fn only_a_transient_failure_is_worth_another_pass() {
+        // A retry ceiling above this client exists for failures that can clear. A status, a malformed answer,
+        // an invalid range, or a refused authorization is the service's own answer and repeats identically, so
+        // the reader must not spend its ceiling - and four full candidate walks - on it.
+        let transient = [
+            CdnError::Transport {
+                candidate: "cdn-0".to_owned(),
+                failure: RetryFailure::ConnectTimeout,
+                stage: TransportStage::Connect,
+            },
+            CdnError::Transport {
+                candidate: "cdn-0".to_owned(),
+                failure: RetryFailure::ConnectionReset,
+                stage: TransportStage::Tls,
+            },
+            CdnError::HttpStatus {
+                candidate: "cdn-0".to_owned(),
+                status: 429,
+                failure: RetryFailure::RateLimited,
+            },
+            CdnError::Proxy {
+                candidate: "cdn-0".to_owned(),
+            },
+        ];
+        for error in transient {
+            assert!(error.is_transient(), "{error:?}");
+        }
+
+        let permanent = [
+            CdnError::HttpStatus {
+                candidate: "cdn-0".to_owned(),
+                status: 404,
+                failure: RetryFailure::NotFound,
+            },
+            CdnError::HttpStatus {
+                candidate: "cdn-0".to_owned(),
+                status: 403,
+                failure: RetryFailure::Forbidden,
+            },
+            CdnError::Unauthorized {
+                candidate: "cdn-0".to_owned(),
+                status: 401,
+            },
+            CdnError::Malformed {
+                candidate: "cdn-0".to_owned(),
+                reason: "header",
+            },
+            CdnError::InvalidRangeResponse {
+                candidate: "cdn-0".to_owned(),
+            },
+            CdnError::InvalidRange,
+            CdnError::NoCandidateAvailable,
+            CdnError::Cancelled {
+                candidate: "cdn-0".to_owned(),
+            },
+        ];
+        for error in permanent {
+            assert!(!error.is_transient(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_https_authority_is_never_offered_in_plaintext_by_a_later_request() {
+        // The same-host rule has to outlive the operation that saw the failure. `attempted` is rebuilt for
+        // every fetch and the plaintext sibling's own failure count is still zero, so without a lifetime
+        // record the second request would prefer `http://one.example/` over the HTTPS candidate that just
+        // failed - the downgrade the rule exists to prevent. Synthetic hosts and values only.
+        let http = FakeClient::new([
+            Err(HttpError::TlsFailure),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+            Ok((200, Some(3), vec![b"con".to_vec()])),
+        ]);
+        let candidates = vec![
+            candidate("cdn-0-https", "one.example", 0).with_scheme(CandidateScheme::Https),
+            candidate("cdn-0-http", "one.example", 0).with_scheme(CandidateScheme::Http),
+            candidate("cdn-1-https", "two.example", 1).with_scheme(CandidateScheme::Https),
+        ];
+        let mut material = access(candidates);
+        material.candidate_authorizations = vec![
+            CandidateAuthorization::new(
+                "cdn-0-https",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "cdn-0-http",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "cdn-1-https",
+                Some(Secret::new("token-two").unwrap()),
+                Some(200),
+            )
+            .unwrap(),
+        ];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert_eq!(client.fetch_manifest().unwrap(), b"con");
+
+        assert_eq!(
+            client.http.requests.len(),
+            3,
+            "the second fetch must not add a request to the excluded authority"
+        );
+        assert!(
+            !client
+                .http
+                .requests
+                .iter()
+                .any(|request| request.url.starts_with("http://one.example/")),
+            "no request may ever downgrade to plaintext on an authority whose HTTPS failed"
+        );
+        assert!(client.http.requests[2]
+            .url
+            .starts_with("https://two.example/"));
     }
 
     #[test]

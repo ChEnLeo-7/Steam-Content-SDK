@@ -1496,20 +1496,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // form is added as a second candidate unless the record forbids it, because the pinned reference
             // reaches these nodes over HTTP and an https-only attempt was refused. Failover then decides which
             // form the node actually answers.
-            let mandates_https = server
-                .https_support
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"));
-            let mut schemes = vec![sc_cdn::CandidateScheme::Https];
-            if !mandates_https {
-                schemes.push(sc_cdn::CandidateScheme::Http);
-            }
+            let schemes = content_server_record(server).schemes().to_vec();
             // The request authority is the record's vhost when it states a usable one; the token is still
             // requested for the record's own host.
             let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
             let (token, expiry) = stop_on!(
                 client
-                    .get_cdn_auth_token(app_id, depot_id, target.token_host)
+                    .get_cdn_auth_token(app_id, depot_id, &target.token_host)
                     .await,
                 AccountContentProbeStage::PicsAccessToken
             );
@@ -2236,7 +2229,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         use crate::content_target::{
             CdnFailure, ContentResolutionError as Failure, ContentResolutionStage as Stage,
         };
-        let _operation = self.begin_operation("resolve_content_target").await;
+        let operation = self.begin_operation("resolve_content_target").await;
         // Clear the previous run's fallback word before this resolution records its own (or fails before the
         // content-server stage), so a reading never attributes an old filter decision to a later attempt.
         self.record_content_filter_fallback(None);
@@ -2333,6 +2326,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // that the filter excluded every record and the whole directory was used instead.
         let (indices, filter_fallback) = eligible_content_server_indices(&servers, app_id);
         self.record_content_filter_fallback(filter_fallback);
+        // Every CM call this resolution needs happens here, and only its bounded result is kept: one target,
+        // token, expiry, and scheme rule per eligible record. The client lock is released before the CDN data
+        // plane runs, so a host-scheduled heartbeat, pump, or reconnect can drive the session while the manifest
+        // is fetched and decoded. Holding it across that phase is what left the connection idle until the peer
+        // closed it, as the diagnostics probe below records for the same reason.
+        let mut authorized = Vec::new();
         for index in indices {
             let server = &servers[index];
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
@@ -2342,7 +2341,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // requested for the record's own host.
             let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
             let (token, expiry) = match client
-                .get_cdn_auth_token(app_id, depot_id, target.token_host)
+                .get_cdn_auth_token(app_id, depot_id, &target.token_host)
                 .await
             {
                 Ok(value) => value,
@@ -2362,14 +2361,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
                 continue;
             };
-            let mandates_https = server
-                .https_support
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"));
-            let mut schemes = vec![sc_cdn::CandidateScheme::Https];
-            if !mandates_https {
-                schemes.push(sc_cdn::CandidateScheme::Http);
-            }
+            // The scheme rule is the shared directory-record rule, so this path and the schema-free handoff in
+            // `sc-services` cannot disagree about what a record is asked over.
+            let schemes = content_server_record(server).schemes().to_vec();
+            authorized.push((index, target, secret, expiry, schemes));
+        }
+        // Both guards go before the data plane, not just the client lock: a host-scheduled heartbeat takes the
+        // operation guard as well (`maintain_heartbeat`), so releasing one alone would still leave the session
+        // unable to heartbeat while a slow CDN node is being walked. Nothing below reads session state.
+        drop(client);
+        drop(operation);
+        for (index, target, secret, expiry, schemes) in authorized {
             for scheme in schemes {
                 let label = match scheme {
                     sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
@@ -2502,6 +2504,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             Err(error) => return Err(manifest_decode_failure(error.into())),
         };
         let manifest = manifest_from_validated(&validated);
+        // The data plane ran without the session locks, so the session could have changed under it. A session
+        // that is no longer authenticated fails the resolution here instead of handing back a target
+        // authorized for an account that is gone; the check is the same cheap state read the function opens with.
+        if self.state() != ConnectionState::Authenticated {
+            return Err(Failure {
+                stage: Stage::SessionUnavailable,
+                result: None,
+                cdn: None,
+                manifest: None,
+            });
+        }
         Ok(crate::ContentTarget::new(
             crate::content_target::content_identity(app_id, depot_id, manifest_id),
             manifest,
@@ -4875,42 +4888,34 @@ fn resolution_manifest_identity(
 /// directory is a genuine failure, not a fallback, and keeps the failure the resolution reported before. When
 /// every excluded record was excluded by the same rule, the word names it; when several rules were
 /// responsible, the word is the generic `no_eligible_candidate_fallback`.
+/// Borrows one protocol record as the shared directory-record view.
+///
+/// Every rule a content-server record answers - whether it serves an App, whether HTTPS is mandatory, which
+/// authority a request uses, and which schemes it is asked over - is decided by [`sc_cdn::ContentServerRecord`],
+/// so this reader and the schema-free handoff in `sc-services` cannot interpret the same directory differently.
+fn content_server_record(
+    server: &sc_protocol::ProtoContentServerInfo,
+) -> sc_cdn::ContentServerRecord<'_> {
+    sc_cdn::ContentServerRecord {
+        host: server.host.as_deref().unwrap_or_default(),
+        vhost: server.vhost.as_deref(),
+        use_as_proxy: server.use_as_proxy == Some(true),
+        https_support: server.https_support.as_deref(),
+        allowed_app_ids: server.allowed_app_ids.as_slice(),
+        load: server.load,
+    }
+}
+
 fn eligible_content_server_indices(
     servers: &[sc_protocol::ProtoContentServerInfo],
     app_id: u32,
 ) -> (Vec<usize>, Option<&'static str>) {
-    let mut eligible = Vec::new();
-    // Counted rather than remembered per record, so the responsible rule is named only when one rule
-    // accounts for every exclusion and a mixed directory is reported as such instead of blaming a rule
-    // that removed only some of the records.
-    let mut excluded_as_proxy = 0_usize;
-    let mut excluded_for_app = 0_usize;
-    for (index, server) in servers.iter().enumerate() {
-        if server.use_as_proxy == Some(true) {
-            excluded_as_proxy = excluded_as_proxy.saturating_add(1);
-            continue;
-        }
-        if !server.allowed_app_ids.is_empty() && !server.allowed_app_ids.contains(&app_id) {
-            excluded_for_app = excluded_for_app.saturating_add(1);
-            continue;
-        }
-        eligible.push(index);
-    }
-    if !eligible.is_empty() || servers.is_empty() {
-        return (eligible, None);
-    }
-    // One rule emptied the eligible set exactly when the other rule excluded nothing; otherwise more than one
-    // rule was responsible and the generic fallback word is used rather than blaming a rule that removed only
-    // some of the records. Every word ends in `fallback`, so a failure line that carries one cannot be misread
-    // as the filter refusing the directory rather than falling back to it.
-    let fallback = if excluded_for_app == 0 {
-        "no_eligible_candidate_proxy_fallback"
-    } else if excluded_as_proxy == 0 {
-        "no_eligible_candidate_allowed_app_fallback"
-    } else {
-        "no_eligible_candidate_fallback"
-    };
-    ((0..servers.len()).collect(), Some(fallback))
+    // The rule lives in `sc-services`' own vocabulary now: `sc_cdn::ContentServerRecord` is the one view of a
+    // directory record, and this function is the adapter from the protocol type to it. The schema-free handoff in
+    // `sc-services` asks the same function, so the two readers cannot interpret one directory differently.
+    let records: Vec<sc_cdn::ContentServerRecord<'_>> =
+        servers.iter().map(content_server_record).collect();
+    sc_cdn::eligible_content_server_indices(&records, app_id)
 }
 
 /// The two names one ContentServerDirectory record contributes to a CDN request.
@@ -4921,25 +4926,27 @@ fn eligible_content_server_indices(
 /// record's own `host`, because the token is issued per host. A record that states no `vhost`, or states a
 /// name the candidate's own host validation rejects, falls back to its `host` for the request authority.
 /// The `sc-services` content-access handoff prefers the `vhost` the same way.
-struct CdnRequestTarget<'a> {
+struct CdnRequestTarget {
     /// The record's own host: the name `GetCDNAuthToken` is requested for.
-    token_host: &'a str,
+    token_host: String,
     /// The request authority: the record's usable `vhost`, otherwise its `host`.
-    authority: &'a str,
+    authority: String,
 }
 
-impl<'a> CdnRequestTarget<'a> {
+impl CdnRequestTarget {
     /// Resolves one record's request target, preferring a non-empty, usable `vhost`.
     ///
     /// Usability is exactly the host validation a candidate is built with, so the authority chosen here and
-    /// the candidate built from it cannot disagree about what a usable name is.
-    fn for_record(host: &'a str, vhost: Option<&'a str>) -> Self {
+    /// the candidate built from it cannot disagree about what a usable name is. Both names are owned so the
+    /// target survives the loop that read it; a resolution keeps at most one per eligible directory record.
+    fn for_record(host: &str, vhost: Option<&str>) -> Self {
         Self {
-            token_host: host,
+            token_host: host.to_owned(),
             authority: vhost
                 .filter(|value| !value.is_empty())
                 .filter(|value| sc_cdn::CdnCandidate::new("vhost", *value, "", 0).is_ok())
-                .unwrap_or(host),
+                .unwrap_or(host)
+                .to_owned(),
         }
     }
 
@@ -4955,7 +4962,7 @@ impl<'a> CdnRequestTarget<'a> {
         secret: sc_cdn::Secret,
         expiry: u32,
     ) -> Option<(sc_cdn::CdnCandidate, sc_cdn::CandidateAuthorization)> {
-        let candidate = sc_cdn::CdnCandidate::new(label, self.authority, "", rank)
+        let candidate = sc_cdn::CdnCandidate::new(label, &self.authority, "", rank)
             .ok()?
             .with_scheme(scheme);
         let authorization =

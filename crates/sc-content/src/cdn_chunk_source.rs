@@ -40,7 +40,22 @@ where
             .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
         client
             .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(|error| DownloadError::Source(error.to_string()))
+            .map_err(source_failure)
+    }
+}
+
+/// Maps one CDN failure onto the family a retry decision reads.
+///
+/// The CDN client has already walked every candidate by the time it returns, so what remains is whether this
+/// failure could differ on a fresh pass: a dropped socket or a timeout may, while a status, a malformed answer,
+/// an invalid range, or a refused authorization is the service's own answer. Keeping the two apart is what stops
+/// a permanent failure being repeated once per outer attempt - and, for a range reader, what stops a playback
+/// failure costing four full passes over the candidate set.
+fn source_failure(error: sc_cdn::CdnError) -> DownloadError {
+    if error.is_transient() {
+        DownloadError::Source(error.to_string())
+    } else {
+        DownloadError::SourcePermanent(error.to_string())
     }
 }
 
@@ -78,7 +93,7 @@ where
             .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
         let payload = client
             .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(|error| DownloadError::Source(error.to_string()))?;
+            .map_err(source_failure)?;
         decode_payload(&payload, chunk, &self.depot_key)
     }
 }

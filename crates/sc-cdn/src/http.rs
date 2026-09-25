@@ -342,6 +342,7 @@ fn connect_connection(
         max_address_candidates,
         request.prefer_ipv4,
         address_override,
+        request.must_be_public,
     )?;
     // A TLS target behind a proxy needs a tunnel before any TLS record is written.
     if through_proxy && target.tls {
@@ -655,14 +656,34 @@ fn connect_tcp(
     max_candidates: u32,
     prefer_ipv4: bool,
     address_override: Option<IpAddr>,
+    must_be_public: bool,
 ) -> Result<TcpStream, HttpError> {
-    // A diagnostic can pin one address, which is how the caller walks a name's addresses one at a time.
+    // A diagnostic can pin one address, which is how the caller walks a name's addresses one at a time. A pin
+    // is the host's own input, so the address policy never applies to it.
     let mut addresses: Vec<_> = match address_override {
         Some(address) => vec![SocketAddr::new(address, port)],
-        None => (host, port)
-            .to_socket_addrs()
-            .map_err(|_| HttpError::DnsFailure)?
-            .collect(),
+        None => {
+            let resolved: Vec<SocketAddr> = (host, port)
+                .to_socket_addrs()
+                .map_err(|_| HttpError::DnsFailure)?
+                .collect();
+            if must_be_public {
+                // A directory record is a public name, so an answer inside loopback, a private range, a
+                // link-local range, the unspecified address, or the multicast space is refused instead of
+                // connected to: a name that resolves into the local network must not reach it. Refusing every
+                // answer fails the request, which is the fail-closed answer the policy exists for.
+                let allowed: Vec<SocketAddr> = resolved
+                    .into_iter()
+                    .filter(|address| is_public_address(address.ip()))
+                    .collect();
+                if allowed.is_empty() {
+                    return Err(HttpError::DnsFailure);
+                }
+                allowed
+            } else {
+                resolved
+            }
+        }
     };
     if prefer_ipv4 {
         // A name can resolve to both families, and an edge that refuses the request would otherwise decide
@@ -688,6 +709,37 @@ fn connect_tcp(
         }
     }
     Err(HttpError::ConnectFailure)
+}
+
+/// Returns whether an address is one a public CDN record can legitimately resolve to.
+///
+/// The ranges are written out rather than taken from a helper so the policy is readable where it is enforced:
+/// loopback, the RFC 1918 private ranges, the link-local range, the unspecified address, and multicast are not
+/// public. IPv6 adds the unique-local range, the link-local range, the unspecified address, and multicast.
+fn is_public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.is_link_local()
+                || octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+                || (octets[0] == 0))
+        }
+        IpAddr::V6(address) => {
+            let segments = address.segments();
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                // fe80::/10
+                || (segments[0] & 0xffc0) == 0xfe80
+                // fc00::/7
+                || (segments[0] & 0xfe00) == 0xfc00)
+        }
+    }
 }
 
 fn deadline(start: Instant, duration: Duration) -> Result<Instant, HttpError> {
@@ -1171,6 +1223,14 @@ impl ChunkedDecoder {
     }
 }
 
+/// Splits one collected body into the bounded chunks a [`ByteSource`] hands out.
+///
+/// This is one of the two copies a response costs: the body is collected into a `Vec`, split here into owned
+/// chunks, and a caller that needs one buffer copies those into it - roughly twice the body at peak, plus one
+/// chunk in flight. The bounds make it deliberate rather than unbounded: a body is capped by
+/// [`BodyLimits::max_body_bytes`](sc_transport::BodyLimits::max_body_bytes) (64 MiB by default) and each chunk
+/// here is at most 16 KiB, which is well under a chunk fetch's own maximum. A host that raises `max_body_bytes`
+/// for a large manifest should know the peak scales with it.
 fn split_body(body: Vec<u8>, max_chunk_bytes: u64) -> Result<Vec<Vec<u8>>, HttpError> {
     let chunk_size =
         usize::try_from(max_chunk_bytes.min(16 * 1024)).map_err(|_| HttpError::Other)?;
@@ -1268,6 +1328,9 @@ mod tests {
             user_agent_override: None,
             prefer_ipv4: false,
             address_override: None,
+            // A loopback fixture is the host's own endpoint, so this helper states the policy as `Any`; the
+            // public-address policy has its own test with `must_be_public` set.
+            must_be_public: false,
             authorization: Some(Secret::new("Bearer local-test-token").unwrap()),
             proxy: ProxyPolicy::Direct,
             trust_profile: "loopback-test".to_owned(),
@@ -1705,6 +1768,59 @@ mod tests {
             .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
             .unwrap();
         TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap()
+    }
+
+    #[test]
+    fn a_public_address_policy_refuses_a_local_answer_without_connecting() {
+        // The host-name check rejects a numeric spelling, but a *name* can still resolve into the local network
+        // (a public name whose A record is 127.0.0.1 is the classic case). A request that states the public
+        // policy therefore refuses the answer itself. The listener is never accepted on.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = loopback_client();
+        let mut request = request_to(
+            &format!("127.0.0.1:{port}"),
+            "/depot/11/chunk/ab".to_owned(),
+            None,
+        );
+        request.must_be_public = true;
+
+        assert_eq!(client.get(&request).unwrap_err(), HttpError::DnsFailure);
+        assert!(
+            listener.accept().is_err(),
+            "a refused answer must not open a connection"
+        );
+    }
+
+    #[test]
+    fn the_public_address_policy_names_the_local_ranges() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::",
+            "ff02::1",
+        ] {
+            let address: IpAddr = address.parse().unwrap();
+            assert!(
+                !is_public_address(address),
+                "{address} is not a public answer"
+            );
+        }
+        for address in ["1.1.1.1", "8.8.8.8", "23.2.2.2", "2606:4700:4700::1111"] {
+            let address: IpAddr = address.parse().unwrap();
+            assert!(is_public_address(address), "{address} is a public answer");
+        }
     }
 
     #[test]

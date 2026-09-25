@@ -1552,6 +1552,20 @@ pub enum DownloadError {
     Storage(StorageError),
     Decode(DepotError),
     Source(String),
+    /// The operation was cancelled: the caller asked to stop and a read stopped before its next step.
+    ///
+    /// A synchronous read cannot be interrupted inside one request, so cancellation is observed between steps;
+    /// this variant is what carries that observation up from a source without being retried (a retry would
+    /// ignore the caller's decision) and without being reported as a transport failure.
+    Cancelled,
+    /// A chunk source refused the request in a way another pass cannot change.
+    ///
+    /// The source itself is responsible for failover (a CDN fetch walks every candidate before it returns), so a
+    /// caller's retry ceiling exists for transient transport failures only: a status, a malformed answer, an
+    /// invalid range, or a refused authorization is the service's answer and must not be repeated once per outer
+    /// attempt. Splitting this out of [`Self::Source`] is what lets a retry decision tell the two apart without
+    /// parsing the reason string.
+    SourcePermanent(String),
     MissingChunk(ChunkId),
     PlanInvalid(&'static str),
     ArithmeticOverflow,
@@ -1609,7 +1623,11 @@ impl fmt::Display for DownloadError {
             ),
             Self::Decode(error) => error.fmt(formatter),
             Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
+            Self::Cancelled => formatter.write_str("operation was cancelled"),
             Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
+            Self::SourcePermanent(reason) => {
+                write!(formatter, "chunk source refused the request: {reason}")
+            }
             Self::PlanInvalid(reason) => write!(formatter, "invalid download plan: {reason}"),
             Self::ArithmeticOverflow => formatter.write_str("download arithmetic overflowed"),
             Self::ClockNotMonotonic => formatter.write_str("download clock is not monotonic"),
@@ -1680,7 +1698,10 @@ impl DownloadError {
             Self::PlanInvalid(_) | Self::ArithmeticOverflow | Self::ClockNotMonotonic => {
                 ErrorCode::InvalidInput
             }
-            Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
+            Self::Source(_) | Self::SourcePermanent(_) | Self::MissingChunk(_) => {
+                ErrorCode::CdnUnavailable
+            }
+            Self::Cancelled => ErrorCode::Cancelled,
         }
     }
 
@@ -1834,6 +1855,13 @@ mod tests {
             root.join("checkpoint.journal"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_source_failure_is_the_cancelled_family() {
+        // A cancelled read is the host's own decision, so it must not be reported as a transport or content
+        // failure: the family is what a host uses to tell "I stopped this" from "the network did".
+        assert_eq!(DownloadError::Cancelled.code(), ErrorCode::Cancelled);
     }
 
     #[test]

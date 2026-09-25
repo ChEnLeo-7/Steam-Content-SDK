@@ -285,11 +285,14 @@ impl<C: AsyncCmChannel + 'static> AsyncContentAccessProvider for AsyncContentAcc
                 .map_err(|error| {
                     map_async_provider_error(ContentAccessStage::ContentDirectory, error)
                 })?;
-            let candidates =
-                select_cdn_candidates(&servers).map_err(|failure| ContentAccessProviderError {
+            // The record rules need the App the request is for, which is the same id the directory was read
+            // for; the title's own platform type is not a filter here.
+            let candidates = select_cdn_candidates(&servers, app_id).map_err(|failure| {
+                ContentAccessProviderError {
                     stage: ContentAccessStage::ContentDirectory,
                     failure,
-                })?;
+                }
+            })?;
             let mut candidate_authorizations = Vec::new();
             candidate_authorizations
                 .try_reserve(candidates.len())
@@ -361,38 +364,58 @@ fn map_async_provider_error(
     ContentAccessProviderError { stage, failure }
 }
 
+/// Builds the CDN candidates one App may use from a directory response.
+///
+/// Every rule a content-server record answers is asked of [`sc_cdn::ContentServerRecord`], the same view the
+/// operational content path uses, and the eligibility selection is the same function: a proxy record is not a
+/// node, a record that names Apps serves only those, the request authority is a usable `vhost` otherwise the
+/// record's host, and a record that does not mandate HTTPS is reachable over both schemes. This path used to
+/// ignore the allowed-App list and to require `https_support` to name port 443, so the same directory produced
+/// different candidates here than in `sc-content`; both now read one implementation.
+///
+/// Filtering is a preference, exactly as it is there: a directory the rules empty entirely falls back to the
+/// records the service named rather than reporting a directory that yielded nothing.
 fn select_cdn_candidates(
     servers: &[ProtoContentServerInfo],
+    app_id: u32,
 ) -> Result<Vec<sc_cdn::CdnCandidate>, ContentAccessFailure> {
+    let records: Vec<sc_cdn::ContentServerRecord<'_>> = servers.iter().map(record_of).collect();
+    let indices = sc_cdn::eligible_content_server_indices(&records, app_id).0;
     let mut candidates = Vec::new();
     candidates
-        .try_reserve(servers.len())
+        .try_reserve(indices.len())
         .map_err(|_| ContentAccessFailure::InvalidResponse)?;
-    for (index, server) in servers.iter().enumerate() {
-        if server.use_as_proxy == Some(true)
-            || !server
-                .https_support
-                .as_deref()
-                .unwrap_or_default()
-                .contains("443")
-        {
+    for index in indices {
+        let record = &records[index];
+        if record.use_as_proxy {
             continue;
         }
-        let host = server
-            .vhost
-            .as_deref()
-            .or(server.host.as_deref())
-            .ok_or(ContentAccessFailure::InvalidResponse)?;
         let id = format!("steam-cdn-{index}");
-        let candidate =
-            sc_cdn::CdnCandidate::new(id, host, "", server.load.unwrap_or(0).max(0) as u32)
-                .map_err(|_| ContentAccessFailure::InvalidResponse)?;
+        let candidate = sc_cdn::CdnCandidate::new(
+            id,
+            record.authority(),
+            "",
+            u32::try_from(record.load.unwrap_or(0).max(0)).unwrap_or(u32::MAX),
+        )
+        .map_err(|_| ContentAccessFailure::InvalidResponse)?;
         candidates.push(candidate);
     }
     if candidates.is_empty() {
         return Err(ContentAccessFailure::MissingContentDirectoryEntry);
     }
     Ok(candidates)
+}
+
+/// Borrows one protocol record as the shared directory-record view.
+fn record_of(server: &ProtoContentServerInfo) -> sc_cdn::ContentServerRecord<'_> {
+    sc_cdn::ContentServerRecord {
+        host: server.host.as_deref().unwrap_or_default(),
+        vhost: server.vhost.as_deref(),
+        use_as_proxy: server.use_as_proxy == Some(true),
+        https_support: server.https_support.as_deref(),
+        allowed_app_ids: server.allowed_app_ids.as_slice(),
+        load: server.load,
+    }
 }
 
 /// A validated handoff from the Steam control plane to the CDN/data plane.
@@ -661,7 +684,7 @@ mod tests {
                 ..ProtoContentServerInfo::default()
             },
         ];
-        let candidates = select_cdn_candidates(&servers).unwrap();
+        let candidates = select_cdn_candidates(&servers, 10).unwrap();
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].host(), "cdn.example");
         assert_eq!(candidates[1].host(), "edge.example");
@@ -740,9 +763,40 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_rules_are_the_shared_ones() {
+        // A record that names other Apps is not eligible for this one, and a record that does not state port 443
+        // is still reachable: this path used to ignore the App list and to require the port, so the same directory
+        // produced candidates here that `sc-content` never would have.
+        let servers = vec![
+            ProtoContentServerInfo {
+                host: Some("for-app.example".to_owned()),
+                allowed_app_ids: vec![10],
+                ..ProtoContentServerInfo::default()
+            },
+            ProtoContentServerInfo {
+                host: Some("for-other.example".to_owned()),
+                allowed_app_ids: vec![99],
+                ..ProtoContentServerInfo::default()
+            },
+            ProtoContentServerInfo {
+                host: Some("no-port.example".to_owned()),
+                https_support: Some("optional".to_owned()),
+                ..ProtoContentServerInfo::default()
+            },
+        ];
+
+        let candidates = select_cdn_candidates(&servers, 10).unwrap();
+        let hosts: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.host())
+            .collect();
+        assert_eq!(hosts, ["for-app.example", "no-port.example"]);
+    }
+
+    #[test]
     fn empty_content_directory_is_a_typed_missing_entry() {
         assert!(matches!(
-            select_cdn_candidates(&[]),
+            select_cdn_candidates(&[], 10),
             Err(ContentAccessFailure::MissingContentDirectoryEntry)
         ));
 
@@ -753,7 +807,7 @@ mod tests {
             ..ProtoContentServerInfo::default()
         }];
         assert!(matches!(
-            select_cdn_candidates(&proxy_only),
+            select_cdn_candidates(&proxy_only, 10),
             Err(ContentAccessFailure::MissingContentDirectoryEntry)
         ));
     }
