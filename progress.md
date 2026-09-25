@@ -3205,3 +3205,31 @@ deliberate repeat (cold start, read before and after a CM browse) kept them at 1
 rating filter was also left with one value selected by this session's taps, which is what makes that list show
 "没有符合条件的收藏" until it is cleared by hand (`恢复默认` then `应用筛选`) - it is a UI state, not a read
 failure.
+
+### CD5b: The Second Device Run, And Why One Badge Would Not Appear (2026-09-25)
+
+AAR `0.1.36` (from `52dc3e4`) plus application `a1fc472` were installed and the same surfaces read again.
+
+**Fixed and read back on the device.** The page-row metadata gap is closed: the favourites grid now shows
+`621.3 MB`, `15.9 MB`, `26.4 MB`, `42.8 MB`, `1.3 MB` for the same six items arm A showed those exact numbers
+for, and a page diagnostic (one line per non-empty page, added for this reading) names where they come from:
+`workshop page rows=16 collection=FAVORITES first-id=2905017768 first-type=UNKNOWN first-size=651461388
+first-tags=[]`. 651,461,388 bytes is 621.3 MB, so the size is the service's, not the application's own
+enrichment. The SDK's search rows also type correctly in CM mode - the Home grid shows `场景`/`视频` badges -
+which is the content-type/tag reading working where the request carries an App.
+
+**Found: the ABI cannot scope a personal read to an App, and the service then omits the tags.** The same
+diagnostic line shows `first-tags=[]` for a favourites page, so no row can be typed from its own tags - and the
+Android Library gates its video play action on that type, which is the last thing standing between the Range
+arm and a device reading. The cause is structural, not a mapping bug:
+
+* `SessionWorkshopProvider::personal_items` passes `app_id_for(&query.filter)`, and the ABI's
+  `ScWorkshopPersonalRequest` carries no app id at all, so the personal read goes out with `app_id = 0`.
+* The search path is the opposite: the application sets the App on its browse query, the provider forwards it,
+  and those rows do carry tags - which is exactly why the Home grid types and the Library grid does not.
+* The old Android path sent `appid = 431960` on `GetUserFiles`, which is where its `Video`/`Scene` tags came
+  from and what its type mapping read.
+
+Closing it is an ABI addition (an app id on the personal-items request, ABI minor 22), then the application
+passes the Wallpaper Engine App id and the tags arrive. It is worth doing for correctness as well as for
+parity: an unscoped personal read is not asking for the App's items, it is asking for the account's.
