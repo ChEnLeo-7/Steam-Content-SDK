@@ -3409,3 +3409,42 @@ defaults to off and was turned on for this reading (its label still names SteamK
 the SDK's - a user-visible string to rename). And the first resolution took about two minutes
 (`content session reused=true` at 16:58:51 to `playback served` at 17:00:53), which is slower than the same
 item's download path was.
+
+### CD5g: The Range Arm, Read On The Device (2026-09-25, AAR 0.1.41)
+
+`AAR 0.1.41` (from `0d6644c`) + application `28e9279`, cold start, Library → a video row → the play affordance:
+
+```text
+I/WallHubSteamSession: content session reused=true
+I/SteamVideoStream:   playback served by=steam-content-sdk app=431960 depot=431960
+I/ExoPlayerImpl:      Init cbf3c84 [AndroidXMedia3/1.10.1]
+I/DMCodecAdapterFactory: Creating an asynchronous MediaCodec adapter for track type video
+I/MediaCodec:         [OMX.qcom.video.decoder.avc] setting surface generation to 19581953
+```
+
+and the player's own controls read `00:15 / 00:30` with the decoded frame on screen. A seek (the progress bar
+to near the end, `00:` past 25 s) advanced the picture and kept playing, and leaving the screen produced no SDK
+error line, so the stream is released rather than abandoned. Start, seek, and cancel are read; a rebuffer was
+not forced, so that half of the row's parity reading is not claimed.
+
+**Everything the four readings in between exposed.** The arm only reached that line after four SDK defects,
+each found by the stage the previous build named - which is why the diagnostics were as much the work as the
+fixes:
+
+| Build | The reading | The defect |
+| --- | --- | --- |
+| 0.1.38 | `first-tags=[]` on every personal row, and `Steam CM did not return this Workshop item` for any item that had tags | `PublishedFileDetails.tags` (field 52) is a repeated record; the codec read it as a string, so every tag was a record's bytes and the tag validator dropped the whole list (§CD5e) |
+| 0.1.39 | `content resolution failed at workshop_details` | the resolution chain read its details unscoped (`resolve_workshop_content`); the request's spare word is now `app_id` |
+| 0.1.39 | `content resolution failed at manifest_request_code` on the first attempt | three resolutions of one identity per playback, each asking for its own Manifest Request Code; `CachedResolver` now reuses one answer per identity |
+| 0.1.40 | `the range stream could not serve that read` | `RangeStream::with_config` required a file's chunks in *listing* order where a live manifest sends a rotation - the same shape `a9f88b6` fixed for the downloads plan |
+| 0.1.41 | the same line, after the stream opened | the range plane was handed the factory that opens the **encoded** source the download engine wants, while a streaming reader validates each chunk against the manifest's checksum, which covers the decoded payload |
+
+Two of those were only visible because a flattened message was given its inner text: the stream-open mapping
+now keeps the factory's or the stream's own words, and the stream-read mapping keeps the reader's, so a
+manifest shape, a decode, and a CDN refusal no longer read the same on the device.
+
+**Still open, and not part of this row.** The Voted collection's read fails with
+`invalid_input: the request was refused before it was sent` (§CD5f) - a locally refused call whose precondition
+the taxonomy does not name, so a live probe of the `myvotes` selector is what would settle it. The stream's
+cache is bounded to 4 identities and 300 seconds by decision; a host that plays many items in a long session
+re-resolves after that window, which is the behaviour an un-cached resolver had all along.
