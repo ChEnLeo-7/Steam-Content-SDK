@@ -1775,10 +1775,12 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             app_id: Some(app_id),
             depot_id: Some(depot_id),
             manifest_id: Some(manifest_id),
-            // The branch names which manifest the code is issued for. The pinned reference passes it
-            // explicitly, defaulting to public - the branch this SDK resolves its manifest identity from -
-            // and a code issued without it need not be accepted for the manifest it names.
-            app_branch: Some("public".to_owned()),
+            // The branch names which manifest the code is issued for. This path only ever requests the
+            // public/default branch, and the service treats an absent branch as public. The pinned
+            // reference nulls the branch when it equals "public", so the field is omitted from the
+            // wire, and the Android reference backend likewise sends only the app, depot and manifest
+            // ids. Sending "public" explicitly is therefore not what the reference does.
+            app_branch: None,
             ..ProtoGetManifestRequestCodeRequest::default()
         }
         .encode(self.config.proto_limits)?;
@@ -4701,7 +4703,8 @@ mod tests {
                         app_id: Some(10),
                         depot_id: Some(20),
                         manifest_id: Some(30),
-                        app_branch: Some("public".to_owned()),
+                        // The public/default branch is omitted on the wire. The byte-for-byte
+                        // assertion below fails if app_branch is ever sent again.
                         ..ProtoGetManifestRequestCodeRequest::default()
                     }
                     .encode(limits.proto_limits)
@@ -4777,6 +4780,16 @@ mod tests {
                         .unwrap();
                 assert_eq!(request_body.method_name.as_deref(), Some(expected_method));
                 assert_eq!(request_body.serialized_method, Some(expected_body));
+                if expected_method == "ContentServerDirectory.GetManifestRequestCode#1" {
+                    let manifest_request = ProtoGetManifestRequestCodeRequest::decode(
+                        request_body.serialized_method.as_deref().unwrap(),
+                        limits.proto_limits,
+                    )
+                    .unwrap();
+                    // The public/default branch must be absent from the wire; the service treats an
+                    // absent branch as public. Re-adding `app_branch` fails this assertion.
+                    assert_eq!(manifest_request.app_branch, None);
+                }
                 let body = ProtoClientServiceMethodLegacyResponse {
                     method_name: Some(expected_method.to_owned()),
                     serialized_method_response: Some(response_body),
