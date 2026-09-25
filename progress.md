@@ -3147,3 +3147,61 @@ cache, and the Android repository forbids running Gradle on this host), so the f
 is the build worker. The device parity readings for the SDK-served Workshop reads are pending, and so is the
 VOTED ordinal's own device reading; those are the next two steps, and the checklist records them as open rows
 rather than as done.
+
+### CD5a: The Arm-B Device Readings, And The Gaps They Found (2026-09-25)
+
+The deleted-backend build was installed on the device (`214dace`, then `56ad037` with the fix below; worker APK
+`20260925T065921Z-190919415` against AAR `0.1.35`), and the same surfaces arm A had been read on were read again.
+The Kotlin compile ran for the first time in this campaign and found three separate defects, all fixed:
+
+1. **Two re-homed helpers were missed** (`fc7dd9f`, `327db7b`): `String.videoFileExtension()` and
+   `java.io.InputStream.readBytesBounded(...)`. The analysis that computed which declarations the deleted files
+   had to hand over matched only `fun <name>(...)` with a non-greedy receiver, so a receiver-prefixed function
+   was either invisible or recorded under the wrong name (`java.io.InputStream.readBytesBounded` was read as a
+   function called `io`). With the receiver made greedy and extensions, extension properties and typealiases
+   included, the deleted set yields exactly those two and nothing else.
+2. **A shared constant and a dead Wire file** (`214dace`): `WALLPAPER_ENGINE_APP_ID` had been defined once per
+   *package* by the deleted files, so same-package references resolved without an import; the scan only asked
+   whether some surviving file defined the name, which it did - in another package. It now lives in
+   `core/model/WorkshopModels.kt`. `data/steam/wire/DepotProtos.kt` produced ~170 of the 175 diagnostics: a
+   hand-written Wire adapter set with no callers left, which had compiled only because `com.squareup.wire`
+   arrived transitively through kSteam.
+3. **The Workshop reads used the sessionless engine** (`56ad037`). The first device run answered 0
+   subscriptions / 0 favourites / 0 votes and no playtime, where the old path had answered 1 / 239 / 0 and 1486
+   hours. The adapter held the *application-wide* engine, whose `currentSession()` is null because the
+   signed-in session lives on the session-domain engine, so every account read took the "unavailable" path and
+   answered the empty page. Injecting `@SteamSessionSdkEngine` fixed it; the two engines are `@Singleton`
+   instances of the same class, so only the qualifier distinguishes them.
+
+**The readings after the fix** (arm A = the installed kSteam build, arm B = this build):
+
+| Surface | Arm A | Arm B |
+| --- | --- | --- |
+| Cold-start session restore | `credential_roundtrip match=true` -> `phase_signed_in` | same lines, `credential_load present=true` |
+| Profile counts (`AccountWorkshopRepository`) | 1 subscriptions / 239 favourites / 0 votes | **1 / 239 / 0** |
+| Playtime (`SteamPlaytimeRepository`) | 1486 hours | **1486 hours** |
+| Subscriptions list | one item, "Lost Valley 2 \| northway." 20.4 MB | same item, size shows "— MB" |
+| Favourites list | first six items with sizes and type badges | first five identical, sizes "— MB", badges all generic |
+| Voted list (`myvotes`) | **error**: "无法读取个人资料库" | empty state ("没有符合条件的投票项目") - the ordinal is served |
+| Detail + comments, community source | 47 comments on item 3799142774 | 25 and 58 comments on two other items, counts shown |
+| Detail, CM source | not read | resolved (title, description, author, id); the comments tab shows **no count** |
+| Depot-backed playback (Range arm) | not read | **not read** |
+
+**What the readings do not yet claim.** Four differences are open, and three of them are SDK-side:
+
+* a personal-list row reports no file size and no content type, so a Library row shows "— MB" and a generic
+  badge where the old path showed both (`workshop.rs` keeps `FILE_SIZE` and the content type details-only for
+  page rows);
+* the search request sets none of the `return_*` flags the old path set (`return_previews`,
+  `return_short_description`, `return_vote_data`, `return_tags`, `return_metadata`), so a CM-source browse can
+  come back with only item ids when the application has no cached enrichment - observed once on the Home grid;
+* the comment count the community path puts in the tab label is not part of the CM detail read;
+* the Range arm itself was not exercised: streaming is triggered from the Library's play affordance, and this
+  session did not reach it.
+
+One observation is recorded without a diagnosis: immediately after the Workshop data source was switched on a
+running process, the account reads answered 0/0/0 once; a cold start with the new source restored them, and a
+deliberate repeat (cold start, read before and after a CM browse) kept them at 1/239/0. The Library screen's
+rating filter was also left with one value selected by this session's taps, which is what makes that list show
+"没有符合条件的收藏" until it is cleared by hand (`恢复默认` then `应用筛选`) - it is a UI state, not a read
+failure.
