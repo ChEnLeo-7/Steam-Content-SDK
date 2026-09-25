@@ -1503,8 +1503,6 @@ pub fn downloaded_manifest_rejection(error: &DownloadedManifestError) -> &'stati
             }
             ContentManifestError::EnvelopeTrailingBytes { .. } => "manifest_envelope_trailing",
             ContentManifestError::ArithmeticOverflow => "manifest_overflow",
-            // The remaining variants are structural rejections the descriptor already covers by stage.
-            _ => "manifest_rejected",
         },
     }
 }
