@@ -6,7 +6,7 @@ use crate::{
     WorkshopErrorCode, WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary,
     MAX_COMMENT_BYTES, MAX_QUERY_BYTES,
 };
-use sc_types::WorkshopId;
+use sc_types::{AppId, WorkshopId};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,6 +25,20 @@ pub trait WorkshopProvider: Send + Sync {
         &'a self,
         item_id: WorkshopId,
     ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>>;
+
+    /// Reads one item's details scoped to the App it belongs to.
+    ///
+    /// A provider that can address an App uses it: the service answers about an item within an App, and a
+    /// request that names none is an unscoped question whose answer may omit the item entirely. A provider
+    /// with no App notion answers exactly as [`WorkshopProvider::details`] does, which is why the default
+    /// implementation is that call.
+    fn details_in_app<'a>(
+        &'a self,
+        item_id: WorkshopId,
+        _app_id: AppId,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+        self.details(item_id)
+    }
 
     fn search<'a>(
         &'a self,
@@ -80,11 +94,34 @@ impl WorkshopClient {
     }
 
     pub async fn details(&self, item_id: WorkshopId) -> WorkshopResult<Sourced<WorkshopDetail>> {
+        self.details_with(item_id, None).await
+    }
+
+    /// Reads one item's details scoped to [app_id].
+    ///
+    /// The service answers about an item within an App; naming none is an unscoped question whose answer may
+    /// omit the item. Everything else is identical to [`WorkshopClient::details`], so the two share one body.
+    pub async fn details_in_app(
+        &self,
+        item_id: WorkshopId,
+        app_id: AppId,
+    ) -> WorkshopResult<Sourced<WorkshopDetail>> {
+        self.details_with(item_id, Some(app_id)).await
+    }
+
+    async fn details_with(
+        &self,
+        item_id: WorkshopId,
+        app_id: Option<AppId>,
+    ) -> WorkshopResult<Sourced<WorkshopDetail>> {
         let capabilities = self.require(WorkshopCapability::Details)?;
         validate_item(item_id)?;
         let authorization = AuthorizationContext::anonymous();
         validate_preflight(&capabilities, WorkshopCapability::Details, authorization)?;
-        let result = self.provider.details(item_id).await?;
+        let result = match app_id {
+            Some(app_id) => self.provider.details_in_app(item_id, app_id).await?,
+            None => self.provider.details(item_id).await?,
+        };
         if result.value.summary.id != item_id {
             return Err(contract("provider returned details for a different item"));
         }

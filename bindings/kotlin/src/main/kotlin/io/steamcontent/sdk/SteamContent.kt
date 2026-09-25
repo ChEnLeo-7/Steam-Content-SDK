@@ -357,8 +357,19 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val source: Int,
     )
 
-    /** A request for one item's resolved details, the shape behind [openWorkshopItem]. */
-    data class WorkshopDetailsRequest(val itemId: Long)
+    /**
+     * A request for one item's resolved details, the shape behind [openWorkshopItem].
+     *
+     * [appId] is the App the item belongs to, or zero to ask without naming one. A Workshop item is addressed
+     * within an App and the service answers a details read within that App, so a read that names none is an
+     * unscoped question whose answer may omit the item entirely; a caller that knows the App should name it.
+     */
+    data class WorkshopDetailsRequest
+    @JvmOverloads
+    constructor(
+        val itemId: Long,
+        val appId: Long = 0L,
+    )
 
     /**
      * One identity row of a resolution: its state, the source that reported it, and the state's detail.
@@ -440,6 +451,9 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      *
      * [accountId] is both the account the list belongs to and the account the read is authorized as - an
      * identifier the caller already holds, never a credential. [list] is a [WorkshopPersonalList] ordinal.
+     * [appId] is the App whose Workshop the list is scoped to, or zero for the account's files across every
+     * App: the service answers a personal read within an App, and an unscoped read omits each row's own tags
+     * and file type, which leaves a row untyped.
      */
     data class WorkshopPersonalRequest
     @JvmOverloads
@@ -448,6 +462,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val list: Int,
         val pageSize: Int,
         val pageOffset: Int = 0,
+        val appId: Long = 0L,
     )
 
     /**
@@ -469,19 +484,28 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      *
      * The item is resolved once and held by the library until the result is closed. The provider must be
      * installed, so an engine without one throws [IllegalStateException]; a provider that refuses the read is a
-     * typed failure, never a partial result.
+     * typed failure, never a partial result. [appId] names the App the item belongs to, and zero asks the
+     * unscoped question - see [WorkshopDetailsRequest].
      */
     @Synchronized
-    fun openWorkshopItem(itemId: Long): WorkshopResult {
+    @JvmOverloads
+    fun openWorkshopItem(itemId: Long, appId: Long = 0L): WorkshopResult {
         require(itemId > 0) { "a workshop item needs a positive item" }
-        val handle = NativeBindings.workshopDetails(requireOpen(), itemId)
+        require(appId >= 0L) { "a workshop item's app needs a non-negative app" }
+        val handle =
+            if (appId > 0L) {
+                NativeBindings.workshopDetailsInApp(requireOpen(), itemId, appId)
+            } else {
+                NativeBindings.workshopDetails(requireOpen(), itemId)
+            }
         check(handle > 0L) { "the native workshop details read produced no handle" }
         return WorkshopResult(handle)
     }
 
-    /** Resolves the item a [WorkshopDetailsRequest] names. */
+    /** Resolves the item a [WorkshopDetailsRequest] names, in the App it names when it names one. */
     @Synchronized
-    fun openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult = openWorkshopItem(request.itemId)
+    fun openWorkshopItem(request: WorkshopDetailsRequest): WorkshopResult =
+        openWorkshopItem(request.itemId, request.appId)
 
     /**
      * Resolves a bounded set of account ids into a profile handle (ADR 0032), read one field at a time
@@ -595,6 +619,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         require(request.list > 0) { "a workshop personal read needs a defined list ordinal" }
         require(request.pageSize > 0) { "a workshop personal read needs a positive page size" }
         require(request.pageOffset >= 0) { "a workshop personal read needs a non-negative offset" }
+        require(request.appId >= 0L) { "a workshop personal read needs a non-negative app" }
         val handle =
             NativeBindings.workshopPersonalItems(
                 requireOpen(),
@@ -602,6 +627,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                 request.list,
                 request.pageSize,
                 request.pageOffset,
+                request.appId,
             )
         check(handle > 0L) { "the native workshop personal read produced no handle" }
         return WorkshopPage(handle, comments = false)
@@ -1755,6 +1781,7 @@ internal object NativeBindings {
         text: ByteArray,
     )
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
+    @JvmSynthetic external fun workshopDetailsInApp(engine: Long, itemId: Long, appId: Long): Long
     @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long): LongArray
     @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
@@ -1786,6 +1813,7 @@ internal object NativeBindings {
         list: Int,
         pageSize: Int,
         pageOffset: Int,
+        appId: Long,
     ): Long
     @JvmSynthetic external fun workshopComments(
         engine: Long,

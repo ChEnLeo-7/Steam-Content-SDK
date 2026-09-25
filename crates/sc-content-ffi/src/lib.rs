@@ -19,7 +19,7 @@ pub use player::{
 
 pub use workshop::{
     sc_workshop_author_items, sc_workshop_capabilities, sc_workshop_comments, sc_workshop_details,
-    sc_workshop_field_read, sc_workshop_page_comment_field_read,
+    sc_workshop_details_in_app, sc_workshop_field_read, sc_workshop_page_comment_field_read,
     sc_workshop_page_comment_text_copy, sc_workshop_page_field_read, sc_workshop_page_release,
     sc_workshop_page_size, sc_workshop_page_state, sc_workshop_page_text_copy,
     sc_workshop_personal_items, sc_workshop_result_release, sc_workshop_search,
@@ -59,9 +59,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-// 20 appends the VOTED personal list ordinal and 21 lets a page row answer `FILE_SIZE` (the same ordinal a
-// details read already answered); no earlier signature or ordinal changed (ADR 0024).
-const ABI_MINOR: u16 = 21;
+// 20 appends the VOTED personal list ordinal, 21 lets a page row answer `FILE_SIZE` (the same ordinal a
+// details read already answered), and 22 adds an App-scoped details entry point plus the App field the
+// personal request's spare word now carries; no earlier signature or ordinal changed (ADR 0024).
+const ABI_MINOR: u16 = 22;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

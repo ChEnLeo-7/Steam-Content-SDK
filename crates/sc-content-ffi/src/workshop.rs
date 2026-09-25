@@ -1312,7 +1312,41 @@ pub(crate) fn register_result_for_test(detail: WorkshopDetail, response_source: 
     token
 }
 
-/// Resolves one Workshop item into a result handle (ADR 0029).
+/// Resolves one item's details into a result handle (ADR 0029).
+///
+/// The item is resolved once and held by the library until the result is closed. This read names no App, so
+/// the service answers the unscoped question; [`sc_workshop_details_in_app`] is the scoped one.
+///
+/// # Safety
+/// `engine` must be a live engine handle and `out_result` must point to writable storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_details(
+    engine: u64,
+    item_id: u64,
+    out_result: *mut u64,
+) -> ScStatus {
+    unsafe { workshop_details_into(engine, item_id, None, out_result) }
+}
+
+/// Resolves one item's details scoped to the App it belongs to.
+///
+/// A Workshop item is addressed within an App, and a details read that names none can come back without the
+/// item at all - the intermittent "did not return this Workshop item" a device run reported. Everything else
+/// matches [`sc_workshop_details`], including the handle's lifetime and the fields it reports.
+///
+/// # Safety
+/// `engine` must be a live engine handle and `out_result` must point to writable storage for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_details_in_app(
+    engine: u64,
+    item_id: u64,
+    app_id: u64,
+    out_result: *mut u64,
+) -> ScStatus {
+    unsafe { workshop_details_into(engine, item_id, Some(app_id), out_result) }
+}
+
+/// Resolves one Workshop item into a result handle (ADR 0029), with or without an App.
 ///
 /// The item is resolved once, on the library runtime, and the `WorkshopDetail` is held until
 /// [`sc_workshop_result_release`] retires it. The resolution's own source is kept with the item so a host
@@ -1325,10 +1359,10 @@ pub(crate) fn register_result_for_test(detail: WorkshopDetail, response_source: 
 ///
 /// # Safety
 /// `out_result` must point to writable storage for one handle.
-#[no_mangle]
-pub unsafe extern "C" fn sc_workshop_details(
+unsafe fn workshop_details_into(
     engine: u64,
     item_id: u64,
+    app_id: Option<u64>,
     out_result: *mut u64,
 ) -> ScStatus {
     catch_abi(|| {
@@ -1338,6 +1372,12 @@ pub unsafe extern "C" fn sc_workshop_details(
         }
         if item_id == 0 {
             set_error("a workshop details read needs a non-zero item");
+            return ScStatus::InvalidArgument;
+        }
+        // The scoped entry point's whole contract is the App it names, so a zero App is a caller error rather
+        // than a silent fallback to the unscoped question `sc_workshop_details` already answers.
+        if matches!(app_id, Some(0)) {
+            set_error("a scoped workshop details read needs a non-zero app");
             return ScStatus::InvalidArgument;
         }
         let entry = match lock(engines(), "engine") {
@@ -1364,7 +1404,15 @@ pub unsafe extern "C" fn sc_workshop_details(
         // exactly like the two mutations.
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            let answer = client.details(sc_content::WorkshopId::new(item_id)).await;
+            let item = sc_content::WorkshopId::new(item_id);
+            let answer = match app_id {
+                Some(app_id) => {
+                    client
+                        .details_in_app(item, sc_types::AppId::new(app_id))
+                        .await
+                }
+                None => client.details(item).await,
+            };
             let _ = sender.send(answer);
         });
         let answer = match receiver.recv() {
@@ -2021,7 +2069,13 @@ pub struct ScWorkshopPersonalRequest {
     pub page_size: u32,
     /// The zero-based item cursor this page starts at.
     pub page_offset: u32,
-    pub reserved2: u32,
+    /// The App whose Workshop the list is scoped to, or zero for the account's files across every App.
+    ///
+    /// The service answers a personal read within an App: an unscoped read omits the item's own tags and
+    /// file type, which is what leaves a page row untyped and, on the Android product, without its video
+    /// play action. This field reuses the struct's spare word, so the layout is unchanged and a caller that
+    /// leaves it zero asks exactly the question it asked before.
+    pub app_id: u32,
 }
 
 /// A versioned request for one item's comment list.
@@ -2384,13 +2438,17 @@ fn personal_query(
                 ScStatus::InvalidArgument
             })?;
     let account_id = sc_content::AccountId::new(request.account_id);
+    let filter = sc_content::WorkshopFilter {
+        app_id: (request.app_id != 0).then(|| sc_types::AppId::new(u64::from(request.app_id))),
+        ..sc_content::WorkshopFilter::default()
+    };
     Ok((
         sc_content::Authorization { account_id },
         sc_content::PersonalQuery {
             account_id,
             list,
             sort: sc_content::WorkshopSort::Relevance,
-            filter: sc_content::WorkshopFilter::default(),
+            filter,
             page,
         },
     ))
@@ -3707,6 +3765,71 @@ mod read_tests {
         assert_eq!(
             unsafe { sc_workshop_details(999_999, 42, &mut result) },
             ScStatus::InvalidHandle
+        );
+        // The scoped entry point validates the same two arguments and refuses a zero App, which would
+        // otherwise be a silent second spelling of the unscoped read.
+        assert_eq!(
+            unsafe { sc_workshop_details_in_app(token, 42, 431_960, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_details_in_app(token, 0, 431_960, &mut result) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_details_in_app(token, 42, 0, &mut result) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_workshop_details_in_app(999_999, 42, 431_960, &mut result) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A scoped details read reaches the provider with the App the caller named, and the result reports it;
+    /// the unscoped entry point still reports the provider's own App.
+    #[test]
+    fn details_in_app_carries_the_app_through_to_the_provider() {
+        let engine = sc_content::ContentEngine::new(
+            sc_content::ContentEngineOptions::default().with_workshop_provider(
+                std::sync::Arc::new(ResolveWorkshopProvider {
+                    app_id: Field::Value {
+                        value: AppId::new(1),
+                        source: DataSource::WebApi,
+                    },
+                }),
+            ),
+        )
+        .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+
+        let mut scoped = 0_u64;
+        assert_eq!(
+            unsafe { sc_workshop_details_in_app(token, 7, 431_960, &mut scoped) },
+            ScStatus::Ok
+        );
+        let mut unscoped = 0_u64;
+        assert_eq!(
+            unsafe { sc_workshop_details(token, 7, &mut unscoped) },
+            ScStatus::Ok
+        );
+
+        let scoped_app = read(scoped, workshop_item_field::APP);
+        assert_eq!(scoped_app.state, workshop_field::VALUE);
+        assert_eq!(scoped_app.value, 431_960);
+        let unscoped_app = read(unscoped, workshop_item_field::APP);
+        assert_eq!(unscoped_app.state, workshop_field::VALUE);
+        assert_eq!(unscoped_app.value, 1);
+
+        assert_eq!(unsafe { sc_workshop_result_release(scoped) }, ScStatus::Ok);
+        assert_eq!(
+            unsafe { sc_workshop_result_release(unscoped) },
+            ScStatus::Ok
         );
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
@@ -5143,6 +5266,20 @@ mod read_tests {
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
+    /// The personal request's App field becomes the filter the read is asked with. Zero is the unscoped
+    /// question the request asked before the field existed - the spare word it reuses was always zero - and a
+    /// named App scopes the read to that App's Workshop.
+    #[test]
+    fn a_personal_request_maps_its_app_field_to_the_filter() {
+        let (_, query) = personal_query(&personal_request()).expect("an unscoped personal query");
+        assert_eq!(query.filter.app_id, None);
+
+        let mut request = personal_request();
+        request.app_id = 431_960;
+        let (_, query) = personal_query(&request).expect("a scoped personal query");
+        assert_eq!(query.filter.app_id, Some(AppId::new(431_960)));
+    }
+
     /// Both new operations resolve into the same page registry `search` uses and are read through the same
     /// calls, so a page of synthetic summaries is registered here with the same fixture the search page tests
     /// use and read item by item, field by field, through the shared readers.
@@ -5704,6 +5841,24 @@ mod read_tests {
         ) -> BoxFuture<'a, WorkshopResult<Sourced<sc_content::WorkshopPage<WorkshopSummary>>>>
         {
             resolve_unsupported()
+        }
+
+        /// A scoped details read reports the App it was asked about, so a test can read the App the caller
+        /// named back out of the result instead of trusting that the argument was carried.
+        fn details_in_app<'a>(
+            &'a self,
+            item_id: WorkshopId,
+            app_id: AppId,
+        ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            let answer = self.details(item_id);
+            Box::pin(async move {
+                let mut answer = answer.await?;
+                answer.value.summary.app_id = Field::Value {
+                    value: app_id,
+                    source: DataSource::WebApi,
+                };
+                Ok(answer)
+            })
         }
 
         fn author_items<'a>(

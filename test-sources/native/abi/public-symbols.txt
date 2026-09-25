@@ -16,6 +16,7 @@ sc_workshop_author_items
 sc_workshop_capabilities
 sc_workshop_comments
 sc_workshop_details
+sc_workshop_details_in_app
 sc_workshop_field_read
 sc_workshop_page_comment_field_read
 sc_workshop_page_comment_text_copy

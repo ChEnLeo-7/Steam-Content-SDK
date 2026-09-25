@@ -647,6 +647,33 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
     }
 }
 
+/// One details read, with or without the App the item belongs to.
+fn details_request<'a, S: PublishedFileSource + ?Sized>(
+    provider: &'a SessionWorkshopProvider<S>,
+    item_id: WorkshopId,
+    app_id: Option<u32>,
+) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+    Box::pin(async move {
+        let items = provider
+            .source
+            .published_file_details(app_id, &[item_id.get()])
+            .await
+            .map_err(workshop_error)?;
+        let item = items
+            .iter()
+            .find(|item| item.published_file_id == item_id.get())
+            .ok_or_else(|| {
+                WorkshopError::new(
+                    WorkshopErrorCode::NotFound,
+                    "the service returned no item with this identity",
+                    RetryAdvice::Never,
+                )
+            })?;
+        ensure_success(item)?;
+        Ok(detail_from_published_file(item))
+    })
+}
+
 impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWorkshopProvider<S> {
     fn capabilities(&self) -> CapabilityReport {
         self.capability_report()
@@ -656,25 +683,30 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
         &'a self,
         item_id: WorkshopId,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
-        Box::pin(async move {
-            let items = self
-                .source
-                .published_file_details(None, &[item_id.get()])
-                .await
-                .map_err(workshop_error)?;
-            let item = items
-                .iter()
-                .find(|item| item.published_file_id == item_id.get())
-                .ok_or_else(|| {
-                    WorkshopError::new(
-                        WorkshopErrorCode::NotFound,
-                        "the service returned no item with this identity",
-                        RetryAdvice::Never,
-                    )
-                })?;
-            ensure_success(item)?;
-            Ok(detail_from_published_file(item))
-        })
+        details_request(self, item_id, None)
+    }
+
+    /// Reads one item's details with the App named in the request.
+    ///
+    /// The service's `GetDetails` is addressed within an App, and the product's own path sent the App id it
+    /// knew; a details read that names none is an unscoped question whose answer may omit the item, which is
+    /// the intermittent failure a device run showed. An App the protocol's field cannot carry is refused
+    /// rather than quietly turned back into that unscoped question.
+    fn details_in_app<'a>(
+        &'a self,
+        item_id: WorkshopId,
+        app_id: sc_types::AppId,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+        match u32::try_from(app_id.get()) {
+            Ok(app_id) => details_request(self, item_id, Some(app_id)),
+            Err(_) => Box::pin(async move {
+                Err(WorkshopError::new(
+                    WorkshopErrorCode::InvalidInput,
+                    "the App id is beyond the range this protocol carries",
+                    RetryAdvice::Never,
+                ))
+            }),
+        }
     }
 
     fn search<'a>(
@@ -952,6 +984,8 @@ mod tests {
         comments: Vec<ProtoCommunityComment>,
         comment_total: Option<i32>,
         failure: Option<AccountContentProbeCause>,
+        /// One entry per details read: the App it named, or `None` for the unscoped question.
+        detail_app_ids: Mutex<Vec<Option<u32>>>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         user_file_requests: Mutex<Vec<UserFileRequest>>,
         favorites: Mutex<Vec<(u64, bool)>>,
@@ -971,6 +1005,7 @@ mod tests {
                 comments: Vec::new(),
                 comment_total: None,
                 failure: None,
+                detail_app_ids: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
@@ -986,6 +1021,7 @@ mod tests {
                 comments: Vec::new(),
                 comment_total: None,
                 failure: Some(cause),
+                detail_app_ids: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
@@ -1009,11 +1045,12 @@ mod tests {
     impl PublishedFileSource for SyntheticSource {
         fn published_file_details<'a>(
             &'a self,
-            _app_id: Option<u32>,
+            app_id: Option<u32>,
             _published_file_ids: &'a [u64],
         ) -> crate::BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>
         {
             Box::pin(async move {
+                self.detail_app_ids.lock().expect("lock").push(app_id);
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(self.details.clone()),
@@ -1383,6 +1420,19 @@ mod tests {
             block_on(provider(SyntheticSource::new(vec![refused], 0)).details(WorkshopId::new(7)))
                 .expect_err("must be refused");
         assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn a_scoped_details_read_names_the_app_and_the_unscoped_one_names_none() {
+        // The service answers about an item within an App, so which App the seam asked about is the evidence:
+        // the unscoped call must stay unscoped, and the scoped call must carry the App through unchanged.
+        let source = Arc::new(SyntheticSource::new(vec![item(7)], 0));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        block_on(provider.details(WorkshopId::new(7))).expect("details");
+        block_on(provider.details_in_app(WorkshopId::new(7), sc_types::AppId::new(431_960)))
+            .expect("scoped details");
+        let app_ids = source.detail_app_ids.lock().expect("lock").clone();
+        assert_eq!(app_ids, vec![None, Some(431_960)]);
     }
 
     #[test]

@@ -496,6 +496,27 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject ins
   return (jlong)result;
 }
 
+/* Resolves one item scoped to the App it belongs to. The service answers a details read within an App, so this
+   is the form a caller that knows the App uses; the unscoped `workshopDetails` stays for a caller that does
+   not. Both answer the same handle. */
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopDetailsInApp(JNIEnv* env, jobject instance, jlong engine,
+                                                             jlong item_id, jlong app_id) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0 || app_id <= 0 || (uint64_t)app_id > UINT32_MAX) {
+    throw_argument(env, "a workshop details read needs a positive engine, item, and app");
+    return 0;
+  }
+  uint64_t result = 0;
+  sc_status status = sc_workshop_details_in_app((sc_engine_handle)engine, (uint64_t)item_id,
+                                                (uint64_t)app_id, &result);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)result;
+}
+
 /* Resolves one item to the content identity a download accepts (ADR 0026). The three identity rows are
    flattened into state/source/detail triples in the struct's own order, so the Kotlin layer reads one flat
    answer and rebuilds the rows. The C ABI writes the stage and rows for a refusal as well as a resolution, but
@@ -709,9 +730,10 @@ JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopPersonalItems(JNIEnv* env, jobject instance,
                                                               jlong engine, jlong account_id,
                                                               jint list, jint page_size,
-                                                              jint page_offset) {
+                                                              jint page_offset, jlong app_id) {
   (void)instance;
-  if (engine <= 0 || account_id <= 0 || page_size <= 0 || page_offset < 0) {
+  if (engine <= 0 || account_id <= 0 || page_size <= 0 || page_offset < 0 || app_id < 0 ||
+      (uint64_t)app_id > UINT32_MAX) {
     throw_argument(env, "invalid workshop personal read arguments");
     return 0;
   }
@@ -721,6 +743,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopPersonalItems(JNIEnv* env, jobje
   request.list = (uint32_t)list;
   request.page_size = (uint32_t)page_size;
   request.page_offset = (uint32_t)page_offset;
+  request.app_id = (uint32_t)app_id;
   uint64_t handle = 0;
   sc_status status = sc_workshop_personal_items((sc_engine_handle)engine, &request, &handle);
   if (status != SC_STATUS_OK) {

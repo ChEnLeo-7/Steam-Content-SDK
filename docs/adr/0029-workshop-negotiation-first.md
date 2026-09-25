@@ -269,3 +269,17 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
    coverage is 58 FFI tests: the request validation and refusals, and a synthetic page of two comments read
    field by field including a body text copy.
 10. Live parity per screen family against the current backend, as the goal requires.
+11. The App scope is landed (done in the ABI; the device reading is still outstanding): a Workshop item is
+    addressed within an App, and the device run showed what a read that names none answers - a personal page
+    whose rows carry no tags and no file type, so the product cannot type a row or offer its play action, and a
+    details read that came back without the item at all. Two additive changes close it.
+    `sc_workshop_details_in_app` resolves one item with the App named, sharing its body with the unscoped
+    `sc_workshop_details` so both answer the same handle, field ordinals, and refusals; and the personal
+    request's spare word now carries the App the read is scoped to, so the filter the seam asks with is
+    `Some(app)` rather than none. Three things are decided here and must not drift: the scoped entry point
+    refuses a zero App instead of falling back to the unscoped question, because that question already has its
+    own symbol; naming an App does not make this a new operation, so no capability bit moved and `abi` is
+    unchanged; and zero in the personal request's App word is exactly the question a caller asked before the
+    field existed, because the spare word it reuses was always zero. C conformance covers the new symbol and the
+    unchanged personal-struct layout (the field is a rename of the spare word, so every offset holds), and the
+    two Rust tests record the App each read asks for. ABI minor 22.

@@ -167,7 +167,7 @@ timeout 3000 ssh -i ~/.ssh/wallhub-worker -o BatchMode=yes -p 8022 Test@192.168.
 ```
 
 Success lines to look for: `SC_WIN_SDK_CHECK=OK`, `SC_WIN_SDK_C_CONFORMANCE=OK`,
-`SC_WIN_ABI_SYMBOLS=OK count=80`, `SC_WIN_SDK_AAR_PUBLISH=OK version=… sha256=…`, `SC_WIN_RESULT=OK`.
+`SC_WIN_ABI_SYMBOLS=OK count=81`, `SC_WIN_SDK_AAR_PUBLISH=OK version=… sha256=…`, `SC_WIN_RESULT=OK`.
 The AAR stays on the worker; copy it back and pin it:
 
 ```bash

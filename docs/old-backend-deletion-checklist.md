@@ -26,8 +26,11 @@ still read *open* are the readings for the arm that replaced them, which is what
 
 ## Android: SDK capability gaps that used to block those rows
 
-Read against the SDK as it stands (ABI minor 20, AAR preview `0.1.35`), every capability this table was written
-around now has an SDK entry point, and the gaps that remain are field-level with no product reader.
+Read against the SDK as it stands (ABI minor 22), every capability this table was written
+around now has an SDK entry point, and the gaps that remain are field-level with no product reader. The two
+reads the old path scoped to an App and this one did not (`GetDetails` and `GetUserFiles`) now name it too:
+`sc_workshop_details_in_app` and the personal request's `app_id` word, both additive at ABI minor 22
+(`progress.md` §CD5d).
 
 | Product capability | Android caller | SDK state | What remains |
 | --- | --- | --- | --- |
@@ -44,7 +47,8 @@ Field-level items that no product code reads, recorded so the next reader does n
 `WorkshopDetail.canPlay` has no SDK ordinal and is set to `false` with no reader anywhere in the app
 (`APP:core/model/WorkshopModels.kt:141`, `APP:data/steam/SteamContentSdkWorkshopRepository.kt:434`); additional
 previews have no model to land in (the app's summary and detail carry one `previewUrl`); and a page row's
-`FILE_SIZE` / `SUBSCRIBED` / `FAVOURITED` are absent while the one screen that gates on interaction state reads
+`SUBSCRIBED` / `FAVOURITED` are absent - the page-row table answers every row up to `FILE_SIZE=13` since ABI
+minor 21 - while the one screen that gates on interaction state reads
 `WorkshopInteraction` (`APP:feature/detail/WorkshopDetailActions.kt:67`), which the SDK serves from the details
 fields. Batch details still resolve one item at a time.
 

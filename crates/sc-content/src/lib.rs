@@ -1764,6 +1764,23 @@ impl WorkshopClient {
             .map_err(ContentError::Workshop)
     }
 
+    /// Reads one item's details scoped to the App it belongs to.
+    pub async fn details_in_app(
+        &self,
+        item: WorkshopId,
+        app_id: sc_types::AppId,
+    ) -> Result<Sourced<WorkshopDetail>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop details", Capability::WorkshopControlPlane)
+            })?
+            .details_in_app(item, app_id)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
     pub async fn search(
         &self,
         query: WorkshopQuery,

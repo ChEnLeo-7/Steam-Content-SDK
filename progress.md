@@ -3260,3 +3260,41 @@ Range arm for a reading.
 What this round did settle on the device: the page-row size (621.3 MB / 20.4 MB read back exactly, from the
 service rather than from the application's own cache), the CM Home grid's types, the session and profile
 readings (1/239/0 and 1486 hours), and the Voted collection's empty-but-served state.
+
+### CD5d: The App Scope, Landed (2026-09-25, ABI minor 22)
+
+The one ABI change CD5b and CD5c named is implemented, and both halves are additive, so nothing a caller
+already asks changes meaning:
+
+* `sc_workshop_details_in_app(engine, item_id, app_id, out_result)` resolves one item with the App named. It
+  shares its body with `sc_workshop_details` - `workshop_details_into` - so both answer the same handle, the
+  same field ordinals, and the same refusals; the only difference is whether the request names an App. A zero
+  App is a caller error rather than a silent fallback, because the unscoped question already has its own symbol.
+* The personal request's spare word is now the App: `ScWorkshopPersonalRequest.app_id` at the same offset
+  `reserved2` held, so the struct's size and every offset are unchanged and a caller that leaves it zero asks
+  exactly what it asked before. `personal_query` maps a non-zero value to `WorkshopFilter.app_id`, which is the
+  filter the seam already forwarded for search.
+* The core grew the same seam: `WorkshopProvider::details_in_app` (defaulting to `details` for a provider with no
+  App notion), `WorkshopClient::details_in_app` over a shared `details_with`, and the `sc-content` facade. The
+  Kotlin binding names the App on both reads (`WorkshopDetailsRequest.appId`, `WorkshopPersonalRequest.appId`),
+  the JNI shim maps them to the two C entry points, and the Android adapter passes
+  `WALLPAPER_ENGINE_APP_ID` at all five call sites - four details reads and the personal page.
+
+Offline evidence, and the readings it comes from:
+
+* `sc-content::workshop_session::tests::a_scoped_details_read_names_the_app_and_the_unscoped_one_names_none`
+  records the App each read asked the source for and pins `[None, Some(431_960)]`, so the unscoped call is
+  shown to stay unscoped rather than merely claimed to.
+* `sc-content-ffi::workshop::tests::details_in_app_carries_the_app_through_to_the_provider` reads the App back
+  out of the result handle the scoped call produced, so the argument is shown to arrive rather than assumed;
+  the same test's unscoped half still reports the provider's own App.
+* `sc-content-ffi::workshop::tests::details_validates_its_arguments` now covers the scoped entry point's null
+  output, zero item, zero App, and unknown handle; `a_personal_request_maps_its_app_field_to_the_filter` pins
+  zero to `None` and `431_960` to `Some(AppId::new(431_960))`.
+* C conformance covers the new symbol and the unchanged struct layout:
+  `test-sources/native/abi/public-symbols.txt` gained `sc_workshop_details_in_app` (81 exports) and
+  `abi_layout.c`'s size/offset asserts for the personal struct still hold under the rename - verified by
+  `./scripts/check-abi.sh`, which also compares the shared and static symbol sets against that allowlist.
+
+Not yet read on the device: whether the scoped personal page now carries tags (and the Library's video play
+action), whether the CM detail read is now stable, and the Range arm itself. Those are the next device round.

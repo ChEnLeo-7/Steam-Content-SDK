@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 21,
+  SC_ABI_MINOR = 22,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -597,7 +597,11 @@ typedef struct sc_workshop_personal_request {
   uint32_t list;
   uint32_t page_size;
   uint32_t page_offset;
-  uint32_t reserved2;
+  /* The App whose Workshop the list is scoped to, or zero for the account's files across every App. The
+     service answers a personal read within an App: an unscoped read omits each row's own tags and file type,
+     which leaves a row untyped. This reuses the struct's spare word, so the layout is unchanged and a caller
+     that leaves it zero asks exactly the question it asked before. */
+  uint32_t app_id;
 } sc_workshop_personal_request;
 
 /* The ordering a comments request asks for, append-only. A comment list is ordered by time, so this is its own
@@ -683,6 +687,11 @@ SC_API sc_status sc_workshop_resolve(sc_engine_handle engine, const sc_workshop_
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
 SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, uint64_t* out_result);
+/* Resolves one item's details scoped to the App it belongs to. A Workshop item is addressed within an
+   App, and a read that names none can come back without the item; everything else matches
+   sc_workshop_details. */
+SC_API sc_status sc_workshop_details_in_app(sc_engine_handle engine, uint64_t item_id, uint64_t app_id,
+                                            uint64_t* out_result);
 /* Resolves one page of summaries into a page handle, read item by item with sc_workshop_page_field_read. The
    handle is retired with sc_workshop_page_release, and releasing the engine that produced it retires it too.
    Reports SC_STATUS_UNSUPPORTED without a Workshop provider. */
