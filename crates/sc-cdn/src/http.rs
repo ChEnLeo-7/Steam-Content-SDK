@@ -1059,6 +1059,11 @@ struct ChunkedDecoder {
     remaining: usize,
     /// The decoded body accumulated so far.
     output: Vec<u8>,
+    /// Whether the zero-length chunk's size line has been consumed and only its trailer remains.
+    ///
+    /// This has to outlive one `advance` call: once the terminating chunk's size line is read, the next
+    /// bytes are a trailer, never another chunk-size line, even when they arrive in a later read.
+    in_trailer: bool,
     /// Whether the terminating zero-length chunk and its trailer have been consumed.
     complete: bool,
 }
@@ -1110,6 +1115,9 @@ impl ChunkedDecoder {
                 self.remaining = 0;
                 continue;
             }
+            if self.in_trailer {
+                return self.advance_trailer();
+            }
             let Some(line_end) = find_bytes(&self.buffer, b"\r\n") else {
                 if self.buffer.len() > MAX_PENDING_CHUNK_FRAMING_BYTES {
                     return Err(HttpError::Other);
@@ -1128,30 +1136,38 @@ impl ChunkedDecoder {
             self.buffer
                 .drain(..line_end.checked_add(2).ok_or(HttpError::Other)?);
             if size == 0 {
-                // The terminating chunk is followed by an optional trailer block and a blank line. An
-                // empty trailer is exactly the blank line; anything else must end in `\r\n\r\n`.
-                if self.buffer.len() < 2 {
-                    return Ok(());
-                }
-                if self.buffer.starts_with(b"\r\n") {
-                    // No request is pipelined, so any bytes at or after the terminator are unsolicited;
-                    // clearing them keeps a reused connection's next response from starting on stale bytes.
-                    self.buffer.clear();
-                    self.complete = true;
-                    return Ok(());
-                }
-                if find_bytes(&self.buffer, b"\r\n\r\n").is_none() {
-                    if self.buffer.len() > MAX_PENDING_CHUNK_FRAMING_BYTES {
-                        return Err(HttpError::Other);
-                    }
-                    return Ok(());
-                }
-                self.buffer.clear();
-                self.complete = true;
-                return Ok(());
+                // The terminating chunk is followed by an optional trailer block and a blank line. The
+                // state is kept on the decoder rather than handled here, because the trailer can arrive
+                // in a later read and its bytes must not be parsed as another chunk-size line.
+                self.in_trailer = true;
+                continue;
             }
             self.remaining = size;
         }
+    }
+
+    /// Consumes the trailer after the terminating zero-length chunk: an optional block of header lines
+    /// followed by the blank line, or the blank line alone.
+    fn advance_trailer(&mut self) -> Result<(), HttpError> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        if self.buffer.starts_with(b"\r\n") {
+            // No request is pipelined, so any bytes at or after the terminator are unsolicited; clearing
+            // them keeps a reused connection's next response from starting on stale bytes.
+            self.buffer.clear();
+            self.complete = true;
+            return Ok(());
+        }
+        if find_bytes(&self.buffer, b"\r\n\r\n").is_none() {
+            if self.buffer.len() > MAX_PENDING_CHUNK_FRAMING_BYTES {
+                return Err(HttpError::Other);
+            }
+            return Ok(());
+        }
+        self.buffer.clear();
+        self.complete = true;
+        Ok(())
     }
 }
 
@@ -1428,6 +1444,18 @@ mod tests {
         // connection. Synthetic header only.
         let pieces: [&[u8]; 3] = [b"3\r\nabc\r\n0\r\nX-Test: synthetic\r\n", b"\r", b"\n"];
         assert_eq!(feed_pieces(&pieces, 16).unwrap(), (true, b"abc".to_vec()));
+    }
+
+    #[test]
+    fn the_chunked_decoder_keeps_the_terminator_state_across_reads() {
+        // Once the zero-length chunk's size line has been read, the decoder is in the trailer, and that
+        // state has to survive a later read. Re-entering the chunk-size parser on the blank line's `\r\n`
+        // read it as an empty size line and refused a well-formed body; a trailer line read the same way
+        // failed as a non-hex size. Synthetic framing only.
+        let pieces: [&[u8]; 3] = [b"0\r\n", b"\r", b"\n"];
+        assert_eq!(feed_pieces(&pieces, 16).unwrap(), (true, Vec::new()));
+        let pieces: [&[u8]; 3] = [b"0\r\nX-Test: synthetic\r\n", b"\r", b"\n"];
+        assert_eq!(feed_pieces(&pieces, 16).unwrap(), (true, Vec::new()));
     }
 
     #[test]
