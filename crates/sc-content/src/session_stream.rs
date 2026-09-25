@@ -135,20 +135,25 @@ pub async fn open_content_range_stream(
                 ContentStreamError::UnknownFile.reason(),
             ))
         })?;
-    let source = sources.open(&target).map_err(|_| {
+    // The factory's own text says which input it refused, and it carries no key, host, or token: without it a
+    // host cannot tell an unusable trust bundle from an unusable CDN authorization.
+    let source = sources.open(&target).map_err(|error| {
         ContentError::Sdk(SdkError::new(
             ContentStreamError::Source.error_code(),
-            ContentStreamError::Source.reason(),
+            format!("{}: {}", ContentStreamError::Source.reason(), error.summary),
         ))
     })?;
     let shared = SharedOpenedSource::new(source);
     // A manifest whose chunks do not tile the file contiguously is a content-shape problem, not a caller
     // problem: it is reported as an unusable source rather than as an argument error.
+    // The stream's own text names the manifest rule it refused ("chunks are not contiguous and ordered"),
+    // which is a shape problem rather than a caller problem and is the difference between an unusable
+    // manifest and an unusable CDN authorization.
     RangeStream::with_config(file, SourceChunkReader::new(shared, retry_limit), config).map_err(
-        |_| {
+        |error| {
             ContentError::Sdk(SdkError::new(
                 ContentStreamError::Source.error_code(),
-                ContentStreamError::Source.reason(),
+                format!("{}: {error}", ContentStreamError::Source.reason()),
             ))
         },
     )

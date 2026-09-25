@@ -262,10 +262,17 @@ impl<R: ChunkReader> RangeStream<R> {
 
     /// Creates a stream using [`RangeStreamConfig`].
     pub fn with_config(
-        file: ManifestFile,
+        mut file: ManifestFile,
         reader: R,
         config: RangeStreamConfig,
     ) -> Result<Self, RangeStreamError<R::Error>> {
+        // The order a manifest lists a file's chunks in is not part of the format. The decode preflight accepts
+        // any listing that covers the file exactly once - a live manifest states a file's chunks as a rotation
+        // of the offset order - and the download plan was taught the same thing after a device reading. A read
+        // walks the chunks to find the ones its range overlaps, so this stream keeps them in offset order:
+        // requiring the listing order made a manifest the earlier stages had already accepted unstreamable,
+        // and it is also what makes the coverage check below mean what it says.
+        file.chunks.sort_by_key(|chunk| chunk.offset);
         validate_file(&file)?;
         Ok(Self {
             file,
@@ -928,6 +935,37 @@ mod tests {
         reader.insert(second.id, b"defg");
         reader.insert(third.id, b"hi");
         (file, reader)
+    }
+
+    /// A file whose chunks the manifest lists out of offset order streams correctly: the stream orders them
+    /// itself, so a range that spans two chunks is assembled in offset order rather than listing order.
+    ///
+    /// This is the shape a live manifest sends - the download plan was taught it after a device reading, and
+    /// the stream refuses the same listing for the same reason if it does not order it.
+    #[test]
+    fn a_file_listed_out_of_offset_order_streams_every_range() {
+        let first = chunk(1, 0, b"abc");
+        let second = chunk(2, 3, b"defg");
+        let third = chunk(3, 7, b"hi");
+        let file = ManifestFile {
+            path: RelativePath::new("media/rotated.bin").unwrap(),
+            size: 9,
+            flags: 0,
+            // The listing is a rotation of the offset order.
+            chunks: vec![third.clone(), first.clone(), second.clone()],
+        };
+        let mut reader = FixtureReader::default();
+        reader.insert(first.id, b"abc");
+        reader.insert(second.id, b"defg");
+        reader.insert(third.id, b"hi");
+        let mut stream = RangeStream::new(file, reader, 16).expect("the listing covers the file");
+        let mut output = [0_u8; 9];
+        assert_eq!(stream.read_at(0, &mut output).unwrap(), 9);
+        assert_eq!(&output, b"abcdefghi");
+        // A read that spans the rotated boundary is the case listing order would have corrupted.
+        let mut middle = [0_u8; 4];
+        assert_eq!(stream.read_at(2, &mut middle).unwrap(), 4);
+        assert_eq!(&middle, b"cdef");
     }
 
     #[test]
