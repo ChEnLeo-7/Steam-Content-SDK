@@ -242,6 +242,9 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let content = target.identity();
             let manifest = target.manifest().clone();
+            // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
+            // source is handed the encoded payload and nothing else.
+            let depot_key = target.parts_ref().2;
             // A host-chosen destination replaces the layout's own naming; an unsafe one is a caller error and is
             // reported before any chunk is fetched.
             let destination = match request.destination.as_deref() {
@@ -269,7 +272,8 @@ impl DownloadProvider for SessionDownloadProvider {
                 destination,
                 self.layout.checkpoint_path(content),
             )
-            .with_config(self.config);
+            .with_config(self.config)
+            .with_decode_key(depot_key);
             drop(target);
 
             let mut source = BoxedChunkSource(source);
@@ -478,18 +482,28 @@ mod tests {
         root
     }
 
+    /// The depot key every fixture target grants, so a fixture chunk is encrypted the way a real one is.
+    const FIXTURE_KEY: [u8; 32] = [0x11; 32];
+
+    /// Builds one manifest chunk beside the payload a CDN would serve for it.
+    ///
+    /// A real payload is encrypted - the download engine decrypts and decompresses what it fetches - so the
+    /// fixture encrypts the plaintext under the same key its target grants. `compressed_size` is therefore the
+    /// encrypted length while `uncompressed_size` stays the content length, which is exactly the pair the
+    /// engine checks.
     fn payload(id: u8, text: &[u8]) -> (ManifestChunk, Vec<u8>) {
-        let size = u64::try_from(text.len()).unwrap();
+        let encrypted =
+            sc_depot::encrypt_chunk_for_fixture(text, &FIXTURE_KEY, &[id; 16]).expect("encrypt");
         (
             ManifestChunk {
                 id: ChunkId::from_bytes([id; 20]),
                 offset: 0,
-                compressed_size: size,
-                uncompressed_size: size,
+                compressed_size: u64::try_from(encrypted.len()).unwrap(),
+                uncompressed_size: u64::try_from(text.len()).unwrap(),
                 checksum: sc_depot::chunk_checksum(text),
                 compression: ChunkCompression::Stored,
             },
-            text.to_vec(),
+            encrypted,
         )
     }
 
@@ -498,10 +512,11 @@ mod tests {
         let mut offset = 0_u64;
         let chunks: Vec<ManifestChunk> = payloads
             .iter()
-            .map(|(chunk, data)| {
+            .map(|(chunk, _payload)| {
                 let mut chunk = chunk.clone();
+                // Offsets are in the file, so they advance by the content length, not by the encoded one.
                 chunk.offset = offset;
-                offset = offset.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                offset = offset.saturating_add(chunk.uncompressed_size);
                 chunk
             })
             .collect();
@@ -522,7 +537,7 @@ mod tests {
         ContentTarget::new(
             ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
             manifest,
-            [0x11; 32],
+            FIXTURE_KEY,
             12,
             Vec::new(),
             Vec::new(),
@@ -636,8 +651,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_downloads_a_resolved_target_and_reports_its_events() {
-        let pieces = vec![payload(1, b"first chunk"), payload(2, b"second chunk")];
-        let expected: Vec<u8> = pieces.iter().flat_map(|(_, data)| data.clone()).collect();
+        let first = b"first chunk";
+        let second = b"second chunk";
+        let pieces = vec![payload(1, first), payload(2, second)];
+        // The published file holds the decoded content, not the encoded payloads that crossed the wire.
+        let expected: Vec<u8> = [first.as_slice(), second.as_slice()].concat();
         let root = root();
         let provider = SessionDownloadProvider::new(
             Arc::new(FixedResolver {
@@ -709,8 +727,9 @@ mod tests {
     /// chunk is fetched, so a caller error can never leave a half-written tree outside the intended directory.
     #[tokio::test]
     async fn a_host_destination_replaces_the_provider_layout() {
-        let pieces = vec![payload(1, b"only chunk")];
-        let expected: Vec<u8> = pieces.iter().flat_map(|(_, data)| data.clone()).collect();
+        let only = b"only chunk";
+        let pieces = vec![payload(1, only)];
+        let expected: Vec<u8> = only.to_vec();
         let root = root();
         let provider = SessionDownloadProvider::new(
             Arc::new(FixedResolver {

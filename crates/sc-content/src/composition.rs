@@ -37,6 +37,13 @@ pub struct DepotDownloadRequest {
     pub checkpoint_path: PathBuf,
     /// Stage budgets and decode limits the run obeys.
     pub config: DownloadConfig,
+    /// Depot key the run decrypts each fetched chunk with.
+    ///
+    /// A CDN payload is encrypted, so a run without the key cannot decode a single chunk: the engine sniffs
+    /// the payload's compression only after decrypting, and an encrypted payload has no magic to sniff. The
+    /// key is separate from the chunk source on purpose - a source hands back what the CDN served, and the
+    /// engine owns decrypting and decompressing it.
+    pub decode_key: Option<[u8; 32]>,
 }
 
 impl DepotDownloadRequest {
@@ -53,12 +60,19 @@ impl DepotDownloadRequest {
             destination: destination.into(),
             checkpoint_path: checkpoint_path.into(),
             config: DownloadConfig::default(),
+            decode_key: None,
         }
     }
 
     /// Replaces the engine configuration.
     pub fn with_config(mut self, config: DownloadConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Sets the depot key the run decrypts fetched chunks with.
+    pub const fn with_decode_key(mut self, key: [u8; 32]) -> Self {
+        self.decode_key = Some(key);
         self
     }
 }
@@ -78,7 +92,11 @@ pub fn download_depot<S: ChunkSource>(
 ) -> Result<DownloadResult, DownloadError> {
     let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
     let plan = DownloadPlan::new(request.manifest)?;
-    let download = DownloadRequest::new(plan, request.destination, request.checkpoint_path)?;
+    let download = match request.decode_key {
+        Some(key) => DownloadRequest::new(plan, request.destination, request.checkpoint_path)?
+            .with_decode_key(key),
+        None => DownloadRequest::new(plan, request.destination, request.checkpoint_path)?,
+    };
     let engine = DownloadEngine::new(storage, request.config);
     let result = engine.run(&download, source, control)?;
     publish(
