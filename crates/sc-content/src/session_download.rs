@@ -225,8 +225,9 @@ impl DownloadProvider for SessionDownloadProvider {
             {
                 Ok(target) => target,
                 Err(error) => {
-                    let failure =
-                        SdkError::new(ErrorCode::AuthenticationRequired, error.to_string());
+                    // The failing stage's own family, not one constant: a DNS/TLS failure must not tell the
+                    // host to re-authenticate, and the free-form message still names the stage.
+                    let failure = SdkError::new(error.error_code(), error.to_string());
                     publish(
                         &events,
                         TaskEvent::Failed {
@@ -342,7 +343,9 @@ impl DownloadProvider for SessionDownloadProvider {
                     Ok(result)
                 }
                 Ok(Err(error)) => {
-                    let failure = SdkError::new(ErrorCode::InternalError, error.to_string());
+                    // The pipeline already classified the failure - a storage, source, or decode family -
+                    // so its own `sdk_error` is what the task publishes rather than a flattened internal one.
+                    let failure = error.sdk_error();
                     publish(
                         &events,
                         TaskEvent::Failed {
@@ -376,7 +379,6 @@ impl DownloadProvider for SessionDownloadProvider {
 pub struct CdnContentSourceFactory {
     trust_roots_pem: Arc<Vec<u8>>,
     proxy: Option<(String, u16)>,
-    retry_limit: u32,
 }
 
 impl CdnContentSourceFactory {
@@ -385,7 +387,6 @@ impl CdnContentSourceFactory {
         Self {
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             proxy: None,
-            retry_limit: 2,
         }
     }
 
@@ -406,12 +407,6 @@ impl CdnContentSourceFactory {
     /// them through a host-run bridge, so this input belongs beside the CM candidate list.
     pub fn with_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
         self.proxy = Some((host.into(), port));
-        self
-    }
-
-    /// Replaces the transport-only retry ceiling.
-    pub fn with_retry_limit(mut self, retry_limit: u32) -> Self {
-        self.retry_limit = retry_limit;
         self
     }
 
@@ -468,7 +463,6 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             )
         })?;
         let source = crate::cdn_chunk_source::DecodingCdnSource::new(client, depot_key);
-        let _ = self.retry_limit;
         Ok(Box::new(SharedAsChunkSource(source)))
     }
 }
@@ -568,6 +562,63 @@ mod tests {
                     Vec::new(),
                 ))
             })
+        }
+    }
+
+    struct RefusingResolver {
+        error: ContentResolutionError,
+    }
+
+    impl ContentResolver for RefusingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+            let error = self.error;
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    struct FailingSource {
+        error: Failing,
+    }
+
+    /// The two pipeline families a shipped chunk source can produce that the FFI publishes as their own
+    /// ordinals rather than one internal failure.
+    #[derive(Clone, Copy)]
+    enum Failing {
+        Corrupted,
+        Source,
+    }
+
+    impl Failing {
+        fn error(self) -> DownloadError {
+            match self {
+                Self::Corrupted => DownloadError::Decode(sc_depot::DepotError::ChecksumMismatch {
+                    expected: 1,
+                    actual: 2,
+                }),
+                Self::Source => DownloadError::MissingChunk(ChunkId::from_bytes([9; 20])),
+            }
+        }
+    }
+
+    impl SharedChunkSource for FailingSource {
+        fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            Err(self.error.error())
+        }
+    }
+
+    struct FailingFactory {
+        error: Failing,
+    }
+
+    impl ContentChunkSourceFactory for FailingFactory {
+        fn open(&self, _target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
+            Ok(Box::new(SharedAsChunkSource(FailingSource {
+                error: self.error,
+            })))
         }
     }
 
@@ -728,6 +779,95 @@ mod tests {
             !root.join("../escape").exists(),
             "an unsafe destination must not be created"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A failed resolution carries the failing stage's own family, so a network failure does not tell the host
+    /// to re-authenticate; the message still names the stage.
+    #[tokio::test]
+    async fn a_failed_resolution_keeps_the_stage_that_failed() {
+        let root = root();
+        let provider = SessionDownloadProvider::new(
+            Arc::new(RefusingResolver {
+                error: ContentResolutionError {
+                    stage: crate::ContentResolutionStage::ManifestFetch,
+                    result: None,
+                    cdn: Some(crate::CdnFailure {
+                        kind: "transport_dns",
+                        http_status: None,
+                    }),
+                },
+            }),
+            Arc::new(FixedFactory {
+                payloads: HashMap::new(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let failure = provider
+            .start(
+                DownloadRequest::new(ContentId::new(
+                    AppId::new(7),
+                    DepotId::new(8),
+                    ManifestId::new(9),
+                )),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                EventBus::new(32).expect("bus"),
+            )
+            .await
+            .expect_err("a refused resolution must fail the task");
+
+        assert_eq!(failure.code, ErrorCode::CdnUnavailable);
+        assert!(failure.retry.is_automatic());
+        assert!(
+            failure.summary.contains("manifest_fetch"),
+            "the failure must name the stage: {failure}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pipeline failure keeps its own classification: a corrupted chunk and a source failure are distinct
+    /// families, not one flattened internal error.
+    #[tokio::test]
+    async fn a_pipeline_failure_keeps_its_own_family() {
+        let root = root();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let identity = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
+
+        for (failing, expected) in [
+            (Failing::Corrupted, ErrorCode::ContentCorrupted),
+            (Failing::Source, ErrorCode::CdnUnavailable),
+        ] {
+            let provider = SessionDownloadProvider::new(
+                Arc::new(FixedResolver {
+                    target: target(&[payload(1, b"one chunk")]),
+                }),
+                Arc::new(FailingFactory { error: failing }),
+                Arc::new(DepotDirectoryLayout::new(&root)),
+                b"not-a-bundle".to_vec(),
+            );
+            let failure = provider
+                .start(
+                    DownloadRequest::new(identity),
+                    engine
+                        .create_task()
+                        .expect("task handle")
+                        .cancellation_token(),
+                    EventBus::new(32).expect("bus"),
+                )
+                .await
+                .expect_err("a failing chunk source must fail the task");
+            assert_eq!(
+                failure.code, expected,
+                "the pipeline classification must survive the provider: {failure}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -663,7 +663,8 @@ pub struct CdnConfig {
     pub body_limits: BodyLimits,
     /// Phase timeout policy.
     pub timeouts: TimeoutPolicy,
-    /// Host proxy policy.
+    /// Host proxy policy. Defaults to [`ProxyPolicy::Direct`], the only policy the shipped
+    /// `TlsHttpClient` executes; it never resolves platform or opaque proxy discovery itself.
     pub proxy: ProxyPolicy,
     /// Observed throughput used to derive total request deadlines.
     pub observed_throughput_bytes_per_second: u64,
@@ -682,11 +683,19 @@ pub struct CdnConfig {
 }
 
 impl Default for CdnConfig {
+    /// Builds defaults the shipped client can actually execute.
+    ///
+    /// `proxy` is `Direct` because the concrete `TlsHttpClient` refuses `System` and `Profile` before it
+    /// connects - it never performs platform or opaque proxy discovery, which is the host's job - and that
+    /// refusal is a failover class. A `System` default therefore made a client built from these defaults
+    /// exhaust every candidate as a proxy failure without opening a socket. A non-direct policy stays
+    /// expressible as an explicit choice for a platform adapter that resolves it before a request reaches
+    /// this client; choosing one is deliberately an explicit act.
     fn default() -> Self {
         Self {
             body_limits: BodyLimits::default(),
             timeouts: TimeoutPolicy::default(),
-            proxy: ProxyPolicy::System,
+            proxy: ProxyPolicy::Direct,
             observed_throughput_bytes_per_second: 0,
             use_chunk_ranges: true,
             auth_placement: AuthPlacement::Header,
@@ -835,11 +844,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                         // on the first node that refuses. A client built with `NoAuthorizationRefresh`, which
                         // is what the operational resolution uses, is exactly this case.
                         None => {
-                            self.candidates[index].failures = self.candidates[index]
-                                .failures
-                                .checked_add(1)
-                                .ok_or(CdnError::ArithmeticOverflow)?;
-                            self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
+                            self.record_candidate_failure(index, &mut attempted)?;
                             last_failure = Some(CdnError::Unauthorized {
                                 status,
                                 candidate: candidate_id,
@@ -847,17 +852,52 @@ impl<H, T, A> CdnClient<H, T, A> {
                         }
                     }
                 }
-                Err(error) if error.retry_class() == Some(RetryClass::FailoverCandidate) => {
-                    self.candidates[index].failures = self.candidates[index]
-                        .failures
-                        .checked_add(1)
-                        .ok_or(CdnError::ArithmeticOverflow)?;
-                    self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
-                    last_failure = Some(error);
-                }
-                Err(error) => return Err(error),
+                Err(error) => match error.retry_class() {
+                    // A local failure is not one candidate's answer, so another candidate cannot change
+                    // it: cancellation, invalid caller material or policy, arithmetic overflow, and a
+                    // failed refresh callback all end the operation immediately.
+                    None => return Err(error),
+                    // Every remaining class belongs to the candidate that produced it. The repository's
+                    // candidate model (`CandidateSelector::record_failure`) treats `Permanent` and
+                    // `RetrySameCandidate` as "exclude this candidate and let the caller continue", not as
+                    // an operation-wide stop, so a first node answering 404, a non-206 range response, or
+                    // 429 must still let a later candidate be tried. `attempted` bounds the loop, so a
+                    // retriable class cannot spin.
+                    Some(_) => {
+                        self.record_candidate_failure(index, &mut attempted)?;
+                        last_failure = Some(error);
+                    }
+                },
             }
         }
+    }
+
+    /// Records one candidate's failed attempt and excludes every remaining candidate that shares the
+    /// failed attempt's authority.
+    ///
+    /// The caller builds an HTTPS candidate and a same-host plain-HTTP sibling at the same rank, so after
+    /// `cdn-N-https` fails at any layer the next selection would otherwise be `cdn-N-http` to the host that
+    /// just failed. A TLS handshake failure in particular must never fall through to the same authority's
+    /// plaintext sibling: that would send the CDN authorization token and the manifest request code in
+    /// cleartext and let an unverified manifest be substituted. Candidates on other authorities stay
+    /// eligible, so failover still continues.
+    fn record_candidate_failure(
+        &mut self,
+        index: usize,
+        attempted: &mut [bool],
+    ) -> Result<(), CdnError> {
+        self.candidates[index].failures = self.candidates[index]
+            .failures
+            .checked_add(1)
+            .ok_or(CdnError::ArithmeticOverflow)?;
+        self.telemetry.failovers = checked_add(self.telemetry.failovers, 1)?;
+        let failed_host = self.candidates[index].candidate.host.clone();
+        for (other, state) in self.candidates.iter().enumerate() {
+            if !attempted[other] && state.candidate.host == failed_host {
+                attempted[other] = true;
+            }
+        }
+        Ok(())
     }
 
     fn select_candidate(&self, attempted: &[bool]) -> Option<usize> {
@@ -1903,6 +1943,203 @@ mod tests {
                 Some("second")
             );
         }
+    }
+
+    #[test]
+    fn a_tls_failure_on_an_https_candidate_never_selects_the_same_host_http_sibling() {
+        // Each directory record yields an HTTPS candidate and, when the record does not mandate HTTPS, a
+        // same-host plain-HTTP sibling at the same rank. A TLS failure on the HTTPS one is a failure of that
+        // authority: falling through to the sibling would send the CDN authorization token and the manifest
+        // request code in cleartext to the host whose TLS just failed. Another authority must still be tried.
+        // Synthetic hosts and values only.
+        let http = FakeClient::new([
+            Err(HttpError::TlsFailure),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+        ]);
+        let candidates = vec![
+            candidate("cdn-0-https", "one.example", 0).with_scheme(CandidateScheme::Https),
+            candidate("cdn-0-http", "one.example", 0).with_scheme(CandidateScheme::Http),
+            candidate("cdn-1-https", "two.example", 1).with_scheme(CandidateScheme::Https),
+        ];
+        let mut material = access(candidates);
+        material.candidate_authorizations = vec![
+            CandidateAuthorization::new(
+                "cdn-0-https",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "cdn-0-http",
+                Some(Secret::new("token-one").unwrap()),
+                Some(100),
+            )
+            .unwrap(),
+            CandidateAuthorization::new(
+                "cdn-1-https",
+                Some(Secret::new("token-two").unwrap()),
+                Some(200),
+            )
+            .unwrap(),
+        ];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert_eq!(
+            client.http.requests.len(),
+            2,
+            "the same-host plaintext sibling must never be sent"
+        );
+        assert!(client.http.requests[0]
+            .url
+            .starts_with("https://one.example/"));
+        assert!(
+            !client
+                .http
+                .requests
+                .iter()
+                .any(|request| request.url.starts_with("http://one.example/")),
+            "no request may downgrade to plaintext on the failed authority"
+        );
+        assert!(client.http.requests[1]
+            .url
+            .starts_with("https://two.example/"));
+        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(
+            client.telemetry.last_successful_candidate.as_deref(),
+            Some("cdn-1-https")
+        );
+    }
+
+    #[test]
+    fn a_permanent_status_on_one_candidate_does_not_stop_failover() {
+        // A 404 maps to `RetryFailure::NotFound`, whose class is `Permanent`. The repository's candidate
+        // model records that against the candidate that answered and lets the caller continue, so one node
+        // answering 404 must not prevent a later candidate from being tried. Synthetic hosts only.
+        let http = FakeClient::new([
+            Ok((404, Some(0), Vec::new())),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[1].url.contains("two.example"));
+        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(
+            client.telemetry.last_successful_candidate.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn a_non_partial_range_answer_on_one_candidate_does_not_stop_failover() {
+        // A 200 answer to a ranged chunk is `InvalidRangeResponse`, a `Permanent` class. It belongs to the
+        // candidate that answered, so a later candidate's matching 206 is still reached. Synthetic values.
+        let http = FakeClient::new([
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+            Ok((206, Some(3), vec![b"raw".to_vec()])),
+        ])
+        .with_range_header();
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            CdnConfig {
+                use_chunk_ranges: true,
+                ..config(8)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            client.fetch_chunk(ChunkId::from_bytes([9; 20]), 3).unwrap(),
+            b"raw"
+        );
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[1].url.contains("two.example"));
+        assert_eq!(client.telemetry.failovers, 1);
+    }
+
+    #[test]
+    fn a_rate_limited_candidate_does_not_stop_failover() {
+        // 429 maps to `RateLimited`, whose class is `RetrySameCandidate`. The repository's candidate model
+        // treats that as "exclude this candidate, caller continues", so the answer must be recorded against
+        // the candidate and the next one tried rather than ending the fetch.
+        let http = FakeClient::new([
+            Ok((429, Some(0), Vec::new())),
+            Ok((200, Some(3), vec![b"new".to_vec()])),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"new");
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[1].url.contains("two.example"));
+        assert_eq!(client.telemetry.failovers, 1);
+    }
+
+    #[test]
+    fn a_cancelled_operation_returns_immediately_without_failover() {
+        // `Cancelled` carries no retry class: cancellation is local to the operation, so another candidate
+        // cannot answer it and the fetch must stop on the first attempt instead of walking the rest.
+        let http = FakeClient::new([Err(HttpError::Cancelled)]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.fetch_manifest(),
+            Err(CdnError::Cancelled { .. })
+        ));
+        assert_eq!(client.http.requests.len(), 1);
+    }
+
+    #[test]
+    fn the_default_configuration_chooses_an_executable_proxy_policy() {
+        // The concrete client refuses `System` and `Profile` before it connects, and that refusal is a
+        // failover class, so the old `System` default made a client built from `CdnConfig::default()` exhaust
+        // every candidate as `proxy` without opening a socket. `Direct` is the policy it can execute, and a
+        // non-direct policy remains an explicit caller choice.
+        assert_eq!(CdnConfig::default().proxy, ProxyPolicy::Direct);
+        let http = FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            CdnConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+        assert_eq!(client.http.requests[0].proxy, ProxyPolicy::Direct);
     }
 
     #[test]

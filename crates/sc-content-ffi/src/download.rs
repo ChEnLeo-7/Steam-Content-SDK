@@ -229,9 +229,12 @@ fn state_ordinal(state: TaskState) -> u32 {
 fn failure_ordinal(code: ErrorCode) -> u64 {
     match code {
         ErrorCode::Cancelled => task_failure::CANCELLED,
-        ErrorCode::NetworkTimeout | ErrorCode::NetworkChanged | ErrorCode::ProxyFailure => {
-            task_failure::NETWORK
-        }
+        // `CdnUnavailable` is the family a source fetch or a CDN-node refusal reports, which is the network
+        // family the published ordinal documents; it is not an entitlement answer.
+        ErrorCode::CdnUnavailable
+        | ErrorCode::NetworkTimeout
+        | ErrorCode::NetworkChanged
+        | ErrorCode::ProxyFailure => task_failure::NETWORK,
         ErrorCode::StorageFull | ErrorCode::StorageUnavailable | ErrorCode::CheckpointInvalid => {
             task_failure::STORAGE
         }
@@ -245,7 +248,6 @@ fn failure_ordinal(code: ErrorCode) -> u64 {
         | ErrorCode::LicenseMissing
         | ErrorCode::WorkshopAccessDenied
         | ErrorCode::DepotAccessDenied
-        | ErrorCode::CdnUnavailable
         | ErrorCode::ManifestUnavailable => task_failure::AUTHORIZATION,
         ErrorCode::InvalidInput | ErrorCode::LimitExceeded => task_failure::INVALID_INPUT,
         _ => task_failure::INTERNAL,
@@ -1045,5 +1047,32 @@ mod tests {
             ScStatus::InvalidStructSize
         );
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    /// The published failure ordinals must cover the families the shipped provider actually produces: a
+    /// CDN/source failure is the network family rather than an entitlement one, and a decode failure keeps its
+    /// own content-corrupted ordinal.
+    #[test]
+    fn the_published_failure_ordinals_cover_the_provider_families() {
+        assert_eq!(
+            failure_ordinal(ErrorCode::CdnUnavailable),
+            task_failure::NETWORK
+        );
+        assert_eq!(
+            failure_ordinal(ErrorCode::ContentCorrupted),
+            task_failure::CONTENT_CORRUPTED
+        );
+        assert_eq!(
+            failure_ordinal(ErrorCode::StorageUnavailable),
+            task_failure::STORAGE
+        );
+        assert_eq!(
+            failure_ordinal(ErrorCode::AuthenticationRequired),
+            task_failure::AUTHORIZATION
+        );
+        // The ordinals themselves stay where they were published.
+        assert_eq!(task_failure::NETWORK, 2);
+        assert_eq!(task_failure::STORAGE, 3);
+        assert_eq!(task_failure::CONTENT_CORRUPTED, 4);
     }
 }

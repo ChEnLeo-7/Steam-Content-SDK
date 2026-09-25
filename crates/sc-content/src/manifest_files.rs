@@ -63,11 +63,10 @@ pub async fn list_manifest_files(
     let target = resolver
         .resolve(content, trust_roots_pem)
         .await
-        .map_err(|_| {
-            ContentError::Sdk(SdkError::new(
-                ManifestFilesError::Resolution.error_code(),
-                ManifestFilesError::Resolution.reason(),
-            ))
+        .map_err(|error| {
+            // The failing stage's own family, so a network or decode failure is not reported as an
+            // unauthenticated session; the message keeps the stage text the resolution already renders.
+            ContentError::Sdk(SdkError::new(error.error_code(), error.to_string()))
         })?;
     Ok(target
         .manifest()
@@ -128,7 +127,9 @@ mod tests {
         }
     }
 
-    struct RefusingResolver;
+    struct RefusingResolver {
+        stage: ContentResolutionStage,
+    }
 
     impl ContentResolver for RefusingResolver {
         fn resolve<'a>(
@@ -136,9 +137,10 @@ mod tests {
             _content: ContentId,
             _trust_roots_pem: &'a [u8],
         ) -> BoxFuture<'a, Result<ContentTarget, ContentResolutionError>> {
+            let stage = self.stage;
             Box::pin(async move {
                 Err(ContentResolutionError {
-                    stage: ContentResolutionStage::SessionUnavailable,
+                    stage,
                     result: None,
                     cdn: None,
                 })
@@ -176,14 +178,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resolver_that_refuses_is_reported_without_naming_anything() {
-        let error = list_manifest_files(&RefusingResolver, content(), &[])
-            .await
-            .expect_err("a refused resolution lists nothing");
+    async fn a_resolver_that_refuses_keeps_the_stage_that_failed() {
+        let error = list_manifest_files(
+            &RefusingResolver {
+                stage: ContentResolutionStage::SessionUnavailable,
+            },
+            content(),
+            &[],
+        )
+        .await
+        .expect_err("a refused resolution lists nothing");
 
+        // The stage's own family reaches `SdkError.code`, and the message names the stage instead of one
+        // constant "could not be resolved" line every failure shared.
+        let ContentError::Sdk(inner) = &error else {
+            panic!("a refused resolution must be an SDK error: {error}");
+        };
+        assert_eq!(inner.code, ErrorCode::AuthenticationRequired);
         assert!(
-            error.to_string().contains("could not be resolved"),
-            "the failure must name the resolution, not the account: {error}"
+            error.to_string().contains("session_unavailable"),
+            "the failure must name the stage: {error}"
+        );
+
+        // A network stage keeps the network family, whose retry advice is automatic rather than a user action.
+        let error = list_manifest_files(
+            &RefusingResolver {
+                stage: ContentResolutionStage::ManifestFetch,
+            },
+            content(),
+            &[],
+        )
+        .await
+        .expect_err("a refused resolution lists nothing");
+        let ContentError::Sdk(inner) = &error else {
+            panic!("a refused resolution must be an SDK error: {error}");
+        };
+        assert_eq!(inner.code, ErrorCode::CdnUnavailable);
+        assert!(inner.code.default_retry_advice().is_automatic());
+        assert!(
+            error.to_string().contains("manifest_fetch"),
+            "the failure must name the stage: {error}"
         );
     }
 }

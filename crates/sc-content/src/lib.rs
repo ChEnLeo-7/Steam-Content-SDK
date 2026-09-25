@@ -307,6 +307,10 @@ pub struct ContentEngineOptions {
     /// Platform ports configured by the host. This is descriptive until a live provider requires a
     /// particular port; it is exposed here so every binding reports the same wiring state.
     pub platform_ports: Option<PlatformPortReport>,
+    /// The host's CDN proxy, when it declared one. It routes the manifest fetch inside operational
+    /// resolution on the same path the chunk and stream fetches use, so one host input governs every CDN
+    /// request instead of only the chunk source's own.
+    pub cdn_proxy: Option<(String, u16)>,
 }
 
 impl fmt::Debug for ContentEngineOptions {
@@ -326,6 +330,7 @@ impl fmt::Debug for ContentEngineOptions {
             .field("player_provider", &self.player_provider.is_some())
             .field("provider_close_hook", &self.provider_close_hook.is_some())
             .field("platform_ports", &self.platform_ports)
+            .field("cdn_proxy", &self.cdn_proxy.is_some())
             .finish()
     }
 }
@@ -407,6 +412,17 @@ impl ContentEngineOptions {
         self
     }
 
+    /// Records the host's CDN proxy, applied to the session-backed resolver's manifest fetch as well as to
+    /// the chunk source composed over it.
+    ///
+    /// A host that declares none keeps the direct connection; the CDN client's own system-proxy default is
+    /// never used for this route, because it refuses every candidate before connecting on the networks this
+    /// SDK was measured against.
+    pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.cdn_proxy = Some((host.into(), port));
+        self
+    }
+
     /// Lets the Rust application service construct its own anonymous CM provider. The host supplies
     /// only the physical channel and candidate plan; it does not assemble protocol/session objects.
     pub fn with_anonymous_session<C: sc_protocol::AsyncCmChannel + 'static>(
@@ -463,6 +479,12 @@ impl ContentEngineOptions {
         .map_err(|error| {
             ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
         })?;
+        // The resolver owns the operational manifest fetch, so the host's CDN proxy is recorded on the
+        // provider itself rather than only on the chunk source composed from it later.
+        let provider = match self.cdn_proxy.clone() {
+            Some((host, port)) => provider.with_cdn_proxy(host, port),
+            None => provider,
+        };
         let provider = Arc::new(provider);
         self.session_provider = Some(Arc::clone(&provider) as Arc<dyn SessionProvider>);
         self.content_resolver = Some(provider as Arc<dyn crate::ContentResolver>);

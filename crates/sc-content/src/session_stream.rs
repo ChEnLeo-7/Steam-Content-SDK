@@ -120,11 +120,10 @@ pub async fn open_content_range_stream(
     let target = resolver
         .resolve(content, trust_roots_pem)
         .await
-        .map_err(|_| {
-            ContentError::Sdk(SdkError::new(
-                ContentStreamError::Resolution.error_code(),
-                ContentStreamError::Resolution.reason(),
-            ))
+        .map_err(|error| {
+            // The failing stage's own family, so a network or decode failure is not reported as an
+            // unauthenticated session; the message keeps the stage text the resolution already renders.
+            ContentError::Sdk(SdkError::new(error.error_code(), error.to_string()))
         })?;
     let file = target
         .manifest()
@@ -219,6 +218,31 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                 ))
+            })
+        }
+    }
+
+    struct RefusingResolver {
+        stage: crate::ContentResolutionStage,
+    }
+
+    impl ContentResolver for RefusingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> crate::BoxFuture<'a, Result<crate::ContentTarget, crate::ContentResolutionError>>
+        {
+            let stage = self.stage;
+            Box::pin(async move {
+                Err(crate::ContentResolutionError {
+                    stage,
+                    result: None,
+                    cdn: Some(crate::CdnFailure {
+                        kind: "transport_dns",
+                        http_status: None,
+                    }),
+                })
             })
         }
     }
@@ -342,5 +366,37 @@ mod tests {
         .err()
         .expect("an unsafe path must not open a stream");
         assert!(unsafe_path.to_string().contains("safe relative"));
+    }
+
+    /// A refused resolution keeps the failing stage's own family, so a DNS or TLS failure is not reported as an
+    /// unauthenticated session whose advice is to ask the user to sign in again.
+    #[tokio::test]
+    async fn a_refused_resolution_keeps_the_stage_that_failed() {
+        let factory = FixedFactory { payloads: data() };
+        let error = open_content_range_stream(
+            &RefusingResolver {
+                stage: crate::ContentResolutionStage::ManifestFetch,
+            },
+            &factory,
+            ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
+            "video/a.bin",
+            b"not-a-bundle",
+            RangeStreamConfig {
+                cache_capacity_bytes: 4096,
+            },
+            0,
+        )
+        .await
+        .expect_err("a refused resolution must not open a stream");
+
+        let ContentError::Sdk(inner) = &error else {
+            panic!("a refused resolution must be an SDK error: {error}");
+        };
+        assert_eq!(inner.code, ErrorCode::CdnUnavailable);
+        assert!(inner.code.default_retry_advice().is_automatic());
+        assert!(
+            error.to_string().contains("manifest_fetch"),
+            "the failure must name the stage: {error}"
+        );
     }
 }

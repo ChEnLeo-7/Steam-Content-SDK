@@ -159,14 +159,7 @@ pub unsafe extern "C" fn sc_manifest_files_open(
             Ok(files) => files,
             Err(error) => {
                 set_error(error.to_string());
-                return match error {
-                    sc_content::ContentError::Sdk(inner)
-                        if matches!(inner.code, sc_types::ErrorCode::InvalidInput) =>
-                    {
-                        ScStatus::InvalidArgument
-                    }
-                    _ => ScStatus::Internal,
-                };
+                return crate::status_for_content_error(&error);
             }
         };
         let token = match next_handle() {

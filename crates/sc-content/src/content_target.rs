@@ -13,7 +13,7 @@
 use std::fmt;
 
 use sc_cdn::{CandidateAuthorization, CdnCandidate};
-use sc_types::{AppId, DepotId, DepotManifest, ManifestId};
+use sc_types::{AppId, DepotId, DepotManifest, ErrorCode, ManifestId};
 
 use crate::ContentId;
 
@@ -64,6 +64,31 @@ impl ContentResolutionStage {
             Self::Closed => "closed",
         }
     }
+
+    /// The stable error family this stage reports through [`SdkError::code`](sc_types::SdkError::code).
+    ///
+    /// The family is the coarse half a host switches on - and, through
+    /// [`default_retry_advice`](sc_types::ErrorCode::default_retry_advice), the half that decides whether a
+    /// retry is worth attempting - while [`as_str`](Self::as_str) stays the precise half in the diagnostic
+    /// text. The set is the frozen [`ErrorCode`] list, so two stages may share a family; the point is that a
+    /// stage which names a network, image, or decode failure keeps that family instead of being relabelled
+    /// [`ErrorCode::AuthenticationRequired`], whose advice is to wait for a user action.
+    pub const fn error_code(self) -> ErrorCode {
+        match self {
+            Self::NotAuthenticated | Self::SessionUnavailable => ErrorCode::AuthenticationRequired,
+            Self::ContentServers | Self::ManifestFetch => ErrorCode::CdnUnavailable,
+            Self::DepotKey | Self::ManifestRequestCode => ErrorCode::DepotAccessDenied,
+            Self::ManifestDecode => ErrorCode::ContentCorrupted,
+            Self::ProductInfo
+            | Self::WorkshopDetails
+            | Self::WorkshopDepot
+            | Self::ManifestIdentity => ErrorCode::ManifestUnavailable,
+            // The frame's own closed state is reported as `SC_STATUS_CLOSED`; the frozen code set has no
+            // closed family, and `Cancelled` is the existing family for an operation that stopped without
+            // the content itself failing, which is what the FFI translates back to `Closed`.
+            Self::Closed => ErrorCode::Cancelled,
+        }
+    }
 }
 
 /// The redacted shape of a CDN request failure a resolution stopped on.
@@ -100,6 +125,13 @@ pub struct ContentResolutionError {
     pub result: Option<i32>,
     /// The redacted CDN answer when the stage failed on a CDN request rather than on Steam's own reply.
     pub cdn: Option<CdnFailure>,
+}
+
+impl ContentResolutionError {
+    /// The stable error family the failing stage reports, so a caller maps a failure without parsing text.
+    pub const fn error_code(self) -> ErrorCode {
+        self.stage.error_code()
+    }
 }
 
 impl fmt::Display for ContentResolutionError {
@@ -369,6 +401,71 @@ mod tests {
             error.to_string(),
             "content resolution failed at manifest_fetch (cdn=unauthorized/403)"
         );
+    }
+
+    #[test]
+    fn a_resolution_stage_reports_its_own_error_family() {
+        // A stage names the coarse family a host switches on, so a network, decode, or entitlement failure
+        // never arrives as `AuthenticationRequired` (whose retry advice is "ask the user to sign in again").
+        let expected = [
+            (
+                ContentResolutionStage::NotAuthenticated,
+                ErrorCode::AuthenticationRequired,
+            ),
+            (
+                ContentResolutionStage::SessionUnavailable,
+                ErrorCode::AuthenticationRequired,
+            ),
+            (
+                ContentResolutionStage::ContentServers,
+                ErrorCode::CdnUnavailable,
+            ),
+            (
+                ContentResolutionStage::ManifestFetch,
+                ErrorCode::CdnUnavailable,
+            ),
+            (
+                ContentResolutionStage::DepotKey,
+                ErrorCode::DepotAccessDenied,
+            ),
+            (
+                ContentResolutionStage::ManifestRequestCode,
+                ErrorCode::DepotAccessDenied,
+            ),
+            (
+                ContentResolutionStage::ManifestDecode,
+                ErrorCode::ContentCorrupted,
+            ),
+            (
+                ContentResolutionStage::ProductInfo,
+                ErrorCode::ManifestUnavailable,
+            ),
+            (
+                ContentResolutionStage::WorkshopDetails,
+                ErrorCode::ManifestUnavailable,
+            ),
+            (
+                ContentResolutionStage::WorkshopDepot,
+                ErrorCode::ManifestUnavailable,
+            ),
+            (
+                ContentResolutionStage::ManifestIdentity,
+                ErrorCode::ManifestUnavailable,
+            ),
+            (ContentResolutionStage::Closed, ErrorCode::Cancelled),
+        ];
+        for (stage, code) in expected {
+            assert_eq!(stage.error_code(), code, "stage {}", stage.as_str());
+        }
+
+        // A network stage must not claim a user action is needed, and a retry must remain automatic.
+        let network = ContentResolutionError {
+            stage: ContentResolutionStage::ManifestFetch,
+            result: None,
+            cdn: None,
+        };
+        assert_eq!(network.error_code(), ErrorCode::CdnUnavailable);
+        assert!(network.error_code().default_retry_advice().is_automatic());
     }
 
     #[test]

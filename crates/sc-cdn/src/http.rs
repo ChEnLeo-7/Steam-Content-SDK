@@ -69,10 +69,14 @@ impl fmt::Display for HttpClientConfigError {
 
 impl std::error::Error for HttpClientConfigError {}
 
-/// A concrete HTTPS GET client with explicit certificate roots and bounded reads.
+/// A concrete HTTPS GET client with explicit certificate roots, bounded reads, and at most one reusable
+/// connection per authority.
 pub struct TlsHttpClient {
     config: TlsHttpClientConfig,
     client_config: Arc<ClientConfig>,
+    /// The most recently completed connection, retained only while the peer's framing allows another
+    /// request on it. At most one authority is held; a request for a different authority drops it.
+    connection: Option<Connection>,
 }
 
 impl fmt::Debug for TlsHttpClient {
@@ -81,6 +85,7 @@ impl fmt::Debug for TlsHttpClient {
             .debug_struct("TlsHttpClient")
             .field("config", &self.config)
             .field("client_config", &"[REDACTED]")
+            .field("reusable_connection", &self.connection.is_some())
             .finish()
     }
 }
@@ -127,6 +132,7 @@ impl TlsHttpClient {
         Ok(Self {
             config,
             client_config: Arc::new(client_config),
+            connection: None,
         })
     }
 
@@ -162,35 +168,14 @@ impl HttpClient for TlsHttpClient {
             Some((host, port)) => (host.as_str(), *port),
             None => (target.host.as_str(), target.port),
         };
-        let mut stream = connect_tcp(
-            connect_host,
-            connect_port,
-            connect_deadline,
-            self.config.max_address_candidates,
-            request.prefer_ipv4,
-            // An address override names the target, never the proxy.
-            proxy
-                .is_none()
-                .then_some(request.address_override)
-                .flatten(),
-        )?;
-        // A TLS target behind a proxy needs a tunnel before any TLS record is written; a plain target is
-        // sent with an absolute request target instead, which is the form a proxy routes on.
-        if let Some((_, _)) = &proxy {
-            if target.tls {
-                open_proxy_tunnel(&stream, &target, request, total_deadline)?;
-            }
-        }
-        // A second handle to the same socket, so the readers keep applying their per-phase timeouts without
-        // the exchange having to give up the stream itself.
-        let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
-        set_write_timeout(&socket, total_deadline)?;
-        set_read_timeout(
-            &socket,
-            total_deadline,
-            total_deadline,
-            HttpError::TotalDeadlineExceeded,
-        )?;
+        // An address override names the target, never the proxy.
+        let address_override = proxy
+            .is_none()
+            .then_some(request.address_override)
+            .flatten();
+        let key = ConnectionKey::new(connect_host, connect_port, &target, address_override);
+        // A plain target behind a proxy is sent with an absolute request target instead, which is the form
+        // a proxy routes on.
         let target_form = if proxy.is_some() && !target.tls {
             TargetForm::Absolute
         } else {
@@ -198,46 +183,243 @@ impl HttpClient for TlsHttpClient {
         };
         let wire_request = build_request(&target, request, target_form)?;
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
-        if target.tls {
-            let server_name =
-                ServerName::try_from(target.host.clone()).map_err(|_| HttpError::TlsFailure)?;
-            let mut connection = ClientConnection::new(self.client_config.clone(), server_name)
-                .map_err(|_| HttpError::TlsFailure)?;
-            // Drive the handshake on the plain socket first, so a certificate, name, or protocol
-            // failure is placed at the TLS layer instead of surfacing later as a generic I/O error
-            // that a redacted reading cannot tell apart from a socket failure.
-            while connection.is_handshaking() {
-                connection
-                    .complete_io(&mut stream)
-                    .map_err(|_| HttpError::TlsFailure)?;
+        let max_wire_header_bytes = self.config.max_wire_header_bytes;
+        let read_buffer_bytes = self.config.read_buffer_bytes;
+        // A connection may be kept alive only when this request did not ask for `Connection: close`; a
+        // default request still sends it, so reuse is exactly the diagnostic shape that omits it.
+        let reusable = request.omit_connection_close;
+
+        // At most one connection is retained, and only for the authority it was opened to. A request for a
+        // different host, port, scheme, or proxy target drops it and connects again, so a keep-alive socket
+        // can never carry a request to an authority it was not opened for.
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.key == key)
+        {
+            let outcome = {
+                let connection = self.connection.as_mut().ok_or(HttpError::Other)?;
+                exchange_connection(
+                    connection,
+                    &wire_request,
+                    request,
+                    started,
+                    total_deadline,
+                    headers_deadline,
+                    max_wire_header_bytes,
+                    read_buffer_bytes,
+                )
+            };
+            match outcome {
+                Ok((response, keep_alive)) => {
+                    if !(keep_alive && reusable) {
+                        self.connection = None;
+                    }
+                    return Ok(response);
+                }
+                // A keep-alive peer may have closed an idle socket without this client observing it. The
+                // stale connection is dropped and the request is made once on a fresh one: a GET is
+                // idempotent, and the same absolute deadline still bounds both attempts.
+                Err(_) => {
+                    self.connection = None;
+                }
             }
-            let mut stream = StreamOwned::new(connection, stream);
-            exchange(
-                &mut stream,
-                &socket,
-                &wire_request,
-                request,
-                started,
-                total_deadline,
-                headers_deadline,
-                self.config.max_wire_header_bytes,
-                self.config.read_buffer_bytes,
-            )
-        } else {
-            // A node that advertises plain HTTP only is reached without TLS. The candidate scheme and the
-            // receipt's plain_http_candidates both make that explicit rather than implicit.
-            exchange(
-                &mut stream,
-                &socket,
-                &wire_request,
-                request,
-                started,
-                total_deadline,
-                headers_deadline,
-                self.config.max_wire_header_bytes,
-                self.config.read_buffer_bytes,
-            )
         }
+
+        let connection = connect_connection(
+            &self.client_config,
+            key,
+            connect_host,
+            connect_port,
+            connect_deadline,
+            total_deadline,
+            self.config.max_address_candidates,
+            request,
+            &target,
+            proxy.is_some(),
+            address_override,
+        )?;
+        self.connection = Some(connection);
+        let outcome = {
+            let connection = self.connection.as_mut().ok_or(HttpError::Other)?;
+            exchange_connection(
+                connection,
+                &wire_request,
+                request,
+                started,
+                total_deadline,
+                headers_deadline,
+                max_wire_header_bytes,
+                read_buffer_bytes,
+            )
+        };
+        match outcome {
+            Ok((response, keep_alive)) => {
+                // The peer's framing and this request together decide whether the socket can serve another
+                // request. Anything else - a close token, a body delimited by the connection ending, or a
+                // request that sent `Connection: close` - leaves nothing to reuse.
+                if !(keep_alive && reusable) {
+                    self.connection = None;
+                }
+                Ok(response)
+            }
+            Err(error) => {
+                self.connection = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The authority one reusable connection was opened to.
+///
+/// The proxy endpoint and the target are both part of the key: a connection to a proxy is reusable only
+/// for the same target through that same proxy, and a direct connection is reusable only for the host and
+/// port it was opened to. A diagnostic address override is part of the key too, so a socket opened to one
+/// pinned address is never reused for a request pinned to another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConnectionKey {
+    connect_host: String,
+    connect_port: u16,
+    target_host: String,
+    target_port: u16,
+    tls: bool,
+    address_override: Option<IpAddr>,
+}
+
+impl ConnectionKey {
+    fn new(
+        connect_host: &str,
+        connect_port: u16,
+        target: &ParsedUrl,
+        address_override: Option<IpAddr>,
+    ) -> Self {
+        Self {
+            connect_host: connect_host.to_ascii_lowercase(),
+            connect_port,
+            target_host: target.host.to_ascii_lowercase(),
+            target_port: target.port,
+            tls: target.tls,
+            address_override,
+        }
+    }
+}
+
+/// One open socket and the transport layered on it.
+struct Connection {
+    key: ConnectionKey,
+    /// A second handle to the same socket, used to apply per-phase read and write timeouts. `SO_RCVTIMEO`
+    /// is a property of the socket, so setting it through this handle governs the transport stream too.
+    socket: TcpStream,
+    transport: Transport,
+}
+
+enum Transport {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+/// Opens one fresh connection to the request's authority, optionally through a proxy tunnel, and drives
+/// the TLS handshake when the target scheme calls for it.
+#[allow(clippy::too_many_arguments)]
+fn connect_connection(
+    client_config: &Arc<ClientConfig>,
+    key: ConnectionKey,
+    connect_host: &str,
+    connect_port: u16,
+    connect_deadline: Instant,
+    total_deadline: Instant,
+    max_address_candidates: u32,
+    request: &HttpRequest,
+    target: &ParsedUrl,
+    through_proxy: bool,
+    address_override: Option<IpAddr>,
+) -> Result<Connection, HttpError> {
+    let mut stream = connect_tcp(
+        connect_host,
+        connect_port,
+        connect_deadline,
+        max_address_candidates,
+        request.prefer_ipv4,
+        address_override,
+    )?;
+    // A TLS target behind a proxy needs a tunnel before any TLS record is written.
+    if through_proxy && target.tls {
+        open_proxy_tunnel(&stream, target, request, total_deadline)?;
+    }
+    let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
+    set_write_timeout(&socket, total_deadline)?;
+    set_read_timeout(
+        &socket,
+        total_deadline,
+        total_deadline,
+        HttpError::TotalDeadlineExceeded,
+    )?;
+    let transport = if target.tls {
+        let server_name =
+            ServerName::try_from(target.host.clone()).map_err(|_| HttpError::TlsFailure)?;
+        let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
+            .map_err(|_| HttpError::TlsFailure)?;
+        // Drive the handshake on the plain socket first, so a certificate, name, or protocol
+        // failure is placed at the TLS layer instead of surfacing later as a generic I/O error
+        // that a redacted reading cannot tell apart from a socket failure.
+        while connection.is_handshaking() {
+            connection
+                .complete_io(&mut stream)
+                .map_err(|_| HttpError::TlsFailure)?;
+        }
+        Transport::Tls(Box::new(StreamOwned::new(connection, stream)))
+    } else {
+        // A node that advertises plain HTTP only is reached without TLS. The candidate scheme and the
+        // receipt's plain_http_candidates both make that explicit rather than implicit.
+        Transport::Plain(stream)
+    };
+    Ok(Connection {
+        key,
+        socket,
+        transport,
+    })
+}
+
+/// Runs one prepared request over an established connection and reports whether the connection can serve
+/// another request afterwards.
+#[allow(clippy::too_many_arguments)]
+fn exchange_connection(
+    connection: &mut Connection,
+    wire_request: &str,
+    request: &HttpRequest,
+    started: Instant,
+    total_deadline: Instant,
+    headers_deadline: Instant,
+    max_wire_header_bytes: u64,
+    read_buffer_bytes: u32,
+) -> Result<(HttpResponse<InMemoryByteSource>, bool), HttpError> {
+    let Connection {
+        socket, transport, ..
+    } = connection;
+    match transport {
+        Transport::Plain(stream) => exchange(
+            stream,
+            socket,
+            wire_request,
+            request,
+            started,
+            total_deadline,
+            headers_deadline,
+            max_wire_header_bytes,
+            read_buffer_bytes,
+        ),
+        Transport::Tls(stream) => exchange(
+            &mut **stream,
+            socket,
+            wire_request,
+            request,
+            started,
+            total_deadline,
+            headers_deadline,
+            max_wire_header_bytes,
+            read_buffer_bytes,
+        ),
     }
 }
 
@@ -253,7 +435,10 @@ fn exchange<S: Read + Write>(
     headers_deadline: Instant,
     max_wire_header_bytes: u64,
     read_buffer_bytes: u32,
-) -> Result<HttpResponse<InMemoryByteSource>, HttpError> {
+) -> Result<(HttpResponse<InMemoryByteSource>, bool), HttpError> {
+    // The write timeout is re-applied per request, so a reused connection is bounded by the deadline of
+    // the request being sent rather than the one that originally opened the socket.
+    set_write_timeout(socket, total_deadline)?;
     stream
         .write_all(wire_request.as_bytes())
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
@@ -279,14 +464,19 @@ fn exchange<S: Read + Write>(
         request,
         read_buffer_bytes,
     )?;
-    Response::new(
+    // A body that only the connection ending delimits leaves nothing to reuse, whatever the Connection
+    // header said. Everything was read into memory above, so a content-length or chunked body is consumed.
+    let delimited_by_close = !parsed.chunked && parsed.declared_length.is_none();
+    let keep_alive = !parsed.connection_close && !delimited_by_close;
+    let response = Response::new(
         parsed.status,
         parsed.headers,
         InMemoryByteSource::new(body),
         parsed.declared_length,
         request.body_limits,
     )
-    .map_err(|_| HttpError::Other)
+    .map_err(|_| HttpError::Other)?;
+    Ok((response, keep_alive))
 }
 
 #[derive(Debug)]
@@ -607,6 +797,8 @@ struct ParsedHead {
     headers: Vec<Header>,
     declared_length: Option<u64>,
     chunked: bool,
+    /// Whether the peer's response says this connection must not be reused.
+    connection_close: bool,
 }
 
 fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
@@ -615,11 +807,13 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
     let status_line = lines.next().ok_or(HttpError::Other)?;
     let mut status_parts = status_line.split_whitespace();
     // Both HTTP/1.0 and HTTP/1.1 are accepted: the CDN is free to answer either, and rejecting one of
-    // them makes a correct response look like a transport failure.
-    match status_parts.next() {
-        Some("HTTP/1.1") | Some("HTTP/1.0") => {}
+    // them makes a correct response look like a transport failure. The version still decides the default
+    // reuse rule: HTTP/1.1 keeps a connection open unless told otherwise, HTTP/1.0 does the opposite.
+    let http_1_0 = match status_parts.next() {
+        Some("HTTP/1.1") => false,
+        Some("HTTP/1.0") => true,
         _ => return Err(HttpError::Other),
-    }
+    };
     let status = status_parts
         .next()
         .ok_or(HttpError::Other)?
@@ -631,6 +825,8 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
     let mut headers = Vec::new();
     let mut declared_length = None;
     let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
     for line in lines {
         // The head arrives with its terminating blank line, so the empty segment ends the headers rather
         // than being a malformed one. Treating it as a header rejected every real response.
@@ -653,6 +849,19 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
             }
             chunked = true;
         }
+        if name.eq_ignore_ascii_case("connection") {
+            // A Connection header is a comma-separated token list; only the two tokens that decide reuse
+            // matter here.
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                }
+                if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
+        }
         headers.push(Header::new(name, value).map_err(|_| HttpError::Other)?);
         if u32::try_from(headers.len()).map_err(|_| HttpError::Other)? > max_headers {
             return Err(HttpError::Other);
@@ -666,6 +875,7 @@ fn parse_head(bytes: &[u8], max_headers: u32) -> Result<ParsedHead, HttpError> {
         headers,
         declared_length,
         chunked,
+        connection_close: connection_close || (http_1_0 && !connection_keep_alive),
     })
 }
 
@@ -759,7 +969,7 @@ fn read_body(
 fn read_chunked_body(
     stream: &mut impl Read,
     socket: &TcpStream,
-    mut wire: Vec<u8>,
+    initial: Vec<u8>,
     started: Instant,
     total_deadline: Instant,
     request: &HttpRequest,
@@ -772,11 +982,21 @@ fn read_chunked_body(
         .checked_mul(2)
         .and_then(|value| value.checked_add(1024))
         .ok_or(HttpError::Other)?;
-    loop {
-        if let Some(decoded) = try_decode_chunked(&wire, request.body_limits)? {
-            return split_body(decoded, request.body_limits.max_chunk_bytes);
+    let max_body_bytes = request.body_limits.max_body_bytes;
+    let mut decoder = ChunkedDecoder::new();
+    let mut received = 0_u64;
+    // The head reader may already have delivered body bytes past the blank line.
+    if !initial.is_empty() {
+        received = u64::try_from(initial.len()).map_err(|_| HttpError::Other)?;
+        if received > wire_limit {
+            return Err(HttpError::Other);
         }
-        let phase_deadline = if wire.is_empty() {
+        if decoder.feed(&initial, max_body_bytes)? {
+            return split_body(decoder.into_output(), request.body_limits.max_chunk_bytes);
+        }
+    }
+    loop {
+        let phase_deadline = if received == 0 {
             deadline(started, request.deadlines.first_byte)?.min(total_deadline)
         } else {
             deadline(Instant::now(), request.deadlines.no_progress)?.min(total_deadline)
@@ -785,7 +1005,7 @@ fn read_chunked_body(
             socket,
             phase_deadline,
             total_deadline,
-            if wire.is_empty() {
+            if received == 0 {
                 HttpError::FirstByteTimeout
             } else {
                 HttpError::NoProgressTimeout
@@ -796,7 +1016,7 @@ fn read_chunked_body(
                 error,
                 if total_deadline <= phase_deadline {
                     HttpError::TotalDeadlineExceeded
-                } else if wire.is_empty() {
+                } else if received == 0 {
                     HttpError::FirstByteTimeout
                 } else {
                     HttpError::NoProgressTimeout
@@ -806,56 +1026,132 @@ fn read_chunked_body(
         if count == 0 {
             return Err(HttpError::ConnectionClosed);
         }
-        wire.extend_from_slice(&buffer[..count]);
-        if u64::try_from(wire.len()).map_err(|_| HttpError::Other)? > wire_limit {
+        received = received
+            .checked_add(u64::try_from(count).map_err(|_| HttpError::Other)?)
+            .ok_or(HttpError::Other)?;
+        if received > wire_limit {
             return Err(HttpError::Other);
+        }
+        if decoder.feed(&buffer[..count], max_body_bytes)? {
+            return split_body(decoder.into_output(), request.body_limits.max_chunk_bytes);
         }
     }
 }
 
-fn try_decode_chunked(
-    wire: &[u8],
-    limits: sc_transport::BodyLimits,
-) -> Result<Option<Vec<u8>>, HttpError> {
-    let mut cursor = 0_usize;
-    let mut output = Vec::new();
-    loop {
-        let Some(line_end) = find_bytes(wire.get(cursor..).ok_or(HttpError::Other)?, b"\r\n")
-        else {
-            return Ok(None);
-        };
-        let line_end = cursor.checked_add(line_end).ok_or(HttpError::Other)?;
-        let size_text = std::str::from_utf8(wire.get(cursor..line_end).ok_or(HttpError::Other)?)
-            .map_err(|_| HttpError::Other)?
-            .split(';')
-            .next()
-            .ok_or(HttpError::Other)?;
-        let size = usize::from_str_radix(size_text.trim(), 16).map_err(|_| HttpError::Other)?;
-        cursor = line_end.checked_add(2).ok_or(HttpError::Other)?;
-        if size == 0 {
-            let remaining = wire.get(cursor..).ok_or(HttpError::Other)?;
-            if remaining.starts_with(b"\r\n") {
-                return Ok(Some(output));
+/// The largest amount of undecoded chunk framing retained while waiting for more bytes.
+///
+/// A chunk-size line, a chunk's trailing CRLF, and a trailer block are all small; this only prevents a peer
+/// that never sends a line ending from growing the pending buffer up to the larger wire limit.
+const MAX_PENDING_CHUNK_FRAMING_BYTES: usize = 8 * 1024;
+
+/// An incremental HTTP/1.1 chunked-transfer decoder.
+///
+/// Each read is appended to a small pending buffer and decoded forward from the previous cursor, so the
+/// body is walked once instead of re-decoding the whole accumulated wire buffer on every read. The decoded
+/// body is appended into one growing output, and the pending buffer holds only the current chunk's partial
+/// tail. Both are bounded: the output by the response body limit and the pending framing by
+/// [`MAX_PENDING_CHUNK_FRAMING_BYTES`] (chunk data itself is bounded by the caller's wire limit).
+#[derive(Debug, Default)]
+struct ChunkedDecoder {
+    /// Received bytes not yet consumed by the framing state machine.
+    buffer: Vec<u8>,
+    /// Data bytes still expected for the chunk whose size line was consumed.
+    remaining: usize,
+    /// The decoded body accumulated so far.
+    output: Vec<u8>,
+    /// Whether the terminating zero-length chunk and its trailer have been consumed.
+    complete: bool,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends wire bytes and decodes everything the framing now allows.
+    ///
+    /// Returns whether the terminating zero-length chunk, including its trailer, has been consumed.
+    fn feed(&mut self, incoming: &[u8], max_body_bytes: u64) -> Result<bool, HttpError> {
+        if !self.complete {
+            self.buffer.extend_from_slice(incoming);
+        }
+        self.advance(max_body_bytes)?;
+        Ok(self.complete)
+    }
+
+    fn into_output(self) -> Vec<u8> {
+        self.output
+    }
+
+    fn advance(&mut self, max_body_bytes: u64) -> Result<(), HttpError> {
+        loop {
+            if self.complete {
+                return Ok(());
             }
-            let Some(trailers_end) = find_bytes(remaining, b"\r\n\r\n") else {
-                return Ok(None);
+            if self.remaining > 0 {
+                // The chunk's data followed by its CRLF.
+                let needed = self.remaining.checked_add(2).ok_or(HttpError::Other)?;
+                if self.buffer.len() < needed {
+                    return Ok(());
+                }
+                if self.buffer.get(self.remaining..needed) != Some(b"\r\n") {
+                    return Err(HttpError::Other);
+                }
+                let next = u64::try_from(self.output.len())
+                    .map_err(|_| HttpError::Other)?
+                    .checked_add(u64::try_from(self.remaining).map_err(|_| HttpError::Other)?)
+                    .ok_or(HttpError::Other)?;
+                if next > max_body_bytes {
+                    return Err(HttpError::Other);
+                }
+                self.output
+                    .extend_from_slice(&self.buffer[..self.remaining]);
+                self.buffer.drain(..needed);
+                self.remaining = 0;
+                continue;
+            }
+            let Some(line_end) = find_bytes(&self.buffer, b"\r\n") else {
+                if self.buffer.len() > MAX_PENDING_CHUNK_FRAMING_BYTES {
+                    return Err(HttpError::Other);
+                }
+                return Ok(());
             };
-            let _ = trailers_end;
-            return Ok(Some(output));
+            if line_end > MAX_PENDING_CHUNK_FRAMING_BYTES {
+                return Err(HttpError::Other);
+            }
+            let size_text = std::str::from_utf8(&self.buffer[..line_end])
+                .map_err(|_| HttpError::Other)?
+                .split(';')
+                .next()
+                .ok_or(HttpError::Other)?;
+            let size = usize::from_str_radix(size_text.trim(), 16).map_err(|_| HttpError::Other)?;
+            self.buffer
+                .drain(..line_end.checked_add(2).ok_or(HttpError::Other)?);
+            if size == 0 {
+                // The terminating chunk is followed by an optional trailer block and a blank line. An
+                // empty trailer is exactly the blank line; anything else must end in `\r\n\r\n`.
+                if self.buffer.len() < 2 {
+                    return Ok(());
+                }
+                if self.buffer.starts_with(b"\r\n") {
+                    // No request is pipelined, so any bytes at or after the terminator are unsolicited;
+                    // clearing them keeps a reused connection's next response from starting on stale bytes.
+                    self.buffer.clear();
+                    self.complete = true;
+                    return Ok(());
+                }
+                if find_bytes(&self.buffer, b"\r\n\r\n").is_none() {
+                    if self.buffer.len() > MAX_PENDING_CHUNK_FRAMING_BYTES {
+                        return Err(HttpError::Other);
+                    }
+                    return Ok(());
+                }
+                self.buffer.clear();
+                self.complete = true;
+                return Ok(());
+            }
+            self.remaining = size;
         }
-        let data_end = cursor.checked_add(size).ok_or(HttpError::Other)?;
-        let suffix_end = data_end.checked_add(2).ok_or(HttpError::Other)?;
-        if wire.len() < suffix_end {
-            return Ok(None);
-        }
-        if wire.get(data_end..suffix_end) != Some(b"\r\n") {
-            return Err(HttpError::Other);
-        }
-        output.extend_from_slice(wire.get(cursor..data_end).ok_or(HttpError::Other)?);
-        if u64::try_from(output.len()).map_err(|_| HttpError::Other)? > limits.max_body_bytes {
-            return Err(HttpError::Other);
-        }
-        cursor = suffix_end;
     }
 }
 
@@ -1068,26 +1364,81 @@ mod tests {
         assert!(matches!(client.get(&request), Err(HttpError::Other)));
     }
 
+    /// Feeds the given read boundaries through one decoder and returns its completeness and decoded body.
+    fn feed_pieces(pieces: &[&[u8]], max_body_bytes: u64) -> Result<(bool, Vec<u8>), HttpError> {
+        let mut decoder = ChunkedDecoder::new();
+        let mut complete = false;
+        for piece in pieces {
+            complete = decoder.feed(piece, max_body_bytes)?;
+        }
+        Ok((complete, decoder.into_output()))
+    }
+
     #[test]
     fn chunked_decoder_requires_complete_terminator_and_preserves_body() {
-        let limits = sc_transport::BodyLimits {
-            max_body_bytes: 16,
-            max_chunk_bytes: 16,
-            ..sc_transport::BodyLimits::default()
-        };
+        // The same shapes as before, now through the incremental decoder: a complete terminator yields the
+        // body, a truncated one yields the bytes so far but is not complete, and a bad chunk suffix is
+        // refused rather than silently accepted.
         assert_eq!(
-            try_decode_chunked(b"3\r\nabc\r\n0\r\n\r\n", limits).unwrap(),
-            Some(b"abc".to_vec())
+            feed_pieces(&[b"3\r\nabc\r\n0\r\n\r\n"], 16).unwrap(),
+            (true, b"abc".to_vec())
         );
         assert_eq!(
-            try_decode_chunked(b"3\r\nabc\r\n0\r\n", limits).unwrap(),
-            None
+            feed_pieces(&[b"3\r\nabc\r\n0\r\n"], 16).unwrap(),
+            (false, b"abc".to_vec())
         );
         assert!(matches!(
-            try_decode_chunked(b"3\r\nabcX\r\n0\r\n\r\n", limits),
+            feed_pieces(&[b"3\r\nabcX\r\n0\r\n\r\n"], 16),
             Err(HttpError::Other)
         ));
     }
+
+    #[test]
+    fn the_chunked_decoder_joins_a_body_split_across_reads() {
+        // A body arriving one byte at a time must decode identically to a single read, and must not be
+        // reported complete before the terminating chunk's final blank line arrives.
+        let wire = b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+        let mut decoder = ChunkedDecoder::new();
+        for (index, byte) in wire.iter().enumerate() {
+            let complete = decoder.feed(&[*byte], 16).unwrap();
+            assert_eq!(
+                complete,
+                index + 1 == wire.len(),
+                "completeness was decided at byte {index}"
+            );
+        }
+        assert_eq!(decoder.into_output(), b"abcdef".to_vec());
+    }
+
+    #[test]
+    fn the_chunked_decoder_joins_a_chunk_header_split_across_reads() {
+        // A size line, its CRLF, and the following data can each land in a different read. A partial header
+        // is retained and extended, not dropped or re-parsed from the start of the whole wire buffer.
+        let pieces: [&[u8]; 4] = [b"a", b"\r", b"\n0123456789\r\n0\r", b"\n\r\n"];
+        assert_eq!(
+            feed_pieces(&pieces, 16).unwrap(),
+            (true, b"0123456789".to_vec())
+        );
+    }
+
+    #[test]
+    fn the_chunked_decoder_consumes_a_trailer_after_the_last_chunk() {
+        // The terminating chunk may carry a trailer block before the final blank line. It must be consumed
+        // rather than appended to the body or left in the buffer to corrupt the next request on a reused
+        // connection. Synthetic header only.
+        let pieces: [&[u8]; 3] = [b"3\r\nabc\r\n0\r\nX-Test: synthetic\r\n", b"\r", b"\n"];
+        assert_eq!(feed_pieces(&pieces, 16).unwrap(), (true, b"abc".to_vec()));
+    }
+
+    #[test]
+    fn the_chunked_decoder_refuses_a_body_over_its_limit() {
+        // The decoded body stays bounded by the response limit even when the wire framing is well formed.
+        assert!(matches!(
+            feed_pieces(&[b"4\r\nabcd\r\n0\r\n\r\n"], 3),
+            Err(HttpError::Other)
+        ));
+    }
+
     #[test]
     fn plain_http_request_head_is_captured_exactly() {
         // Reads back the bytes this client actually writes for a plain-HTTP manifest request, so the head
@@ -1261,6 +1612,179 @@ mod tests {
                 Err(HttpError::ProxyFailure)
             ));
         }
+    }
+
+    /// A loopback server that answers `request_count` request heads with `reply`.
+    ///
+    /// With `keep_alive` it serves every request on one accepted connection; otherwise it closes after
+    /// each response and accepts again. It reports how many connections it accepted, which is what proves
+    /// whether the client reused one.
+    fn serve_plain_requests(
+        request_count: usize,
+        reply: &'static [u8],
+        keep_alive: bool,
+    ) -> (u16, Arc<Mutex<usize>>, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(Mutex::new(0_usize));
+        let counter = Arc::clone(&accepted);
+        let server = thread::spawn(move || {
+            let mut served = 0_usize;
+            while served < request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                // A bounded read timeout turns a client that should have reused this connection but opened
+                // another one into a failing test instead of a hanging join.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                *counter.lock().unwrap() += 1;
+                loop {
+                    let mut pending = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while find_bytes(&pending, b"\r\n\r\n").is_none() {
+                        let count = match stream.read(&mut buffer) {
+                            Ok(count) => count,
+                            Err(_) => return,
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&buffer[..count]);
+                    }
+                    served += 1;
+                    stream.write_all(reply).unwrap();
+                    stream.flush().unwrap();
+                    if !keep_alive || served >= request_count {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, accepted, server)
+    }
+
+    fn plain_request_to(host: &str, port: u16) -> HttpRequest {
+        let mut prepared = request(String::new(), None);
+        prepared.url = format!("http://{host}:{port}/depot/11/chunk/ab");
+        prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        prepared.omit_connection_close = true;
+        prepared
+    }
+
+    fn loopback_client() -> TlsHttpClient {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap()
+    }
+
+    #[test]
+    fn a_keep_alive_response_leaves_the_connection_reusable() {
+        // The caller reuses one client for a whole run. A response whose framing and connection header
+        // allow another request must leave the socket open, so the second request is served without a new
+        // TCP connection or TLS handshake.
+        let (port, accepted, server) = serve_plain_requests(
+            2,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+            true,
+        );
+        let mut client = loopback_client();
+        for _ in 0..2 {
+            let response = client.get(&plain_request_to("cdn.example", port)).unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = response.into_body();
+            assert_eq!(body.read_chunk().unwrap(), Some(b"ok".to_vec()));
+            assert_eq!(body.read_chunk().unwrap(), None);
+        }
+        server.join().unwrap();
+        assert_eq!(
+            *accepted.lock().unwrap(),
+            1,
+            "the second request must reuse the first connection"
+        );
+    }
+
+    #[test]
+    fn a_close_response_forces_a_new_connection() {
+        // A peer that closes the connection, or a request that asks for `Connection: close`, leaves nothing
+        // to reuse, so the next request opens a fresh connection instead of writing into a dead socket.
+        let (port, accepted, server) = serve_plain_requests(
+            2,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
+        );
+        let mut client = loopback_client();
+        for _ in 0..2 {
+            let response = client.get(&plain_request_to("cdn.example", port)).unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = response.into_body();
+            assert_eq!(body.read_chunk().unwrap(), Some(b"ok".to_vec()));
+            assert_eq!(body.read_chunk().unwrap(), None);
+        }
+        server.join().unwrap();
+        assert_eq!(
+            *accepted.lock().unwrap(),
+            2,
+            "a connection the peer closed must not be reused"
+        );
+    }
+
+    #[test]
+    fn a_connection_key_separates_every_authority_component() {
+        // A cached connection is reusable only for the exact authority it was opened to: a different target
+        // host, port, or scheme, a different proxy endpoint, or a different pinned address produces a
+        // different key and forces a reconnect. The host comparison is case-insensitive, matching a
+        // sanitized candidate host.
+        let target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
+        let base = ConnectionKey::new("one.example", 80, &target, None);
+        let other_host = ParsedUrl::parse("http://two.example/depot/11/chunk/ab").unwrap();
+        let other_port = ParsedUrl::parse("http://one.example:8080/depot/11/chunk/ab").unwrap();
+        let other_scheme = ParsedUrl::parse("https://one.example/depot/11/chunk/ab").unwrap();
+        let pin = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
+        assert_eq!(base, ConnectionKey::new("ONE.example", 80, &target, None));
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &other_host, None)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &other_port, None)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &other_scheme, None)
+        );
+        assert_ne!(base, ConnectionKey::new("proxy.example", 80, &target, None));
+        assert_ne!(base, ConnectionKey::new("one.example", 80, &target, pin));
+    }
+
+    #[test]
+    fn a_client_built_from_the_default_configuration_does_not_fail_as_a_proxy() {
+        // `CdnConfig::default()` used to select `ProxyPolicy::System`, which this client refuses before it
+        // connects, and that refusal is a failover class: a default-built client exhausted every candidate
+        // as a proxy failure without opening a socket. The default now names the policy this client can
+        // execute, and a non-direct policy stays an explicit caller choice.
+        let (port, accepted, server) = serve_plain_requests(
+            1,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
+        );
+        let mut client = loopback_client();
+        let mut prepared = request(String::new(), None);
+        prepared.url = format!("http://cdn.example:{port}/depot/11/chunk/ab");
+        prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        prepared.proxy = crate::CdnConfig::default().proxy;
+        let result = client.get(&prepared);
+        if result.is_err() {
+            // Unblock a server that never saw a connection, so a regression fails the assertion below
+            // instead of hanging the join.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        server.join().unwrap();
+        let response = result.expect("the default proxy policy must be executable, not refused");
+        assert_eq!(response.status(), 200);
+        assert_eq!(*accepted.lock().unwrap(), 1);
     }
 }
 

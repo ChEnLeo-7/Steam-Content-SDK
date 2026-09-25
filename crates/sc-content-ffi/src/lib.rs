@@ -526,6 +526,15 @@ fn engine_options_with_session(
     let capacity = usize::try_from(event_capacity).unwrap_or(64);
     // The account provider validates the protocol version, so it takes the bootstrap's own rather than zero.
     let protocol_version = bootstrap.protocol_version;
+    // The proxy is recorded on the engine options before the session is built, so the resolver that performs
+    // the operational manifest fetch honors it and not only the chunk source composed over that resolver.
+    let options = match data_plane
+        .as_ref()
+        .and_then(|wiring| wiring.cdn_proxy.clone())
+    {
+        Some((host, port)) => options.with_cdn_proxy(host, port),
+        None => options,
+    };
     runtime.spawn(async move {
         let built = if account_mode {
             options
@@ -727,6 +736,29 @@ fn clear_error() {
 pub(crate) fn invalid_handle(kind: &str) -> ScStatus {
     set_error(format!("invalid {kind} handle"));
     ScStatus::InvalidHandle
+}
+
+/// The coarse ABI status for a content failure, taken from the error's own typed family.
+///
+/// The frame's status set is smaller than `ErrorCode`, so this is the honest coarsening: a caller-input or
+/// unknown-file failure is `InvalidArgument`, a closed or cancelled operation is `Closed`, and a family the
+/// frame cannot express stays `Internal`. What matters is that the family is the one the failing resolution
+/// stage published, not one constant - and `sc_last_error_message` still carries the stage's own text.
+pub(crate) fn status_for_content_error(error: &sc_content::ContentError) -> ScStatus {
+    match error {
+        sc_content::ContentError::Sdk(inner) => match inner.code {
+            // `ManifestUnavailable` is here because it is also the family an unknown requested file reports;
+            // the resolution stages that share it (product info, the Workshop identity chain) are still a
+            // statement about the identity the caller asked for.
+            sc_types::ErrorCode::InvalidInput | sc_types::ErrorCode::ManifestUnavailable => {
+                ScStatus::InvalidArgument
+            }
+            sc_types::ErrorCode::Cancelled => ScStatus::Closed,
+            _ => ScStatus::Internal,
+        },
+        sc_content::ContentError::Closed | sc_content::ContentError::Cancelled => ScStatus::Closed,
+        _ => ScStatus::Internal,
+    }
 }
 
 pub(crate) fn lock<'a, T>(
@@ -1692,18 +1724,7 @@ pub unsafe extern "C" fn sc_stream_open(
             Ok(stream) => stream,
             Err(error) => {
                 set_error(error.to_string());
-                return match &error {
-                    sc_content::ContentError::Sdk(inner)
-                        if matches!(
-                            inner.code,
-                            sc_types::ErrorCode::InvalidInput
-                                | sc_types::ErrorCode::ManifestUnavailable
-                        ) =>
-                    {
-                        ScStatus::InvalidArgument
-                    }
-                    _ => ScStatus::Internal,
-                };
+                return status_for_content_error(&error);
             }
         };
         let token = match next_handle() {
@@ -3031,6 +3052,33 @@ mod tests {
         assert_eq!(&buffer, b"eview");
         assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+    }
+
+    /// A resolution failure is translated from the family the failing stage published, so a closed
+    /// resolution is `Closed` and an identity failure is `InvalidArgument` rather than one constant status.
+    #[test]
+    fn a_resolution_failure_maps_from_its_own_family() {
+        let sdk = |code| sc_content::ContentError::Sdk(sc_types::SdkError::new(code, "diagnostic"));
+        assert_eq!(
+            status_for_content_error(&sdk(sc_types::ErrorCode::InvalidInput)),
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            status_for_content_error(&sdk(sc_types::ErrorCode::ManifestUnavailable)),
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            status_for_content_error(&sdk(sc_types::ErrorCode::Cancelled)),
+            ScStatus::Closed
+        );
+        assert_eq!(
+            status_for_content_error(&sdk(sc_types::ErrorCode::CdnUnavailable)),
+            ScStatus::Internal
+        );
+        assert_eq!(
+            status_for_content_error(&sc_content::ContentError::Closed),
+            ScStatus::Closed
+        );
     }
 
     #[test]

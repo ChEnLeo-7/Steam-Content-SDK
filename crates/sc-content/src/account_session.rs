@@ -324,6 +324,10 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// tell that fallback from one where the filter kept records. It is a plain mutex for the same reason the
     /// service-progress record is: a host reads it without taking the client's own lock.
     content_filter_fallback: std::sync::Mutex<Option<&'static str>>,
+    /// The host's CDN proxy, when it declared one. The operational resolution's manifest fetch uses the same
+    /// route as the chunk and stream fetches, so a network that blocks the CDN edges directly reaches the
+    /// manifest through the host's own bridge instead of failing on a direct connection.
+    cdn_proxy: Option<(String, u16)>,
 }
 
 /// Which call holds the session's operation lock, and since when.
@@ -377,6 +381,27 @@ struct RestorableSession {
     token: SecretText,
 }
 
+/// The CDN configuration the operational resolution's manifest fetch runs with.
+///
+/// The manifest fetch is a CDN request like a chunk fetch, so it takes the host's proxy policy; a host that
+/// declared none keeps the direct connection the device readings proved reachable, rather than the CDN
+/// client's system-proxy default that refuses every candidate before connecting.
+fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
+    sc_cdn::CdnConfig {
+        auth_placement: sc_cdn::AuthPlacement::Query,
+        omit_connection_close: true,
+        prefer_ipv4: true,
+        proxy: match proxy {
+            Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                host: host.clone(),
+                port: *port,
+            },
+            None => sc_cdn::ProxyPolicy::Direct,
+        },
+        ..sc_cdn::CdnConfig::default()
+    }
+}
+
 impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvider<C, P> {
     pub fn new(
         channel: C,
@@ -415,7 +440,26 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             service_wait,
             operation_holder: Arc::new(std::sync::Mutex::new(None)),
             content_filter_fallback: std::sync::Mutex::new(None),
+            cdn_proxy: None,
         })
+    }
+
+    /// Routes this session's operational CDN work - the manifest fetch inside resolution as well as the
+    /// chunk and stream fetches composed over it - through an explicit HTTP proxy.
+    ///
+    /// The proxy is a host input for the same reason the CM proxy is: on a network that blocks the CDN edges
+    /// directly, the host reaches them through a bridge it runs. Declaring none keeps the direct connection
+    /// the device readings proved reachable.
+    pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.cdn_proxy = Some((host.into(), port));
+        self
+    }
+
+    /// Returns the configured CDN proxy, so a caller can assert what the resolution will apply.
+    pub fn cdn_proxy(&self) -> Option<(&str, u16)> {
+        self.cdn_proxy
+            .as_ref()
+            .map(|(host, port)| (host.as_str(), *port))
     }
 
     fn transition(&self, state: ConnectionState) {
@@ -2369,16 +2413,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             candidates: candidates.clone(),
             candidate_authorizations: authorizations.clone(),
         };
-        let config = sc_cdn::CdnConfig {
-            auth_placement: sc_cdn::AuthPlacement::Query,
-            omit_connection_close: true,
-            prefer_ipv4: true,
-            // A candidate is reached directly. Leaving the default policy in place makes the CDN client refuse
-            // every candidate as a proxy before it connects, which is the redacted refusal the last device
-            // reading named; the diagnostics paths in this file select the same policy the same way.
-            proxy: sc_cdn::ProxyPolicy::Direct,
-            ..sc_cdn::CdnConfig::default()
-        };
+        let config = resolution_cdn_config(self.cdn_proxy.as_ref());
         let Ok(mut cdn) = sc_cdn::CdnClient::new(
             http,
             OperatorTrustProfile,
@@ -4732,15 +4767,21 @@ fn resolution_manifest_identity(
 
 /// The positions of the ContentServerDirectory records that may serve this App, in the order they arrived.
 ///
-/// Two rules are applied, both of them the ones the Android backend that works for this product applies: a
-/// record that advertises itself as a proxy is skipped, because it answers for other nodes rather than for
-/// this App, and a record whose non-empty allowed-App set excludes this App is skipped, because the set is
-/// the service stating which Apps the node serves. The advertised-port rule the `sc-services` content-access
-/// path applies in its own context is deliberately *not* applied here: the working Android backend does not
-/// require an advertised port, this file's own manifest probe does not either, and a record whose
-/// `https_support` says `mandatory` (or says nothing) does not contain a port number, so requiring one
-/// excludes records that are reachable. A record this filter drops is left to the CDN client's own refusal
-/// classification and to the bounded per-record failover instead.
+/// Exactly two rules are applied here: a record that advertises itself as a proxy is skipped, because it
+/// answers for other nodes rather than for this App, and a record whose non-empty allowed-App set excludes
+/// this App is skipped, because the set is the service stating which Apps the node serves. Those two are also
+/// eligibility rules the Android backend that works for this product applies, but they are not the whole of
+/// that backend's check, and this comment does not claim they are. The backend additionally filters on the
+/// record's server type and on whether the advertised host resolves; neither is applied here, deliberately.
+/// The server-type rule is a backend-specific word match this file has not pinned against a live directory,
+/// and host resolvability is a network answer, while this function is a pure filter over the service's own
+/// structural fields - the CDN client's bounded per-record failover is what discovers an unreachable host,
+/// and it already does. The advertised-port rule the `sc-services` content-access path applies in its own
+/// context is deliberately *not* applied here either: the working Android backend does not require an
+/// advertised port, this file's own manifest probe does not either, and a record whose `https_support` says
+/// `mandatory` (or says nothing) does not contain a port number, so requiring one excludes records that are
+/// reachable. A record this filter drops is left to the CDN client's own refusal classification and to the
+/// bounded per-record failover instead.
 ///
 /// Filtering is a preference, not a gate. When the rules exclude every record of a non-empty directory, the
 /// unfiltered list is returned with a redacted word naming the rule responsible, so the resolution continues
@@ -5263,6 +5304,27 @@ mod tests {
             ))),
         )
         .expect("provider")
+    }
+
+    /// The operational resolution's manifest fetch runs with the host's proxy policy, and a host that declared
+    /// none keeps the direct connection rather than the CDN client's system-proxy default.
+    #[test]
+    fn the_resolution_manifest_fetch_honors_the_host_proxy() {
+        let configured = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080)));
+        assert_eq!(
+            configured.proxy,
+            sc_cdn::ProxyPolicy::Http {
+                host: "proxy.test".to_owned(),
+                port: 8_080,
+            }
+        );
+
+        let direct = resolution_cdn_config(None);
+        assert_eq!(direct.proxy, sc_cdn::ProxyPolicy::Direct);
+
+        // The session carries the host input the resolver reads when it builds that configuration.
+        let provider = offline_provider().with_cdn_proxy("proxy.test", 8_080);
+        assert_eq!(provider.cdn_proxy(), Some(("proxy.test", 8_080)));
     }
 
     #[tokio::test]

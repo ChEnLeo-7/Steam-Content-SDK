@@ -40,13 +40,54 @@ where
         let payload = client
             .fetch_chunk(chunk.id, chunk.compressed_size)
             .map_err(|error| DownloadError::Source(error.to_string()))?;
-        sc_depot::decode_self_describing_chunk(
-            &payload,
-            chunk.uncompressed_size,
-            chunk.checksum,
-            &self.depot_key,
-            sc_depot::DecodeLimits::default(),
-        )
-        .map_err(|error| DownloadError::Source(error.to_string()))
+        decode_payload(&payload, chunk, &self.depot_key)
+    }
+}
+
+/// Decodes one fetched payload against the manifest's own checksum and size.
+///
+/// A decode failure is the manifest and the payload disagreeing about the content, so it keeps the typed
+/// [`DownloadError::Decode`] family (`ContentCorrupted`) instead of collapsing into a generic source string,
+/// which the FFI publishes as a network family. The distinction is what a host uses to decide whether
+/// retrying the fetch can help.
+fn decode_payload(
+    payload: &[u8],
+    chunk: &ManifestChunk,
+    depot_key: &[u8; 32],
+) -> Result<Vec<u8>, DownloadError> {
+    sc_depot::decode_self_describing_chunk(
+        payload,
+        chunk.uncompressed_size,
+        chunk.checksum,
+        depot_key,
+        sc_depot::DecodeLimits::default(),
+    )
+    .map_err(DownloadError::Decode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_types::{ChunkCompression, ChunkId};
+
+    fn chunk_of(checksum: u32) -> ManifestChunk {
+        ManifestChunk {
+            id: ChunkId::from_bytes([3; 20]),
+            offset: 0,
+            compressed_size: 16,
+            uncompressed_size: 16,
+            checksum,
+            compression: ChunkCompression::Stored,
+        }
+    }
+
+    /// A payload that does not decode is a content failure, not a transport one: the family the FFI carries is
+    /// `ContentCorrupted` and its retry advice is "never", so a host does not re-fetch a corrupt chunk forever.
+    #[test]
+    fn a_payload_that_fails_to_decode_keeps_the_content_corrupted_family() {
+        let error = decode_payload(&[0_u8; 16], &chunk_of(0), &[0_u8; 32])
+            .expect_err("a payload that does not decode must fail");
+        assert_eq!(error.code(), sc_types::ErrorCode::ContentCorrupted);
+        assert!(!error.sdk_error().is_retryable());
     }
 }
