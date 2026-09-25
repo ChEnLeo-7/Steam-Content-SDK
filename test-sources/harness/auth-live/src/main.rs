@@ -3282,7 +3282,7 @@ async fn run_session_abi_download(
     let mut task = 0_u64;
     let request = sc_content_ffi::ScDownloadRequest {
         struct_size: std::mem::size_of::<sc_content_ffi::ScDownloadRequest>() as u32,
-        reserved: 0,
+        chunk_concurrency: 0,
         app_id: u64::from(app_id),
         depot_id: u64::from(depot_id),
         manifest_id: 0,
