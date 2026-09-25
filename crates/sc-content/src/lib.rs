@@ -71,7 +71,7 @@ pub use account_session::{
 
 pub use anonymous_session::{AnonymousSessionProvider, AnonymousSessionProviderError};
 pub use api_version::{ApplicationApiVersion, ApplicationContract};
-pub use cdn_chunk_source::DecodingCdnSource;
+pub use cdn_chunk_source::{DecodingCdnSource, EncodedCdnSource};
 pub use chunk_download::{
     download_chunks, download_expected_chunks, download_expected_chunks_with_events,
     ChunkDownloadLimits, ChunkDownloadReport, ExpectedChunk,

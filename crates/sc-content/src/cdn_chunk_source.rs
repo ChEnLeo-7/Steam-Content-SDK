@@ -1,9 +1,48 @@
-//! A chunk source that fetches through the CDN and returns decoded payloads.
+//! Chunk sources that fetch through the CDN: one for readers that need decoded payloads, one for the
+//! download engine that decodes what it fetches.
 
 use sc_cdn::{AuthorizationRefresher, CdnClient, HttpClient, TrustProvider};
-use sc_download::{DownloadError, SharedChunkSource};
+use sc_download::{ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::ManifestChunk;
 use std::sync::Mutex;
+
+/// Fetches chunks through a CDN client and hands the **encoded** payloads a download engine decodes.
+///
+/// The download engine owns decoding - its `ChunkSource` contract is "a source of encoded payloads", and it
+/// applies the manifest's compressed size, the payload's own compression magic, and the decompressed checksum
+/// together in one step. Handing it a source that had already decoded, which is what a range reader needs
+/// because it validates the decompressed checksum, made every chunk fail the engine's compressed-size check
+/// before a byte was written; a device reading reported it as `content corrupted: encoded size is 46356,
+/// expected 46416` - the decoded length beside the encoded one.
+pub struct EncodedCdnSource<H, T, A> {
+    client: Mutex<CdnClient<H, T, A>>,
+}
+
+impl<H, T, A> EncodedCdnSource<H, T, A> {
+    /// Wraps a client.
+    pub const fn new(client: CdnClient<H, T, A>) -> Self {
+        Self {
+            client: Mutex::new(client),
+        }
+    }
+}
+
+impl<H, T, A> ChunkSource for EncodedCdnSource<H, T, A>
+where
+    H: HttpClient + Send,
+    T: TrustProvider + Send,
+    A: AuthorizationRefresher + Send,
+{
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
+        client
+            .fetch_chunk(chunk.id, chunk.compressed_size)
+            .map_err(|error| DownloadError::Source(error.to_string()))
+    }
+}
 
 /// Fetches chunks through a CDN client and hands back decoded payloads.
 ///

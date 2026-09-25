@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use sc_download::{ChunkFetch, ChunkSource, DownloadConfig, DownloadError, SharedChunkSource};
+use sc_download::{ChunkFetch, ChunkSource, DownloadConfig, DownloadError};
 use sc_runtime::{CancellationToken, EventBus};
 use sc_types::{ErrorCode, ManifestChunk, SdkError, TaskEvent, TaskId, TaskState};
 
@@ -125,19 +125,6 @@ impl DownloadLayout for DepotDirectoryLayout {
             u64::from(content.app_id),
             u64::from(content.depot_id)
         ))
-    }
-}
-
-/// Adapts a shared source to the mutable boundary the download engine uses.
-struct SharedAsChunkSource<S: SharedChunkSource>(S);
-
-impl<S: SharedChunkSource> ChunkSource for SharedAsChunkSource<S> {
-    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        self.0.fetch(chunk)
-    }
-
-    fn fetch_with_telemetry(&mut self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        self.0.fetch_with_telemetry(chunk)
     }
 }
 
@@ -462,8 +449,10 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
                 "the CDN client could not be built",
             )
         })?;
-        let source = crate::cdn_chunk_source::DecodingCdnSource::new(client, depot_key);
-        Ok(Box::new(SharedAsChunkSource(source)))
+        // The download engine decodes what it fetches, so this source hands it the encoded payload; the
+        // streaming reader's decoded source is a different type on purpose.
+        let source = crate::cdn_chunk_source::EncodedCdnSource::new(client);
+        Ok(Box::new(source))
     }
 }
 
@@ -604,8 +593,8 @@ mod tests {
         }
     }
 
-    impl SharedChunkSource for FailingSource {
-        fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+    impl ChunkSource for FailingSource {
+        fn fetch(&mut self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             Err(self.error.error())
         }
     }
@@ -616,9 +605,7 @@ mod tests {
 
     impl ContentChunkSourceFactory for FailingFactory {
         fn open(&self, _target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
-            Ok(Box::new(SharedAsChunkSource(FailingSource {
-                error: self.error,
-            })))
+            Ok(Box::new(FailingSource { error: self.error }))
         }
     }
 
@@ -626,8 +613,8 @@ mod tests {
         payloads: HashMap<ChunkId, Vec<u8>>,
     }
 
-    impl SharedChunkSource for FixedSource {
-        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+    impl ChunkSource for FixedSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             self.payloads
                 .get(&chunk.id)
                 .cloned()
@@ -641,9 +628,9 @@ mod tests {
 
     impl ContentChunkSourceFactory for FixedFactory {
         fn open(&self, _target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
-            Ok(Box::new(SharedAsChunkSource(FixedSource {
+            Ok(Box::new(FixedSource {
                 payloads: self.payloads.clone(),
-            })))
+            }))
         }
     }
 
