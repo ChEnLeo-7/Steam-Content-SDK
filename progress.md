@@ -2956,3 +2956,47 @@ cause=RemoteResult (result=Some(N))`, the N is what decides between a refused to
 `credential_roundtrip match=...` - the token is read back from the app's encrypted store and compared byte for byte
 with the one the SDK retained, so a store that saves one token and loads another cannot hide behind the phase. All
 four record a boolean, a bucket, or text the SDK already sanitised; no token, account name, or endpoint is written.
+
+## CD4b: The Token Was Fine; The Header Was Empty (2026-09-25)
+
+The 0.1.29 build (application HEAD `35a6127`; SDK `5b990fa9`, the 0.1.29 AAR) turned the session question from a
+guess into a set of readings.
+
+**What the app's own store holds, before any change.** The first launch of that build printed
+`credential_load present=true non_empty=true length_class=long stage=restore` and then
+`attempt failure class=3 stage=restore sdk=... cause=RemoteClosed (result=None)`: a stored token existed, and the
+connection was closed during the token logon. Class 3 is the transport class `2acb280`/`9c85be4` introduced, and
+the app took its one live-candidate retry (`restore_retry_live_candidates`, `cm candidates=4 source=live
+retry=true`), whose attempt was closed the same way. So every candidate the app could reach dropped the logon,
+which is why the SDK-side candidate failover could not have fixed this alone.
+
+**The operator's logon on that build is the control.** At 10:25:28 the password logon succeeded
+(`phase_signed_in`), and the two lines that matter are
+`credential_roundtrip match=true unchanged=false` and `credential_persisted persisted=true stage=logon
+length_class=long`: the app wrote the token the SDK retained and read it back **byte for byte**. The store codec
+is `Base64` fields joined by `\u001F` (`SteamCredentialStore.kt:75-93,119`), which cannot lose or re-encode a
+token, and the device now confirms it. Nineteen seconds later a fresh process restored that same token and was
+answered `attempt failure class=2 stage=restore sdk=authentication failed during AccessTokenLogon
+cause=RemoteResult (result=Some(5))` - `InvalidPassword`, an honest refusal, and correctly *not* retried.
+
+**What Steam does with a token it refuses, read live.** The live harness gained
+`session-abi-restore-token` (a token read from a local file, since the password prompt must stay operator-only),
+which makes the restore half probeable on its own. A synthetic JWT of 41, 230, 723, and 1990 bytes, over both the
+Steam3/TCP and WebSocket transports, was answered every time with
+`authentication failed during AccessTokenLogon cause=RemoteResult (result=Some(5))` - Steam *answers* a token it
+refuses; it does not close the connection for one. That is also what retired the transport as a suspect: the app
+uses `SessionTransportKind.WEBSOCKET` (`SteamContentSdkRouteFactory.kt`), and the answer over WebSocket is the same.
+
+**The one field that differs between the working and the failing logon.** Both paths end in
+`access_token_logon` with the same body - same `should_remember_password`, same machine id, same language, no
+`LoginID` in either. The password path reaches it right after `BeginAuthSessionViaCredentials`, whose response
+supplies the account's SteamID (`account_session.rs:561`), so its common header names an account; the restore path
+has no account id and sent `steam_id: None`, which omits the field and presents a zero SteamID. The reference never
+omits it: SteamKit builds the header as `SteamID(AccountID, AccountInstance, Public, Individual)` with account id 0
+and the desktop instance as its defaults (`SteamUser.cs:250,275`, `LogOnDetails` constructor), and DepotDownloader
+reuses a stored token through exactly that logon (`ContentDownloader.cs:317-326`). `0546e2c` sends the same
+blank-account individual id when no account id is known.
+
+Not yet read on the device: whether that header alone is what Steam wanted. The next build carries it, and because
+a store already holds a token minted on 0.1.29, the reading needs no operator action at all - a cold start and a
+`credential_load` line are enough.
