@@ -447,6 +447,11 @@ pub struct WorkshopSummary {
     pub favorites: Field<u64>,
     /// How many accounts have viewed the item.
     pub views: Field<u64>,
+    /// The item's published size in bytes, when the read asked the service for its metadata.
+    ///
+    /// A detail carries this too; a page row carries it exactly when the request asked for the item's
+    /// metadata, which is why it is a field of the summary rather than of the detail alone.
+    pub file_size: Field<u64>,
     pub updated_at_unix_ms: Field<u64>,
 }
 

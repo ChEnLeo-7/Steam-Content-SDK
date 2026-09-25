@@ -41,7 +41,7 @@ use sc_protocol::{
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
     ProtoPublishedFileDetails, ProtoPublishedFileQueryFilesRequest as QueryFilesRequest,
-    ProtoPublishedFileUserFilesType as PublishedFileUserFilesType,
+    ProtoPublishedFileUserFilesType as PublishedFileUserFilesType, PublishedFileResultFields,
     COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
@@ -464,6 +464,9 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             match_all_tags: query.filter.tag_match == TagMatch::All,
+            // A page row's model is built from these payloads, so a read that skipped them would answer with
+            // item identities and nothing the product can show.
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         Ok((request, page))
     }

@@ -412,6 +412,53 @@ impl ProtoMessage for PublishedFileGetDetailsResponse {
     }
 }
 
+/// Which optional result payload a published-file read asks the service to include.
+///
+/// The wire carries one boolean per payload, and the numbers differ between `QueryFiles` and
+/// `GetUserFiles`, so each request's own encoder writes them from this one shape. A read that asks for
+/// nothing gets back little more than item identities - which is what the product saw when its own page rows
+/// arrived with no title, preview, tag or count - so the Android product's reads ask for these five, exactly
+/// as the calls it replaced did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedFileResultFields {
+    /// Include each item's tag list.
+    pub tags: bool,
+    /// Include each item's preview URL.
+    pub previews: bool,
+    /// Include each item's short description.
+    pub short_description: bool,
+    /// Include each item's vote data.
+    pub vote_data: bool,
+    /// Include each item's metadata, which is where the file size and file type travel.
+    pub metadata: bool,
+}
+
+impl PublishedFileResultFields {
+    /// Ask for nothing beyond the fields every read carries.
+    pub const NONE: Self = Self {
+        tags: false,
+        previews: false,
+        short_description: false,
+        vote_data: false,
+        metadata: false,
+    };
+
+    /// The five payloads a page row's model is built from.
+    pub const PAGE_ROWS: Self = Self {
+        tags: true,
+        previews: true,
+        short_description: true,
+        vote_data: true,
+        metadata: true,
+    };
+}
+
+impl Default for PublishedFileResultFields {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// `PublishedFile.QueryFiles#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileQueryFilesRequest {
@@ -429,6 +476,8 @@ pub struct PublishedFileQueryFilesRequest {
     pub required_tags: Vec<String>,
     /// Whether `required_tags` must all match rather than any of them.
     pub match_all_tags: bool,
+    /// The optional result payloads this read asks the service to include.
+    pub result_fields: PublishedFileResultFields,
 }
 
 impl ProtoMessage for PublishedFileQueryFilesRequest {
@@ -474,6 +523,43 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 limits,
             )?;
         }
+        // The five result payloads, each on its own field number in this request's space.
+        let fields = self.result_fields;
+        if fields.vote_data {
+            push_bool(
+                &mut output,
+                query_files_request::RETURN_VOTE_DATA,
+                true,
+                limits,
+            )?;
+        }
+        if fields.tags {
+            push_bool(&mut output, query_files_request::RETURN_TAGS, true, limits)?;
+        }
+        if fields.previews {
+            push_bool(
+                &mut output,
+                query_files_request::RETURN_PREVIEWS,
+                true,
+                limits,
+            )?;
+        }
+        if fields.short_description {
+            push_bool(
+                &mut output,
+                query_files_request::RETURN_SHORT_DESCRIPTION,
+                true,
+                limits,
+            )?;
+        }
+        if fields.metadata {
+            push_bool(
+                &mut output,
+                query_files_request::RETURN_METADATA,
+                true,
+                limits,
+            )?;
+        }
         Ok(output)
     }
 
@@ -492,6 +578,19 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                     request.required_tags.push(read_string(field)?);
                 }
                 query_files_request::MATCH_ALL_TAGS => request.match_all_tags = read_bool(field)?,
+                query_files_request::RETURN_VOTE_DATA => {
+                    request.result_fields.vote_data = read_bool(field)?
+                }
+                query_files_request::RETURN_TAGS => request.result_fields.tags = read_bool(field)?,
+                query_files_request::RETURN_PREVIEWS => {
+                    request.result_fields.previews = read_bool(field)?
+                }
+                query_files_request::RETURN_SHORT_DESCRIPTION => {
+                    request.result_fields.short_description = read_bool(field)?
+                }
+                query_files_request::RETURN_METADATA => {
+                    request.result_fields.metadata = read_bool(field)?
+                }
                 _ => {}
             }
         }
@@ -662,6 +761,10 @@ pub struct PublishedFileGetUserFilesRequest {
     /// The `type` selector, one of the strings [`PublishedFileUserFilesType`] names, or `None` for the
     /// service's documented default (`myfiles`).
     pub user_files_type: Option<String>,
+    /// The optional result payloads this read asks the service to include. This request's own field numbers
+    /// differ from `QueryFiles`, so [`PublishedFileResultFields`] is written here through
+    /// `get_user_files_request`.
+    pub result_fields: PublishedFileResultFields,
 }
 
 impl ProtoMessage for PublishedFileGetUserFilesRequest {
@@ -705,6 +808,48 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 limits,
             )?;
         }
+        // The same five payloads as the search, on this request's own field numbers.
+        let fields = self.result_fields;
+        if fields.vote_data {
+            push_bool(
+                &mut output,
+                get_user_files_request::RETURN_VOTE_DATA,
+                true,
+                limits,
+            )?;
+        }
+        if fields.tags {
+            push_bool(
+                &mut output,
+                get_user_files_request::RETURN_TAGS,
+                true,
+                limits,
+            )?;
+        }
+        if fields.previews {
+            push_bool(
+                &mut output,
+                get_user_files_request::RETURN_PREVIEWS,
+                true,
+                limits,
+            )?;
+        }
+        if fields.short_description {
+            push_bool(
+                &mut output,
+                get_user_files_request::RETURN_SHORT_DESCRIPTION,
+                true,
+                limits,
+            )?;
+        }
+        if fields.metadata {
+            push_bool(
+                &mut output,
+                get_user_files_request::RETURN_METADATA,
+                true,
+                limits,
+            )?;
+        }
         Ok(output)
     }
 
@@ -721,6 +866,21 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 // default applies, so a value read back would be one this build did not ask for.
                 get_user_files_request::TYPE => {
                     request.user_files_type = Some(read_string(field)?);
+                }
+                get_user_files_request::RETURN_VOTE_DATA => {
+                    request.result_fields.vote_data = read_bool(field)?
+                }
+                get_user_files_request::RETURN_TAGS => {
+                    request.result_fields.tags = read_bool(field)?
+                }
+                get_user_files_request::RETURN_PREVIEWS => {
+                    request.result_fields.previews = read_bool(field)?
+                }
+                get_user_files_request::RETURN_SHORT_DESCRIPTION => {
+                    request.result_fields.short_description = read_bool(field)?
+                }
+                get_user_files_request::RETURN_METADATA => {
+                    request.result_fields.metadata = read_bool(field)?
                 }
                 _ => {}
             }
@@ -1051,12 +1211,51 @@ mod tests {
             search_text: Some("synthetic search text".to_owned()),
             required_tags: vec!["Synthetic".to_owned()],
             match_all_tags: true,
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let encoded = request.encode(limits()).expect("encodes");
         assert_eq!(
             PublishedFileQueryFilesRequest::decode(&encoded, limits()).expect("decodes"),
             request
         );
+        // The result payloads travel on this request's own field numbers, and a request that asks for
+        // nothing writes none of them: the two spaces are distinct, so a number from the other one would be
+        // a different field entirely. These numbers are past 15, so their keys are two-byte varints.
+        assert_eq!(query_files_request::RETURN_VOTE_DATA, 17);
+        assert_eq!(query_files_request::RETURN_TAGS, 18);
+        assert_eq!(query_files_request::RETURN_PREVIEWS, 20);
+        assert_eq!(query_files_request::RETURN_SHORT_DESCRIPTION, 22);
+        assert_eq!(query_files_request::RETURN_METADATA, 32);
+        let asked = |number: u32| -> Vec<u8> {
+            let mut key = number << 3;
+            let mut bytes = Vec::new();
+            while key >= 0x80 {
+                bytes.push((key as u8 & 0x7f) | 0x80);
+                key >>= 7;
+            }
+            bytes.push(key as u8);
+            bytes.push(1);
+            bytes
+        };
+        let contains =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+        for number in [17_u32, 18, 20, 22, 32] {
+            assert!(
+                contains(&encoded, &asked(number)),
+                "field {number} should be asked for"
+            );
+        }
+        let quiet = PublishedFileQueryFilesRequest {
+            result_fields: PublishedFileResultFields::NONE,
+            ..request.clone()
+        };
+        let quiet_encoded = quiet.encode(limits()).expect("encodes");
+        for number in [17_u32, 18, 20, 22, 32] {
+            assert!(
+                !contains(&quiet_encoded, &asked(number)),
+                "field {number} should not be asked for"
+            );
+        }
         // The query type is the generated member, not a number written here.
         assert_eq!(QUERY_TYPE_RANKED_BY_TEXT_SEARCH, 12);
         assert_eq!(query_files_request::SEARCH_TEXT, 11);
@@ -1138,6 +1337,7 @@ mod tests {
             page: 1,
             num_per_page: 8,
             user_files_type: Some(PublishedFileUserFilesType::Favorited.as_str().to_owned()),
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let encoded = request.encode(limits()).expect("encodes");
         assert_eq!(

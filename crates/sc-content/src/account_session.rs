@@ -21,7 +21,7 @@ use sc_protocol::{
     ProtoPublishedFileQueryFilesRequest as PublishedFileQueryFilesRequest,
     ProtoPublishedFileQueryFilesResponse,
     ProtoPublishedFileUserFilesType as PublishedFileUserFilesType, ProtoSecretString,
-    SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+    PublishedFileResultFields, SessionPersistence, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
@@ -2699,6 +2699,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             page,
             num_per_page,
             user_files_type: Some(user_files_type.as_str().to_owned()),
+            // The personal list's rows are built from the same payloads as a search page: without them the
+            // service answers with identities, and a Library row loses its preview, tags, size and counts.
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let mut client = self.client.lock().await;
         match client.published_file_get_user_files(&request).await {
@@ -2874,9 +2877,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             num_per_page,
             app_id,
             search_text: (!search_text.is_empty()).then(|| search_text.to_owned()),
-            // The probe searches by text alone, so no tag filter and the service's own default matching.
+            // The probe searches by text alone, so no tag filter and the service's own default matching. It
+            // asks for the same payloads the product's own read does, so a probe that answers is evidence
+            // about that read rather than about a narrower one.
             required_tags: Vec::new(),
             match_all_tags: false,
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let mut probe = PublishedFileSearchProbe {
             app_id,
@@ -5824,6 +5830,7 @@ mod tests {
                 search_text: Some("synthetic".to_owned()),
                 required_tags: Vec::new(),
                 match_all_tags: false,
+                result_fields: PublishedFileResultFields::PAGE_ROWS,
             }
         ))));
         assert!(refusal(futures_block_on(

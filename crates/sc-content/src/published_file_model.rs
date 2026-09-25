@@ -118,6 +118,8 @@ pub fn summary_from_published_file(item: &ProtoPublishedFileDetails) -> Sourced<
         subscriptions: field(Some(u64::from(item.subscriptions))),
         favorites: field(Some(u64::from(item.favorited))),
         views: field(Some(u64::from(item.views))),
+        // A zero size is the service stating nothing, exactly as an absent field does.
+        file_size: present((item.file_size != 0).then_some(item.file_size)),
         updated_at_unix_ms: field(Some(u64::from(item.time_updated).saturating_mul(1_000))),
     };
     Sourced {

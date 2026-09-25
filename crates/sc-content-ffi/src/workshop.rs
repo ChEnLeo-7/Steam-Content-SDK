@@ -1590,6 +1590,14 @@ fn summary_field(
             reading.set(&summary.views, response_source, |views| Some(*views));
             reading
         }
+        // A page row carries the size exactly when the read asked the service for the item's metadata, which
+        // every read this SDK issues does; a row from a response that omitted it stays unavailable rather
+        // than reporting a zero.
+        workshop_item_field::FILE_SIZE => {
+            let mut reading = FieldReading::new();
+            reading.set(&summary.file_size, response_source, |size| Some(*size));
+            reading
+        }
         _ => {
             set_error("workshop field ordinal is not defined by this release");
             return Err(ScStatus::InvalidArgument);
@@ -3506,6 +3514,9 @@ mod read_tests {
                     value: 1_700_000_000_000,
                     source: sc_content::DataSource::WebApi,
                 },
+                file_size: Field::Unknown {
+                    source: sc_content::DataSource::UnifiedMessages,
+                },
             },
             description: Field::Value {
                 value: Utf8Text::new("a description"),
@@ -4352,6 +4363,11 @@ mod read_tests {
                 value: 4_242,
                 source: sc_content::DataSource::WebApi,
             },
+            // A page row carries the size only when the read asked the service for the item's metadata.
+            file_size: Field::Value {
+                value: 1_048_576,
+                source: sc_content::DataSource::WebApi,
+            },
             updated_at_unix_ms: Field::Value {
                 value: 1_700_000_000_000,
                 source: sc_content::DataSource::WebApi,
@@ -4617,6 +4633,11 @@ mod read_tests {
             read_page(page, 0, workshop_item_field::UPDATED_AT).value,
             1_700_000_000_000
         );
+        // A page row answers the item's size from the same summary the details half reads: the row's own
+        // request is what decides whether the service sent one, not the ordinal's availability.
+        let value = read_page(page, 0, workshop_item_field::FILE_SIZE);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.value, 1_048_576);
 
         // The three unavailable states stay distinct readings, exactly as they are for a resolved item.
         let value = read_page(page, 0, workshop_item_field::SUBSCRIPTIONS);

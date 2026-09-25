@@ -59,8 +59,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-// 20 appends the VOTED personal list ordinal; no earlier signature or ordinal changed (ADR 0024).
-const ABI_MINOR: u16 = 20;
+// 20 appends the VOTED personal list ordinal and 21 lets a page row answer `FILE_SIZE` (the same ordinal a
+// details read already answered); no earlier signature or ordinal changed (ADR 0024).
+const ABI_MINOR: u16 = 21;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

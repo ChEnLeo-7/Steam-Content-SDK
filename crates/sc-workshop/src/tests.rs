@@ -859,6 +859,7 @@ fn summary(id: WorkshopId) -> WorkshopSummary {
         subscriptions: value(3),
         favorites: value(2),
         views: value(6),
+        file_size: value(1_024),
         updated_at_unix_ms: value(2_000),
     }
 }

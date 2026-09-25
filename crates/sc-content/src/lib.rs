@@ -2843,6 +2843,9 @@ mod tests {
             favorites: workshop_value(0),
             views: workshop_value(0),
             updated_at_unix_ms: workshop_value(1),
+            file_size: sc_workshop::Field::Unknown {
+                source: sc_workshop::DataSource::UnifiedMessages,
+            },
         }
     }
 

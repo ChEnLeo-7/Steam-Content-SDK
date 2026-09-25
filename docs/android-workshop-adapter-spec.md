@@ -74,7 +74,9 @@ is a GAP method any more:
 - Additional previews — only the single `PREVIEW_URL=3` text exists (`AAR:1490`), never a `previews[]` list.
 - Comment date labels — a comment reports `CREATED_AT=5` / `UPDATED_AT=6` (`AAR:1497`); turning a timestamp into a label stays a product formatter.
 - Batch details — there is no batch entry point; `getPublicDetails` is N single-item `openWorkshopItem` calls (`AAR:477,1754`).
-- A page row's `FILE_SIZE` (`=13`), `SUBSCRIBED` (`=15`), and `FAVOURITED` (`=16`) — these stay details-only, while `VIEWS=17` is the one row past `UPDATED_AT=10` a page row can now read (`AAR:1467,1486`). No product code reads a page row's interaction state: list screens use the collection they were opened with, and the one screen that gates on `subscriptionState`/`favoriteState` reads them from `WorkshopInteraction`, which the SDK serves from the details fields.
+- A page row's `SUBSCRIBED` (`=15`) and `FAVOURITED` (`=16`) stay details-only, while `VIEWS=17` and
+  `FILE_SIZE=13` are the rows past `UPDATED_AT=10` a page row can read (`FILE_SIZE` since ABI minor 21;
+  `AAR:1467,1486`). No product code reads a page row's interaction state: list screens use the collection they were opened with, and the one screen that gates on `subscriptionState`/`favoriteState` reads them from `WorkshopInteraction`, which the SDK serves from the details fields.
 
 Served now, formerly listed here: the VOTED personal list. `WorkshopPersonalList` gained `VOTED=4` as an append-only ordinal (ADR 0024), backed by the `myvotes` selector the approved schema route already records
 (`docs/schema-review-request-workshop.md` §Path A and §Decision recorded), so the app's Voted collection no longer
@@ -89,8 +91,8 @@ These do not block a method, but set an app-model value to absent/placeholder.
 | `WorkshopSummary.author`, `authorAvatarUrl` | served through the player family: `AUTHOR=5` gives the account id (`FFI:1546`), then `openPlayerProfiles` + `PlayerProfiles.text(PERSONA_NAME/AVATAR_HASH)` gives the name and hash | `APP:core/model/WorkshopModels.kt:120,122`; `FFI:1546`; `AAR:495,968,1429` |
 | `WorkshopSummary.tags` | served: `TAG_COUNT=7` still counts, and `WorkshopResult.tagText` / `WorkshopPage.tagText` copy each tag's own text (`AAR:943,1100`); no joined string is provided | `APP:core/model/WorkshopModels.kt:125`; `AAR:943,1100`; `FFI:1850,2966` |
 | `WorkshopSummary.views` | served: `WorkshopItemField.VIEWS=17` reads the counter on a page row and on a details result (`AAR:1486`) | `APP:core/model/WorkshopModels.kt:128`; `AAR:1486`; `CORE:447` |
-| `WorkshopSummary.subscriptionState` / `.favoriteState` on a **page** row | still details-only: `SUBSCRIBED=15`/`FAVOURITED=16` have no page-row meaning; a page row reads `ITEM`..`UPDATED_AT` plus `VIEWS=17` only | `AAR:1467`; `FFI:1522` |
-| `WorkshopSummary.fileSizeBytes` on a **page** row | still details-only: `FILE_SIZE=13` is not in the page-row half | `APP:core/model/WorkshopModels.kt:129`; `FFI:1522` |
+| `WorkshopSummary.subscriptionState` / `.favoriteState` on a **page** row | still details-only: `SUBSCRIBED=15`/`FAVOURITED=16` have no page-row meaning; a page row reads `ITEM`..`UPDATED_AT` plus `VIEWS=17` and `FILE_SIZE=13` | `AAR:1467`; `FFI:1522` |
+| `WorkshopSummary.fileSizeBytes` on a **page** row | served since ABI minor 21: the summary carries the item's size, and every read this SDK issues asks the service for the metadata it travels in | `APP:core/model/WorkshopModels.kt:129`; `FFI:1522` |
 | `WorkshopDetail.canPlay` | still no ordinal in the details field table | `APP:core/model/WorkshopModels.kt:141`; `AAR:1467` |
 | `WorkshopDetail.previewMediaUrl` additional previews | still only the single `PREVIEW_URL=3` text exists; kSteam prefers `previews[]` | `APP:data/steam/UnifiedWorkshopDetails.kt:51`; `AAR:1490` |
 | `WorkshopComment.author`, `.avatarUrl`, `.dateLabel` | `AUTHOR=3` is an account id, resolved to persona/avatar by the player family; `.dateLabel` still has no formatter | `APP:core/model/WorkshopModels.kt:149,151,155`; `FFI:1669`; `AAR:1429,1497` |

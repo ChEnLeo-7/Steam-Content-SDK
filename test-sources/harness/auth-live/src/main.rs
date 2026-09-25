@@ -2038,6 +2038,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 search_text: Some(SYNTHETIC_QUERY.to_owned()),
                 required_tags: Vec::new(),
                 match_all_tags: false,
+                result_fields: Default::default(),
             };
             let before = provider.counters().await.decoded_emsgs;
             match tokio::time::timeout(

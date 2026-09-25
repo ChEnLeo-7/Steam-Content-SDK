@@ -648,6 +648,7 @@ mod tests {
             subscriptions: value(0),
             favorites: value(0),
             views: value(0),
+            file_size: value(0),
             updated_at_unix_ms: value(0),
         }
     }
