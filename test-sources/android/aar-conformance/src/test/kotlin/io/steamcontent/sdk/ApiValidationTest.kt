@@ -94,6 +94,8 @@ class ApiValidationTest {
         assertEquals(9, WorkshopSort.FRIENDS_CREATED)
         assertEquals(0, WorkshopTrendWindow.DEFAULT)
         assertEquals(3, WorkshopPersonalList.FAVORITED)
+        // Appended so the three earlier ordinals keep their meaning (ADR 0024).
+        assertEquals(4, WorkshopPersonalList.VOTED)
         assertEquals(2, WorkshopCommentSort.NEWEST_FIRST)
         assertEquals(9, WorkshopContentType.GAME_MANAGED_ITEM)
         assertEquals(4, WorkshopVisibility.PRIVATE)

@@ -1538,6 +1538,9 @@ object WorkshopPersonalList {
     const val PUBLISHED: Int = 1
     const val SUBSCRIBED: Int = 2
     const val FAVORITED: Int = 3
+
+    /** The files the account voted on, appended so the three earlier ordinals keep their meaning. */
+    const val VOTED: Int = 4
 }
 
 /** The ordering a comments request asks for, a separate space from [WorkshopSort]. */

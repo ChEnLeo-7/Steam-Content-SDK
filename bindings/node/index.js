@@ -257,6 +257,7 @@ const WORKSHOP_PERSONAL_LISTS = Object.freeze({
   PUBLISHED: 1,
   SUBSCRIBED: 2,
   FAVORITED: 3,
+  VOTED: 4,
 });
 
 /** The ordering a comments request asks for, a separate space from `WORKSHOP_SORTS`. */

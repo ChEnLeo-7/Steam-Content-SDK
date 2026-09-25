@@ -752,6 +752,7 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
                 PersonalList::Published => PublishedFileUserFilesType::Published,
                 PersonalList::Subscribed => PublishedFileUserFilesType::Subscribed,
                 PersonalList::Favorited => PublishedFileUserFilesType::Favorited,
+                PersonalList::Voted => PublishedFileUserFilesType::Voted,
             };
             let app_id = app_id_for(&query.filter)?;
             let (page_number, num_per_page) = user_page_numbers(query.page)?;

@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 19,
+  SC_ABI_MINOR = 20,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -561,11 +561,12 @@ typedef struct sc_workshop_search_page {
 } sc_workshop_search_page;
 
 /* The personal-content collection a personal-items request asks for, append-only: the signed-in account's
-   published items, its subscriptions, or its favourites. */
+   published items, its subscriptions, its favourites, or the files it voted on. */
 enum {
   SC_WORKSHOP_PERSONAL_PUBLISHED = 1,
   SC_WORKSHOP_PERSONAL_SUBSCRIBED = 2,
   SC_WORKSHOP_PERSONAL_FAVORITED = 3,
+  SC_WORKSHOP_PERSONAL_VOTED = 4,
 };
 
 /* Versioned request for one author's published items. `author_id` is the account whose profile screen is

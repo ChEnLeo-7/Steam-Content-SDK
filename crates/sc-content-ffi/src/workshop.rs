@@ -654,6 +654,8 @@ pub mod workshop_personal_list {
     pub const PUBLISHED: u32 = 1;
     pub const SUBSCRIBED: u32 = 2;
     pub const FAVORITED: u32 = 3;
+    /// The files the account voted on, appended so the three earlier ordinals keep their meaning.
+    pub const VOTED: u32 = 4;
 }
 
 /// The ordering a `comments` request asks for, one-based and append-only.
@@ -985,6 +987,7 @@ mod tests {
             workshop_personal_list::PUBLISHED,
             workshop_personal_list::SUBSCRIBED,
             workshop_personal_list::FAVORITED,
+            workshop_personal_list::VOTED,
         ];
         for (index, list) in personal_lists.iter().enumerate() {
             assert_eq!(*list, u32::try_from(index + 1).unwrap());
@@ -2393,6 +2396,7 @@ fn personal_list_from_ordinal(ordinal: u32) -> Option<sc_content::PersonalList> 
         workshop_personal_list::PUBLISHED => PersonalList::Published,
         workshop_personal_list::SUBSCRIBED => PersonalList::Subscribed,
         workshop_personal_list::FAVORITED => PersonalList::Favorited,
+        workshop_personal_list::VOTED => PersonalList::Voted,
         _ => return None,
     })
 }
@@ -5099,6 +5103,7 @@ mod read_tests {
             workshop_personal_list::PUBLISHED,
             workshop_personal_list::SUBSCRIBED,
             workshop_personal_list::FAVORITED,
+            workshop_personal_list::VOTED,
         ] {
             let mut request = personal_request();
             request.list = list;

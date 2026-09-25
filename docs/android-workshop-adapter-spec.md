@@ -74,8 +74,11 @@ is a GAP method any more:
 - Additional previews — only the single `PREVIEW_URL=3` text exists (`AAR:1490`), never a `previews[]` list.
 - Comment date labels — a comment reports `CREATED_AT=5` / `UPDATED_AT=6` (`AAR:1497`); turning a timestamp into a label stays a product formatter.
 - Batch details — there is no batch entry point; `getPublicDetails` is N single-item `openWorkshopItem` calls (`AAR:477,1754`).
-- The VOTED personal list — `WorkshopPersonalList` carries only `PUBLISHED=1`, `SUBSCRIBED=2`, `FAVORITED=3` (`AAR:1537`).
-- A page row's `FILE_SIZE` (`=13`), `SUBSCRIBED` (`=15`), and `FAVOURITED` (`=16`) — these stay details-only, while `VIEWS=17` is the one row past `UPDATED_AT=10` a page row can now read (`AAR:1467,1486`).
+- A page row's `FILE_SIZE` (`=13`), `SUBSCRIBED` (`=15`), and `FAVOURITED` (`=16`) — these stay details-only, while `VIEWS=17` is the one row past `UPDATED_AT=10` a page row can now read (`AAR:1467,1486`). No product code reads a page row's interaction state: list screens use the collection they were opened with, and the one screen that gates on `subscriptionState`/`favoriteState` reads them from `WorkshopInteraction`, which the SDK serves from the details fields.
+
+Served now, formerly listed here: the VOTED personal list. `WorkshopPersonalList` gained `VOTED=4` as an append-only ordinal (ADR 0024), backed by the `myvotes` selector the approved schema route already records
+(`docs/schema-review-request-workshop.md` §Path A and §Decision recorded), so the app's Voted collection no longer
+has to answer an empty page.
 
 ## 4. Field-level gaps inside otherwise-served methods
 
@@ -147,7 +150,7 @@ Read fields: `APP:core/model/WorkshopModels.kt:80-95`. The AAR request carries o
 
 | Query field | SDK parameter | Note |
 |---|---|---|
-| `collection` | `list` via `WorkshopPersonalList` (`AAR:1537`) | `SUBSCRIPTIONS→SUBSCRIBED=2`; `FAVORITES→FAVORITED=3`; `VOTED→` **GAP** (no ordinal; kSteam uses `type="myvotes"`, `APP:data/steam/AccountCollectionPaging.kt:40`) |
+| `collection` | `list` via `WorkshopPersonalList` (`AAR:1537`) | `SUBSCRIPTIONS→SUBSCRIBED=2`; `FAVORITES→FAVORITED=3`; `VOTED→VOTED=4`, appended per ADR 0024 and sent as `type="myvotes"` (`APP:data/steam/AccountCollectionPaging.kt:40`) |
 | `page` / `pageSize` | `pageOffset` / `pageSize` | `accountId > 0`, `list > 0`, `pageSize > 0`, `pageOffset >= 0` required (`AAR:497,498,499,500`) |
 | `resolveTotalCount` | `WorkshopPageState.total` | non-zero total when reported, zero otherwise (`AAR:293,851`); `total==0 → totalCount=null` |
 | `searchText` / `exactPhrase` / `type` / `types` / `tags` / `ratings` / `genres` / `officialTags` / `excludedOfficialTags` / `resolutions` | **GAP** | none of these are AAR request parameters; kSteam filters client-side (`APP:data/steam/AccountCollectionPaging.kt:17,68`) |

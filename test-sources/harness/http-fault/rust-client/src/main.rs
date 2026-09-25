@@ -445,6 +445,9 @@ fn request_with_range(
         prefer_ipv4: false,
         address_override: None,
         proxy: ProxyPolicy::Direct,
+        // The fault server is deliberately on the loopback interface, so this request opts out of the
+        // public-address policy a directory-derived candidate is held to.
+        must_be_public: false,
         trust_profile: "http-fault-loopback".to_owned(),
         deadlines,
         body_limits: BodyLimits {

@@ -55,12 +55,15 @@ test("the Workshop ordinal spaces are contiguous, append-only, and frozen", () =
   contiguous(WORKSHOP_FIELD_STATES, 1, 4);
   contiguous(WORKSHOP_SOURCES, 0, 5);
   contiguous(WORKSHOP_AUTHORIZATIONS, 0, 4);
-  contiguous(WORKSHOP_ITEM_FIELDS, 1, 16);
+  // `VIEWS = 17` was appended after `UPDATED_AT`; this count is the frozen table, so it moves with an
+  // addition (ADR 0024) rather than tracking the item model by hand.
+  contiguous(WORKSHOP_ITEM_FIELDS, 1, 17);
   contiguous(WORKSHOP_TEXT_FIELDS, 1, 3);
   contiguous(WORKSHOP_COMMENT_FIELDS, 1, 6);
-  contiguous(WORKSHOP_SORTS, 1, 6);
+  // `TOTAL_VOTES = 7`, `FRIENDS_FAVORITED = 8`, and `FRIENDS_CREATED = 9` were appended per ADR 0033.
+  contiguous(WORKSHOP_SORTS, 1, 9);
   contiguous(WORKSHOP_TREND_WINDOWS, 0, 6);
-  contiguous(WORKSHOP_PERSONAL_LISTS, 1, 3);
+  contiguous(WORKSHOP_PERSONAL_LISTS, 1, 4);
   contiguous(WORKSHOP_COMMENT_SORTS, 1, 2);
   contiguous(WORKSHOP_CONTENT_TYPES, 1, 9);
   contiguous(WORKSHOP_VISIBILITIES, 1, 5);
@@ -76,7 +79,8 @@ test("the Workshop ordinal spaces are contiguous, append-only, and frozen", () =
 
   // The operation and capability spaces are one bit each, in declaration order.
   Object.values(WORKSHOP_OPERATIONS).forEach((bit, index) => assert.equal(bit, 1 << index));
-  assert.equal(Object.values(WORKSHOP_OPERATIONS).length, 8);
+  // Eight Workshop-era calls plus `POST_COMMENT` (ADR 0033).
+  assert.equal(Object.values(WORKSHOP_OPERATIONS).length, 9);
   assert.equal(WORKSHOP_OPERATIONS.RESOLVE, 1 << 7);
   Object.values(CAPABILITIES).forEach((bit, index) => assert.equal(bit, 1 << index));
   // Seven Workshop-era families plus the player bit the player family adds.

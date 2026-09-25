@@ -609,11 +609,14 @@ impl ProtoMessage for PublishedFileSubscribeRequest {
 
 /// The `type` selector a `PublishedFile.GetUserFiles#1` read sends.
 ///
-/// The locked schema names the field (`type`, number 6) but not its accepted string vocabulary. These three
-/// values are the ones the approved development route records for the account-collection lists
-/// (`docs/schema-review-request-workshop.md`, Path A: `myfiles` / `myfavorites` / `mysubscriptions`), and
-/// they are what the Android product's own `GetUserFiles` calls send (`docs/android-workshop-adapter-spec.md`
-/// §2). The fourth value the review note records, `myvotes`, has no seam list and is deliberately absent.
+/// The locked schema names the field (`type`, number 6) but not its accepted string vocabulary. These values
+/// are the ones the approved development route records for the account-collection lists
+/// (`docs/schema-review-request-workshop.md`, Path A: `myfiles` / `myfavorites` / `mysubscriptions`, and the
+/// `myvotes` selector the same document's decision record names for the account collection lists), and they
+/// are what the Android product's own `GetUserFiles` calls send (`docs/android-workshop-adapter-spec.md` §2).
+/// The vocabulary is therefore the reviewed one rather than a guess: `myvotes` is listed with the other three
+/// in the request's own section and again in "Decision recorded", so carrying it adds no schema path, no lock
+/// entry, and no string this repository has not already put in front of the owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublishedFileUserFilesType {
     /// The account's own published files.
@@ -622,6 +625,8 @@ pub enum PublishedFileUserFilesType {
     Favorited,
     /// The account's subscriptions.
     Subscribed,
+    /// The files the account has voted on.
+    Voted,
 }
 
 impl PublishedFileUserFilesType {
@@ -631,6 +636,7 @@ impl PublishedFileUserFilesType {
             Self::Published => "myfiles",
             Self::Favorited => "myfavorites",
             Self::Subscribed => "mysubscriptions",
+            Self::Voted => "myvotes",
         }
     }
 }
@@ -639,8 +645,9 @@ impl PublishedFileUserFilesType {
 ///
 /// `sortmethod` is a string whose accepted vocabulary is not in the locked schema, so this codec omits it and
 /// the service applies its own documented default (`lastupdated`), which is the ordering the Android path
-/// sent. `type` (field 6) is carried because the three selectors this SDK sends - the account's own files,
-/// its favourites, and its subscriptions - are named by the approved development route rather than guessed;
+/// sent. `type` (field 6) is carried because the selectors this SDK sends - the account's own files, its
+/// favourites, its subscriptions, and the files it voted on - are named by the approved development route
+/// rather than guessed;
 /// see [`PublishedFileUserFilesType`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileGetUserFilesRequest {
@@ -1154,6 +1161,11 @@ mod tests {
         assert_eq!(
             PublishedFileUserFilesType::Subscribed.as_str(),
             "mysubscriptions"
+        );
+        assert_eq!(
+            PublishedFileUserFilesType::Voted.as_str(),
+            "myvotes",
+            "the account's voted files, the selector the old Android path sent for its Voted list"
         );
         assert_eq!(encoded[0], 0x09);
         let selector_key = encoded
