@@ -121,6 +121,26 @@ pub enum AuthenticationFailureCause {
     InvalidInput,
 }
 
+impl AuthenticationFailureCause {
+    /// Returns whether this cause is an interrupted connection rather than a refused credential.
+    ///
+    /// The two are the same enum for the host otherwise, and they need opposite answers: a token Steam
+    /// rejected is final until the host obtains a new one, while a connection the CM closed, dropped, or left
+    /// silent is worth another attempt - against another candidate, when the plan has one. The protocol-level
+    /// causes stay out: a failed handshake or an unexpected message is a defect to report, not a route to
+    /// retry.
+    pub const fn is_transport(self) -> bool {
+        matches!(
+            self,
+            Self::RemoteClosed
+                | Self::ReadTimeout
+                | Self::TransportIo
+                | Self::TransportOther
+                | Self::Timeout
+        )
+    }
+}
+
 /// Authentication and capability failures. No live protocol failure is represented as success.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionError {

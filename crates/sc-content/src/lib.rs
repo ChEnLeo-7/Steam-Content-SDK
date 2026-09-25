@@ -3113,6 +3113,156 @@ mod tests {
     }
 
     #[test]
+    fn account_restore_fails_over_when_a_cm_drops_the_logon() {
+        runtime().block_on(async {
+            use sc_protocol::{
+                decode_message, decode_tcp_envelope, encode_protobuf_message_with_header,
+                encode_tcp_envelope, message_ids, AsyncTcpChannel, AsyncTcpChannelConfig,
+                CmClientConfig, CmDiscovery, CmEndpoint, CmTransport, DiscoveryCandidate,
+                DiscoveryConnectPolicy, EMsg, LegacyHeaderKind, MessageHeader, ProtoClientLogon,
+                ProtoClientLogonResponse, ProtoHeaderFields, ProtoMessage, WireJobId,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            /// Serves one ClientHello plus one token logon, then either answers it with success or hangs up.
+            ///
+            /// Hanging up after the logon is the failure the device reported as `cause=RemoteClosed`: the
+            /// candidate accepted the connection and dropped it while the logon was outstanding.
+            async fn serve_token_logon(
+                listener: TcpListener,
+                config: CmClientConfig,
+                answer: bool,
+            ) {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                for _ in 0..2 {
+                    let mut prefix = [0_u8; 8];
+                    if stream.read_exact(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    let payload_len =
+                        usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap()))
+                            .unwrap();
+                    let mut payload = vec![0_u8; payload_len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                    let payload = decode_tcp_envelope(&envelope, config.envelope_limits).unwrap();
+                    let request =
+                        decode_message(payload, LegacyHeaderKind::Basic, config.message_limits)
+                            .unwrap();
+                    let MessageHeader::Protobuf { fields, .. } = request.header else {
+                        panic!("expected protobuf logon request")
+                    };
+                    if request.emsg.value() == message_ids::CLIENT_HELLO {
+                        continue;
+                    }
+                    assert_eq!(request.emsg.value(), message_ids::CLIENT_LOGON);
+                    let logon =
+                        ProtoClientLogon::decode(request.body, config.proto_limits).unwrap();
+                    assert_eq!(
+                        logon
+                            .access_token
+                            .as_ref()
+                            .map(|token| token.expose_secret()),
+                        Some("refresh-token")
+                    );
+                    if !answer {
+                        return;
+                    }
+                    let body = ProtoClientLogonResponse {
+                        eresult: Some(1),
+                        heartbeat_seconds: Some(30),
+                        cell_id: Some(211),
+                        ..ProtoClientLogonResponse::default()
+                    }
+                    .encode(config.proto_limits)
+                    .unwrap();
+                    let response = encode_protobuf_message_with_header(
+                        EMsg::new(message_ids::CLIENT_LOGON_RESPONSE),
+                        &ProtoHeaderFields {
+                            target_job: fields.source_job,
+                            source_job: WireJobId::new(99),
+                            ..ProtoHeaderFields::default()
+                        },
+                        &body,
+                        config.message_limits,
+                    )
+                    .unwrap();
+                    let response = encode_tcp_envelope(&response, config.envelope_limits).unwrap();
+                    stream.write_all(&response).await.unwrap();
+                }
+            }
+
+            let config = CmClientConfig::default();
+            let dropping = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dropping_address = dropping.local_addr().unwrap();
+            let dropped = tokio::spawn(serve_token_logon(dropping, config, false));
+            let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let answering_address = answering.local_addr().unwrap();
+            let answered = tokio::spawn(serve_token_logon(answering, config, true));
+
+            let preferred = CmEndpoint::new(
+                dropping_address.ip().to_string(),
+                dropping_address.port(),
+                CmTransport::Tcp,
+            )
+            .unwrap();
+            let fallback = CmEndpoint::new(
+                answering_address.ip().to_string(),
+                answering_address.port(),
+                CmTransport::Tcp,
+            )
+            .unwrap();
+            let discovery = CmDiscovery::new(
+                vec![
+                    DiscoveryCandidate::new(preferred, 0),
+                    DiscoveryCandidate::new(fallback, 1),
+                ],
+                3,
+            )
+            .unwrap();
+            let channel = AsyncTcpChannel::new(AsyncTcpChannelConfig::default()).unwrap();
+            let provider = Arc::new(
+                AccountSessionProvider::new(
+                    channel,
+                    config,
+                    discovery,
+                    DiscoveryConnectPolicy::default(),
+                    AccountSessionConfig {
+                        protocol_version: 65_581,
+                        event_capacity: 16,
+                        machine_id: None,
+                        cell_id: Some(211),
+                        heartbeat_policy: None,
+                    },
+                    Arc::new(InMemoryAccountPasswordProvider::new(SecretText::new(
+                        "unused-password".to_owned(),
+                    ))),
+                )
+                .unwrap(),
+            );
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default().with_session_provider(provider.clone()),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let session = engine.session();
+
+            // The preferred candidate drops the logon; the restore is answered by the next one instead of
+            // being reported as a rejected credential, and the dropped candidate is put on cooldown so the
+            // retry cannot simply pick it again.
+            session
+                .restore_session("account-name", SecretText::new("refresh-token".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+
+            answered.await.unwrap();
+            dropped.await.unwrap();
+        });
+    }
+
+    #[test]
     fn account_restore_switches_accounts_and_clears_a_rejected_token() {
         runtime().block_on(async {
             use sc_protocol::{

@@ -266,6 +266,14 @@ fn challenge_ordinal(challenge: &AuthenticationChallenge) -> u32 {
 
 fn failure_ordinal(error: &ContentError) -> u64 {
     match error {
+        // A connection Steam closed, dropped, or left silent is the transport class, not a rejected
+        // credential. The host keys its one live-candidate retry on that class, so reporting an interrupted
+        // logon as `AUTHENTICATION_FAILED` is what left the device retrying nothing after a CM hung up.
+        ContentError::Session(SessionError::AuthenticationFailure { cause, .. })
+            if cause.is_transport() =>
+        {
+            session_failure::NETWORK
+        }
         ContentError::Session(SessionError::AuthenticationFailure { .. }) => {
             session_failure::AUTHENTICATION_FAILED
         }
@@ -1126,6 +1134,30 @@ mod tests {
     };
     use sc_runtime::EventBus;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_interrupted_logon_is_the_network_class_and_a_refused_token_is_not() {
+        // Both arrive as the same `SessionError` variant, and they need opposite answers: a token Steam
+        // refused is final until the host obtains a new one, while a connection the CM closed is what the
+        // host's one live-candidate retry is for. Reporting the drop as `AUTHENTICATION_FAILED` is what left
+        // the device retrying nothing after the CM hung up on the token logon.
+        let dropped = ContentError::Session(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteClosed,
+            result: None,
+        });
+        assert_eq!(failure_ordinal(&dropped), session_failure::NETWORK);
+
+        let refused = ContentError::Session(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(5),
+        });
+        assert_eq!(
+            failure_ordinal(&refused),
+            session_failure::AUTHENTICATION_FAILED
+        );
+    }
 
     /// A synthetic provider: it publishes the same typed events the real providers do, so the ABI surface
     /// can be verified without a CM connection.

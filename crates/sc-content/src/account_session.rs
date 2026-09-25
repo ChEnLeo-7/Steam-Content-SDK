@@ -9,7 +9,7 @@ use sc_protocol::{
     encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
     AsyncHeartbeatDecision, AsyncTcpChannelError, AsyncTcpLinkError, AuthSessionGuardType,
     AuthTokenPlatformType, AuthenticationDeviceDetails, BeginAuthSessionViaCredentialsRequest,
-    CmClientConfig, CmClientCounters, CmDiscovery, DiscoveryConnectPolicy,
+    CmClientConfig, CmClientCounters, CmDiscovery, DiscoveryConnectPolicy, DiscoveryFailure,
     PicsProductInfoDiagnostics, PollAuthSessionStatusRequest,
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
     ProtoCommunityPostCommentToThreadRequest, ProtoCommunityPostCommentToThreadResponse,
@@ -65,6 +65,13 @@ pub struct AccountSessionConfig {
 
 /// Receive rounds the empty-request probe may consume before reporting a capped, weaker negative.
 const PICS_EMPTY_REQUEST_MAX_ROUNDS: u32 = 16;
+
+/// Access-token logon attempts one restore or reconnect may spend on separate CM candidates.
+///
+/// A candidate that accepts the connection and then drops it is worth another endpoint, which is what the
+/// reference does by reconnecting; a longer walk than this would turn one restore into a scan of the whole
+/// directory for what is usually a single unhealthy candidate.
+const MAX_TOKEN_LOGON_ATTEMPTS: u32 = 3;
 
 /// The result of sending a PICS ProductInfo request with an empty body.
 ///
@@ -3617,22 +3624,69 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         *self.identity.lock().await = None;
         self.transition(ConnectionState::Disconnected);
         self.transition(ConnectionState::Connecting);
-        let mut discovery = self.discovery.lock().await;
-        if let Err(error) = client
-            .connect_with_discovery_at(
-                &mut discovery,
-                self.connect_policy,
-                self.started_at.elapsed(),
-            )
+        self.connect_and_complete_token_logon(&mut client, account_name, token)
             .await
-        {
-            drop(discovery);
-            self.transition(ConnectionState::Disconnected);
-            return Err(Self::map_connect_error(error));
+    }
+
+    /// Connects and completes one access-token logon, trying another candidate when the CM drops the attempt.
+    ///
+    /// A candidate that accepts the connection and then closes it - or goes silent - during the logon is the
+    /// one failure the reference answers by reconnecting rather than by reporting a rejected credential
+    /// (DepotDownloader reconnects on a dropped link and on `TryAnotherCM`). The candidate is recorded as a
+    /// connection reset before the next attempt, which puts it on cooldown so the retry is against a different
+    /// endpoint rather than the same one. Every other failure is returned as it is, and the attempts are
+    /// bounded by the connect policy's own candidate count.
+    async fn connect_and_complete_token_logon(
+        &self,
+        client: &mut AsyncCmClient<C>,
+        account_name: &str,
+        token: SecretText,
+    ) -> Result<(), SessionError> {
+        let max_attempts = self
+            .connect_policy
+            .max_attempts
+            .clamp(1, MAX_TOKEN_LOGON_ATTEMPTS);
+        let mut attempt = 0_u32;
+        loop {
+            attempt = attempt.saturating_add(1);
+            self.transition(ConnectionState::Connecting);
+            let candidate = {
+                let mut discovery = self.discovery.lock().await;
+                match client
+                    .connect_with_discovery_at(
+                        &mut discovery,
+                        self.connect_policy,
+                        self.started_at.elapsed(),
+                    )
+                    .await
+                {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        self.transition(ConnectionState::Disconnected);
+                        return Err(Self::map_connect_error(error));
+                    }
+                }
+            };
+            match self
+                .complete_token_logon(client, account_name, token.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if attempt >= max_attempts || !is_transport_auth_failure(&error) {
+                        return Err(error);
+                    }
+                    // The bookkeeping failure is not the attempt's outcome: the retry is still the right
+                    // answer, and the next pass simply sees the candidate as healthy.
+                    let mut discovery = self.discovery.lock().await;
+                    let _ = discovery.record_failure_at(
+                        candidate.endpoint(),
+                        DiscoveryFailure::ConnectionReset,
+                        self.started_at.elapsed(),
+                    );
+                }
+            }
         }
-        drop(discovery);
-        self.complete_token_logon(&mut client, account_name, token)
-            .await
     }
 
     /// Performs one host-scheduled maintenance step.
@@ -3810,21 +3864,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         };
 
         self.transition(ConnectionState::Connecting);
-        let mut discovery = self.discovery.lock().await;
-        if let Err(error) = client
-            .connect_with_discovery_at(
-                &mut discovery,
-                self.connect_policy,
-                self.started_at.elapsed(),
-            )
-            .await
-        {
-            drop(discovery);
-            self.transition(ConnectionState::Disconnected);
-            return Err(Self::map_connect_error(error));
-        }
-        drop(discovery);
-        self.complete_token_logon(&mut client, &account_name, token)
+        self.connect_and_complete_token_logon(&mut client, &account_name, token)
             .await?;
         Ok(ReconnectOutcome {
             replayable_requests: disposition.replayable.len(),
@@ -3900,6 +3940,14 @@ fn authentication_failure(
         cause,
         result,
     }
+}
+
+/// Returns whether an authentication failure is an interrupted connection rather than a refused credential.
+fn is_transport_auth_failure(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::AuthenticationFailure { cause, .. } if cause.is_transport()
+    )
 }
 
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> SessionProvider
