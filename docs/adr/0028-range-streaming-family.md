@@ -79,3 +79,13 @@ resolution per identity with the download arm through `CachedResolver` (ADR 0026
 per operation"), so the Manifest Request Code is asked for once instead of three times. `sc_stream_open`
 itself is unchanged: a host still hands in an App, depot, manifest, and in-manifest path, and still receives a
 handle that carries no key, token, or URL.
+
+## Device reading 2026-09-25: a real depot file, streamed
+
+The remaining input this family's evidence asked for has been read. On AAR 0.1.41 + application `28e9279`, a
+video Workshop item's play affordance opened a stream over its in-manifest file and ExoPlayer played it:
+`SteamVideoStream: playback served by=steam-content-sdk app=431960 depot=431960`, the player reporting
+`00:15 / 00:30`, a seek that advanced the picture, and a clean release on leaving the screen. Two shape rules
+had to agree with the decoder before that line was reachable: the stream orders a file's chunks by offset
+(a live manifest lists them as a rotation), and the plane opens the **decoding** source for this arm while the
+download arm gets the encoded one. Both are recorded in `progress.md` §CD5g.
