@@ -3000,3 +3000,58 @@ blank-account individual id when no account id is known.
 Not yet read on the device: whether that header alone is what Steam wanted. The next build carries it, and because
 a store already holds a token minted on 0.1.29, the reading needs no operator action at all - a cold start and a
 `credential_load` line are enough.
+
+## CD4c: The First Complete Device Download (2026-09-25)
+
+The session restore and the whole content path now run through this SDK on the device. The item used for every
+reading is a real Workshop wallpaper (`3799142774`, "Rhine Lab", 43.8 MB, consumer app 431960), and the run that
+succeeded is SDK `0.1.34` (AAR `2726946507a840c34b845eae16267a7096275e4721e715d6f7e996c1fc8d02cc`) with
+application HEAD `bd8a2cb`. The application's download list shows the item under *completed*, and the task's own
+worker returned `SUCCESS` - the download, its publication, and the app's post-download step all finished.
+
+The chain, each step fixed only after the device named it:
+
+1. **`attempt failure class=3 stage=restore ... cause=RemoteClosed (result=None)`** (SDK `0.1.29`). The store held
+   a token (`credential_load present=true non_empty=true length_class=long`), the classification fix reported the
+   dropped connection as the transport class, and the app's one live-candidate retry ran
+   (`restore_retry_live_candidates`, `source=live retry=true`) - and was dropped the same way. `9c85be4` also
+   retries another CM inside one attempt, which a two-candidate loopback test pins.
+2. **A freshly minted token refused with `result=Some(5)` nineteen seconds later** - and still refused after
+   twelve minutes of no live session, which retired the "the session has not been released yet" reading. The
+   on-device `credential_roundtrip match=true` proved the app's store returns the token byte for byte, and the
+   live harness (`session-abi-restore-token`, added here) showed Steam *answers* a token it refuses - a synthetic
+   JWT of 41, 230, 723 or 1990 bytes got `result=Some(5)` over both Steam3/TCP and WebSocket, never a closed
+   connection. The one field that differed between the logon that authenticates and the restore that did not was
+   the common header's SteamID, which `0546e2c` now always sets (`0.1.30`, lib `f3c73736`). Two cold starts then
+   restored without any password (`phase_signed_in`, `credential_roundtrip match=true unchanged=true`).
+3. **`invalid download plan: chunk layout is not contiguous`** (`0.1.31`, `a9f88b6`). The decode preflight
+   accepts a file whose chunks are listed in another order and says so in its own comment
+   (`sc-depot/src/lib.rs:1008-1011`); the plan alone still required array order. Coverage is now checked the way
+   the preflight checks it, and the listing order is only the fetch sequence.
+4. **`content corrupted: encoded size is 46356, expected 46416`** (`0.1.32`, `6519021`). The engine decodes what a
+   source hands it - `ChunkSource` is documented as "a source of encoded payloads" - but the composed factory
+   handed it a `DecodingCdnSource`, which returns decoded bytes because `sc_stream::ChunkReader` is documented as
+   "a source of decoded bytes". `EncodedCdnSource` is the download half of that split, and the adapter that let
+   the two be crossed is gone.
+5. **`content corrupted: decoded size is 46416, expected 46356`** (`0.1.33`, `7995c24`). `decode_chunk_auto`
+   decrypts before it sniffs compression, so an undecrypted payload matches no magic and falls through to the
+   stored path. The depot key is a field on `DownloadRequest` with a builder that nothing called: every composed
+   download ran with `decode_key: None`.
+6. **`download committed 108 of 886 files before publication stopped: storage path is unsafe`** (`0.1.34`,
+   `fb3043d`). A real manifest states one entry per directory beside one per file (`EDepotFileFlag::Directory`,
+   64); the run published every entry, so the directory's own entry met the directory its files had already
+   created. The reference filters exactly these entries (`SteamContentDownloader.kt:393,412,432,501`), and so
+   does this SDK's own file-list selection (`SteamContentSdkVideoFileSelection.kt:18`) - only the download engine
+   did not. A unit test reproduces the device failure as
+   `PartialCommit { published_files: 2, total_files: 3, file_index: 2, cause: UnsafePath }` when the filter is
+   removed, and `PartialCommit` now names that index because "storage path is unsafe" without one cannot say
+   which of 886 entries met the conflict.
+
+Revision trail for this leg: AAR `0.1.29` through `0.1.34` (publish hashes `a5b54b1a`, `24f4fc01`, `18b7fa01`,
+`a1977463`, `9813f971`, `27269465`), application pins `35a6127`, `143c82f`, `b80e71d`, `de659dc`, `52ed862`,
+`bd8a2cb`, plus the diagnostics `8d23de4` and `61655ae` and the logon pairing `2acb280`.
+
+**What this does not yet claim.** The three temporary `wallhub.useSdk*` flags are still in `gradle.properties`;
+the Workshop *reads* still resolve to kSteam in the graph, so `SteamContentSdkWorkshopRepository` remains
+unbound; the range-stream arm has not been read on the device; and the kSteam deletion rows stand as the
+checklist records them.
