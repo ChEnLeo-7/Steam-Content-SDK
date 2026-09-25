@@ -13,7 +13,10 @@
 //! Every field reports the source it came from, which for a published-file read is the unified-message
 //! service.
 
-use sc_protocol::{ProtoCommunityComment, ProtoPublishedFileChild, ProtoPublishedFileDetails};
+use sc_protocol::{
+    ProtoCommunityComment, ProtoPublishedFileChild, ProtoPublishedFileDetails,
+    ProtoPublishedFileTag,
+};
 use sc_types::{ManifestId, Utf8Text, WorkshopId};
 use sc_workshop::{
     AccountId, CommentId, DataSource, Degradation, DegradationReason, Field, SourceReport, Sourced,
@@ -39,17 +42,22 @@ fn present<T>(value: Option<T>) -> Field<T> {
 ///
 /// One entry this build refuses makes the whole list unavailable: a list with a hole in it is not the item's
 /// tag list, and reporting the surviving entries as the list would be a quiet half-truth. Nothing is carried
-/// from a refused entry, so a tag with a control character never reaches a caller.
-fn tags(values: &[String]) -> Field<Vec<WorkshopTag>> {
+/// from a refused entry, so a tag with a control character never reaches a caller. A record the service sent
+/// without its own text is refused the same way, because an absent text is not a tag.
+fn tags(values: &[ProtoPublishedFileTag]) -> Field<Vec<WorkshopTag>> {
     if values.is_empty() {
         return Field::Unknown { source: SOURCE };
     }
     let mut accepted = Vec::with_capacity(values.len());
     let mut refused = false;
     for value in values {
-        match WorkshopTag::new(value.clone()) {
-            Ok(tag) => accepted.push(tag),
-            Err(_) => refused = true,
+        match value
+            .tag
+            .as_deref()
+            .map(|text| WorkshopTag::new(text.to_owned()))
+        {
+            Some(Ok(tag)) => accepted.push(tag),
+            _ => refused = true,
         }
     }
     if refused {
@@ -244,7 +252,14 @@ mod tests {
             time_created: 1_700_000_000,
             time_updated: 1_700_000_100,
             file_type: 9,
-            tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
+            tags: vec![
+                ProtoPublishedFileTag {
+                    tag: Some("Synthetic".to_owned()),
+                },
+                ProtoPublishedFileTag {
+                    tag: Some("Scene".to_owned()),
+                },
+            ],
             views: 4_242,
             subscriptions: 12,
             favorited: 3,
@@ -374,7 +389,14 @@ mod tests {
     #[test]
     fn a_tag_list_with_one_unusable_entry_is_unavailable_rather_than_partial() {
         let mut item = item();
-        item.tags = vec!["Synthetic".to_owned(), "bad\ntag".to_owned()];
+        item.tags = vec![
+            ProtoPublishedFileTag {
+                tag: Some("Synthetic".to_owned()),
+            },
+            ProtoPublishedFileTag {
+                tag: Some("bad\ntag".to_owned()),
+            },
+        ];
         let mapped = summary_from_published_file(&item);
         assert!(
             mapped.value.tags.is_unknown(),
@@ -383,9 +405,18 @@ mod tests {
         assert_eq!(mapped.report.degraded.len(), 1);
 
         // A list in which nothing was usable is unknown too, and an all-usable list is a value.
-        item.tags = vec!["bad\ntag".to_owned()];
+        item.tags = vec![ProtoPublishedFileTag {
+            tag: Some("bad\ntag".to_owned()),
+        }];
         assert!(summary_from_published_file(&item).value.tags.is_unknown());
-        item.tags = vec!["Synthetic".to_owned(), "Scene".to_owned()];
+        item.tags = vec![
+            ProtoPublishedFileTag {
+                tag: Some("Synthetic".to_owned()),
+            },
+            ProtoPublishedFileTag {
+                tag: Some("Scene".to_owned()),
+            },
+        ];
         match &summary_from_published_file(&item).value.tags {
             Field::Value { value, .. } => assert_eq!(value.len(), 2),
             other => panic!("expected both usable tags, got {other:?}"),

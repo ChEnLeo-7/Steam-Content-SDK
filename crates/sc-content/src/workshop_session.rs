@@ -963,6 +963,7 @@ fn ensure_success(item: &ProtoPublishedFileDetails) -> WorkshopResult<()> {
 mod tests {
     use super::*;
     use sc_protocol::ProtoCommunityComment;
+    use sc_protocol::ProtoPublishedFileTag as ProtoPublishedFileTagRow;
     use sc_types::Utf8Text;
     use sc_workshop::{AccountId, CommentId};
     use std::sync::Mutex;
@@ -1206,7 +1207,9 @@ mod tests {
             time_updated: 1_700_000_100,
             subscriptions: 12,
             favorited: 3,
-            tags: vec!["Synthetic".to_owned()],
+            tags: vec![ProtoPublishedFileTagRow {
+                tag: Some("Synthetic".to_owned()),
+            }],
             ..ProtoPublishedFileDetails::default()
         }
     }

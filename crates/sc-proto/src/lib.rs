@@ -50,7 +50,7 @@ pub use published_file::{
     PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
     PublishedFileGetUserFilesRequest, PublishedFileGetUserFilesResponse,
     PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse, PublishedFileResultFields,
-    PublishedFileSubscribeRequest, PublishedFileUserFilesType,
+    PublishedFileSubscribeRequest, PublishedFileTag, PublishedFileUserFilesType,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,

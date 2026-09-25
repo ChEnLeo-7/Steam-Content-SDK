@@ -3298,3 +3298,47 @@ Offline evidence, and the readings it comes from:
 
 Not yet read on the device: whether the scoped personal page now carries tags (and the Library's video play
 action), whether the CM detail read is now stable, and the Range arm itself. Those are the next device round.
+
+### CD5e: The Tag Field Was Never Decoded (2026-09-25, AAR 0.1.38)
+
+The App-scoped personal read reached the device (`AAR 0.1.37` + application `facccbb`) and the tags were
+**still** empty: `workshop page rows=16 collection=FAVORITES first-id=2905017768 first-type=UNKNOWN
+first-size=651461388 first-tags=[]`. So the App scope was necessary but not sufficient, and the tag-less page
+has a second, independent cause - one that has been in the SDK since the published-file codec was written.
+
+`PublishedFileDetails.tags` is **field 52, a repeated record**, not a repeated string. The locked schema
+closure says so:
+
+* `target/schema-inputs/SteamTracking-Protobufs/5f5b3a1.../steam/steammessages_publishedfile.steamclient.proto`:
+  `repeated .PublishedFileDetails.Tag tags = 52;` with `message Tag { optional string tag = 1; optional bool
+  adminonly = 2; optional string display_name = 3; }`;
+* the removed Android path read it the same way - `UnifiedWorkshopBrowse.kt` (at `6347a30^`) mapped
+  `tags.mapNotNull { tag -> tag.tag }`, i.e. a record with its own text field, against the live service.
+
+The SDK's codec read field 52 with `read_string`, so each element was the record's own bytes - for
+`Tag { tag: "Scene" }` that is `\n\u{5}Scene`. `read_string` is a wire-type and UTF-8 check, so nothing failed
+there; the value travelled on and `WorkshopTag::new` refused it, because it rejects any control character. One
+refused entry makes the whole tag field `Unknown` by decision, so every tag list arrived empty while the
+service had sent it.
+
+The reading that had already recorded this without naming it: the live harness prints
+`SC_WORKSHOP_FACADE item_id=1513497429 ... tags_present=false` (progress.md, "The published-file service
+answers"), for a `GetDetails` that asked `include_tags = true`. The fix is one record type:
+
+* `sc-proto` gains `PublishedFileTag` (`PublishedFileDetails.Tag`, text at field 1) and `tags` becomes
+  `Vec<PublishedFileTag>`, encoded and decoded as a nested message through the generated
+  `published_file_details_tag` constants;
+* `sc-content`'s `tags()` reads each record's own text; a record without one is refused exactly as an
+  unusable text is, so the whole-list rule is unchanged;
+* `sc-proto::tests::a_tag_travels_as_its_own_record_and_carries_its_text` pins the wire form itself - field 52
+  key `0xa2 0x03`, length, then field 1 - rather than this codec's own output, and
+  `field_numbers_come_from_the_generated_descriptor_table` now also pins `details::TAGS = 52` and
+  `details_tag::{TAG, ADMINONLY, DISPLAY_NAME} = {1, 2, 3}`.
+
+No ABI change: no signature, ordinal, or struct moved, so the ABI minor stays 22 and the preview AAR becomes
+0.1.38. What this should restore on the device: a personal row's own tags (and with them the Library badge and
+the video play action that gates the Range arm), and the same tags on a search row.
+
+Still open, and now with a way to see it: the CM detail read answered "Steam CM did not return this Workshop
+item" again on this build. That path is a record-level absence or refusal, not a tag decode, so the next
+reading names the SDK's own typed failure - the adapter now logs the message it used to swallow.

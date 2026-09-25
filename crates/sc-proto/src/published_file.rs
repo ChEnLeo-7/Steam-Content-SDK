@@ -19,7 +19,7 @@ use crate::generated::authentication::{
     cpublished_file_query_files_response as query_files_response,
     cpublished_file_subscribe_request as subscribe_request,
     epublished_file_query_type as query_type, published_file_details as details,
-    published_file_details_child as details_child,
+    published_file_details_child as details_child, published_file_details_tag as details_tag,
 };
 use crate::{
     push_bool, push_fixed64, push_i32, push_message, push_string, push_u32, push_u64, read_bool,
@@ -178,6 +178,40 @@ impl ProtoMessage for PublishedFileChild {
     }
 }
 
+/// One tag as `PublishedFileDetails.Tag` states it, bounded to the field this SDK consumes.
+///
+/// The locked schema nests the text: field 52 of an item is a repeated record whose own field 1 is the tag
+/// string, so an item's tag list is a list of records rather than a list of strings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileTag {
+    /// The tag's own text, when the service reports it.
+    pub tag: Option<String>,
+}
+
+impl ProtoMessage for PublishedFileTag {
+    const FULL_NAME: &'static str = "PublishedFileDetails.Tag";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if let Some(tag) = &self.tag {
+            push_string(&mut output, details_tag::TAG, tag, limits)?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut tag = Self::default();
+        while let Some(field) = reader.next()? {
+            if field.number == details_tag::TAG {
+                tag.tag = Some(read_string(field)?);
+            }
+        }
+        Ok(tag)
+    }
+}
+
 /// One Workshop item as the published-file service reports it, bounded to the fields this SDK consumes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileDetails {
@@ -220,7 +254,12 @@ pub struct PublishedFileDetails {
     /// not name.
     pub file_type: u32,
     /// The item's tags, when the service reports them.
-    pub tags: Vec<String>,
+    ///
+    /// The schema nests each one: this is field 52's record list, whose own field 1 carries the text. Reading
+    /// the field as a list of strings instead would hand every consumer the record's own bytes - a value the
+    /// Workshop seam refuses as a control-character tag, which is how a live details read reported every tag
+    /// absent while the service had sent them.
+    pub tags: Vec<PublishedFileTag>,
     /// The item's visibility.
     pub visibility: u32,
     /// Whether the item is banned.
@@ -306,7 +345,7 @@ impl ProtoMessage for PublishedFileDetails {
         }
         repeated_count(self.tags.len(), limits)?;
         for tag in &self.tags {
-            push_string(&mut output, details::TAGS, tag, limits)?;
+            push_message(&mut output, details::TAGS, tag, limits)?;
         }
         if self.banned {
             push_bool(&mut output, details::BANNED, true, limits)?;
@@ -360,7 +399,7 @@ impl ProtoMessage for PublishedFileDetails {
                 details::FILE_TYPE => item.file_type = read_u32(field)?,
                 details::TAGS => {
                     reserve_repeated(&mut item.tags, limits)?;
-                    item.tags.push(read_string(field)?);
+                    item.tags.push(read_nested(field, limits)?);
                 }
                 details::CHILDREN => {
                     reserve_repeated(&mut item.children, limits)?;
@@ -1153,7 +1192,14 @@ mod tests {
             time_created: 1_700_000_000,
             time_updated: 1_700_000_100,
             file_type: 9,
-            tags: vec!["Synthetic".to_owned(), "Scene".to_owned()],
+            tags: vec![
+                PublishedFileTag {
+                    tag: Some("Synthetic".to_owned()),
+                },
+                PublishedFileTag {
+                    tag: Some("Scene".to_owned()),
+                },
+            ],
             visibility: 0,
             banned: false,
             views: 4_242,
@@ -1452,6 +1498,12 @@ mod tests {
         assert_eq!(details_child::PUBLISHEDFILEID, 1);
         assert_eq!(details_child::SORTORDER, 2);
         assert_eq!(details_child::FILE_TYPE, 3);
+        // The item's tag list is field 52, and each element is its own record whose text is that record's
+        // field 1 - not a bare string on the item.
+        assert_eq!(details::TAGS, 52);
+        assert_eq!(details_tag::TAG, 1);
+        assert_eq!(details_tag::ADMINONLY, 2);
+        assert_eq!(details_tag::DISPLAY_NAME, 3);
         // The three rankings the seam completes map to generated members, never to written numbers.
         assert_eq!(QUERY_TYPE_RANKED_BY_VOTES_UP, 11);
         assert_eq!(
@@ -1459,5 +1511,52 @@ mod tests {
             4
         );
         assert_eq!(QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE, 5);
+    }
+
+    /// The item's tag list is a list of records, and the wire form is pinned to the bytes a service sends
+    /// rather than to this codec's own output.
+    ///
+    /// Reading field 52 as a bare string - which this codec did - hands every consumer the nested record's own
+    /// bytes (`\n\u{5}Scene` for `Tag { tag: "Scene" }`), and the Workshop seam refuses a control character as
+    /// a tag, so the whole list collapsed to "absent" while the service had sent it. A live details read
+    /// reports exactly that: `SC_WORKSHOP_FACADE ... tags_present=false`.
+    #[test]
+    fn a_tag_travels_as_its_own_record_and_carries_its_text() {
+        let tag = PublishedFileTag {
+            tag: Some("Scene".to_owned()),
+        };
+        let mut wire = Vec::new();
+        push_message(&mut wire, details::TAGS, &tag, limits()).expect("wire");
+        // Field 52, length-delimited: key `(52 << 3) | 2` = 418 = `0xa2 0x03`, length 7, then the record's
+        // own field 1 (`0x0a`), length 5, and the text.
+        assert_eq!(
+            wire,
+            vec![0xa2, 0x03, 0x07, 0x0a, 0x05, b'S', b'c', b'e', b'n', b'e']
+        );
+        let item = PublishedFileDetails {
+            published_file_id: 1_513_497_429,
+            tags: vec![
+                tag,
+                PublishedFileTag {
+                    tag: Some("Video".to_owned()),
+                },
+            ],
+            ..PublishedFileDetails::default()
+        };
+        let encoded = item.encode(limits()).expect("encodes");
+        assert_eq!(
+            PublishedFileDetails::decode(&encoded, limits()).expect("decodes"),
+            item
+        );
+
+        // The text is what a consumer sees, and a record without one reads as absent rather than as an empty
+        // string that could be mistaken for a tag.
+        let bare = PublishedFileTag { tag: None };
+        let encoded = bare.encode(limits()).expect("encodes");
+        assert!(encoded.is_empty());
+        assert_eq!(
+            PublishedFileTag::decode(&encoded, limits()).expect("decodes"),
+            bare
+        );
     }
 }
