@@ -3658,3 +3658,28 @@ way on the same string, so this collection has never been served by either path.
 What the product should show for it is a product decision, not an SDK one: today the profile count and the
 Library tab read as 0 / empty because the caller swallows the failure
 (`feature/profile/ProfileScreen.kt:74` in the Android repository).
+
+### CD5o: The Favourite State Read Is Wrong On The Device (2026-09-27)
+
+The Android build added a line per interaction read, and two items whose collection membership is known
+independently answered:
+
+```text
+I/WallHubSdkWorkshop: workshop interaction id=3774904326 subscribed=SUBSCRIBED     favorited=NOT_FAVORITED subscribed-field=1 favorited-field=1
+I/WallHubSdkWorkshop: workshop interaction id=2905017768 subscribed=NOT_SUBSCRIBED favorited=NOT_FAVORITED subscribed-field=1 favorited-field=1
+```
+
+`favorited-field=1` is the SDK's present-value state, so the SDK did not leave the row `Unknown`: it answered
+"not favourited" for item `2905017768`, which the service itself put first on the account's
+`type = myfavorites` page. The subscription half is correct in both directions
+(`3774904326` is in `mysubscriptions` and reads `SUBSCRIBED`).
+
+`GetAppRelationships` is matched against `FAVORITE_RELATIONSHIP = 1`
+(`crates/sc-content/src/workshop_session.rs:793`), a constant inherited from the deleted product code
+(`crates/sc-proto/src/published_file_relationship.rs:35`) exactly as `myvotes` was, and the locked schema names
+the `relationship` field without enumerating its values
+(`steam/steammessages_publishedfile.steamclient.proto:565`). So the detail screen has been reporting
+"not favourited" for favourited items, and only the write path's own confirmation ever moved the star.
+
+The next step is a diagnostic rather than a guess: the service's raw `(appid, relationship)` pairs for one
+favourited item have to reach the device, since the app cannot see them.
