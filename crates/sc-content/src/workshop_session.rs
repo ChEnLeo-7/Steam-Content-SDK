@@ -146,9 +146,6 @@ fn app_id_for(filter: &sc_workshop::WorkshopFilter) -> WorkshopResult<u32> {
     }
 }
 
-/// The service's `EResult` for a request whose parameters it rejected (`EResult::InvalidParam`).
-const INVALID_PARAM: i32 = 8;
-
 /// Maps one published-file failure onto the seam's error.
 pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
     match error.cause {
@@ -922,43 +919,6 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
             };
             let app_id = app_id_for(&query.filter)?;
             let (page_number, num_per_page) = user_page_numbers(query.page)?;
-            // TEMPORARY PROBE, owner-approved on 2026-09-26: the Voted list is the only personal read Steam
-            // refuses with EResult 8 (`InvalidParam`). The request is byte-identical to the two reads that
-            // answer apart from the selector, and dropping the App scope changed nothing, so the selector's own
-            // spelling is what is left: try the product's spelling and the alternates in order, and take the
-            // first the service accepts. Remove this block and the alternate variants once it has answered.
-            if selector == PublishedFileUserFilesType::Voted {
-                for candidate in [
-                    PublishedFileUserFilesType::Voted,
-                    PublishedFileUserFilesType::VotedAlternativeOne,
-                    PublishedFileUserFilesType::VotedAlternativeTwo,
-                    PublishedFileUserFilesType::VotedAlternativeThree,
-                ] {
-                    match self
-                        .source
-                        .published_file_user_files(
-                            query.account_id.get(),
-                            app_id,
-                            page_number,
-                            num_per_page,
-                            candidate,
-                        )
-                        .await
-                    {
-                        Ok(response) => {
-                            return Ok(self.summary_page_from_items(
-                                &response.published_file_details,
-                                response.total,
-                                query.page,
-                            ));
-                        }
-                        Err(error)
-                            if error.cause == AccountContentProbeCause::RemoteResult
-                                && error.result == Some(INVALID_PARAM) => {}
-                        Err(error) => return Err(workshop_error(error)),
-                    }
-                }
-            }
             let response = self
                 .source
                 .published_file_user_files(
@@ -1167,8 +1127,6 @@ mod tests {
         state_failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         user_file_requests: Mutex<Vec<UserFileRequest>>,
-        /// The selectors a user-files read is refused for, the way the service refused the Voted selector.
-        refuse_selectors: Mutex<Vec<PublishedFileUserFilesType>>,
         favorites: Mutex<Vec<(u64, bool)>>,
         comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
         comment_posts: Mutex<Vec<ProtoCommunityPostCommentToThreadRequest>>,
@@ -1193,7 +1151,7 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
-                refuse_selectors: Mutex::new(Vec::new()),
+
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1214,7 +1172,6 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
-                refuse_selectors: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1356,21 +1313,6 @@ mod tests {
                         num_per_page,
                         selector,
                     });
-                if self
-                    .refuse_selectors
-                    .lock()
-                    .expect("lock")
-                    .contains(&selector)
-                {
-                    return Err(AccountContentProbeError {
-                        stage: crate::AccountContentProbeStage::PublishedFileDetails,
-                        cause: AccountContentProbeCause::RemoteResult,
-                        result: Some(8),
-                        product_info_pages_received: None,
-                        product_info_response_pending: None,
-                        product_info_diagnostics: None,
-                    });
-                }
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(sc_protocol::ProtoPublishedFileGetUserFilesResponse {
@@ -2364,50 +2306,6 @@ mod tests {
         assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
         assert!(!refused.retry.is_automatic());
         assert!(source.user_file_requests.lock().expect("lock").is_empty());
-    }
-
-    #[test]
-    fn the_voted_probe_walks_to_the_selector_the_service_accepts() {
-        // The owner-approved probe: the Voted read tries the product's own spelling and then the alternates,
-        // and a service answer of EResult 8 moves it to the next rather than failing the read. The accepted
-        // spelling, the account, and the App scope are all pinned here.
-        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
-        source.refuse_selectors.lock().expect("lock").extend([
-            PublishedFileUserFilesType::Voted,
-            PublishedFileUserFilesType::VotedAlternativeOne,
-        ]);
-        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
-        let account = AccountId::new(76_561_197_999_999_999);
-        let page = block_on(provider.personal_items(
-            Authorization {
-                account_id: account,
-            },
-            sc_workshop::PersonalQuery {
-                account_id: account,
-                list: sc_workshop::PersonalList::Voted,
-                sort: WorkshopSort::Relevance,
-                filter: sc_workshop::WorkshopFilter {
-                    app_id: Some(sc_types::AppId::new(431_960)),
-                    ..Default::default()
-                },
-                page: PageRequest::new(0, 1).expect("page"),
-            },
-        ))
-        .expect("voted items");
-        assert_eq!(page.value.items.len(), 1);
-        let records = source.user_file_requests.lock().expect("lock").clone();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].selector, PublishedFileUserFilesType::Voted);
-        assert_eq!(
-            records[1].selector,
-            PublishedFileUserFilesType::VotedAlternativeOne
-        );
-        assert_eq!(
-            records[2].selector,
-            PublishedFileUserFilesType::VotedAlternativeTwo,
-            "the read stops at the selector the service accepted"
-        );
-        assert!(records.iter().all(|record| record.app_id == 431_960));
     }
 
     #[test]

@@ -914,12 +914,6 @@ pub enum PublishedFileUserFilesType {
     Subscribed,
     /// The files the account has voted on.
     Voted,
-    /// TEMPORARY probe variants, added 2026-09-26 with owner approval and removed as soon as the probe has
-    /// answered: the service refuses `myvotes` with EResult 8 (`InvalidParam`), so the alternate spellings a
-    /// `GetUserFiles` call could use are tried in order and the first one the service accepts is the fix.
-    VotedAlternativeOne,
-    VotedAlternativeTwo,
-    VotedAlternativeThree,
 }
 
 impl PublishedFileUserFilesType {
@@ -930,9 +924,6 @@ impl PublishedFileUserFilesType {
             Self::Favorited => "myfavorites",
             Self::Subscribed => "mysubscriptions",
             Self::Voted => "myvotes",
-            Self::VotedAlternativeOne => "voted",
-            Self::VotedAlternativeTwo => "myvoted",
-            Self::VotedAlternativeThree => "myvotedfiles",
         }
     }
 }

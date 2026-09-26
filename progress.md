@@ -3630,3 +3630,31 @@ collection was a flattened message over a working request (CD5k), and the three 
 service's own result code are now readable (CD5i, CD5l). The remaining failure is Steam refusing a selector
 that does not exist, which no client-side change can repair - the product decision is whether to probe for a
 different string or to state the list's unavailability honestly.
+
+### CD5n: The Selector Strings Are Refuted Too, And The Probe Is Gone (2026-09-26)
+
+The owner-approved probe (`0.1.50`, then `0.1.51`) removed the last two hypotheses, one build each:
+
+- **The App scope is not the refused parameter.** An unscoped `GetUserFiles` read for the Voted list - no
+  `appid` field at all - was refused with the same `EResult 8`, and the App-scoped read behind it failed the
+  same way. `0.1.50`'s device line: `access_denied: the service refused the request (service result 8)`.
+- **No spelling of the selector is accepted.** `0.1.51` walked `myvotes`, `voted`, `myvoted`, and
+  `myvotedfiles` in order, each with everything else identical, and the service refused every one with
+  `EResult 8`; the read then fell through to the product's own selector and reported the same code.
+
+The probe is therefore removed and the tree is back to the plain read: `PublishedFileUserFilesType` has its four
+reviewed variants again, `personal_items` sends the one selector, and the temporary source knob and test are
+gone. What stays is everything that turned this from an unreadable failure into a verdict - the named local
+causes (CD5i), the typed seam that lets them reach the host (CD5k), the service's own result code (CD5l), and
+the byte-level proof that the three personal reads differ only in the selector
+(`the_three_personal_selectors_differ_in_nothing_but_the_selector`, `crates/sc-proto/src/published_file.rs`).
+
+**Verdict**: within the approved published-file closure there is no request that lists the files an account
+voted on. `GetUserFiles` accepts `myfiles`, `myfavorites`, and `mysubscriptions`; every candidate for votes is
+`InvalidParam`; `QueryFiles` has no voter filter; `GetUserVoteSummary` only answers about ids the caller already
+holds; and Steam's own community page for an App's Workshop has no votes tab. The old backend failed the same
+way on the same string, so this collection has never been served by either path.
+
+What the product should show for it is a product decision, not an SDK one: today the profile count and the
+Library tab read as 0 / empty because the caller swallows the failure
+(`feature/profile/ProfileScreen.kt:74` in the Android repository).
