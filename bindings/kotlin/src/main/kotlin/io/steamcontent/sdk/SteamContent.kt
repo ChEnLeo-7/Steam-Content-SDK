@@ -448,6 +448,13 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val createdBefore: Long = 0L,
         /** The language the service should answer text in, or zero for the service's own default. */
         val language: Int = 0,
+        /**
+         * Tag groups, of which an item must satisfy at least one tag per group.
+         *
+         * A group is a list of alternatives - "one of these genres" - which is what a discover route means,
+         * rather than the "all of these" [tags] means. An empty inner list names no group and is skipped.
+         */
+        val tagGroups: List<List<String>> = emptyList(),
     )
 
     /** A request for one author's published items; [authorId] is the account whose profile is open. */
@@ -614,6 +621,10 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                 request.createdAfter,
                 request.createdBefore,
                 request.language,
+                request.tagGroups
+                    .map { group -> group.map { tag -> tag.toByteArray(Charsets.UTF_8) }.toTypedArray() }
+                    .toTypedArray()
+                    .takeIf { groups -> groups.any { it.isNotEmpty() } },
             )
         check(handle > 0L) { "the native workshop search produced no handle" }
         return WorkshopPage(handle, comments = false)
@@ -1837,6 +1848,7 @@ internal object NativeBindings {
         createdAfter: Long,
         createdBefore: Long,
         language: Int,
+        tagGroups: Array<Array<ByteArray>>?,
     ): Long
     @JvmSynthetic external fun workshopAuthorItems(
         engine: Long,

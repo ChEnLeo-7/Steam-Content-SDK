@@ -405,14 +405,82 @@ static int copy_tags(JNIEnv* env, jobjectArray tags, jobjectArray excluded_tags,
   return 1;
 }
 
+/* Builds the tag-group table a search request borrows. Every group's tags live in one flat table the groups
+   point into, so the whole set is freed in one pass; a group is an alternative list, so its entries always ask
+   for their tag rather than excluding it. */
+static int copy_tag_groups(JNIEnv* env, jobjectArray groups, sc_workshop_tag_group** out_groups,
+                           sc_workshop_search_tag** out_tags, uint8_t*** out_values,
+                           uint32_t* out_group_count, uint32_t* out_tag_count) {
+  *out_groups = NULL;
+  *out_tags = NULL;
+  *out_values = NULL;
+  *out_group_count = 0;
+  *out_tag_count = 0;
+  if (groups == NULL) return 1;
+  jsize group_count = (*env)->GetArrayLength(env, groups);
+  if (group_count <= 0) return 1;
+  uint32_t total_tags = 0;
+  for (jsize index = 0; index < group_count; index++) {
+    jobjectArray group = (jobjectArray)(*env)->GetObjectArrayElement(env, groups, index);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    if (group == NULL) continue;
+    jsize size = (*env)->GetArrayLength(env, group);
+    if (size > 0) total_tags += (uint32_t)size;
+    (*env)->DeleteLocalRef(env, group);
+  }
+  sc_workshop_tag_group* table = calloc((size_t)group_count, sizeof(*table));
+  sc_workshop_search_tag* tags = NULL;
+  uint8_t** values = NULL;
+  if (total_tags > 0) {
+    tags = calloc((size_t)total_tags, sizeof(*tags));
+    values = calloc((size_t)total_tags, sizeof(*values));
+  }
+  if (table == NULL || (total_tags > 0 && (tags == NULL || values == NULL))) {
+    free(table);
+    free(tags);
+    free(values);
+    throw_exception(env, "java/lang/OutOfMemoryError", "workshop tag groups");
+    return 0;
+  }
+  *out_groups = table;
+  *out_tags = tags;
+  *out_values = values;
+  *out_group_count = (uint32_t)group_count;
+  *out_tag_count = total_tags;
+  uint32_t offset = 0;
+  for (jsize index = 0; index < group_count; index++) {
+    jobjectArray group = (jobjectArray)(*env)->GetObjectArrayElement(env, groups, index);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    uint32_t written = 0;
+    if (group != NULL) {
+      if (!copy_tag_array(env, group, 0, tags, values, offset, &written)) return 0;
+      (*env)->DeleteLocalRef(env, group);
+    }
+    table[index].struct_size = (uint32_t)sizeof(sc_workshop_tag_group);
+    table[index].tags = (written == 0) ? NULL : (tags + offset);
+    table[index].tag_count = written;
+    offset += written;
+  }
+  return 1;
+}
+
 /* Releases everything the search inputs allocated, including a partially built request: every output is
    initialised before the loop that can fail, so one call covers the success and the failure path. */
 static void release_search_inputs(uint32_t* ordinals, jbyte* text, sc_workshop_search_tag* table,
-                                  uint8_t** tag_values, uint32_t tag_count) {
+                                  uint8_t** tag_values, uint32_t tag_count,
+                                  sc_workshop_tag_group* groups,
+                                  sc_workshop_search_tag* group_tags, uint8_t** group_values,
+                                  uint32_t group_tag_count) {
   if (tag_values != NULL) {
     for (uint32_t index = 0; index < tag_count; index++) free(tag_values[index]);
     free(tag_values);
   }
+  if (group_values != NULL) {
+    for (uint32_t index = 0; index < group_tag_count; index++) free(group_values[index]);
+    free(group_values);
+  }
+  free(group_tags);
+  free(groups);
   free(table);
   free(text);
   free(ordinals);
@@ -671,7 +739,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     JNIEnv* env, jobject instance, jlong engine, jlong app_id, jint sort, jint trend_window,
     jint page_size, jint page_offset, jintArray content_types, jbyteArray query_text,
     jobjectArray tags, jobjectArray excluded_tags, jlong created_after, jlong created_before,
-    jint language) {
+    jint language, jobjectArray tag_groups) {
   (void)instance;
   if (engine <= 0 || app_id < 0 || app_id > (jlong)UINT32_MAX || page_size <= 0 ||
       page_offset < 0) {
@@ -685,6 +753,11 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
   sc_workshop_search_tag* tag_table = NULL;
   uint8_t** tag_values = NULL;
   uint32_t tag_count = 0;
+  sc_workshop_tag_group* group_table = NULL;
+  sc_workshop_search_tag* group_tags = NULL;
+  uint8_t** group_values = NULL;
+  uint32_t group_count = 0;
+  uint32_t group_tag_count = 0;
   jlong page = 0;
   if (created_after < 0 || created_before < 0 || created_after > (jlong)UINT32_MAX ||
       created_before > (jlong)UINT32_MAX) {
@@ -694,6 +767,10 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
   if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) goto cleanup;
   if (!copy_borrowed_bytes(env, query_text, &text, &text_length, "workshop query text")) goto cleanup;
   if (!copy_tags(env, tags, excluded_tags, &tag_table, &tag_values, &tag_count)) goto cleanup;
+  if (!copy_tag_groups(env, tag_groups, &group_table, &group_tags, &group_values, &group_count,
+                       &group_tag_count)) {
+    goto cleanup;
+  }
   {
     sc_workshop_search_request request = {0};
     request.struct_size = (uint32_t)sizeof(request);
@@ -711,6 +788,8 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     request.created_after = (uint32_t)created_after;
     request.created_before = (uint32_t)created_before;
     request.language = (int32_t)language;
+    request.tag_groups = group_table;
+    request.tag_group_count = group_count;
     uint64_t handle = 0;
     sc_status status = sc_workshop_search((sc_engine_handle)engine, &request, &handle);
     if (status != SC_STATUS_OK) {
@@ -720,7 +799,8 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     page = (jlong)handle;
   }
 cleanup:
-  release_search_inputs(ordinals, text, tag_table, tag_values, tag_count);
+  release_search_inputs(ordinals, text, tag_table, tag_values, tag_count, group_table, group_tags,
+                        group_values, group_tag_count);
   return page;
 }
 
@@ -737,7 +817,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopAuthorItems(JNIEnv* env, jobject
   uint32_t* ordinals = NULL;
   uint32_t ordinal_count = 0;
   if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) {
-    release_search_inputs(ordinals, NULL, NULL, NULL, 0);
+    release_search_inputs(ordinals, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0);
     return 0;
   }
   sc_workshop_author_request request = {0};
@@ -749,7 +829,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopAuthorItems(JNIEnv* env, jobject
   request.content_type_count = ordinal_count;
   uint64_t handle = 0;
   sc_status status = sc_workshop_author_items((sc_engine_handle)engine, &request, &handle);
-  release_search_inputs(ordinals, NULL, NULL, NULL, 0);
+  release_search_inputs(ordinals, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0);
   if (status != SC_STATUS_OK) {
     throw_status(env, status);
     return 0;
