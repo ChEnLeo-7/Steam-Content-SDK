@@ -206,6 +206,12 @@ pub enum AccountContentProbeCause {
     UnexpectedResponse,
     Protocol,
     InvalidInput,
+    /// This process refused the call because its session is not authenticated yet.
+    LocalSessionNotReady,
+    /// This process refused the call because the paging window it named is outside the accepted bounds.
+    LocalBoundsRejected,
+    /// This process refused the call because the identity it named (an account, or an App) is absent.
+    LocalIdentityMissing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2665,10 +2671,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ) -> Result<ProtoPublishedFileQueryFilesResponse, AccountContentProbeError> {
         self.note_service_stage("operation_lock");
         let _operation = self.begin_operation("search_published_files").await;
-        if self.state() != ConnectionState::Authenticated
-            || !search_bounds_are_valid(request.page, request.num_per_page)
-        {
-            return Err(published_file_guard_error());
+        if self.state() != ConnectionState::Authenticated {
+            return Err(published_file_session_error());
+        }
+        if !search_bounds_are_valid(request.page, request.num_per_page) {
+            return Err(published_file_bounds_error());
         }
         self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
@@ -2742,11 +2749,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         user_files_type: PublishedFileUserFilesType,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
         let _operation = self.begin_operation("read_published_file_user_files").await;
-        if self.state() != ConnectionState::Authenticated
-            || steam_id == 0
-            || !search_bounds_are_valid(page, num_per_page)
-        {
-            return Err(published_file_guard_error());
+        if self.state() != ConnectionState::Authenticated {
+            return Err(published_file_session_error());
+        }
+        if steam_id == 0 {
+            return Err(published_file_identity_error());
+        }
+        if !search_bounds_are_valid(page, num_per_page) {
+            return Err(published_file_bounds_error());
         }
         let request = PublishedFileGetUserFilesRequest {
             steam_id,
@@ -4905,9 +4915,32 @@ const MAX_PUBLISHED_FILE_IDS: usize = 16;
 
 /// The typed rejection a published-file call makes before it touches the wire.
 fn published_file_guard_error() -> AccountContentProbeError {
+    published_file_guard_cause(AccountContentProbeCause::Protocol)
+}
+
+/// The refusal a session that is not authenticated yet produces.
+///
+/// Named separately from the generic guard so a host reads *which* precondition refused the call: the three are
+/// one message otherwise, and a device reading cannot tell a session that is still coming up from a window it
+/// sent wrong.
+fn published_file_session_error() -> AccountContentProbeError {
+    published_file_guard_cause(AccountContentProbeCause::LocalSessionNotReady)
+}
+
+/// The refusal a paging window outside the accepted bounds produces.
+fn published_file_bounds_error() -> AccountContentProbeError {
+    published_file_guard_cause(AccountContentProbeCause::LocalBoundsRejected)
+}
+
+/// The refusal an absent account or App identity produces.
+fn published_file_identity_error() -> AccountContentProbeError {
+    published_file_guard_cause(AccountContentProbeCause::LocalIdentityMissing)
+}
+
+fn published_file_guard_cause(cause: AccountContentProbeCause) -> AccountContentProbeError {
     AccountContentProbeError {
         stage: AccountContentProbeStage::PublishedFileDetails,
-        cause: AccountContentProbeCause::Protocol,
+        cause,
         result: None,
         product_info_pages_received: None,
         product_info_response_pending: None,
@@ -5923,12 +5956,20 @@ mod tests {
             ))),
         )
         .expect("provider");
+        /// Whether the call was refused locally, before it left this process.
+        ///
+        /// The three named local causes say *which* precondition refused it; the generic `Protocol` is the
+        /// fallback the older guards still use. What the test is about is that no request was sent, so all four
+        /// answer the same question.
         fn refusal<T>(result: Result<T, AccountContentProbeError>) -> bool {
             matches!(
                 result,
                 Err(AccountContentProbeError {
                     stage: AccountContentProbeStage::PublishedFileDetails,
-                    cause: AccountContentProbeCause::Protocol,
+                    cause: AccountContentProbeCause::Protocol
+                        | AccountContentProbeCause::LocalSessionNotReady
+                        | AccountContentProbeCause::LocalBoundsRejected
+                        | AccountContentProbeCause::LocalIdentityMissing,
                     ..
                 })
             )

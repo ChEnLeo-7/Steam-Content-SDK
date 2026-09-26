@@ -163,6 +163,23 @@ pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
             "the request was refused before it was sent",
             RetryAdvice::Never,
         ),
+        // The three local refusals name their own precondition, so a device reading says which one it was: a
+        // session still coming up, a paging window outside the bounds, or an absent identity.
+        AccountContentProbeCause::LocalSessionNotReady => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the session was not authenticated when the request was sent",
+            RetryAdvice::Never,
+        ),
+        AccountContentProbeCause::LocalBoundsRejected => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the paging window is outside the bounds this release accepts",
+            RetryAdvice::Never,
+        ),
+        AccountContentProbeCause::LocalIdentityMissing => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the request named no account or App identity",
+            RetryAdvice::Never,
+        ),
         AccountContentProbeCause::PicsTokenDenied
         | AccountContentProbeCause::PicsTokenMissing
         | AccountContentProbeCause::RemoteResult => WorkshopError::new(
