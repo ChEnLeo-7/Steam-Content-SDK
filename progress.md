@@ -3589,3 +3589,44 @@ for a local refusal. `a_service_refusal_keeps_the_result_the_service_sent` pins 
 text, so it is safe to report.
 
 The next build's Voted line names the result, which is what a repair has to be chosen against.
+
+### CD5m: EResult 8 - The Service Has No `myvotes` Selector (AAR 0.1.49, 2026-09-26)
+
+`0.1.49` printed the code, and the answer was not a privacy refusal or a rate limit:
+
+```text
+23:18:12.366 I/WallHubSdkWorkshop: workshop page rows=1 of 1 collection=SUBSCRIPTIONS ...
+23:18:13.253 I/WallHubSdkWorkshop: workshop page rows=1 of 1 collection=FAVORITES ...
+23:18:13.518 W/WallHubSdkWorkshop: workshop read unavailable: access_denied: the service refused the request (service result 8)
+```
+
+`EResult 8` is `InvalidParam`: Steam rejects the request's parameters. The three reads differ only in the
+`type` string (`mysubscriptions` / `myfavorites` / `myvotes`), the two that answer are accepted, and everything
+else - account, App, page, page size, result-field flags - is byte-identical between them. So the refused
+parameter is the selector itself.
+
+**This is not a regression of this campaign, and it was never working.** Three independent facts say so:
+
+- The old path used the same string: the pre-deletion `SecureSteamSessionRepository.browseCollection` sent
+  `type = normalized.collection.steamListType()` with `steamListType()` = `myvotes`
+  (`46e0eb6^:app/src/main/kotlin/com/wallhub/android/data/steam/SecureSteamSessionRuntime.kt:285`), and the
+  arm-A device baseline recorded before the deletion has the Voted list failing outright ("无法读取个人资料库")
+  and the profile votes count at 0 while subscriptions and favourites answered 1 and 239.
+- The vocabulary was never Steam's: the schema review records `myvotes` beside the other three as *the Android
+  product's own existing strings* (`docs/schema-review-request-workshop.md` §§"Path A" and "Decision
+  recorded"), not as a value read out of the service.
+- Steam's own community profile page exposes only two personal tabs for an App's Workshop - `myfiles` and
+  `myfavorites` (`https://steamcommunity.com/profiles/<id>/myworkshopfiles/?appid=431960` read anonymously on
+  2026-09-26: the only `browseOption` classes are `myfiles` and `myfavorites`, and no section or filter named
+  after votes appears anywhere in the page).
+
+The locked published-file schema has no other way to ask the question either: `QueryFiles` carries no
+voter/voted filter and `GetUserVoteSummary` answers about item ids the caller already has
+(`steam/steammessages_publishedfile.steamclient.profile:669`, `:790`), so there is no RPC in the approved
+closure that lists the files an account voted on.
+
+**What this campaign fixed on the way is still real**: the local refusal that the device used to print for this
+collection was a flattened message over a working request (CD5k), and the three named local causes plus the
+service's own result code are now readable (CD5i, CD5l). The remaining failure is Steam refusing a selector
+that does not exist, which no client-side change can repair - the product decision is whether to probe for a
+different string or to state the list's unavailability honestly.
