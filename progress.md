@@ -3517,3 +3517,45 @@ favourites answered, Voted refused, three identical sequential reads - is theref
 moment, not a request-shape problem. That is exactly what the five named causes are for; the device line will
 say which one, and a retry would be a guess until it does. The profile screen's own `runCatching{}.getOrDefault(0)`
 (`ProfileScreen.kt:74`) stays untouched for the same reason.
+
+### CD5k: The Named Causes Never Reached The Device - The Adapter Flattened Them (2026-09-26)
+
+Opening 我的 on the installed `0.1.47` build produced **four** refusals in one 200 ms window, all still the
+old sentence:
+
+```text
+09-26 22:56:52.065 W/WallhubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+09-26 22:56:52.186 W/WallhubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+09-26 22:56:52.214 W/WallhubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+09-26 22:56:52.241 W/WallhubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+```
+
+Four is exactly what that screen reads: the three collection counts (`myvotes`, `mysubscriptions`,
+`myfavorites`) and the app-playtime read, which is the same `GetUserFiles` arm with the `myfiles` selector.
+The screen showed `0 / 0 / 0` and `--`.
+
+**The cause was one adapter.** The engine's session-backed Workshop facade is built from
+`SessionPublishedFileSource` over `Arc<dyn SessionProvider>` (`lib.rs:2065`), and that seam's vocabulary has no
+word for the typed causes: `read_published_file_user_files` produces `LocalSessionNotReady` /
+`LocalBoundsRejected` / `LocalIdentityMissing` (`account_session.rs:2759`, `:2762`, `:2765`), but the provider
+trait returns `SessionError`, and `session_error_for` collapses everything that is not transport into
+`UnsupportedSchema { capability: "published_file_read" }` (`account_session.rs:5110`). The adapter then turns
+that back into `AccountContentProbeCause::Protocol` (`workshop_session.rs:234`), which is the one arm that
+still prints "the request was refused before it was sent" (`workshop_session.rs:161`). So `6ead0eb` named
+refusals nobody could ever read.
+
+**The fix hands the typed seam across.** `with_account_session` has the concrete
+`AccountSessionProvider` in hand, which implements `PublishedFileSource` *and* `SessionProvider`, so it now
+records both views on the options (`ContentEngineOptions::published_file_source`, `lib.rs:454`), and the
+engine's Workshop facade prefers the typed one, falling back to the adapting source only for a host-supplied
+session (`lib.rs:2065`). No ABI change: the field is Rust-side only.
+
+`a_session_backed_workshop_read_reports_the_named_local_refusal` pins both halves: with the typed source the
+facade reports "the session was not authenticated when the request was sent", and over a session that offers
+only the session seam it still reports the flat sentence - the exact behaviour the device showed.
+
+**What this means for the Voted refusal.** It was never the list, the selector, or the window (CD5j proved
+those). All four personal reads were refused together, 13 minutes after `phase_signed_in`, by a guard that
+never touched the wire, while the public search arm answered normally at 22:43. The next AAR names the guard;
+the two candidates the source still permits are a session that had dropped `Authenticated` by then
+(`LocalSessionNotReady`) and an absent identity (`LocalIdentityMissing`). Nothing about Voted itself.

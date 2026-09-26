@@ -289,6 +289,14 @@ pub struct ContentEngineOptions {
     /// The session bootstrap sets this so a data plane can be composed over the very provider the engine already
     /// holds, without a host keeping a second reference to it.
     pub content_resolver: Option<Arc<dyn crate::ContentResolver>>,
+    /// The published-file reads of the session built here, in the taxonomy that names each local refusal.
+    ///
+    /// The session bootstrap holds the concrete account provider, which implements both the session seam and
+    /// this typed read seam, so it hands the engine the typed view directly. Without it the Workshop facade
+    /// adapts the session seam's own error vocabulary, which has no word for "the session was not
+    /// authenticated yet", "the paging window is outside the bounds", or "the request named no identity" - so
+    /// a host could only ever read one flattened refusal for all of them.
+    pub published_file_source: Option<Arc<dyn PublishedFileSource>>,
     /// Optional host-owned source for an account password. Passwords are requested only when an
     /// account login starts and remain inside the provider's bounded authentication operation.
     pub account_password_provider: Option<Arc<dyn AccountPasswordProvider>>,
@@ -322,6 +330,10 @@ impl fmt::Debug for ContentEngineOptions {
             .field("stream_provider", &self.stream_provider.is_some())
             .field("session_provider", &self.session_provider.is_some())
             .field("content_resolver", &self.content_resolver.is_some())
+            .field(
+                "published_file_source",
+                &self.published_file_source.is_some(),
+            )
             .field(
                 "account_password_provider",
                 &self.account_password_provider.is_some(),
@@ -487,6 +499,10 @@ impl ContentEngineOptions {
         };
         let provider = Arc::new(provider);
         self.session_provider = Some(Arc::clone(&provider) as Arc<dyn SessionProvider>);
+        // The same provider answers the typed published-file reads, whose refusals name their own
+        // precondition. Handing both views across keeps that taxonomy readable at the host instead of
+        // flattening every local refusal into the session seam's one unsupported-schema error.
+        self.published_file_source = Some(Arc::clone(&provider) as Arc<dyn PublishedFileSource>);
         self.content_resolver = Some(provider as Arc<dyn crate::ContentResolver>);
         Ok(self)
     }
@@ -2049,9 +2065,15 @@ impl ContentEngine {
         let workshop_provider = match (options.workshop_provider, options.workshop_from_session) {
             (Some(provider), _) => Some(provider),
             (None, true) => options.session_provider.as_ref().map(|session| {
-                Arc::new(SessionWorkshopProvider::new(Arc::new(
-                    SessionPublishedFileSource::new(Arc::clone(session)),
-                ))) as Arc<dyn WorkshopProvider>
+                // A session this engine built hands over its typed published-file seam, whose refusals name
+                // the precondition that refused the call; a host-supplied session only has the session seam,
+                // so the adapting source stands in for it and reports one flat refusal as before.
+                let source: Arc<dyn PublishedFileSource> =
+                    match options.published_file_source.as_ref() {
+                        Some(typed) => Arc::clone(typed),
+                        None => Arc::new(SessionPublishedFileSource::new(Arc::clone(session))),
+                    };
+                Arc::new(SessionWorkshopProvider::new(source)) as Arc<dyn WorkshopProvider>
             }),
             (None, false) => None,
         };
@@ -4738,6 +4760,161 @@ mod tests {
                 }))
             ));
         });
+    }
+
+    #[test]
+    fn a_session_backed_workshop_read_reports_the_named_local_refusal() {
+        // The device reads one flat sentence for every local refusal unless the engine holds the session's
+        // typed published-file seam: the session seam's own vocabulary has no word for "not authenticated
+        // yet", "outside the paging bounds", or "no identity", so the adapter over it can only report one
+        // unclassified refusal. A session this engine built hands over both views, and the typed one wins.
+        runtime().block_on(async {
+            let mut typed = ContentEngineOptions::default()
+                .with_session_provider(Arc::new(StateOnlySessionProvider))
+                .with_session_workshop_provider();
+            typed.published_file_source = Some(Arc::new(TypedRefusingSource));
+            let engine = ContentEngine::new(typed).unwrap();
+            match engine.workshop().details(WorkshopId::new(1)).await {
+                Err(ContentError::Workshop(error)) => {
+                    assert_eq!(error.code, WorkshopErrorCode::InvalidInput);
+                    assert_eq!(
+                        error.summary,
+                        "the session was not authenticated when the request was sent",
+                        "the typed source names its own precondition"
+                    );
+                }
+                other => panic!("expected the named refusal, got {other:?}"),
+            }
+
+            // The same read over a session that offers only the session seam still has to flatten, because
+            // that vocabulary carries no cause: this is the behaviour a host-supplied session keeps.
+            let adapting = ContentEngineOptions::default()
+                .with_session_provider(Arc::new(StateOnlySessionProvider))
+                .with_session_workshop_provider();
+            let engine = ContentEngine::new(adapting).unwrap();
+            match engine.workshop().details(WorkshopId::new(1)).await {
+                Err(ContentError::Workshop(error)) => {
+                    assert_eq!(error.summary, "the request was refused before it was sent");
+                }
+                other => panic!("expected the flattened refusal, got {other:?}"),
+            }
+        });
+    }
+
+    /// A typed published-file source whose details read is refused by one named local guard.
+    ///
+    /// Only the details read is exercised; the other nine methods exist because the seam is one trait, and a
+    /// read this test does not make must fail loudly rather than answer.
+    struct TypedRefusingSource;
+
+    impl PublishedFileSource for TypedRefusingSource {
+        fn published_file_details<'a>(
+            &'a self,
+            _app_id: Option<u32>,
+            _published_file_ids: &'a [u64],
+        ) -> BoxFuture<
+            'a,
+            Result<Vec<sc_protocol::ProtoPublishedFileDetails>, AccountContentProbeError>,
+        > {
+            Box::pin(async {
+                Err(AccountContentProbeError {
+                    stage: AccountContentProbeStage::PublishedFileDetails,
+                    cause: AccountContentProbeCause::LocalSessionNotReady,
+                    result: None,
+                    product_info_pages_received: None,
+                    product_info_response_pending: None,
+                    product_info_diagnostics: None,
+                })
+            })
+        }
+
+        fn published_file_subscription_state<'a>(
+            &'a self,
+            _app_id: u32,
+            _published_file_id: u64,
+        ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_app_relationships<'a>(
+            &'a self,
+            _published_file_id: u64,
+        ) -> BoxFuture<
+            'a,
+            Result<Vec<sc_protocol::ProtoPublishedFileAppRelationship>, AccountContentProbeError>,
+        > {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_search<'a>(
+            &'a self,
+            _request: sc_protocol::ProtoPublishedFileQueryFilesRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoPublishedFileQueryFilesResponse, AccountContentProbeError>,
+        > {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_set_subscribed<'a>(
+            &'a self,
+            _published_file_id: u64,
+            _subscribed: bool,
+        ) -> BoxFuture<'a, Result<(), AccountContentProbeError>> {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_set_favorited<'a>(
+            &'a self,
+            _published_file_id: u64,
+            _favorited: bool,
+        ) -> BoxFuture<'a, Result<(), AccountContentProbeError>> {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_user_files<'a>(
+            &'a self,
+            _steam_id: u64,
+            _app_id: u32,
+            _page: u32,
+            _num_per_page: u32,
+            _user_files_type: sc_protocol::ProtoPublishedFileUserFilesType,
+        ) -> BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
+        > {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_comments<'a>(
+            &'a self,
+            _request: sc_protocol::ProtoCommunityGetCommentThreadRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoCommunityGetCommentThreadResponse, AccountContentProbeError>,
+        > {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_post_comment<'a>(
+            &'a self,
+            _request: sc_protocol::ProtoCommunityPostCommentToThreadRequest,
+        ) -> BoxFuture<
+            'a,
+            Result<
+                sc_protocol::ProtoCommunityPostCommentToThreadResponse,
+                AccountContentProbeError,
+            >,
+        > {
+            unimplemented!("this test only reads details")
+        }
+
+        fn published_file_can_subscribe<'a>(
+            &'a self,
+            _published_file_id: u64,
+        ) -> BoxFuture<'a, Result<bool, AccountContentProbeError>> {
+            unimplemented!("this test only reads details")
+        }
     }
 
     #[test]
