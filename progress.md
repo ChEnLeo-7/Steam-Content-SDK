@@ -3769,3 +3769,26 @@ would accept is the `appid` field (`AddAppRelationship`/`RemoveAppRelationship` 
 `relationship = 3`), which this SDK deliberately leaves unset because the seam's interaction request carries no
 App. Naming one therefore needs the App to travel to the mutation - a seam and ABI change rather than a
 constant - and that is the next step. The probe is reverted to the reviewed relationship value.
+
+### CD5t: The Subscription Write Confirms Both Ways, And The Favourite Write Has A Cheaper Candidate (2026-09-27)
+
+No build was needed for this one: the installed `0.1.56` already carries the write diagnostics, and the bell on
+an item the account is subscribed to answered both directions:
+
+```text
+00:39:38 I/WallHubSdkWorkshop: workshop subscribe write id=3774904326 ask=false confirmed=false
+00:39:52 I/WallHubSdkWorkshop: workshop subscribe write id=3774904326 ask=true  confirmed=true
+```
+
+So the mutation half is not broken in general: the unsubscribe was confirmed, the resubscribe was confirmed, and
+the account's own state was restored. The favourite write on the same session and the same item family was
+refused with `EResult 15` (CD5r, CD5s), which isolates the defect to the favourite's own call.
+
+**And that call now has a cheaper candidate than naming an App.** `Subscribe`/`Unsubscribe` carry
+`publishedfileid = 1`, `list_type = 2`, `appid = 3`, `notify_client = 4`
+(`steam/steammessages_publishedfile.steamclient.proto:51`), and the subscription write that just confirmed uses
+exactly that call with `list_type = 1`. The favourite *read* was proved to be the same
+`AreFilesInSubscriptionList` call with `listtype = 2` (CD5q), so the favourite is plausibly a subscription-list
+entry of the other type rather than an app relationship at all - in which case the favourite write is
+`Subscribe`/`Unsubscribe` with `list_type = 2`, a value the existing mutation path can send without any App
+plumbing. That is the next probe, and it is one constant wide.
