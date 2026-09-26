@@ -2307,6 +2307,39 @@ mod tests {
     }
 
     #[test]
+    fn a_voted_read_asks_for_myvotes_with_the_products_own_window() {
+        // The Voted list is the one personal read the device refused, and it is the one the multi-list test
+        // above does not cover. The profile screen's count read asks it with a one-row window at page one, and
+        // the Library tab asks it with its own page size; both are `offset % limit == 0`, so the user-files
+        // bounds rule accepts them. This test pins the request that actually reaches the source - the `myvotes`
+        // selector, one row per page, page one - so a device line that names a local refusal can be compared
+        // against the shape the product really sends rather than against a guess.
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let account = AccountId::new(76_561_197_999_999_999);
+        let page = block_on(provider.personal_items(
+            Authorization {
+                account_id: account,
+            },
+            sc_workshop::PersonalQuery {
+                account_id: account,
+                list: sc_workshop::PersonalList::Voted,
+                sort: WorkshopSort::Relevance,
+                filter: sc_workshop::WorkshopFilter::default(),
+                page: PageRequest::new(0, 1).expect("page"),
+            },
+        ))
+        .expect("voted items");
+        assert_eq!(page.value.items.len(), 1);
+        let records = source.user_file_requests.lock().expect("lock").clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].selector, PublishedFileUserFilesType::Voted);
+        assert_eq!(records[0].steam_id, 76_561_197_999_999_999);
+        assert_eq!(records[0].page, 1);
+        assert_eq!(records[0].num_per_page, 1);
+    }
+
+    #[test]
     fn a_personal_read_for_another_account_is_refused() {
         // The seam client refuses this pair; the provider repeats the check because it can be called directly.
         let provider = provider(SyntheticSource::new(vec![item(1)], 1));

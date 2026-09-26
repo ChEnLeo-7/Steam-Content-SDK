@@ -3490,3 +3490,30 @@ same `d8f5c657ac2f527fdf0efcc4241987a07af518e8f28b95b00db2eca16f68875b` as the A
 build really carries this ABI. Cold start on the device reads `phase_signed_in` and
 `workshop page rows=30 of 30 collection=public`, with the profile reads chunked at 16 and 12 accounts.
 The Voted read still needs one navigation of 我的 -> 我的投票 to name its class.
+
+### CD5j: The Voted Request Shape Is Correct, So The Refusal Is Not The List (2026-09-26)
+
+Before reading the device line the named guards were built for, the Voted arm was pinned locally: the
+multi-list provider test covered Published, Subscribed, and Favorited but **not** Voted - the one list the
+device refused. `a_voted_read_asks_for_myvotes_with_the_products_own_window`
+(`crates/sc-content/src/workshop_session.rs`) now drives `PersonalList::Voted` with the profile screen's own
+window (offset 0, limit 1) and asserts what reaches the source: `selector=PublishedFileUserFilesType::Voted`,
+`page=1`, `num_per_page=1`, and the signed-in account.
+
+It passes, and the full sweep is green (15 pass, 1 pass with an environment skip inside, 1 skipped for the
+environment, 0 failed). Three facts follow, all read rather than assumed:
+
+- The FFI accepts every defined personal ordinal including VOTED (`workshop.rs`, the
+  `personal_items_validates_its_request_and_output` loop), so the ordinal is not refused at the boundary.
+- The engine's user-files path maps Voted to the `myvotes` selector unconditionally
+  (`workshop_session.rs:917`) and its only list-independent guards are the session state, a zero account, the
+  page-boundary rule, and the client's own zero-page check (`account_session.rs:2759`, `:2762`, `:2765`;
+  `async_client.rs:2111`).
+- The app's windows are page 1 / one row (profile counts, `ProfileScreen.kt:72-74`) and page 1 / the Library
+  page size (`LibraryScreen.kt:762`), both `offset % limit == 0`, so the bounds rule admits them.
+
+Nothing in the SDK or the adapter refuses Voted *because it is Voted*. The earlier reading - subscriptions and
+favourites answered, Voted refused, three identical sequential reads - is therefore a state problem at that
+moment, not a request-shape problem. That is exactly what the five named causes are for; the device line will
+say which one, and a retry would be a guess until it does. The profile screen's own `runCatching{}.getOrDefault(0)`
+(`ProfileScreen.kt:74`) stays untouched for the same reason.
