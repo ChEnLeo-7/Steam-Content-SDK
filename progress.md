@@ -3792,3 +3792,24 @@ exactly that call with `list_type = 1`. The favourite *read* was proved to be th
 entry of the other type rather than an app relationship at all - in which case the favourite write is
 `Subscribe`/`Unsubscribe` with `list_type = 2`, a value the existing mutation path can send without any App
 plumbing. That is the next probe, and it is one constant wide.
+
+### CD5u: The Favourite Write Is The Favourites List Type Of The Subscription Mutation (0.1.57, 2026-09-27)
+
+The probe answered with a confirmation, not a refusal:
+
+```text
+00:52:12 I/WallHubSdkWorkshop: workshop interaction id=2905017768 subscribed=NOT_SUBSCRIBED favorited=FAVORITED favorited-value=1
+00:52:19 I/WallHubSdkWorkshop: workshop favorite write id=2905017768 ask=false confirmed=false
+00:52:34 I/WallHubSdkWorkshop: workshop favorite write id=2905017768 ask=true  confirmed=true
+```
+
+Both directions confirmed and the account's own state was restored. So the favourite is
+`Subscribe`/`Unsubscribe` with `list_type = 2` - the same call and the same vocabulary the *read* uses - and
+`AddAppRelationship` / `RemoveAppRelationship` were simply the wrong calls for it, which is why every
+relationship value was refused. The probe is promoted to the fix: `published_file_set_favorited` sends the
+favourites list type, `PublishedFileSubscribeRequest` carries the field the schema names and the builder never
+sent, and the mutation test pins the method names and the value. `FAVORITE_RELATIONSHIP` and the
+app-relationship codec are no longer on either side of the favourite path.
+
+That closes ③'s interaction pair on the device: subscription state, favourite state, and both writes are read
+correctly, and each write was confirmed in both directions.
