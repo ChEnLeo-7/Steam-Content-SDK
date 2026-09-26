@@ -3448,3 +3448,26 @@ manifest shape, a decode, and a CDN refusal no longer read the same on the devic
 the taxonomy does not name, so a live probe of the `myvotes` selector is what would settle it. The stream's
 cache is bounded to 4 identities and 300 seconds by decision; a host that plays many items in a long session
 re-resolves after that window, which is the behaviour an un-cached resolver had all along.
+
+### CD5h: The Session Wait Did Not Fix It, So The Guard Must Be Named (2026-09-26)
+
+`AAR 0.1.45` + application `e618db9` were installed and the home screen read on a cold start:
+
+```text
+W/WallHubSdkWorkshop: workshop read unavailable: invalid_input: the request was refused before it was sent
+W/WallHubHome: home load failed stage=browse error=Failed to establish a Steam CM WebSocket session
+```
+
+That refuses the session-race hypothesis the wait was built on: `SteamContentSdkWorkshopRepository` now waits up
+to five seconds for the engine's session to report a signed-in account before it sends the read
+(`05c52b3`), and the read is still refused *before it is sent*. So the refusal is a different local guard, and
+the message `the request was refused before it was sent` - the seam's mapping of
+`AccountContentProbeCause::Protocol` - cannot say which.
+
+The two guards that produce it are known and few: the session not being `Authenticated`, a search window outside
+the paging bounds, and a zero account or App identity. The next step is therefore a *diagnostic*, not another
+guess: give each of those its own probe cause and its own message in `workshop_error`, so one device line names
+the precondition. The Voted collection's refusal carries the same message, so that one change settles both.
+
+What this reading also shows: the app-side diagnosis is working as intended (`WallHubHome` names its stage, and
+the repository names the SDK's own text), so the next refusal will be readable rather than generic.
