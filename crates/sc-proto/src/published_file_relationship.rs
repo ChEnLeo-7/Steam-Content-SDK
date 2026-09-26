@@ -32,10 +32,7 @@ use crate::{
 /// the Android product's own favourite mutation sends (`docs/android-workshop-adapter-spec.md` §2, whose
 /// evidence root is `KSteamSessionRepository.kt`'s `AddAppRelationship` / `RemoveAppRelationship` calls), so
 /// it is a behaviour recorded by the reference path, never a number read back from the schema.
-// TEMPORARY PROBE, owner-approved on 2026-09-27: the favourite mutation is refused with EResult 15 while the
-// read now comes from the favourites list, whose own value is 2, so the relationship this write names is the
-// remaining candidate. Restore this to the reviewed value once the probe has answered.
-pub const FAVORITE_RELATIONSHIP: u32 = 2;
+pub const FAVORITE_RELATIONSHIP: u32 = 1;
 
 /// `CPublishedFile_AddAppRelationship_Request` / `CPublishedFile_RemoveAppRelationship_Request` field
 /// numbers, from the locked published-file schema.
@@ -152,6 +149,6 @@ mod tests {
         assert_eq!(app_relationship_request::PUBLISHEDFILEID, 1);
         assert_eq!(app_relationship_request::APPID, 2);
         assert_eq!(app_relationship_request::RELATIONSHIP, 3);
-        assert_eq!(FAVORITE_RELATIONSHIP, 2);
+        assert_eq!(FAVORITE_RELATIONSHIP, 1);
     }
 }

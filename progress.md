@@ -3752,3 +3752,20 @@ only, because `async_client.rs` deliberately leaves `appid` unset, and `relation
 (`appid = 2`, `relationship = 3`), so the next probe is the same shape as the two that just answered: send the
 App the details read named, and try the relationship values the service actually accepts. The refused write
 changed nothing on the account, which is why the favourite list still holds the item.
+
+### CD5s: Relationship 2 Is Refused Too, So The App Field Is What Is Left (0.1.56, 2026-09-27)
+
+The favourite mutation names relationship 2 (the value the favourites *list* uses) in the probe build, and the
+service refused the removal with the same answer:
+
+```text
+00:38:10 W/WallHubSdkWorkshop: workshop read unavailable: access_denied: the service refused the request (service result 15)
+00:38:10 I/WallHubSdkWorkshop: workshop favorite write id=2905017768 ask=false confirmed=null
+```
+
+Relationship 1 was refused identically in CD5r, while the read for the same item answered `FAVORITED` moments
+before. So the value is not what the service objects to; the remaining difference from a request the service
+would accept is the `appid` field (`AddAppRelationship`/`RemoveAppRelationship` carry `appid = 2`,
+`relationship = 3`), which this SDK deliberately leaves unset because the seam's interaction request carries no
+App. Naming one therefore needs the App to travel to the mutation - a seam and ABI change rather than a
+constant - and that is the next step. The probe is reverted to the reviewed relationship value.
