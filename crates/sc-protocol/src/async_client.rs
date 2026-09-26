@@ -15,17 +15,16 @@ use super::{
     ProtoPicsProductAppInfoRequest, ProtoPicsProductInfoRequest, ProtoPicsProductInfoResponse,
     ProtoPicsProductPackageInfoRequest, ProtoPlayerGetOwnedGamesRequest,
     ProtoPlayerGetOwnedGamesResponse, ProtoPlayerGetPlayerLinkDetailsRequest,
-    ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileAppRelationshipRequest,
-    ProtoPublishedFileAppRelationshipsRequest, ProtoPublishedFileAppRelationshipsResponse,
-    ProtoPublishedFileCanSubscribeRequest, ProtoPublishedFileCanSubscribeResponse,
-    ProtoPublishedFileGetDetailsRequest, ProtoPublishedFileGetDetailsResponse,
-    ProtoPublishedFileGetUserFilesRequest, ProtoPublishedFileGetUserFilesResponse,
-    ProtoPublishedFileQueryFilesRequest, ProtoPublishedFileQueryFilesResponse,
-    ProtoPublishedFileSubscribeRequest, ProtoPublishedFileSubscriptionListRequest,
-    ProtoPublishedFileSubscriptionListResponse, ProtoSecretU64, RouteError, RouteOutcome,
-    TcpEnvelopeError, TypedCmMessage, TypedMessage, TypedMessageError,
-    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
-    WireJobId, FAVORITE_RELATIONSHIP, MAX_DISCOVERY_CANDIDATES,
+    ProtoPlayerGetPlayerLinkDetailsResponse, ProtoPublishedFileAppRelationshipsRequest,
+    ProtoPublishedFileAppRelationshipsResponse, ProtoPublishedFileCanSubscribeRequest,
+    ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
+    ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
+    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscribeRequest,
+    ProtoPublishedFileSubscriptionListRequest, ProtoPublishedFileSubscriptionListResponse,
+    ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError, TypedCmMessage, TypedMessage,
+    TypedMessageError, UpdateAuthSessionWithSteamGuardCodeRequest,
+    UpdateAuthSessionWithSteamGuardCodeResponse, WireJobId, MAX_DISCOVERY_CANDIDATES,
 };
 use sc_transport::RequestId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2031,6 +2030,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let request = ProtoPublishedFileSubscribeRequest {
             published_file_id,
+            list_type: None,
             notify_client: true,
         };
         let body = request.encode(self.config.proto_limits)?;
@@ -2141,15 +2141,20 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         if published_file_id == 0 {
             return Err(AsyncCmClientError::InvalidServiceMethodName);
         }
-        let request = ProtoPublishedFileAppRelationshipRequest {
+        // TEMPORARY PROBE, owner-approved on 2026-09-27: the favourite read is the subscription-list call with
+        // `listtype = 2` and the subscription write confirms through `Subscribe`/`Unsubscribe`, while the
+        // relationship mutation is refused with EResult 15 for both relationship values. So the favourite write
+        // asks the same call the read does, with the list type named.
+        let request = ProtoPublishedFileSubscribeRequest {
             published_file_id,
-            relationship: FAVORITE_RELATIONSHIP,
+            list_type: Some(2),
+            notify_client: true,
         };
         let body = request.encode(self.config.proto_limits)?;
         let method = if favorited {
-            "PublishedFile.AddAppRelationship#1"
+            "PublishedFile.Subscribe#1"
         } else {
-            "PublishedFile.RemoveAppRelationship#1"
+            "PublishedFile.Unsubscribe#1"
         };
         self.service_method_standard(
             method,
@@ -5404,8 +5409,8 @@ mod tests {
         // The direction is which method is called, not a field, so both directions are driven here and the
         // body the service receives is decoded and checked against the locked field numbers.
         for (favorited, method) in [
-            (true, "PublishedFile.AddAppRelationship#1"),
-            (false, "PublishedFile.RemoveAppRelationship#1"),
+            (true, "PublishedFile.Subscribe#1"),
+            (false, "PublishedFile.Unsubscribe#1"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -5427,13 +5432,13 @@ mod tests {
                     panic!("expected standard service protobuf request")
                 };
                 assert_eq!(fields.target_job_name.as_deref(), Some(method));
-                let decoded = super::super::ProtoPublishedFileAppRelationshipRequest::decode(
+                let decoded = super::super::ProtoPublishedFileSubscribeRequest::decode(
                     request.body,
                     limits.proto_limits,
                 )
                 .unwrap();
                 assert_eq!(decoded.published_file_id, 1_513_497_429);
-                assert_eq!(decoded.relationship, super::super::FAVORITE_RELATIONSHIP);
+                assert_eq!(decoded.list_type, Some(2));
 
                 // The relationship response carries no fields, so the empty body is the whole answer.
                 let response = encode_protobuf_message_with_header(

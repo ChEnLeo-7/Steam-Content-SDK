@@ -856,6 +856,11 @@ impl ProtoMessage for PublishedFileQueryFilesResponse {
 pub struct PublishedFileSubscribeRequest {
     /// The item being subscribed to or unsubscribed from.
     pub published_file_id: u64,
+    /// Which of the account's lists the change is about, or `None` for the service's own default.
+    ///
+    /// The field is not named by the schema's own comments; it is the same `listtype` vocabulary the
+    /// subscription-list read uses, where `1` is the subscription list and `2` the favourites list.
+    pub list_type: Option<u32>,
     /// Whether the service should notify the client of the change.
     pub notify_client: bool,
 }
@@ -874,6 +879,9 @@ impl ProtoMessage for PublishedFileSubscribeRequest {
                 limits,
             )?;
         }
+        if let Some(list_type) = self.list_type {
+            push_u32(&mut output, subscribe_request::LIST_TYPE, list_type, limits)?;
+        }
         if self.notify_client {
             push_bool(&mut output, subscribe_request::NOTIFY_CLIENT, true, limits)?;
         }
@@ -886,6 +894,7 @@ impl ProtoMessage for PublishedFileSubscribeRequest {
         while let Some(field) = reader.next()? {
             match field.number {
                 subscribe_request::PUBLISHEDFILEID => request.published_file_id = read_u64(field)?,
+                subscribe_request::LIST_TYPE => request.list_type = Some(read_u32(field)?),
                 subscribe_request::NOTIFY_CLIENT => request.notify_client = read_bool(field)?,
                 _ => {}
             }
@@ -1536,6 +1545,7 @@ mod tests {
     fn the_subscribe_request_round_trips_without_stating_a_direction() {
         let request = PublishedFileSubscribeRequest {
             published_file_id: 1_513_497_429,
+            list_type: None,
             notify_client: true,
         };
         let encoded = request.encode(limits()).expect("encodes");
