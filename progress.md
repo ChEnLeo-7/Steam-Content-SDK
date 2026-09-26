@@ -3683,3 +3683,27 @@ the `relationship` field without enumerating its values
 
 The next step is a diagnostic rather than a guess: the service's raw `(appid, relationship)` pairs for one
 favourited item have to reach the device, since the app cannot see them.
+
+### CD5p: The Favourite Read Is Empty, Not Mismatched (0.1.53, 2026-09-27)
+
+The probe carried the service's own pairs into the item's description, and the favourited item
+`2905017768` - the one `GetUserFiles type=myfavorites` puts first - answered:
+
+```text
+[rel-probe n=0 mask=0 rels=[] first-app=0]
+```
+
+**Zero app relationships.** So the wrong star is not a constant mismatch: `GetAppRelationships` with only a
+`publishedfileid` (the request has no App field at all - `steammessages_publishedfile.steamclient.proto:565`)
+answers an empty list for an item the service itself lists as favourited, and `details_request` reads that
+empty list as "not favourited" (`workshop_session.rs:789`). The subscription half stays correct on the same
+items, which is what an `AreFilesInSubscriptionList` answer looks like.
+
+Two candidates remain, and both are cheap to probe: `AreFilesInSubscriptionList` with a *favourites* `listtype`
+(the same call that already answers subscriptions correctly with `listtype = 1`; the schema names the field
+without enumerating its values, and the deleted path only ever sent 1), or
+`GetAppRelationshipsBatched` with `filter_relationship` (`:578`), which exists for exactly this question.
+
+The probe is removed again - it wrote a marker into a user-visible description, which is acceptable for one
+diagnostic build and not for a shipped one - and the interaction log on the app side stays, since "the read did
+not answer" and "not favourited" must remain distinguishable in a device reading.

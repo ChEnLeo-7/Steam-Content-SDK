@@ -797,33 +797,6 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
                 value: favorited,
                 source: DataSource::UnifiedMessages,
             };
-            // TEMPORARY PROBE, owner-approved on 2026-09-27: a favourited item reads as not favourited, and the
-            // two candidates are an empty answer (this read needs an App scope or another call) and a different
-            // relationship value than the inherited constant. The interaction field is a boolean, so the
-            // service's own pairs travel in the item's description text instead: the count, a bit per
-            // relationship value it sent, and the first App it named. Remove this once it has answered.
-            if let Field::Value { value, .. } = &detail.value.description {
-                let observed = relationships
-                    .iter()
-                    .map(|entry| entry.relationship)
-                    .collect::<Vec<_>>();
-                let mask = observed
-                    .iter()
-                    .fold(0_u64, |mask, value| mask | (1_u64 << u32::min(*value, 63)));
-                let first_app = relationships.first().map(|entry| entry.app_id).unwrap_or(0);
-                let text = sc_types::Utf8Text::new(format!(
-                    "{}\n[rel-probe n={} mask={} rels={:?} first-app={}]",
-                    value.as_str(),
-                    relationships.len(),
-                    mask,
-                    observed,
-                    first_app
-                ));
-                detail.value.description = Field::Value {
-                    value: text,
-                    source: DataSource::UnifiedMessages,
-                };
-            }
         }
         Ok(detail)
     })
