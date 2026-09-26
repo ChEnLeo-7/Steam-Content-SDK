@@ -923,33 +923,39 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
             let app_id = app_id_for(&query.filter)?;
             let (page_number, num_per_page) = user_page_numbers(query.page)?;
             // TEMPORARY PROBE, owner-approved on 2026-09-26: the Voted list is the only personal read Steam
-            // refuses with EResult 8 (`InvalidParam`), and with the selector, the account and the window
-            // proven identical to the two reads that answer, the remaining difference is the App scope this
-            // product has always sent for it. Try the unscoped read for this one list, and keep the scoped
-            // read when the service refuses that too. Remove this block once the probe has answered.
-            if selector == PublishedFileUserFilesType::Voted && app_id != 0 {
-                let unscoped = self
-                    .source
-                    .published_file_user_files(
-                        query.account_id.get(),
-                        0,
-                        page_number,
-                        num_per_page,
-                        selector,
-                    )
-                    .await;
-                if let Ok(response) = unscoped {
-                    return Ok(self.summary_page_from_items(
-                        &response.published_file_details,
-                        response.total,
-                        query.page,
-                    ));
-                }
-                if let Err(error) = unscoped {
-                    if error.cause != AccountContentProbeCause::RemoteResult
-                        || error.result != Some(INVALID_PARAM)
+            // refuses with EResult 8 (`InvalidParam`). The request is byte-identical to the two reads that
+            // answer apart from the selector, and dropping the App scope changed nothing, so the selector's own
+            // spelling is what is left: try the product's spelling and the alternates in order, and take the
+            // first the service accepts. Remove this block and the alternate variants once it has answered.
+            if selector == PublishedFileUserFilesType::Voted {
+                for candidate in [
+                    PublishedFileUserFilesType::Voted,
+                    PublishedFileUserFilesType::VotedAlternativeOne,
+                    PublishedFileUserFilesType::VotedAlternativeTwo,
+                    PublishedFileUserFilesType::VotedAlternativeThree,
+                ] {
+                    match self
+                        .source
+                        .published_file_user_files(
+                            query.account_id.get(),
+                            app_id,
+                            page_number,
+                            num_per_page,
+                            candidate,
+                        )
+                        .await
                     {
-                        return Err(workshop_error(error));
+                        Ok(response) => {
+                            return Ok(self.summary_page_from_items(
+                                &response.published_file_details,
+                                response.total,
+                                query.page,
+                            ));
+                        }
+                        Err(error)
+                            if error.cause == AccountContentProbeCause::RemoteResult
+                                && error.result == Some(INVALID_PARAM) => {}
+                        Err(error) => return Err(workshop_error(error)),
                     }
                 }
             }
@@ -1161,9 +1167,8 @@ mod tests {
         state_failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         user_file_requests: Mutex<Vec<UserFileRequest>>,
-        /// When set, the first unscoped read is refused the way the service refused the Voted list, so a test
-        /// can drive the probe's fallback without a service.
-        refuse_unscoped_voted: Mutex<bool>,
+        /// The selectors a user-files read is refused for, the way the service refused the Voted selector.
+        refuse_selectors: Mutex<Vec<PublishedFileUserFilesType>>,
         favorites: Mutex<Vec<(u64, bool)>>,
         comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
         comment_posts: Mutex<Vec<ProtoCommunityPostCommentToThreadRequest>>,
@@ -1188,7 +1193,7 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
-                refuse_unscoped_voted: Mutex::new(false),
+                refuse_selectors: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1209,7 +1214,7 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
-                refuse_unscoped_voted: Mutex::new(false),
+                refuse_selectors: Mutex::new(Vec::new()),
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1351,19 +1356,20 @@ mod tests {
                         num_per_page,
                         selector,
                     });
-                if app_id == 0 {
-                    let mut refuse = self.refuse_unscoped_voted.lock().expect("lock");
-                    if *refuse {
-                        *refuse = false;
-                        return Err(AccountContentProbeError {
-                            stage: crate::AccountContentProbeStage::PublishedFileDetails,
-                            cause: AccountContentProbeCause::RemoteResult,
-                            result: Some(8),
-                            product_info_pages_received: None,
-                            product_info_response_pending: None,
-                            product_info_diagnostics: None,
-                        });
-                    }
+                if self
+                    .refuse_selectors
+                    .lock()
+                    .expect("lock")
+                    .contains(&selector)
+                {
+                    return Err(AccountContentProbeError {
+                        stage: crate::AccountContentProbeStage::PublishedFileDetails,
+                        cause: AccountContentProbeCause::RemoteResult,
+                        result: Some(8),
+                        product_info_pages_received: None,
+                        product_info_response_pending: None,
+                        product_info_diagnostics: None,
+                    });
                 }
                 match self.failure {
                     Some(cause) => Err(error(cause)),
@@ -2361,12 +2367,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unscoped_voted_read_the_service_rejects_falls_back_to_the_app_scope() {
-        // The owner-approved probe: the Voted list is tried without the App scope first, and a service answer
-        // of EResult 8 for that read must fall back to the App-scoped read the product has always sent rather
-        // than turning the probe into a failure. Both reads target the asked account and selector.
+    fn the_voted_probe_walks_to_the_selector_the_service_accepts() {
+        // The owner-approved probe: the Voted read tries the product's own spelling and then the alternates,
+        // and a service answer of EResult 8 moves it to the next rather than failing the read. The accepted
+        // spelling, the account, and the App scope are all pinned here.
         let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
-        *source.refuse_unscoped_voted.lock().expect("lock") = true;
+        source.refuse_selectors.lock().expect("lock").extend([
+            PublishedFileUserFilesType::Voted,
+            PublishedFileUserFilesType::VotedAlternativeOne,
+        ]);
         let provider = SessionWorkshopProvider::new(Arc::clone(&source));
         let account = AccountId::new(76_561_197_999_999_999);
         let page = block_on(provider.personal_items(
@@ -2387,15 +2396,18 @@ mod tests {
         .expect("voted items");
         assert_eq!(page.value.items.len(), 1);
         let records = source.user_file_requests.lock().expect("lock").clone();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].app_id, 0, "the unscoped read is tried first");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].selector, PublishedFileUserFilesType::Voted);
         assert_eq!(
-            records[1].app_id, 431_960,
-            "the App-scoped read answers after the refusal"
+            records[1].selector,
+            PublishedFileUserFilesType::VotedAlternativeOne
         );
-        assert!(records
-            .iter()
-            .all(|record| record.selector == PublishedFileUserFilesType::Voted));
+        assert_eq!(
+            records[2].selector,
+            PublishedFileUserFilesType::VotedAlternativeTwo,
+            "the read stops at the selector the service accepted"
+        );
+        assert!(records.iter().all(|record| record.app_id == 431_960));
     }
 
     #[test]
