@@ -3813,3 +3813,20 @@ app-relationship codec are no longer on either side of the favourite path.
 
 That closes ③'s interaction pair on the device: subscription state, favourite state, and both writes are read
 correctly, and each write was confirmed in both directions.
+
+### CD5v: The Silent Death Is Not A Missing Heartbeat (2026-09-27)
+
+The device kept failing every Workshop read with `temporarily_unavailable` while the session still reported
+`phase_signed_in`, the app was in the foreground, and the WiFi link was validated (RSSI -12). Reading the
+keepalive rules that out as the cause: the async client always starts with
+`AsyncHeartbeatPolicy::default() = 30 s interval / 90 s timeout` (`async_client.rs:612`, applied at `:852`), and
+only `set_heartbeat_policy` replaces it. The FFI's `heartbeat: None` (`lib.rs:484`) and
+`heartbeat_policy: None` (`lib.rs:557`) select that default rather than disabling it, because
+`with_account_session_from_bootstrap` only overwrites `config.heartbeat_policy` when the *bootstrap* carries one
+(`session_bootstrap.rs:281`), which the FFI does not set.
+
+So the client is sending heartbeats and the failure is above them: a read reports the transport failure while
+the session state never moves, and neither the in-app retry nor another read re-establishes the connection. The
+next thing to read is that path - whether a client close publishes a session-state change the app acts on, and
+whether a `temporarily_unavailable` answer (whose own retry advice is `Immediately`) is supposed to rebuild the
+session or the client.
