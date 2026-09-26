@@ -181,6 +181,8 @@ _Static_assert(offsetof(sc_workshop_search_tag, value_length) == 16,
                "sc_workshop_search_tag.value_length offset changed");
 
 _Static_assert(sizeof(sc_workshop_search_request) == 80, "sc_workshop_search_request layout changed");
+_Static_assert(offsetof(sc_workshop_search_request, created_after) == 4,
+               "sc_workshop_search_request.created_after offset changed");
 _Static_assert(offsetof(sc_workshop_search_request, app_id) == 8,
                "sc_workshop_search_request.app_id offset changed");
 _Static_assert(offsetof(sc_workshop_search_request, sort) == 12,

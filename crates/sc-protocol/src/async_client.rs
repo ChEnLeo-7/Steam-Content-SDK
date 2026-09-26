@@ -5185,6 +5185,9 @@ mod tests {
                 search_text: Some("synthetic query".to_owned()),
                 required_tags: Vec::new(),
                 excluded_tags: Vec::new(),
+                days: None,
+                language: None,
+                created_range: None,
                 match_all_tags: false,
                 result_fields: Default::default(),
             })

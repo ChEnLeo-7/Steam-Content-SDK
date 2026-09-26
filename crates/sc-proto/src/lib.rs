@@ -48,10 +48,11 @@ pub use player::{
 /// authored: it emits the three current machine leaves and does not inspect host hardware.
 pub use published_file::{
     PublishedFileCanSubscribeRequest, PublishedFileCanSubscribeResponse, PublishedFileChild,
-    PublishedFileDetails, PublishedFileGetDetailsRequest, PublishedFileGetDetailsResponse,
-    PublishedFileGetUserFilesRequest, PublishedFileGetUserFilesResponse,
-    PublishedFileQueryFilesRequest, PublishedFileQueryFilesResponse, PublishedFileResultFields,
-    PublishedFileSubscribeRequest, PublishedFileTag, PublishedFileUserFilesType,
+    PublishedFileDateRange, PublishedFileDetails, PublishedFileGetDetailsRequest,
+    PublishedFileGetDetailsResponse, PublishedFileGetUserFilesRequest,
+    PublishedFileGetUserFilesResponse, PublishedFileQueryFilesRequest,
+    PublishedFileQueryFilesResponse, PublishedFileResultFields, PublishedFileSubscribeRequest,
+    PublishedFileTag, PublishedFileUserFilesType,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,

@@ -16,6 +16,7 @@ use crate::generated::authentication::{
     cpublished_file_get_user_files_request as get_user_files_request,
     cpublished_file_get_user_files_response as get_user_files_response,
     cpublished_file_query_files_request as query_files_request,
+    cpublished_file_query_files_request_date_range as query_files_request_date_range,
     cpublished_file_query_files_response as query_files_response,
     cpublished_file_subscribe_request as subscribe_request,
     epublished_file_query_type as query_type, published_file_details as details,
@@ -54,6 +55,60 @@ pub const QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE: i32 =
 /// The items the caller's friends created, most recently published first.
 pub const QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE: i32 =
     query_type::K_PUBLISHEDFILEQUERYTYPE_CREATEDBYFRIENDSRANKEDBYPUBLICATIONDATE;
+
+/// One created/updated window as `QueryFiles` states it, bounded to the two timestamps this SDK sets.
+///
+/// The schema declares both as `uint32` epoch seconds, so a window travels as two varints rather than as the
+/// nested record it is: the record is modelled because that is what the wire carries, and an absent window is
+/// not written at all.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileDateRange {
+    /// Inclusive start of the window, or `None` for "no lower bound".
+    pub start: Option<u32>,
+    /// Inclusive end of the window, or `None` for "no upper bound".
+    pub end: Option<u32>,
+}
+
+impl ProtoMessage for PublishedFileDateRange {
+    const FULL_NAME: &'static str = "CPublishedFile_QueryFiles_Request.DateRange";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        if let Some(start) = self.start {
+            push_u32(
+                &mut output,
+                query_files_request_date_range::TIMESTAMP_START,
+                start,
+                limits,
+            )?;
+        }
+        if let Some(end) = self.end {
+            push_u32(
+                &mut output,
+                query_files_request_date_range::TIMESTAMP_END,
+                end,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut range = Self::default();
+        while let Some(field) = reader.next()? {
+            match field.number {
+                query_files_request_date_range::TIMESTAMP_START => {
+                    range.start = Some(read_u32(field)?)
+                }
+                query_files_request_date_range::TIMESTAMP_END => range.end = Some(read_u32(field)?),
+                _ => {}
+            }
+        }
+        Ok(range)
+    }
+}
 
 /// `PublishedFile.GetDetails#1`'s request, bounded to the fields this SDK sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -524,6 +579,12 @@ pub struct PublishedFileQueryFilesRequest {
     pub excluded_tags: Vec<String>,
     /// Whether `required_tags` must all match rather than any of them.
     pub match_all_tags: bool,
+    /// The trend window in days, when the caller's ranking is a trend. Zero means the service's own window.
+    pub days: Option<u32>,
+    /// Which language the service should answer text in, or `None` for the service's own default.
+    pub language: Option<i32>,
+    /// The creation window to restrict the answer to, when the caller named one.
+    pub created_range: Option<PublishedFileDateRange>,
     /// The optional result payloads this read asks the service to include.
     pub result_fields: PublishedFileResultFields,
 }
@@ -566,6 +627,20 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
         repeated_count(self.required_tags.len(), limits)?;
         for tag in &self.required_tags {
             push_string(&mut output, query_files_request::REQUIREDTAGS, tag, limits)?;
+        }
+        if let Some(days) = self.days.filter(|days| *days != 0) {
+            push_u32(&mut output, query_files_request::DAYS, days, limits)?;
+        }
+        if let Some(language) = self.language.filter(|language| *language != 0) {
+            push_i32(&mut output, query_files_request::LANGUAGE, language, limits)?;
+        }
+        if let Some(range) = &self.created_range {
+            push_message(
+                &mut output,
+                query_files_request::DATE_RANGE_CREATED,
+                range,
+                limits,
+            )?;
         }
         if self.match_all_tags {
             push_bool(
@@ -634,6 +709,11 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                     request.required_tags.push(read_string(field)?);
                 }
                 query_files_request::MATCH_ALL_TAGS => request.match_all_tags = read_bool(field)?,
+                query_files_request::DAYS => request.days = Some(read_u32(field)?),
+                query_files_request::LANGUAGE => request.language = Some(read_i32(field)?),
+                query_files_request::DATE_RANGE_CREATED => {
+                    request.created_range = Some(read_nested(field, limits)?)
+                }
                 query_files_request::RETURN_VOTE_DATA => {
                     request.result_fields.vote_data = read_bool(field)?
                 }
@@ -1274,6 +1354,12 @@ mod tests {
             search_text: Some("synthetic search text".to_owned()),
             required_tags: vec!["Synthetic".to_owned()],
             excluded_tags: vec!["Preset".to_owned()],
+            days: Some(7),
+            language: Some(6),
+            created_range: Some(PublishedFileDateRange {
+                start: Some(1_600_000_000),
+                end: Some(1_700_000_000),
+            }),
             match_all_tags: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
@@ -1288,6 +1374,11 @@ mod tests {
         assert_eq!(query_files_request::REQUIREDTAGS, 6);
         assert_eq!(query_files_request::EXCLUDEDTAGS, 7);
         assert_eq!(query_files_request::MATCH_ALL_TAGS, 8);
+        assert_eq!(query_files_request::DAYS, 14);
+        assert_eq!(query_files_request::LANGUAGE, 33);
+        assert_eq!(query_files_request::DATE_RANGE_CREATED, 44);
+        assert_eq!(query_files_request_date_range::TIMESTAMP_START, 1);
+        assert_eq!(query_files_request_date_range::TIMESTAMP_END, 2);
         assert_eq!(query_files_request::RETURN_VOTE_DATA, 17);
         assert_eq!(query_files_request::RETURN_TAGS, 18);
         assert_eq!(query_files_request::RETURN_PREVIEWS, 20);

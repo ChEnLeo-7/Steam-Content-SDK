@@ -499,6 +499,16 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             match_all_tags: query.filter.tag_match == TagMatch::All,
+            days: query.filter.days,
+            language: query.filter.language,
+            // One window means the times the caller named; a bound it did not name is left absent rather than
+            // sent as zero, because zero is the epoch and would be a window the caller never asked for.
+            created_range: (query.filter.created_after.is_some()
+                || query.filter.created_before.is_some())
+            .then_some(sc_protocol::ProtoPublishedFileDateRange {
+                start: query.filter.created_after,
+                end: query.filter.created_before,
+            }),
             // A page row's model is built from these payloads, so a read that skipped them would answer with
             // item identities and nothing the product can show.
             result_fields: PublishedFileResultFields::PAGE_ROWS,

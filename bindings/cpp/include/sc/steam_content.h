@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 25,
+  SC_ABI_MINOR = 26,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -537,7 +537,10 @@ typedef struct sc_workshop_search_tag {
    whole struct is required. */
 typedef struct sc_workshop_search_request {
   uint32_t struct_size;
-  uint32_t reserved;
+  /* Inclusive lower bound on an item's creation time in epoch seconds, or zero for no bound. This,
+     `created_before`, and `language` reuse the struct's spare words, so the layout is unchanged and a caller
+     that leaves them zero asks exactly the question it asked before. */
+  uint32_t created_after;
   uint32_t app_id;
   uint32_t sort;
   uint32_t trend_window;
@@ -545,12 +548,14 @@ typedef struct sc_workshop_search_request {
   uint32_t page_offset;
   const uint32_t* content_types;
   uint32_t content_type_count;
-  uint32_t reserved2;
+  /* Inclusive upper bound on an item's creation time in epoch seconds, or zero for no bound. */
+  uint32_t created_before;
   const uint8_t* query_text;
   size_t query_text_length;
   const sc_workshop_search_tag* tags;
   uint32_t tag_count;
-  uint32_t reserved3;
+  /* The language the service should answer text in, or zero for the service's own default. */
+  int32_t language;
 } sc_workshop_search_request;
 
 /* One resolved page of summaries, reported after the page has already been read. `next_offset` is the cursor

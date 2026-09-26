@@ -2000,7 +2000,12 @@ pub struct ScWorkshopSearchTag {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScWorkshopSearchRequest {
     pub struct_size: u32,
-    pub reserved: u32,
+    /// Inclusive lower bound on an item's creation time in epoch seconds, or zero for no bound.
+    ///
+    /// This, `created_before`, and `language` reuse the struct's spare words, so the layout is unchanged and a
+    /// caller that leaves them zero asks exactly the question it asked before. A window is one field per bound
+    /// because a bound the caller did not name must stay absent: zero is the epoch, which is a window.
+    pub created_after: u32,
     /// The App the browse or search is scoped to; zero means every App.
     pub app_id: u32,
     pub sort: u32,
@@ -2011,14 +2016,16 @@ pub struct ScWorkshopSearchRequest {
     /// Array of `workshop_content_type` ordinals, or null when `content_type_count` is zero.
     pub content_types: *const u32,
     pub content_type_count: u32,
-    pub reserved2: u32,
+    /// Inclusive upper bound on an item's creation time in epoch seconds, or zero for no bound.
+    pub created_before: u32,
     /// The query text's UTF-8 bytes, or null when `query_text_length` is zero.
     pub query_text: *const u8,
     pub query_text_length: usize,
     /// Array of [`ScWorkshopSearchTag`], or null when `tag_count` is zero.
     pub tags: *const ScWorkshopSearchTag,
     pub tag_count: u32,
-    pub reserved3: u32,
+    /// The language the service should answer text in, or zero for the service's own default.
+    pub language: i32,
 }
 
 /// What one resolved page reports about itself, apart from its items.
@@ -2380,13 +2387,22 @@ unsafe fn search_query(
             return Err(ScStatus::InvalidArgument);
         }
     };
-    // The trend-window vocabulary is published, but the core's `WorkshopQuery` has no window field, so a
-    // window this release cannot still be holding is refused rather than quietly answered without it. That
-    // is the same rule the mutations and the details read follow for an input the SDK cannot honour.
-    if request.trend_window != workshop_trend_window::DEFAULT {
-        set_error("this release cannot express a workshop trend window");
-        return Err(ScStatus::Unsupported);
-    }
+    // The window travels as the service's own number of days, so a ranking the product shows as a trend is the
+    // same question the removed Android path asked. Only this vocabulary's numbers are accepted: a window the
+    // host invented would be answered as a different query than the one it named.
+    let days = match request.trend_window {
+        workshop_trend_window::DEFAULT => None,
+        workshop_trend_window::DAY => Some(1),
+        workshop_trend_window::WEEK => Some(7),
+        workshop_trend_window::MONTH => Some(30),
+        workshop_trend_window::YEAR => Some(365),
+        // Every time the service holds is the service's own window, so this asks for no bound at all.
+        workshop_trend_window::ALL_TIME => None,
+        _ => {
+            set_error("workshop trend-window ordinal is not defined by this release");
+            return Err(ScStatus::InvalidArgument);
+        }
+    };
     let text = unsafe { request_text(request) }?.map(sc_types::Utf8Text::new);
     let (tags, excluded_tags) = unsafe { request_tags(request) }?;
     let content_types =
@@ -2410,6 +2426,10 @@ unsafe fn search_query(
             content_types,
             tags,
             excluded_tags,
+            days,
+            language: (request.language != 0).then_some(request.language),
+            created_after: (request.created_after != 0).then_some(request.created_after),
+            created_before: (request.created_before != 0).then_some(request.created_before),
             ..sc_content::WorkshopFilter::default()
         },
         page,

@@ -68,6 +68,7 @@ pub use sc_proto::{
     PublishedFileCanSubscribeRequest as ProtoPublishedFileCanSubscribeRequest,
     PublishedFileCanSubscribeResponse as ProtoPublishedFileCanSubscribeResponse,
     PublishedFileChild as ProtoPublishedFileChild,
+    PublishedFileDateRange as ProtoPublishedFileDateRange,
     PublishedFileDetails as ProtoPublishedFileDetails,
     PublishedFileGetDetailsRequest as ProtoPublishedFileGetDetailsRequest,
     PublishedFileGetDetailsResponse as ProtoPublishedFileGetDetailsResponse,
