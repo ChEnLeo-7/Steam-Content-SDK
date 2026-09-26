@@ -212,6 +212,13 @@ pub enum AccountContentProbeCause {
     LocalBoundsRejected,
     /// This process refused the call because the identity it named (an account, or an App) is absent.
     LocalIdentityMissing,
+    /// This process refused a user-files read because it named no account or no page size.
+    LocalUserFilesRequestRefused,
+    /// A client error this mapping does not name: the refusal is local, but which one it was is not.
+    ///
+    /// Distinct from [`Self::Protocol`] so a reading can tell "a guard this release knows" from "an error this
+    /// release forgets to classify", which is the difference between a settled diagnosis and an open one.
+    UnenumeratedClientRefusal,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4775,7 +4782,10 @@ fn map_content_probe_error(
         | AsyncCmClientError::ServiceMethodNameMismatch { .. } => {
             (AccountContentProbeCause::UnexpectedResponse, None)
         }
-        _ => (AccountContentProbeCause::Protocol, None),
+        AsyncCmClientError::InvalidUserFilesRequest => {
+            (AccountContentProbeCause::LocalUserFilesRequestRefused, None)
+        }
+        _ => (AccountContentProbeCause::UnenumeratedClientRefusal, None),
     };
     AccountContentProbeError {
         stage,

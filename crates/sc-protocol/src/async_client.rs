@@ -96,6 +96,11 @@ pub enum AsyncCmClientError {
         actual: EMsg,
     },
     InvalidServiceMethodName,
+    /// This client refused a user-files read because it named no account or no page size.
+    ///
+    /// A guard of its own rather than `InvalidServiceMethodName`: the two are different mistakes and one of them
+    /// was being reported as the other, which is what made a personal read's refusal unreadable on a device.
+    InvalidUserFilesRequest,
     ServiceMethodNameMismatch {
         expected: String,
         actual: String,
@@ -178,6 +183,9 @@ impl fmt::Display for AsyncCmClientError {
             }
             Self::InvalidServiceMethodName => {
                 formatter.write_str("CM service method name is invalid")
+            }
+            Self::InvalidUserFilesRequest => {
+                formatter.write_str("the user-files request named no account or page size")
             }
             Self::ServiceMethodTimeout {
                 waited_ms,
@@ -2101,7 +2109,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         request: &ProtoPublishedFileGetUserFilesRequest,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AsyncCmClientError> {
         if request.steam_id == 0 || request.num_per_page == 0 {
-            return Err(AsyncCmClientError::InvalidServiceMethodName);
+            return Err(AsyncCmClientError::InvalidUserFilesRequest);
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self

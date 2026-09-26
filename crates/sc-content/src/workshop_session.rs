@@ -180,6 +180,16 @@ pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
             "the request named no account or App identity",
             RetryAdvice::Never,
         ),
+        AccountContentProbeCause::LocalUserFilesRequestRefused => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the user-files request named no account or page size",
+            RetryAdvice::Never,
+        ),
+        AccountContentProbeCause::UnenumeratedClientRefusal => WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the client refused the request and this release does not classify that error",
+            RetryAdvice::Never,
+        ),
         AccountContentProbeCause::PicsTokenDenied
         | AccountContentProbeCause::PicsTokenMissing
         | AccountContentProbeCause::RemoteResult => WorkshopError::new(
