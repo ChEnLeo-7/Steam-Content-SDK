@@ -1345,6 +1345,7 @@ pub trait SessionProvider: Send + Sync {
         &'a self,
         _app_id: u32,
         _published_file_id: u64,
+        _list_type: u32,
     ) -> BoxFuture<'a, Result<Option<bool>, SessionError>> {
         Box::pin(async { Err(unsupported_read("published_file_subscription_state")) })
     }
@@ -4832,6 +4833,7 @@ mod tests {
             &'a self,
             _app_id: u32,
             _published_file_id: u64,
+            _list_type: u32,
         ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
             unimplemented!("this test only reads details")
         }

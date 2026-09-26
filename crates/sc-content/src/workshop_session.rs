@@ -268,10 +268,11 @@ impl PublishedFileSource for SessionPublishedFileSource {
         &'a self,
         app_id: u32,
         published_file_id: u64,
+        list_type: u32,
     ) -> crate::BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
         Box::pin(async move {
             self.session
-                .published_file_subscription_state(app_id, published_file_id)
+                .published_file_subscription_state(app_id, published_file_id, list_type)
                 .await
                 .map_err(probe_error)
         })
@@ -773,7 +774,11 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
         if let Some(app_id) = app_for_state {
             if let Ok(Some(subscribed)) = provider
                 .source
-                .published_file_subscription_state(app_id, item_id)
+                .published_file_subscription_state(
+                    app_id,
+                    item_id,
+                    sc_protocol::SUBSCRIPTION_LIST_TYPE,
+                )
                 .await
             {
                 detail.value.interaction.subscribed = Field::Value {
@@ -782,21 +787,24 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
                 };
             }
         }
-        if let Ok(relationships) = provider
-            .source
-            .published_file_app_relationships(item_id)
-            .await
-        {
-            // Without a known App the item's own relationship still answers for the App the relationship names,
-            // which is the only App this read can be about.
-            let favorited = relationships.iter().any(|entry| {
-                entry.relationship == sc_protocol::FAVORITE_RELATIONSHIP
-                    && app_for_state.is_none_or(|app_id| entry.app_id == app_id)
-            });
-            detail.value.interaction.favorited = Field::Value {
-                value: favorited,
-                source: DataSource::UnifiedMessages,
-            };
+        // The favourite is the same question about the other list, not a relationship read: the service
+        // answers an empty `GetAppRelationships` list for items it lists as favourited, while this call
+        // answers `in-list` for them under `FAVORITES_LIST_TYPE` and not under the subscription value.
+        if let Some(app_id) = app_for_state {
+            if let Ok(Some(favorited)) = provider
+                .source
+                .published_file_subscription_state(
+                    app_id,
+                    item_id,
+                    sc_protocol::FAVORITES_LIST_TYPE,
+                )
+                .await
+            {
+                detail.value.interaction.favorited = Field::Value {
+                    value: favorited,
+                    source: DataSource::UnifiedMessages,
+                };
+            }
         }
         Ok(detail)
     })
@@ -1120,8 +1128,8 @@ mod tests {
         /// What the subscription read answers: `Some(true)`/`Some(false)` for this item, `None` for a service
         /// that answered about a different item.
         subscription_state: Option<bool>,
-        /// The app relationships the favourite read answers with.
-        favorite_relationships: Vec<(u32, u32)>,
+        /// What the favourites-list read answers, the same shape as `subscription_state`.
+        favorite_state: Option<bool>,
         /// When set, only the two account-state reads fail: the details read still answers, so the rows an
         /// unanswered read leaves alone are observable.
         state_failure: Option<AccountContentProbeCause>,
@@ -1147,7 +1155,7 @@ mod tests {
                 detail_app_ids: Mutex::new(Vec::new()),
                 state_app_ids: Mutex::new(Vec::new()),
                 subscription_state: None,
-                favorite_relationships: Vec::new(),
+                favorite_state: None,
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
@@ -1168,7 +1176,7 @@ mod tests {
                 detail_app_ids: Mutex::new(Vec::new()),
                 state_app_ids: Mutex::new(Vec::new()),
                 subscription_state: None,
-                favorite_relationships: Vec::new(),
+                favorite_state: None,
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
@@ -1210,13 +1218,20 @@ mod tests {
             &'a self,
             app_id: u32,
             published_file_id: u64,
+            list_type: u32,
         ) -> crate::BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
             Box::pin(async move {
                 self.state_app_ids.lock().expect("lock").push(app_id);
                 let _ = published_file_id;
                 match self.state_failure.or(self.failure) {
                     Some(cause) => Err(error(cause)),
-                    None => Ok(self.subscription_state),
+                    // Each list answers for itself: a test that sets one list's state must not have the other
+                    // list answer it.
+                    None => Ok(match list_type {
+                        sc_protocol::SUBSCRIPTION_LIST_TYPE => self.subscription_state,
+                        sc_protocol::FAVORITES_LIST_TYPE => self.favorite_state,
+                        _ => None,
+                    }),
                 }
             })
         }
@@ -1231,14 +1246,9 @@ mod tests {
             Box::pin(async move {
                 match self.state_failure.or(self.failure) {
                     Some(cause) => Err(error(cause)),
-                    None => Ok(self
-                        .favorite_relationships
-                        .iter()
-                        .map(|(app_id, relationship)| ProtoPublishedFileAppRelationship {
-                            app_id: *app_id,
-                            relationship: *relationship,
-                        })
-                        .collect()),
+                    // The service answers this read with no relationships at all for a favourited item, which
+                    // is exactly why the favourite no longer comes from here; the stub keeps that shape.
+                    None => Ok(Vec::new()),
                 }
             })
         }
@@ -1610,14 +1620,13 @@ mod tests {
     }
 
     /// A details read answers *this account's* own state, which the item's counts cannot: the subscription
-    /// list supplies the subscribe row and the item's app relationships the favourite row, and both are read
-    /// with the App the details read named.
+    /// list supplies the subscribe row and the favourites list the favourite row, both read with the App the
+    /// details read named, and each under its own `listtype`.
     #[test]
     fn details_answer_the_callers_own_subscription_and_favorite_state() {
         let mut fixture = SyntheticSource::new(vec![item(7)], 0);
         fixture.subscription_state = Some(true);
-        fixture.favorite_relationships =
-            vec![(431_960, sc_protocol::FAVORITE_RELATIONSHIP), (480, 2)];
+        fixture.favorite_state = Some(true);
         let source = Arc::new(fixture);
         let provider = SessionWorkshopProvider::new(Arc::clone(&source));
         let detail =
@@ -1637,10 +1646,10 @@ mod tests {
                 source: DataSource::UnifiedMessages
             }
         );
-        // The subscription question is App-scoped, so the App the read named is the one it asked about.
+        // Both questions are App-scoped, so the App the read named is the one each of them asked about.
         assert_eq!(
             source.state_app_ids.lock().expect("lock").clone(),
-            vec![431_960]
+            vec![431_960, 431_960]
         );
 
         // An unscoped read still asks about the App the item's own details name, because the subscription
@@ -1652,7 +1661,7 @@ mod tests {
         let detail = block_on(provider.details(WorkshopId::new(7))).expect("details");
         assert_eq!(
             source.state_app_ids.lock().expect("lock").clone(),
-            vec![431_960]
+            vec![431_960, 431_960]
         );
         assert_eq!(
             detail.value.interaction.subscribed,
@@ -1661,23 +1670,20 @@ mod tests {
                 source: DataSource::UnifiedMessages
             }
         );
-        // The favourite read answered with no favourite relationship at all, which is an answer - not the
-        // same reading as a read that failed.
-        assert_eq!(
+        // The favourites list answered about no item here, which is not an answer about this one, so the row
+        // stays unknown rather than reading as "not favourited".
+        assert!(matches!(
             detail.value.interaction.favorited,
-            Field::Value {
-                value: false,
-                source: DataSource::UnifiedMessages
-            }
-        );
+            Field::Unknown { .. }
+        ));
     }
 
     /// A state the service does not answer, or a read that fails, leaves its row unknown: the product derives
     /// the state its toggle asks for from these rows, so a guessed one would ask for the wrong thing.
     #[test]
     fn a_state_the_service_does_not_answer_stays_unknown() {
-        // The service answered about a different item, so the subscribe row has no answer for this one; the
-        // favourite read answered with no relationship at all, which is an answer - not favourited.
+        // The service answered about a different item for both lists, so neither row has an answer for this
+        // one: a state the service did not state stays unknown rather than being reported as "not there".
         let source = Arc::new(SyntheticSource::new(vec![item(7)], 0));
         let provider = SessionWorkshopProvider::new(Arc::clone(&source));
         let detail = block_on(provider.details(WorkshopId::new(7))).expect("details");
@@ -1685,13 +1691,10 @@ mod tests {
             detail.value.interaction.subscribed,
             Field::Unknown { .. }
         ));
-        assert_eq!(
+        assert!(matches!(
             detail.value.interaction.favorited,
-            Field::Value {
-                value: false,
-                source: DataSource::UnifiedMessages
-            }
-        );
+            Field::Unknown { .. }
+        ));
 
         // A read that fails leaves its own row alone rather than failing the item: a details read is still
         // worth answering when the account-state reads cannot be served.

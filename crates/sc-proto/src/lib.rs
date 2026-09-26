@@ -68,7 +68,7 @@ pub use published_file_state::{
     PublishedFileAppRelationship, PublishedFileAppRelationshipsRequest,
     PublishedFileAppRelationshipsResponse, PublishedFileSubscriptionList,
     PublishedFileSubscriptionListRequest, PublishedFileSubscriptionListResponse,
-    SUBSCRIPTION_LIST_TYPE,
+    FAVORITES_LIST_TYPE, SUBSCRIPTION_LIST_TYPE,
 };
 
 pub fn synthetic_machine_id(seed: &[u8]) -> Vec<u8> {

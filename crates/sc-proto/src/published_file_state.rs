@@ -38,6 +38,14 @@ pub mod subscription_list_request {
 /// reference path recorded rather than a number read back from the schema.
 pub const SUBSCRIPTION_LIST_TYPE: u32 = 1;
 
+/// The `listtype` value that names the favourites list.
+///
+/// Read back from the service rather than inherited: with the subscription read fixed at `1`, item
+/// `3774904326` (in `mysubscriptions`) answered `in-list` under `1` and not under `2`, while item
+/// `2905017768` (in `myfavorites`) answered the exact reverse on the same two builds. `GetAppRelationships`
+/// is not a substitute for this: it answers an empty relationship list for a favourited item.
+pub const FAVORITES_LIST_TYPE: u32 = 2;
+
 /// `PublishedFile.AreFilesInSubscriptionList#1`'s request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileSubscriptionListRequest {

@@ -2590,6 +2590,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &self,
         app_id: u32,
         published_file_id: u64,
+        list_type: u32,
     ) -> Result<Option<bool>, AccountContentProbeError> {
         self.note_service_stage("operation_lock");
         let _operation = self
@@ -2601,7 +2602,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let request = ProtoPublishedFileSubscriptionListRequest {
             app_id,
             published_file_ids: vec![published_file_id],
-            list_type: sc_protocol::SUBSCRIPTION_LIST_TYPE,
+            list_type,
         };
         self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;
@@ -4154,9 +4155,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &'a self,
         app_id: u32,
         published_file_id: u64,
+        list_type: u32,
     ) -> BoxFuture<'a, Result<Option<bool>, SessionError>> {
         Box::pin(async move {
-            self.read_published_file_subscription_state(app_id, published_file_id)
+            self.read_published_file_subscription_state(app_id, published_file_id, list_type)
                 .await
                 .map_err(|error| session_error_for(error.cause))
         })
@@ -5172,6 +5174,7 @@ pub trait PublishedFileSource: Send + Sync {
         &'a self,
         app_id: u32,
         published_file_id: u64,
+        list_type: u32,
     ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>>;
 
     /// Reads one item's app relationships, which is where this account's favourite travels.
@@ -5247,9 +5250,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         &'a self,
         app_id: u32,
         published_file_id: u64,
+        list_type: u32,
     ) -> BoxFuture<'a, Result<Option<bool>, AccountContentProbeError>> {
         Box::pin(async move {
-            self.read_published_file_subscription_state(app_id, published_file_id)
+            self.read_published_file_subscription_state(app_id, published_file_id, list_type)
                 .await
         })
     }
