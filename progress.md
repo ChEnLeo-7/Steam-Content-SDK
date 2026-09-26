@@ -3726,3 +3726,29 @@ The fix is therefore: restore `1` for the subscription half, read the favourite 
 list type through the seam's subscription-state method (an internal trait, two implementations) instead of
 hard-coding it in the session. That also retires the unverified `FAVORITE_RELATIONSHIP = 1` constant from the
 read path, the same way the Voted selector was retired from the collection.
+
+### CD5r: The Favourite Read Is Fixed And The Favourite Write Is Refused (0.1.55, 2026-09-27)
+
+The fix landed on the device: the item `2905017768`, which the service lists as favourited, now reads
+
+```text
+00:31:48 I/WallHubSdkWorkshop: workshop interaction id=2905017768 subscribed=NOT_SUBSCRIBED favorited=FAVORITED subscribed-value=0 favorited-value=1
+```
+
+where the same read said `NOT_FAVORITED` before. The detail screen's star is now the account's real state, and
+the row stays `Unknown` when the list answers about no item - the two readings a screen cannot tell apart are
+now distinguishable in the log.
+
+**The write is a new defect.** Tapping the star asked to remove the favourite, and the service refused:
+
+```text
+00:32:02 W/WallHubSdkWorkshop: workshop read unavailable: access_denied: the service refused the request (service result 15)
+00:32:02 I/WallHubSdkWorkshop: workshop favorite write id=2905017768 ask=false confirmed=null
+```
+
+`EResult 15` is `AccessDenied`. `RemoveAppRelationship` is sent with `publishedfileid` and `relationship`
+only, because `async_client.rs` deliberately leaves `appid` unset, and `relationship` is the same inherited
+`FAVORITE_RELATIONSHIP = 1` that the read path no longer trusts. The schema carries both fields
+(`appid = 2`, `relationship = 3`), so the next probe is the same shape as the two that just answered: send the
+App the details read named, and try the relationship values the service actually accepts. The refused write
+changed nothing on the account, which is why the favourite list still holds the item.
