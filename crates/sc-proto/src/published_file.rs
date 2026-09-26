@@ -17,6 +17,7 @@ use crate::generated::authentication::{
     cpublished_file_get_user_files_response as get_user_files_response,
     cpublished_file_query_files_request as query_files_request,
     cpublished_file_query_files_request_date_range as query_files_request_date_range,
+    cpublished_file_query_files_request_tag_group as query_files_request_tag_group,
     cpublished_file_query_files_response as query_files_response,
     cpublished_file_subscribe_request as subscribe_request,
     epublished_file_query_type as query_type, published_file_details as details,
@@ -107,6 +108,47 @@ impl ProtoMessage for PublishedFileDateRange {
             }
         }
         Ok(range)
+    }
+}
+
+/// One tag group as `QueryFiles` states it: a list of tags of which an item must carry at least one.
+///
+/// The schema nests a repeated string inside a record, so a group is a message and not a bare list; a request
+/// that names none writes none at all, which is the service's own "no group filter".
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublishedFileTagGroup {
+    /// The tags this group offers.
+    pub tags: Vec<String>,
+}
+
+impl ProtoMessage for PublishedFileTagGroup {
+    const FULL_NAME: &'static str = "CPublishedFile_QueryFiles_Request.TagGroup";
+
+    fn encode(&self, limits: ProtoLimits) -> Result<Vec<u8>, ProtoError> {
+        validate_limits(limits)?;
+        let mut output = Vec::new();
+        repeated_count(self.tags.len(), limits)?;
+        for tag in &self.tags {
+            push_string(
+                &mut output,
+                query_files_request_tag_group::TAGS,
+                tag,
+                limits,
+            )?;
+        }
+        Ok(output)
+    }
+
+    fn decode(input: &[u8], limits: ProtoLimits) -> Result<Self, ProtoError> {
+        let mut reader = Reader::new(input, limits)?;
+        let mut group = Self::default();
+        while let Some(field) = reader.next()? {
+            if field.number == query_files_request_tag_group::TAGS {
+                reserve_repeated(&mut group.tags, limits)?;
+                group.tags.push(read_string(field)?);
+            }
+        }
+        Ok(group)
     }
 }
 
@@ -585,6 +627,8 @@ pub struct PublishedFileQueryFilesRequest {
     pub language: Option<i32>,
     /// The creation window to restrict the answer to, when the caller named one.
     pub created_range: Option<PublishedFileDateRange>,
+    /// Tag groups, of which an item must satisfy at least one tag per group.
+    pub tag_groups: Vec<PublishedFileTagGroup>,
     /// The optional result payloads this read asks the service to include.
     pub result_fields: PublishedFileResultFields,
 }
@@ -633,6 +677,10 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
         }
         if let Some(language) = self.language.filter(|language| *language != 0) {
             push_i32(&mut output, query_files_request::LANGUAGE, language, limits)?;
+        }
+        repeated_count(self.tag_groups.len(), limits)?;
+        for group in &self.tag_groups {
+            push_message(&mut output, query_files_request::TAGGROUPS, group, limits)?;
         }
         if let Some(range) = &self.created_range {
             push_message(
@@ -711,6 +759,10 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 query_files_request::MATCH_ALL_TAGS => request.match_all_tags = read_bool(field)?,
                 query_files_request::DAYS => request.days = Some(read_u32(field)?),
                 query_files_request::LANGUAGE => request.language = Some(read_i32(field)?),
+                query_files_request::TAGGROUPS => {
+                    reserve_repeated(&mut request.tag_groups, limits)?;
+                    request.tag_groups.push(read_nested(field, limits)?);
+                }
                 query_files_request::DATE_RANGE_CREATED => {
                     request.created_range = Some(read_nested(field, limits)?)
                 }
@@ -1360,6 +1412,9 @@ mod tests {
                 start: Some(1_600_000_000),
                 end: Some(1_700_000_000),
             }),
+            tag_groups: vec![PublishedFileTagGroup {
+                tags: vec!["Scene".to_owned(), "Video".to_owned()],
+            }],
             match_all_tags: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
@@ -1377,6 +1432,8 @@ mod tests {
         assert_eq!(query_files_request::DAYS, 14);
         assert_eq!(query_files_request::LANGUAGE, 33);
         assert_eq!(query_files_request::DATE_RANGE_CREATED, 44);
+        assert_eq!(query_files_request::TAGGROUPS, 42);
+        assert_eq!(query_files_request_tag_group::TAGS, 1);
         assert_eq!(query_files_request_date_range::TIMESTAMP_START, 1);
         assert_eq!(query_files_request_date_range::TIMESTAMP_END, 2);
         assert_eq!(query_files_request::RETURN_VOTE_DATA, 17);

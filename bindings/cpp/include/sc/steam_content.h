@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 26,
+  SC_ABI_MINOR = 27,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -535,6 +535,15 @@ typedef struct sc_workshop_search_tag {
    when its length is zero. `page_offset` and `page_size` are the cursor the response starts at and the hard
    ceiling on its item count, so the provider may answer with fewer items at the end of a result set. The
    whole struct is required. */
+/* One tag group: an item must carry at least one of these tags. A group states alternatives, which is what a
+   discover route means, rather than the "all of these" a required tag list means. */
+typedef struct sc_workshop_tag_group {
+  uint32_t struct_size;
+  uint32_t reserved;
+  const sc_workshop_search_tag* tags;
+  uint32_t tag_count;
+} sc_workshop_tag_group;
+
 typedef struct sc_workshop_search_request {
   uint32_t struct_size;
   /* Inclusive lower bound on an item's creation time in epoch seconds, or zero for no bound. This,
@@ -556,6 +565,11 @@ typedef struct sc_workshop_search_request {
   uint32_t tag_count;
   /* The language the service should answer text in, or zero for the service's own default. */
   int32_t language;
+  /* Appended after the first release: the tag groups an item must satisfy, one tag of each group at least.
+     A caller compiled against the earlier layout passes the smaller struct_size and is read as naming none. */
+  const sc_workshop_tag_group* tag_groups;
+  uint32_t tag_group_count;
+  uint32_t reserved4;
 } sc_workshop_search_request;
 
 /* One resolved page of summaries, reported after the page has already been read. `next_offset` is the cursor

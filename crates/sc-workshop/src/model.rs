@@ -370,6 +370,11 @@ pub struct WorkshopFilter {
     /// select is expressed here rather than by hoping the page can be trimmed afterwards. A provider that can
     /// only ask for required tags answers with what it has; the request that names neither half is unchanged.
     pub excluded_tags: Vec<WorkshopTag>,
+    /// Tag groups, of which an item must satisfy at least one tag per group.
+    ///
+    /// A group is a list of alternatives, which is what an official discover route states: "one of these
+    /// genres" rather than "all of these tags". An empty list asks for no group filter.
+    pub tag_groups: Vec<Vec<WorkshopTag>>,
     /// The trend window in days, for a ranking that is a trend. `None` asks for the service's own window.
     pub days: Option<u32>,
     /// The language the service should answer text in. `None` asks for the service's own default.
@@ -389,6 +394,7 @@ impl Default for WorkshopFilter {
             content_types: Vec::new(),
             tags: Vec::new(),
             excluded_tags: Vec::new(),
+            tag_groups: Vec::new(),
             days: None,
             language: None,
             created_after: None,

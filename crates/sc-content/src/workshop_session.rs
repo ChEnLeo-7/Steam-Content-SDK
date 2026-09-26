@@ -499,6 +499,18 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             match_all_tags: query.filter.tag_match == TagMatch::All,
+            tag_groups: query
+                .filter
+                .tag_groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|tag| tag.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .map(|tags| sc_protocol::ProtoPublishedFileTagGroup { tags })
+                .collect(),
             days: query.filter.days,
             language: query.filter.language,
             // One window means the times the caller named; a bound it did not name is left absent rather than

@@ -1988,6 +1988,21 @@ pub struct ScWorkshopSearchTag {
     pub value_length: usize,
 }
 
+/// One tag group in a search request: an item must carry at least one of these tags.
+///
+/// A group is a list of alternatives, which is what a discover route states ("one of these genres") rather than
+/// the "all of these" a required tag list means. The words inside a group travel as the same records the tag
+/// array uses, so one vocabulary has one shape.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopTagGroup {
+    pub struct_size: u32,
+    pub reserved: u32,
+    /// Array of [`ScWorkshopSearchTag`], or null when `tag_count` is zero. Every entry must ask for its tag.
+    pub tags: *const ScWorkshopSearchTag,
+    pub tag_count: u32,
+}
+
 /// A versioned Workshop browse/search request, carrying only what a host knows.
 ///
 /// `app_id` is the App to filter by and zero means every App the provider can serve. `sort` is a
@@ -2026,6 +2041,34 @@ pub struct ScWorkshopSearchRequest {
     pub tag_count: u32,
     /// The language the service should answer text in, or zero for the service's own default.
     pub language: i32,
+    /// Array of [`ScWorkshopTagGroup`], or null when `tag_group_count` is zero.
+    ///
+    /// Appended after the first release of this struct, so a caller compiled against the earlier layout keeps
+    /// working: its smaller `struct_size` means there are no tag groups, exactly as the earlier release read it.
+    pub tag_groups: *const ScWorkshopTagGroup,
+    pub tag_group_count: u32,
+    pub reserved4: u32,
+}
+
+/// The search request as the first release declared it, kept so its prefix can be read for every accepted size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScWorkshopSearchRequestPrefix {
+    struct_size: u32,
+    created_after: u32,
+    app_id: u32,
+    sort: u32,
+    trend_window: u32,
+    page_size: u32,
+    page_offset: u32,
+    content_types: *const u32,
+    content_type_count: u32,
+    created_before: u32,
+    query_text: *const u8,
+    query_text_length: usize,
+    tags: *const ScWorkshopSearchTag,
+    tag_count: u32,
+    language: i32,
 }
 
 /// What one resolved page reports about itself, apart from its items.
@@ -2342,6 +2385,66 @@ unsafe fn request_tags(
     Ok((tags, excluded_tags))
 }
 
+/// Reads one request's tag groups into the core's vocabulary.
+///
+/// A group's own tags are read with the same reader the request's tag array uses, so one array's rules cover
+/// both; an entry that asks to *exclude* a tag is refused inside a group, because a group states alternatives
+/// an item must satisfy rather than tags it must avoid.
+unsafe fn request_tag_groups(
+    request: &ScWorkshopSearchRequest,
+) -> Result<Vec<Vec<sc_content::WorkshopTag>>, ScStatus> {
+    if request.tag_groups.is_null() || request.tag_group_count == 0 {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(request.tag_group_count).map_err(|_| {
+        set_error("workshop tag-group count is too large");
+        ScStatus::InvalidArgument
+    })?;
+    let groups = unsafe { caller_slice(request.tag_groups, count, "workshop tag-group list")? };
+    let mut collected = Vec::with_capacity(groups.len());
+    for group in groups {
+        let declared = group.struct_size;
+        let full = std::mem::size_of::<ScWorkshopTagGroup>() as u32;
+        if declared < full {
+            set_error("workshop tag-group struct size is below the supported size");
+            return Err(ScStatus::InvalidStructSize);
+        }
+        let entries = usize::try_from(group.tag_count).map_err(|_| {
+            set_error("workshop tag-group tag count is too large");
+            ScStatus::InvalidArgument
+        })?;
+        if entries == 0 {
+            // An empty group asks for nothing, and a filter that asks for nothing must not be a filter that
+            // matches nothing: the service is asked without it.
+            continue;
+        }
+        let tags = unsafe { caller_slice(group.tags, entries, "workshop tag-group tags")? };
+        let mut alternatives = Vec::with_capacity(tags.len());
+        for entry in tags {
+            if entry.exclude != 0 {
+                set_error("a tag group states alternatives, so its tags cannot be excluded");
+                return Err(ScStatus::InvalidArgument);
+            }
+            // A group's tag bytes are read through the same rule as the request's tag array: one tag, one
+            // validator.
+            let bytes = unsafe {
+                caller_slice(entry.value, entry.value_length, "workshop tag-group value")?
+            };
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                set_error("a workshop tag is not valid UTF-8");
+                ScStatus::InvalidArgument
+            })?;
+            let tag = sc_content::WorkshopTag::new(text).map_err(|error| {
+                set_error(error.to_string());
+                ScStatus::InvalidArgument
+            })?;
+            alternatives.push(tag);
+        }
+        collected.push(alternatives);
+    }
+    Ok(collected)
+}
+
 /// Reads a content-type filter's pointer pair into the core's vocabulary.
 ///
 /// Both the search request and the author request carry this array, so the ordinal check is written once: the
@@ -2405,6 +2508,7 @@ unsafe fn search_query(
     };
     let text = unsafe { request_text(request) }?.map(sc_types::Utf8Text::new);
     let (tags, excluded_tags) = unsafe { request_tags(request) }?;
+    let tag_groups = unsafe { request_tag_groups(request) }?;
     let content_types =
         unsafe { content_types_from(request.content_types, request.content_type_count) }?;
     let app_id = if request.app_id == 0 {
@@ -2426,6 +2530,7 @@ unsafe fn search_query(
             content_types,
             tags,
             excluded_tags,
+            tag_groups,
             days,
             language: (request.language != 0).then_some(request.language),
             created_after: (request.created_after != 0).then_some(request.created_after),
@@ -2682,14 +2787,43 @@ pub unsafe extern "C" fn sc_workshop_search(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
+        let prefix_size = std::mem::size_of::<ScWorkshopSearchRequestPrefix>() as u32;
         let full = std::mem::size_of::<ScWorkshopSearchRequest>() as u32;
-        if declared < full {
+        if declared < prefix_size {
             set_error("workshop search struct size is below the supported size");
             return ScStatus::InvalidStructSize;
         }
         // The request is read and validated before the provider is consulted, so a malformed request is a
-        // caller error on every engine rather than a provider answer.
-        let values = unsafe { std::ptr::read_unaligned(request) };
+        // caller error on every engine rather than a provider answer. Only the prefix is read for every accepted
+        // size; the appended tag groups are read when the caller's struct covers them, so a caller compiled
+        // against the earlier layout asks the question it always asked.
+        let base =
+            unsafe { std::ptr::read_unaligned(request.cast::<ScWorkshopSearchRequestPrefix>()) };
+        let mut values = ScWorkshopSearchRequest {
+            struct_size: base.struct_size,
+            created_after: base.created_after,
+            app_id: base.app_id,
+            sort: base.sort,
+            trend_window: base.trend_window,
+            page_size: base.page_size,
+            page_offset: base.page_offset,
+            content_types: base.content_types,
+            content_type_count: base.content_type_count,
+            created_before: base.created_before,
+            query_text: base.query_text,
+            query_text_length: base.query_text_length,
+            tags: base.tags,
+            tag_count: base.tag_count,
+            language: base.language,
+            tag_groups: std::ptr::null(),
+            tag_group_count: 0,
+            reserved4: 0,
+        };
+        if declared >= full {
+            let tail = unsafe { std::ptr::read_unaligned(request) };
+            values.tag_groups = tail.tag_groups;
+            values.tag_group_count = tail.tag_group_count;
+        }
         if values.page_size == 0 {
             set_error("a workshop search needs a non-zero page size");
             return ScStatus::InvalidArgument;

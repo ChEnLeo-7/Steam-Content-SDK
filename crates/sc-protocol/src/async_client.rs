@@ -5188,6 +5188,7 @@ mod tests {
                 days: None,
                 language: None,
                 created_range: None,
+                tag_groups: Vec::new(),
                 match_all_tags: false,
                 result_fields: Default::default(),
             })

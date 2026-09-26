@@ -670,7 +670,8 @@ JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     JNIEnv* env, jobject instance, jlong engine, jlong app_id, jint sort, jint trend_window,
     jint page_size, jint page_offset, jintArray content_types, jbyteArray query_text,
-    jobjectArray tags, jobjectArray excluded_tags) {
+    jobjectArray tags, jobjectArray excluded_tags, jlong created_after, jlong created_before,
+    jint language) {
   (void)instance;
   if (engine <= 0 || app_id < 0 || app_id > (jlong)UINT32_MAX || page_size <= 0 ||
       page_offset < 0) {
@@ -685,6 +686,11 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
   uint8_t** tag_values = NULL;
   uint32_t tag_count = 0;
   jlong page = 0;
+  if (created_after < 0 || created_before < 0 || created_after > (jlong)UINT32_MAX ||
+      created_before > (jlong)UINT32_MAX) {
+    throw_argument(env, "a workshop search window is out of range");
+    goto cleanup;
+  }
   if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) goto cleanup;
   if (!copy_borrowed_bytes(env, query_text, &text, &text_length, "workshop query text")) goto cleanup;
   if (!copy_tags(env, tags, excluded_tags, &tag_table, &tag_values, &tag_count)) goto cleanup;
@@ -702,6 +708,9 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     request.query_text_length = text_length;
     request.tags = tag_table;
     request.tag_count = tag_count;
+    request.created_after = (uint32_t)created_after;
+    request.created_before = (uint32_t)created_before;
+    request.language = (int32_t)language;
     uint64_t handle = 0;
     sc_status status = sc_workshop_search((sc_engine_handle)engine, &request, &handle);
     if (status != SC_STATUS_OK) {

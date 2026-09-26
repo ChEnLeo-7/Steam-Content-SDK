@@ -442,6 +442,12 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          * resolution to exclude here is what keeps a page full instead of nearly empty.
          */
         val excludedTags: List<String> = emptyList(),
+        /** Inclusive lower bound on an item's creation time in epoch seconds, or zero for no bound. */
+        val createdAfter: Long = 0L,
+        /** Inclusive upper bound on an item's creation time in epoch seconds, or zero for no bound. */
+        val createdBefore: Long = 0L,
+        /** The language the service should answer text in, or zero for the service's own default. */
+        val language: Int = 0,
     )
 
     /** A request for one author's published items; [authorId] is the account whose profile is open. */
@@ -605,6 +611,9 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     .map { it.toByteArray(Charsets.UTF_8) }
                     .toTypedArray()
                     .takeIf { it.isNotEmpty() },
+                request.createdAfter,
+                request.createdBefore,
+                request.language,
             )
         check(handle > 0L) { "the native workshop search produced no handle" }
         return WorkshopPage(handle, comments = false)
@@ -1825,6 +1834,9 @@ internal object NativeBindings {
         queryText: ByteArray?,
         tags: Array<ByteArray>?,
         excludedTags: Array<ByteArray>?,
+        createdAfter: Long,
+        createdBefore: Long,
+        language: Int,
     ): Long
     @JvmSynthetic external fun workshopAuthorItems(
         engine: Long,

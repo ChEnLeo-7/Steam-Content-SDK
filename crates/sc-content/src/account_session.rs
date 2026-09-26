@@ -2940,6 +2940,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             days: None,
             language: None,
             created_range: None,
+            tag_groups: Vec::new(),
             match_all_tags: false,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
@@ -5954,6 +5955,7 @@ mod tests {
                 days: None,
                 language: None,
                 created_range: None,
+                tag_groups: Vec::new(),
                 match_all_tags: false,
                 result_fields: PublishedFileResultFields::PAGE_ROWS,
             }
