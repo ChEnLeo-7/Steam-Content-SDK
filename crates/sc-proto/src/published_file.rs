@@ -516,6 +516,12 @@ pub struct PublishedFileQueryFilesRequest {
     pub search_text: Option<String>,
     /// Tags every returned item must carry, when the caller asked for any.
     pub required_tags: Vec<String>,
+    /// Tags no returned item may carry, when the caller named any.
+    ///
+    /// The service's own `excludedtags` field: a product's filter vocabulary has both halves - "must have" and
+    /// "must not have" - and only the first can be answered by filtering the page afterwards, because a page
+    /// the service already narrowed is the only one whose size the product's paging can trust.
+    pub excluded_tags: Vec<String>,
     /// Whether `required_tags` must all match rather than any of them.
     pub match_all_tags: bool,
     /// The optional result payloads this read asks the service to include.
@@ -552,6 +558,10 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
         }
         if let Some(text) = &self.search_text {
             push_string(&mut output, query_files_request::SEARCH_TEXT, text, limits)?;
+        }
+        repeated_count(self.excluded_tags.len(), limits)?;
+        for tag in &self.excluded_tags {
+            push_string(&mut output, query_files_request::EXCLUDEDTAGS, tag, limits)?;
         }
         repeated_count(self.required_tags.len(), limits)?;
         for tag in &self.required_tags {
@@ -615,6 +625,10 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 query_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
                 query_files_request::APPID => request.app_id = read_u32(field)?,
                 query_files_request::SEARCH_TEXT => request.search_text = Some(read_string(field)?),
+                query_files_request::EXCLUDEDTAGS => {
+                    reserve_repeated(&mut request.excluded_tags, limits)?;
+                    request.excluded_tags.push(read_string(field)?);
+                }
                 query_files_request::REQUIREDTAGS => {
                     reserve_repeated(&mut request.required_tags, limits)?;
                     request.required_tags.push(read_string(field)?);
@@ -1259,6 +1273,7 @@ mod tests {
             app_id: 431_960,
             search_text: Some("synthetic search text".to_owned()),
             required_tags: vec!["Synthetic".to_owned()],
+            excluded_tags: vec!["Preset".to_owned()],
             match_all_tags: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
@@ -1270,6 +1285,9 @@ mod tests {
         // The result payloads travel on this request's own field numbers, and a request that asks for
         // nothing writes none of them: the two spaces are distinct, so a number from the other one would be
         // a different field entirely. These numbers are past 15, so their keys are two-byte varints.
+        assert_eq!(query_files_request::REQUIREDTAGS, 6);
+        assert_eq!(query_files_request::EXCLUDEDTAGS, 7);
+        assert_eq!(query_files_request::MATCH_ALL_TAGS, 8);
         assert_eq!(query_files_request::RETURN_VOTE_DATA, 17);
         assert_eq!(query_files_request::RETURN_TAGS, 18);
         assert_eq!(query_files_request::RETURN_PREVIEWS, 20);
@@ -1294,6 +1312,12 @@ mod tests {
                 "field {number} should be asked for"
             );
         }
+        // The exclusion list travels on its own field, so a request that names one is not a request that
+        // merely asks for fewer tags.
+        assert!(
+            contains(&encoded, b"Preset"),
+            "an excluded tag must reach the wire"
+        );
         let quiet = PublishedFileQueryFilesRequest {
             result_fields: PublishedFileResultFields::NONE,
             ..request.clone()

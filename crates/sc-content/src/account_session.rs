@@ -2936,6 +2936,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             // asks for the same payloads the product's own read does, so a probe that answers is evidence
             // about that read rather than about a narrower one.
             required_tags: Vec::new(),
+            excluded_tags: Vec::new(),
             match_all_tags: false,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
@@ -5946,6 +5947,7 @@ mod tests {
                 app_id: 431_960,
                 search_text: Some("synthetic".to_owned()),
                 required_tags: Vec::new(),
+                excluded_tags: Vec::new(),
                 match_all_tags: false,
                 result_fields: PublishedFileResultFields::PAGE_ROWS,
             }

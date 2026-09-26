@@ -332,27 +332,16 @@ Java_io_steamcontent_sdk_NativeBindings_workshopPostComment(JNIEnv* env, jobject
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
-/* Builds the tag table a search request borrows. Each tag is copied out of its Java array, so no array stays
-   pinned across the native call. A null tag entry is a caller error rather than an empty tag. */
-static int copy_tags(JNIEnv* env, jobjectArray tags, sc_workshop_search_tag** out_table,
-                     uint8_t*** out_values, uint32_t* out_count) {
-  *out_table = NULL;
-  *out_values = NULL;
-  *out_count = 0;
+/* Copies one Java tag array into a table, from `offset`, stamping every entry with its half of the filter.
+   Each tag is copied out of its Java array, so no array stays pinned across the native call. A null tag entry
+   is a caller error rather than an empty tag. */
+static int copy_tag_array(JNIEnv* env, jobjectArray tags, uint32_t exclude,
+                          sc_workshop_search_tag* table, uint8_t** values, uint32_t offset,
+                          uint32_t* out_written) {
+  *out_written = 0;
   if (tags == NULL) return 1;
   jsize count = (*env)->GetArrayLength(env, tags);
   if (count <= 0) return 1;
-  sc_workshop_search_tag* table = calloc((size_t)count, sizeof(*table));
-  uint8_t** values = calloc((size_t)count, sizeof(*values));
-  if (table == NULL || values == NULL) {
-    free(table);
-    free(values);
-    throw_exception(env, "java/lang/OutOfMemoryError", "workshop tag list");
-    return 0;
-  }
-  *out_table = table;
-  *out_values = values;
-  *out_count = (uint32_t)count;
   for (jsize index = 0; index < count; index++) {
     jbyteArray tag = (jbyteArray)(*env)->GetObjectArrayElement(env, tags, index);
     if ((*env)->ExceptionCheck(env)) return 0;
@@ -375,12 +364,44 @@ static int copy_tags(JNIEnv* env, jobjectArray tags, sc_workshop_search_tag** ou
         return 0;
       }
     }
-    values[index] = value;
-    table[index].struct_size = (uint32_t)sizeof(sc_workshop_search_tag);
-    table[index].value = value;
-    table[index].value_length = (size_t)length;
+    uint32_t slot = offset + (uint32_t)index;
+    values[slot] = value;
+    table[slot].struct_size = (uint32_t)sizeof(sc_workshop_search_tag);
+    table[slot].exclude = exclude;
+    table[slot].value = value;
+    table[slot].value_length = (size_t)length;
     (*env)->DeleteLocalRef(env, tag);
   }
+  *out_written = (uint32_t)count;
+  return 1;
+}
+
+/* Builds the tag table a search request borrows: the tags it asks for first, then the tags it excludes, each
+   stamped so the library reads the half the caller meant. */
+static int copy_tags(JNIEnv* env, jobjectArray tags, jobjectArray excluded_tags,
+                     sc_workshop_search_tag** out_table, uint8_t*** out_values, uint32_t* out_count) {
+  *out_table = NULL;
+  *out_values = NULL;
+  *out_count = 0;
+  uint32_t wanted = (tags == NULL) ? 0 : (uint32_t)(*env)->GetArrayLength(env, tags);
+  uint32_t excluded =
+      (excluded_tags == NULL) ? 0 : (uint32_t)(*env)->GetArrayLength(env, excluded_tags);
+  uint32_t total = wanted + excluded;
+  if (total == 0) return 1;
+  sc_workshop_search_tag* table = calloc((size_t)total, sizeof(*table));
+  uint8_t** values = calloc((size_t)total, sizeof(*values));
+  if (table == NULL || values == NULL) {
+    free(table);
+    free(values);
+    throw_exception(env, "java/lang/OutOfMemoryError", "workshop tag list");
+    return 0;
+  }
+  *out_table = table;
+  *out_values = values;
+  *out_count = total;
+  uint32_t written = 0;
+  if (!copy_tag_array(env, tags, 0, table, values, 0, &written)) return 0;
+  if (!copy_tag_array(env, excluded_tags, 1, table, values, wanted, &written)) return 0;
   return 1;
 }
 
@@ -649,7 +670,7 @@ JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
     JNIEnv* env, jobject instance, jlong engine, jlong app_id, jint sort, jint trend_window,
     jint page_size, jint page_offset, jintArray content_types, jbyteArray query_text,
-    jobjectArray tags) {
+    jobjectArray tags, jobjectArray excluded_tags) {
   (void)instance;
   if (engine <= 0 || app_id < 0 || app_id > (jlong)UINT32_MAX || page_size <= 0 ||
       page_offset < 0) {
@@ -666,7 +687,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopSearch(
   jlong page = 0;
   if (!copy_ordinals(env, content_types, &ordinals, &ordinal_count)) goto cleanup;
   if (!copy_borrowed_bytes(env, query_text, &text, &text_length, "workshop query text")) goto cleanup;
-  if (!copy_tags(env, tags, &tag_table, &tag_values, &tag_count)) goto cleanup;
+  if (!copy_tags(env, tags, excluded_tags, &tag_table, &tag_values, &tag_count)) goto cleanup;
   {
     sc_workshop_search_request request = {0};
     request.struct_size = (uint32_t)sizeof(request);

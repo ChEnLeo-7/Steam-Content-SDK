@@ -1976,7 +1976,13 @@ pub unsafe extern "C" fn sc_workshop_result_release(result: u64) -> ScStatus {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScWorkshopSearchTag {
     pub struct_size: u32,
-    pub reserved: u32,
+    /// Zero asks for the tag, one excludes it, and any other value is a caller error.
+    ///
+    /// This reuses the struct's spare word, so the layout is unchanged and a caller that leaves it zero asks
+    /// for the tag exactly as it did before. Both halves of a filter vocabulary travel in one array because the
+    /// service's own request carries both: a host that can only ask for tags cannot express "any rating but
+    /// this one", and a page the host then trims itself is a page whose size the product's paging cannot trust.
+    pub exclude: u32,
     /// The tag's UTF-8 bytes, borrowed for the duration of the call.
     pub value: *const u8,
     pub value_length: usize,
@@ -2284,16 +2290,20 @@ unsafe fn request_text(request: &ScWorkshopSearchRequest) -> Result<Option<Strin
     Ok(Some(text.to_owned()))
 }
 
-/// Reads one request into the core's tag vocabulary, in the order the host supplied.
+/// The two halves of one request's tag filter: the tags it asks for, and the tags it excludes.
+///
+/// One array carries both, so an entry's `exclude` word decides which half it belongs to; the order the host
+/// supplied is kept inside each half.
 unsafe fn request_tags(
     request: &ScWorkshopSearchRequest,
-) -> Result<Vec<sc_content::WorkshopTag>, ScStatus> {
+) -> Result<(Vec<sc_content::WorkshopTag>, Vec<sc_content::WorkshopTag>), ScStatus> {
     let entries = usize::try_from(request.tag_count).map_err(|_| {
         set_error("workshop tag count is too large");
         ScStatus::InvalidArgument
     })?;
     let entries = unsafe { caller_slice(request.tags, entries, "workshop tag list")? };
     let mut tags = Vec::with_capacity(entries.len());
+    let mut excluded_tags = Vec::with_capacity(entries.len());
     for entry in entries {
         let declared = entry.struct_size;
         let full = std::mem::size_of::<ScWorkshopSearchTag>() as u32;
@@ -2313,9 +2323,16 @@ unsafe fn request_tags(
             set_error(error.to_string());
             ScStatus::InvalidArgument
         })?;
-        tags.push(tag);
+        match entry.exclude {
+            0 => tags.push(tag),
+            1 => excluded_tags.push(tag),
+            _ => {
+                set_error("a workshop tag's exclude word is neither zero nor one");
+                return Err(ScStatus::InvalidArgument);
+            }
+        }
     }
-    Ok(tags)
+    Ok((tags, excluded_tags))
 }
 
 /// Reads a content-type filter's pointer pair into the core's vocabulary.
@@ -2371,7 +2388,7 @@ unsafe fn search_query(
         return Err(ScStatus::Unsupported);
     }
     let text = unsafe { request_text(request) }?.map(sc_types::Utf8Text::new);
-    let tags = unsafe { request_tags(request) }?;
+    let (tags, excluded_tags) = unsafe { request_tags(request) }?;
     let content_types =
         unsafe { content_types_from(request.content_types, request.content_type_count) }?;
     let app_id = if request.app_id == 0 {
@@ -2392,6 +2409,7 @@ unsafe fn search_query(
             app_id,
             content_types,
             tags,
+            excluded_tags,
             ..sc_content::WorkshopFilter::default()
         },
         page,
@@ -4707,9 +4725,9 @@ mod read_tests {
         // An empty tag is the core's own refusal, mapped to a caller error.
         let empty = ScWorkshopSearchTag {
             struct_size: std::mem::size_of::<ScWorkshopSearchTag>() as u32,
+            exclude: 0,
             value: tag.as_ptr(),
             value_length: 0,
-            ..ScWorkshopSearchTag::default()
         };
         request.tags = &empty;
         assert_eq!(

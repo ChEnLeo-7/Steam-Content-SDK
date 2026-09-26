@@ -5184,6 +5184,7 @@ mod tests {
                 app_id: 431_960,
                 search_text: Some("synthetic query".to_owned()),
                 required_tags: Vec::new(),
+                excluded_tags: Vec::new(),
                 match_all_tags: false,
                 result_fields: Default::default(),
             })

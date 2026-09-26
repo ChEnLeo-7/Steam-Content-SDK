@@ -434,6 +434,14 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val queryText: String? = null,
         val contentTypes: List<Int> = emptyList(),
         val tags: List<String> = emptyList(),
+        /**
+         * Tags no returned item may carry.
+         *
+         * Both halves of a filter travel in one request because the service's own request carries both, and a
+         * page the caller trims itself is a page whose size its paging cannot trust: naming a rating, genre, or
+         * resolution to exclude here is what keeps a page full instead of nearly empty.
+         */
+        val excludedTags: List<String> = emptyList(),
     )
 
     /** A request for one author's published items; [authorId] is the account whose profile is open. */
@@ -593,6 +601,10 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                 request.contentTypes.toIntArray().takeIf { it.isNotEmpty() },
                 request.queryText?.toByteArray(Charsets.UTF_8),
                 request.tags.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray().takeIf { it.isNotEmpty() },
+                request.excludedTags
+                    .map { it.toByteArray(Charsets.UTF_8) }
+                    .toTypedArray()
+                    .takeIf { it.isNotEmpty() },
             )
         check(handle > 0L) { "the native workshop search produced no handle" }
         return WorkshopPage(handle, comments = false)
@@ -1812,6 +1824,7 @@ internal object NativeBindings {
         contentTypes: IntArray?,
         queryText: ByteArray?,
         tags: Array<ByteArray>?,
+        excludedTags: Array<ByteArray>?,
     ): Long
     @JvmSynthetic external fun workshopAuthorItems(
         engine: Long,

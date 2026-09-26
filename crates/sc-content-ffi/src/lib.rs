@@ -62,10 +62,11 @@ const ABI_MAJOR: u16 = 0;
 // 20 appends the VOTED personal list ordinal, 21 lets a page row answer `FILE_SIZE` (the same ordinal a
 // details read already answered), 22 adds an App-scoped details entry point plus the App field the
 // personal request's spare word now carries, 23 lets the resolve request name the App its own details
-// read is scoped to, and 24 lets the download request name how many chunks one run keeps in flight (both
-// reusing a spare word, and the details read now fills the two interaction rows a live read left unknown);
-// no earlier signature or ordinal changed (ADR 0024).
-const ABI_MINOR: u16 = 24;
+// read is scoped to, 24 lets the download request name how many chunks one run keeps in flight, and 25 lets a
+// search tag say whether it is asked for or excluded (all three reusing a spare word, and the details read now
+// fills the two interaction rows a live read left unknown); no earlier signature or ordinal changed
+// (ADR 0024).
+const ABI_MINOR: u16 = 25;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

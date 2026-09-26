@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 24,
+  SC_ABI_MINOR = 25,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -520,7 +520,10 @@ typedef struct sc_workshop_field_value {
    these rather than one packed blob, so the SDK never guesses at a separator a tag could contain. */
 typedef struct sc_workshop_search_tag {
   uint32_t struct_size;
-  uint32_t reserved;
+  /* Zero asks for the tag, one excludes it, and any other value is a caller error. This reuses the struct's
+     spare word, so the layout is unchanged and a caller that leaves it zero asks for the tag exactly as it did
+     before. Both halves of a filter travel in one array because the service's own request carries both. */
+  uint32_t exclude;
   const uint8_t* value;
   size_t value_length;
 } sc_workshop_search_tag;

@@ -364,6 +364,12 @@ pub struct WorkshopFilter {
     pub app_id: Option<AppId>,
     pub content_types: Vec<WorkshopContentType>,
     pub tags: Vec<WorkshopTag>,
+    /// Tags no returned item may carry.
+    ///
+    /// The other half of a product's filter vocabulary: a rating, genre, or resolution the caller did not
+    /// select is expressed here rather than by hoping the page can be trimmed afterwards. A provider that can
+    /// only ask for required tags answers with what it has; the request that names neither half is unchanged.
+    pub excluded_tags: Vec<WorkshopTag>,
     pub tag_match: TagMatch,
     pub visibility: VisibilityFilter,
 }
@@ -374,6 +380,7 @@ impl Default for WorkshopFilter {
             app_id: None,
             content_types: Vec::new(),
             tags: Vec::new(),
+            excluded_tags: Vec::new(),
             tag_match: TagMatch::All,
             visibility: VisibilityFilter::Any,
         }
