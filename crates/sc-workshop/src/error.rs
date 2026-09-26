@@ -78,6 +78,12 @@ pub struct WorkshopError {
     pub summary: &'static str,
     pub retry: RetryAdvice,
     pub context: ErrorContext,
+    /// The service's own result code, when the failure came from an answer rather than from this process.
+    ///
+    /// The number is a protocol code, never a message or a payload. It is carried because the summary alone
+    /// cannot say *why* a service refused: a rate limit, a missing right, and an unknown identity all read
+    /// the same, and a host diagnosing one of them from a device log needs the number the service sent.
+    pub service_result: Option<i32>,
 }
 
 impl WorkshopError {
@@ -92,7 +98,14 @@ impl WorkshopError {
                 item_id: None,
                 source: None,
             },
+            service_result: None,
         }
+    }
+
+    /// Adds the service's own result code for a failure that came from an answer.
+    pub const fn with_service_result(mut self, result: Option<i32>) -> Self {
+        self.service_result = result;
+        self
     }
 
     /// Adds the operation that failed.
@@ -126,7 +139,14 @@ impl WorkshopError {
 
 impl fmt::Display for WorkshopError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.code, self.summary)
+        write!(formatter, "{}: {}", self.code, self.summary)?;
+        // A service refusal carries the code the service sent, because the summary it maps to is necessarily
+        // one sentence for several different refusals. This is the one field a device log needs to tell them
+        // apart, and it is a protocol number rather than any part of the answer.
+        match self.service_result {
+            Some(result) => write!(formatter, " (service result {result})"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -175,5 +195,39 @@ impl fmt::Debug for SecretString {
 impl fmt::Display for SecretString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("[REDACTED]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_refusal_prints_the_code_the_service_sent() {
+        // One sentence covers several different refusals, so the number the service sent is the only thing
+        // that tells a rate limit from a missing right in a device log. A failure this process raised has no
+        // number, and must not print one.
+        let refused = WorkshopError::new(
+            WorkshopErrorCode::AccessDenied,
+            "the service refused the request",
+            RetryAdvice::Never,
+        )
+        .with_service_result(Some(15));
+        assert_eq!(
+            refused.to_string(),
+            "access_denied: the service refused the request (service result 15)"
+        );
+        assert!(refused.service_result.is_some());
+
+        let local = WorkshopError::new(
+            WorkshopErrorCode::InvalidInput,
+            "the request was refused before it was sent",
+            RetryAdvice::Never,
+        );
+        assert_eq!(
+            local.to_string(),
+            "invalid_input: the request was refused before it was sent"
+        );
+        assert!(local.service_result.is_none());
     }
 }

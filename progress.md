@@ -3559,3 +3559,33 @@ those). All four personal reads were refused together, 13 minutes after `phase_s
 never touched the wire, while the public search arm answered normally at 22:43. The next AAR names the guard;
 the two candidates the source still permits are a session that had dropped `Authenticated` by then
 (`LocalSessionNotReady`) and an absent identity (`LocalIdentityMissing`). Nothing about Voted itself.
+
+### CD5l: Steam Itself Refuses `myvotes`, And Now The Code Says Which (AAR 0.1.48, 2026-09-26)
+
+`0.1.48` put CD5k's fix on the device, and the same screen finally answered:
+
+```text
+23:08:00.832 I/WallHubSdkWorkshop: workshop page rows=1 of 1 collection=SUBSCRIPTIONS first-id=3774904326 ...
+23:08:01.433 I/WallHubSdkWorkshop: workshop page rows=1 of 1 collection=FAVORITES first-id=2905017768 ...
+23:08:02.015 W/WallHubSdkWorkshop: workshop read unavailable: access_denied: the service refused the request
+```
+
+So the Voted refusal is **not local at all**. Subscriptions and favourites answer on the same session, moments
+apart, and the third read is refused by the service: `access_denied` is the arm that maps
+`PicsTokenDenied`, `PicsTokenMissing`, and `RemoteResult` (`workshop_session.rs:193`), and the first two cannot
+be it because the two reads before it used the same authenticated unified-message path. Steam answered the
+`GetUserFiles` call with a non-OK result. Nothing about the list ordinal, the `myvotes` selector, the page
+window, or the session is wrong (CD5j and CD5k proved each), and the earlier `invalid_input: the request was
+refused before it was sent` on this screen was the flattened shell of the same event, not its cause.
+
+**What that sentence was missing.** `WorkshopError` carried `code`, a static `summary`, retry advice, and
+sanitized context, so three different service refusals - a rate limit, a missing right, an unknown identity -
+printed as one sentence and the service's own result number was dropped on the floor. `WorkshopError` now
+carries `service_result: Option<i32>` (`crates/sc-workshop/src/error.rs`), the mapping fills it from the probe
+error (`workshop_session.rs:199`), and `Display` appends it, so the device line reads
+`access_denied: the service refused the request (service result N)` for a service answer and stays unchanged
+for a local refusal. `a_service_refusal_keeps_the_result_the_service_sent` pins both, and the sc-workshop
+`a_service_refusal_prints_the_code_the_service_sent` pins the sentence. It is a protocol code, not payload or
+text, so it is safe to report.
+
+The next build's Voted line names the result, which is what a repair has to be chosen against.

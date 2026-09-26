@@ -196,7 +196,8 @@ pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
             WorkshopErrorCode::AccessDenied,
             "the service refused the request",
             RetryAdvice::Never,
-        ),
+        )
+        .with_service_result(error.result),
         _ => WorkshopError::new(
             WorkshopErrorCode::ProviderContractViolation,
             "the response could not be read as this service's model",
@@ -2304,6 +2305,41 @@ mod tests {
         assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
         assert!(!refused.retry.is_automatic());
         assert!(source.user_file_requests.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_service_refusal_keeps_the_result_the_service_sent() {
+        // A personal read Steam answers with a non-OK result reaches the host as `access_denied` with one
+        // sentence; the code is what says which refusal it was, and it must survive the mapping.
+        let refused = workshop_error(AccountContentProbeError {
+            stage: crate::AccountContentProbeStage::PublishedFileDetails,
+            cause: AccountContentProbeCause::RemoteResult,
+            result: Some(15),
+            product_info_pages_received: None,
+            product_info_response_pending: None,
+            product_info_diagnostics: None,
+        });
+        assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+        assert_eq!(refused.service_result, Some(15));
+        assert!(
+            refused.to_string().ends_with("(service result 15)"),
+            "the device reads this sentence: {refused}"
+        );
+
+        // A refusal this process raised before the wire has no service code to report.
+        let local = workshop_error(AccountContentProbeError {
+            stage: crate::AccountContentProbeStage::PublishedFileDetails,
+            cause: AccountContentProbeCause::LocalBoundsRejected,
+            result: None,
+            product_info_pages_received: None,
+            product_info_response_pending: None,
+            product_info_diagnostics: None,
+        });
+        assert_eq!(local.service_result, None);
+        assert_eq!(
+            local.to_string(),
+            "invalid_input: the paging window is outside the bounds this release accepts"
+        );
     }
 
     #[test]
