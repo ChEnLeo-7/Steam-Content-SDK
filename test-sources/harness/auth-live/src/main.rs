@@ -2037,6 +2037,7 @@ async fn run_account<C: AsyncCmChannel + 'static>(
                 app_id: 0,
                 search_text: Some(SYNTHETIC_QUERY.to_owned()),
                 required_tags: Vec::new(),
+                excluded_tags: Vec::new(),
                 match_all_tags: false,
                 result_fields: Default::default(),
             };
