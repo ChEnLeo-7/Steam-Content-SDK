@@ -3471,3 +3471,22 @@ the precondition. The Voted collection's refusal carries the same message, so th
 
 What this reading also shows: the app-side diagnosis is working as intended (`WallHubHome` names its stage, and
 the repository names the SDK's own text), so the next refusal will be readable rather than generic.
+
+### CD5i: The Named Guards Shipped (`AAR 0.1.47`, 2026-09-26)
+
+`6ead0eb` gives each local published-file precondition its own probe cause -
+`LocalSessionNotReady`, `LocalBoundsRejected`, `LocalIdentityMissing`,
+`LocalUserFilesRequestRefused`, and the `UnenumeratedClientRefusal` fallback - and maps
+`InvalidUserFilesRequest` too, so the next device line names the guard instead of the generic
+`the request was refused before it was sent` (`crates/sc-content/src/account_session.rs`,
+`crates/sc-content/src/workshop_session.rs`).
+
+The worker built and published it: `SC_WIN_SDK_AAR_PUBLISH=OK version=0.1.47
+sha256=1d43401ad58846fe76720038346ba75a36f3bb7b333b69c4128caa23544219c8`, with
+`SC_WIN_ABI_LAYOUT=OK`, `SC_WIN_ABI_SYMBOLS=OK count=81`, `SC_WIN_PARTIAL=none`, `SC_WIN_RESULT=OK`.
+
+The app pinned it (`4054275`) and the release APK's own `lib/arm64-v8a/libsc_content_ffi.so` hashes to the
+same `d8f5c657ac2f527fdf0efcc4241987a07af518e8f28b95b00db2eca16f68875b` as the AAR's copy, so the installed
+build really carries this ABI. Cold start on the device reads `phase_signed_in` and
+`workshop page rows=30 of 30 collection=public`, with the profile reads chunked at 16 and 12 accounts.
+The Voted read still needs one navigation of 我的 -> 我的投票 to name its class.
