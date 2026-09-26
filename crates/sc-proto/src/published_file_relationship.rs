@@ -32,7 +32,10 @@ use crate::{
 /// the Android product's own favourite mutation sends (`docs/android-workshop-adapter-spec.md` §2, whose
 /// evidence root is `KSteamSessionRepository.kt`'s `AddAppRelationship` / `RemoveAppRelationship` calls), so
 /// it is a behaviour recorded by the reference path, never a number read back from the schema.
-pub const FAVORITE_RELATIONSHIP: u32 = 1;
+// TEMPORARY PROBE, owner-approved on 2026-09-27: the favourite mutation is refused with EResult 15 while the
+// read now comes from the favourites list, whose own value is 2, so the relationship this write names is the
+// remaining candidate. Restore this to the reviewed value once the probe has answered.
+pub const FAVORITE_RELATIONSHIP: u32 = 2;
 
 /// `CPublishedFile_AddAppRelationship_Request` / `CPublishedFile_RemoveAppRelationship_Request` field
 /// numbers, from the locked published-file schema.
@@ -123,10 +126,10 @@ mod tests {
         // Field 1 `publishedfileid` is a varint `uint64`: key `0x08`, then the varint value.
         assert_eq!(encoded[0], 0x08);
         // Field 2 `appid` is deliberately not set, so field 3 `relationship` follows directly: key `0x18`,
-        // then the varint value `1`. An `0x10` key would be the appid this build must not guess.
+        // then the varint value this release names. An `0x10` key would be the appid this build must not guess.
         let relationship_key = encoded
             .windows(2)
-            .position(|pair| pair == [0x18_u8, 0x01].as_slice())
+            .position(|pair| pair == [0x18_u8, FAVORITE_RELATIONSHIP as u8].as_slice())
             .expect("field 3 key and value");
         assert_eq!(relationship_key, 6);
         assert!(!encoded.contains(&0x10));
@@ -149,6 +152,6 @@ mod tests {
         assert_eq!(app_relationship_request::PUBLISHEDFILEID, 1);
         assert_eq!(app_relationship_request::APPID, 2);
         assert_eq!(app_relationship_request::RELATIONSHIP, 3);
-        assert_eq!(FAVORITE_RELATIONSHIP, 1);
+        assert_eq!(FAVORITE_RELATIONSHIP, 2);
     }
 }

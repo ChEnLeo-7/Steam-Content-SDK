@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(app_relationships::APP_RELATIONSHIPS, 3);
         assert_eq!(app_relationships::relationship::APPID, 1);
         assert_eq!(app_relationships::relationship::RELATIONSHIP, 2);
-        assert_eq!(crate::FAVORITE_RELATIONSHIP, 1);
+        assert_eq!(crate::FAVORITE_RELATIONSHIP, 2);
 
         let request = PublishedFileAppRelationshipsRequest {
             published_file_id: 1_513_497_429,
