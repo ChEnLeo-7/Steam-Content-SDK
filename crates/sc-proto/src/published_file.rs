@@ -1629,6 +1629,49 @@ mod tests {
     }
 
     #[test]
+    fn the_three_personal_selectors_differ_in_nothing_but_the_selector() {
+        // The device answered `mysubscriptions` and `myfavorites` with a page and refused `myvotes` with
+        // EResult 8 (InvalidParam), and the three reads were otherwise identical. This pins that claim at the
+        // bytes: with every other field equal, the encoded bodies differ only inside field 6's value, so the
+        // refused parameter is the selector string and not the account, the App, the window, or the flags.
+        let request = PublishedFileGetUserFilesRequest {
+            steam_id: 76_561_197_999_999_999,
+            app_id: 431_960,
+            page: 1,
+            num_per_page: 1,
+            user_files_type: None,
+            result_fields: PublishedFileResultFields::PAGE_ROWS,
+        };
+        let encode = |selector: &str| {
+            let request = PublishedFileGetUserFilesRequest {
+                user_files_type: Some(selector.to_owned()),
+                ..request
+            };
+            request.encode(limits()).expect("encodes")
+        };
+        let favorites = encode(PublishedFileUserFilesType::Favorited.as_str());
+        let subscriptions = encode(PublishedFileUserFilesType::Subscribed.as_str());
+        let voted = encode(PublishedFileUserFilesType::Voted.as_str());
+
+        // Field 6 key and length, then the selector itself, which is all the three bodies may differ in.
+        let body_without_selector = |body: &Vec<u8>| {
+            let mut decoded =
+                PublishedFileGetUserFilesRequest::decode(body, limits()).expect("decodes");
+            decoded.user_files_type = None;
+            decoded.encode(limits()).expect("encodes")
+        };
+        assert_eq!(
+            body_without_selector(&favorites),
+            body_without_selector(&subscriptions)
+        );
+        assert_eq!(
+            body_without_selector(&favorites),
+            body_without_selector(&voted)
+        );
+        assert_eq!(PublishedFileUserFilesType::Voted.as_str(), "myvotes");
+    }
+
+    #[test]
     fn the_can_subscribe_pair_round_trips() {
         let request = PublishedFileCanSubscribeRequest {
             published_file_id: 1_513_497_429,

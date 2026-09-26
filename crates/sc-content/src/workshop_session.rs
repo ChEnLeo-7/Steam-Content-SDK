@@ -146,6 +146,9 @@ fn app_id_for(filter: &sc_workshop::WorkshopFilter) -> WorkshopResult<u32> {
     }
 }
 
+/// The service's `EResult` for a request whose parameters it rejected (`EResult::InvalidParam`).
+const INVALID_PARAM: i32 = 8;
+
 /// Maps one published-file failure onto the seam's error.
 pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
     match error.cause {
@@ -919,6 +922,37 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
             };
             let app_id = app_id_for(&query.filter)?;
             let (page_number, num_per_page) = user_page_numbers(query.page)?;
+            // TEMPORARY PROBE, owner-approved on 2026-09-26: the Voted list is the only personal read Steam
+            // refuses with EResult 8 (`InvalidParam`), and with the selector, the account and the window
+            // proven identical to the two reads that answer, the remaining difference is the App scope this
+            // product has always sent for it. Try the unscoped read for this one list, and keep the scoped
+            // read when the service refuses that too. Remove this block once the probe has answered.
+            if selector == PublishedFileUserFilesType::Voted && app_id != 0 {
+                let unscoped = self
+                    .source
+                    .published_file_user_files(
+                        query.account_id.get(),
+                        0,
+                        page_number,
+                        num_per_page,
+                        selector,
+                    )
+                    .await;
+                if let Ok(response) = unscoped {
+                    return Ok(self.summary_page_from_items(
+                        &response.published_file_details,
+                        response.total,
+                        query.page,
+                    ));
+                }
+                if let Err(error) = unscoped {
+                    if error.cause != AccountContentProbeCause::RemoteResult
+                        || error.result != Some(INVALID_PARAM)
+                    {
+                        return Err(workshop_error(error));
+                    }
+                }
+            }
             let response = self
                 .source
                 .published_file_user_files(
@@ -1127,6 +1161,9 @@ mod tests {
         state_failure: Option<AccountContentProbeCause>,
         requests: Mutex<Vec<QueryFilesRequest>>,
         user_file_requests: Mutex<Vec<UserFileRequest>>,
+        /// When set, the first unscoped read is refused the way the service refused the Voted list, so a test
+        /// can drive the probe's fallback without a service.
+        refuse_unscoped_voted: Mutex<bool>,
         favorites: Mutex<Vec<(u64, bool)>>,
         comment_requests: Mutex<Vec<ProtoCommunityGetCommentThreadRequest>>,
         comment_posts: Mutex<Vec<ProtoCommunityPostCommentToThreadRequest>>,
@@ -1151,6 +1188,7 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
+                refuse_unscoped_voted: Mutex::new(false),
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1171,6 +1209,7 @@ mod tests {
                 state_failure: None,
                 requests: Mutex::new(Vec::new()),
                 user_file_requests: Mutex::new(Vec::new()),
+                refuse_unscoped_voted: Mutex::new(false),
                 favorites: Mutex::new(Vec::new()),
                 comment_requests: Mutex::new(Vec::new()),
                 comment_posts: Mutex::new(Vec::new()),
@@ -1312,6 +1351,20 @@ mod tests {
                         num_per_page,
                         selector,
                     });
+                if app_id == 0 {
+                    let mut refuse = self.refuse_unscoped_voted.lock().expect("lock");
+                    if *refuse {
+                        *refuse = false;
+                        return Err(AccountContentProbeError {
+                            stage: crate::AccountContentProbeStage::PublishedFileDetails,
+                            cause: AccountContentProbeCause::RemoteResult,
+                            result: Some(8),
+                            product_info_pages_received: None,
+                            product_info_response_pending: None,
+                            product_info_diagnostics: None,
+                        });
+                    }
+                }
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(sc_protocol::ProtoPublishedFileGetUserFilesResponse {
@@ -2305,6 +2358,44 @@ mod tests {
         assert_eq!(refused.code, WorkshopErrorCode::InvalidInput);
         assert!(!refused.retry.is_automatic());
         assert!(source.user_file_requests.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn an_unscoped_voted_read_the_service_rejects_falls_back_to_the_app_scope() {
+        // The owner-approved probe: the Voted list is tried without the App scope first, and a service answer
+        // of EResult 8 for that read must fall back to the App-scoped read the product has always sent rather
+        // than turning the probe into a failure. Both reads target the asked account and selector.
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 1));
+        *source.refuse_unscoped_voted.lock().expect("lock") = true;
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let account = AccountId::new(76_561_197_999_999_999);
+        let page = block_on(provider.personal_items(
+            Authorization {
+                account_id: account,
+            },
+            sc_workshop::PersonalQuery {
+                account_id: account,
+                list: sc_workshop::PersonalList::Voted,
+                sort: WorkshopSort::Relevance,
+                filter: sc_workshop::WorkshopFilter {
+                    app_id: Some(sc_types::AppId::new(431_960)),
+                    ..Default::default()
+                },
+                page: PageRequest::new(0, 1).expect("page"),
+            },
+        ))
+        .expect("voted items");
+        assert_eq!(page.value.items.len(), 1);
+        let records = source.user_file_requests.lock().expect("lock").clone();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].app_id, 0, "the unscoped read is tried first");
+        assert_eq!(
+            records[1].app_id, 431_960,
+            "the App-scoped read answers after the refusal"
+        );
+        assert!(records
+            .iter()
+            .all(|record| record.selector == PublishedFileUserFilesType::Voted));
     }
 
     #[test]
