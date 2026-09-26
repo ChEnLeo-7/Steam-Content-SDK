@@ -2601,12 +2601,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let request = ProtoPublishedFileSubscriptionListRequest {
             app_id,
             published_file_ids: vec![published_file_id],
-            // TEMPORARY PROBE, owner-approved on 2026-09-27: the favourite half of the interaction reads
-            // "not favourited" for items the service lists as favourited, because GetAppRelationships answers
-            // an empty list for them; the subscription half is right with `listtype = 1`. This one-line probe
-            // asks the same question with the next listtype so two known items can say whether the favourites
-            // list is what `2` names. Restore `SUBSCRIPTION_LIST_TYPE` once it has answered.
-            list_type: 2,
+            list_type: sc_protocol::SUBSCRIPTION_LIST_TYPE,
         };
         self.note_service_stage("client_lock");
         let mut client = self.client.lock().await;

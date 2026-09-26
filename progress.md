@@ -3707,3 +3707,22 @@ without enumerating its values, and the deleted path only ever sent 1), or
 The probe is removed again - it wrote a marker into a user-visible description, which is acceptable for one
 diagnostic build and not for a shipped one - and the interaction log on the app side stays, since "the read did
 not answer" and "not favourited" must remain distinguishable in a device reading.
+
+### CD5q: `listtype = 2` Is The Favourites List, Verified On Both Items (0.1.54, 2026-09-27)
+
+One line (`list_type: 2` in the subscription-list request) and two known items settled it:
+
+| Item | Its known membership | `listtype = 1` | `listtype = 2` |
+| --- | --- | --- | --- |
+| `3774904326` | in `mysubscriptions` | `SUBSCRIBED` | `NOT_SUBSCRIBED` |
+| `2905017768` | in `myfavorites` | `NOT_SUBSCRIBED` | `SUBSCRIBED` |
+
+So the two lists are named by `listtype` on the *same* call that already answers subscriptions correctly, and
+the favourite half does not need `GetAppRelationships` at all - which answers an empty list for a favourited
+item (CD5p) and is therefore the wrong question. The probe is restored to
+`sc_protocol::SUBSCRIPTION_LIST_TYPE` for the subscription read.
+
+The fix is therefore: restore `1` for the subscription half, read the favourite half with `2`, and carry the
+list type through the seam's subscription-state method (an internal trait, two implementations) instead of
+hard-coding it in the session. That also retires the unverified `FAVORITE_RELATIONSHIP = 1` constant from the
+read path, the same way the Voted selector was retired from the collection.
