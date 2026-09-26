@@ -2127,12 +2127,13 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
 
     /// Adds or removes one item's app relationship - the favourite mutation.
     ///
-    /// `PublishedFile.AddAppRelationship#1` and `PublishedFile.RemoveAppRelationship#1` share a request body,
-    /// so the direction is which method is called, exactly as subscribe and unsubscribe do. The relationship
-    /// value comes from the locked published-file schema's own codec constant. The `appid` field is
-    /// deliberately not set: the seam's interaction request carries no App and this SDK is App-agnostic, so
-    /// the service's own scope applies rather than a number this build would have to invent. The response
-    /// carries no fields, so a success is the empty answer.
+    /// The favourite is a subscription-list entry of the *favourites* type, not an app relationship.
+    ///
+    /// `Subscribe`/`Unsubscribe` share a request body, so the direction is which method is called. The
+    /// `list_type` the request names is the same vocabulary the state read uses, where `1` is the subscription
+    /// list and `2` the favourites list, and the device settled it: the app-relationship calls this method
+    /// used to make were refused with `EResult 15` for both relationship values, while this call is confirmed
+    /// in both directions. The response carries no fields, so a success is the empty answer.
     pub async fn published_file_set_favorited(
         &mut self,
         published_file_id: u64,
@@ -2141,13 +2142,10 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         if published_file_id == 0 {
             return Err(AsyncCmClientError::InvalidServiceMethodName);
         }
-        // TEMPORARY PROBE, owner-approved on 2026-09-27: the favourite read is the subscription-list call with
-        // `listtype = 2` and the subscription write confirms through `Subscribe`/`Unsubscribe`, while the
-        // relationship mutation is refused with EResult 15 for both relationship values. So the favourite write
-        // asks the same call the read does, with the list type named.
         let request = ProtoPublishedFileSubscribeRequest {
             published_file_id,
-            list_type: Some(2),
+            // The favourites list, the value the state read answers with.
+            list_type: Some(crate::FAVORITES_LIST_TYPE),
             notify_client: true,
         };
         let body = request.encode(self.config.proto_limits)?;
@@ -5405,9 +5403,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_client_mutates_a_favorite_through_the_app_relationship_methods() {
+    async fn async_client_mutates_a_favorite_through_the_favorites_list_type() {
         // The direction is which method is called, not a field, so both directions are driven here and the
-        // body the service receives is decoded and checked against the locked field numbers.
+        // body the service receives is decoded and checked against the locked field numbers: the favourites
+        // list type travels, and no App is invented.
         for (favorited, method) in [
             (true, "PublishedFile.Subscribe#1"),
             (false, "PublishedFile.Unsubscribe#1"),
