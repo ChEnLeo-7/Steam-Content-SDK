@@ -253,9 +253,10 @@ fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
 /// candidates the depot offered.
 ///
 /// Both are what a device reading needs and neither is a host, a token, or a URL: the stage word is one of
-/// `transport_dns`, `transport_tls`, `transport_connect`, and the count is a number. A transport failure that
-/// names only the candidate and the word cannot tell a refused handshake from a connection the peer cut
-/// mid-body, and a candidate that is the *last one tried* looks the same as a depot that offered exactly one.
+/// `transport_dns`, `transport_address_policy`, `transport_tls`, `transport_connect`, and the count is a
+/// number. A transport failure that names only the candidate and the word cannot tell a refused handshake
+/// from a connection the peer cut mid-body, and a candidate that is the *last one tried* looks the same as a
+/// depot that offered exactly one.
 fn describe_source_failure(error: &sc_cdn::CdnError, candidates: usize) -> String {
     match error.transport_stage_word() {
         Some(stage) => format!("{error} at {stage}, candidates={candidates}"),
@@ -384,6 +385,17 @@ mod tests {
         let text = describe_source_failure(&error, 6);
         assert!(text.contains("cdn-2-https"), "{text}");
         assert!(text.contains("transport_tls"), "{text}");
+        assert!(text.contains("candidates=6"), "{text}");
+
+        // A refused answer is its own layer, so the text names the policy instead of reading as a name
+        // that did not resolve.
+        let refused = sc_cdn::CdnError::Transport {
+            candidate: "cdn-2-https".to_owned(),
+            failure: sc_cdn::RetryFailure::InvalidResponse,
+            stage: sc_cdn::TransportStage::AddressPolicy,
+        };
+        let text = describe_source_failure(&refused, 6);
+        assert!(text.contains("transport_address_policy"), "{text}");
         assert!(text.contains("candidates=6"), "{text}");
 
         // A failure the host client could not place says so by carrying no stage word at all.

@@ -683,7 +683,11 @@ fn connect_tcp(
                     .filter(|address| is_public_address(address.ip()))
                     .collect();
                 if allowed.is_empty() {
-                    return Err(HttpError::DnsFailure);
+                    // The name resolved and every answer is one the policy refuses, which is the fail-closed
+                    // answer the policy exists for. It is its own failure rather than `DnsFailure`, because
+                    // that word said the name did not resolve and made a policy refusal indistinguishable
+                    // from one in a redacted device reading.
+                    return Err(HttpError::AddressPolicyRefused);
                 }
                 allowed
             } else {
@@ -1590,18 +1594,46 @@ mod tests {
     }
 
     /// Runs one request through a loopback proxy and returns the proxy's capture and the client's result.
+    ///
+    /// `must_be_public` states the address policy on the request while the proxy stays on loopback, which is
+    /// the shape a host-supplied proxy has: the proxy is the host's own endpoint, not a directory answer.
+    ///
+    /// The accept is bounded and the capture is received with a timeout, so a client that never opens the
+    /// proxy connection produces an empty capture that fails the caller's assertion instead of a hanging
+    /// join - the same reason `serve_plain_requests` sets a read timeout.
     fn through_proxy(
         url: &str,
         proxy_reply: &[u8],
+        must_be_public: bool,
     ) -> (String, Result<HttpResponse<InMemoryByteSource>, HttpError>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
         let (ready_sender, ready_receiver) = mpsc::channel();
         let (capture_sender, capture_receiver) = mpsc::channel();
         let reply = proxy_reply.to_vec();
         let server = thread::spawn(move || {
             ready_sender.send(()).unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
+            let accept_deadline = Instant::now() + Duration::from_secs(2);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            let _ = capture_sender.send(String::new());
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        let _ = capture_sender.send(String::new());
+                        return;
+                    }
+                }
+            };
+            // Accepting from a nonblocking listener can leave the accepted socket nonblocking too, so the
+            // head that follows is read on a blocking stream.
+            stream.set_nonblocking(false).unwrap();
             let mut request = Vec::new();
             let mut buffer = [0_u8; 1024];
             loop {
@@ -1614,9 +1646,7 @@ mod tests {
                     break;
                 }
             }
-            capture_sender
-                .send(String::from_utf8_lossy(&request).into_owned())
-                .unwrap();
+            let _ = capture_sender.send(String::from_utf8_lossy(&request).into_owned());
             let _ = stream.write_all(&reply);
             let _ = stream.flush();
         });
@@ -1629,13 +1659,16 @@ mod tests {
         let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
         let mut prepared = request(String::new(), None);
         prepared.authorization = None;
+        prepared.must_be_public = must_be_public;
         prepared.url = url.to_owned();
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
             port,
         };
         let result = client.get(&prepared);
-        let captured = capture_receiver.recv().unwrap();
+        let captured = capture_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_default();
         let _ = server.join();
         (captured, result)
     }
@@ -1646,6 +1679,7 @@ mod tests {
         let (captured, result) = through_proxy(
             &format!("http://cdn.example{path}"),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
         );
         assert!(
             captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
@@ -1657,12 +1691,34 @@ mod tests {
     }
 
     #[test]
+    fn a_host_supplied_proxy_on_a_non_public_address_is_still_connected() {
+        // The address policy is about a *directory* name resolving into the local network, never about the
+        // host's own proxy: a proxy is deliberately configured and is often on loopback or the LAN, so applying
+        // the policy to it refuses the one endpoint the host knows works. A gateway proxy at 192.168.2.1 was
+        // filtered exactly that way and the request failed with no byte transferred, so this drives the
+        // loopback proxy with the public policy stated on the request.
+        let path = "/depot/11/chunk/ab";
+        let (captured, result) = through_proxy(
+            &format!("http://cdn.example{path}"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            true,
+        );
+        assert!(
+            captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
+            "{captured}"
+        );
+        let response = result.expect("the policy must never refuse the host's own proxy endpoint");
+        assert_eq!(response.status(), 200);
+    }
+
+    #[test]
     fn an_https_request_opens_a_tunnel_before_tls() {
         // The proxy answers the tunnel and then closes, so the handshake that follows must fail for its own
         // reason: reaching that point is what proves the CONNECT happened first.
         let (captured, result) = through_proxy(
             "https://cdn.example/depot/11/chunk/ab",
             b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            false,
         );
         assert!(
             captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"),
@@ -1681,6 +1737,7 @@ mod tests {
         let (captured, result) = through_proxy(
             "https://cdn.example/depot/11/chunk/ab",
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            false,
         );
         assert!(captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"));
         assert!(matches!(result, Err(HttpError::ProxyFailure)));
@@ -1780,7 +1837,8 @@ mod tests {
     fn a_public_address_policy_refuses_a_local_answer_without_connecting() {
         // The host-name check rejects a numeric spelling, but a *name* can still resolve into the local network
         // (a public name whose A record is 127.0.0.1 is the classic case). A request that states the public
-        // policy therefore refuses the answer itself. The listener is never accepted on.
+        // policy therefore refuses the answer itself. The listener is never accepted on, and the refusal is its
+        // own failure rather than a resolution failure, because the name did resolve to this address.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -1792,11 +1850,37 @@ mod tests {
         );
         request.must_be_public = true;
 
-        assert_eq!(client.get(&request).unwrap_err(), HttpError::DnsFailure);
+        assert_eq!(
+            client.get(&request).unwrap_err(),
+            HttpError::AddressPolicyRefused
+        );
         assert!(
             listener.accept().is_err(),
             "a refused answer must not open a connection"
         );
+    }
+
+    #[test]
+    fn an_address_policy_refusal_is_not_a_resolution_failure() {
+        // The same name resolves to the same address either way, which is what separates the two failures:
+        // without the policy the connection is opened, with it the answer is refused by name. Reporting the
+        // refusal as `DnsFailure` said the name did not resolve, and a device reading could not tell the
+        // policy's own decision from a resolution that failed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connect_deadline = Instant::now() + Duration::from_secs(1);
+
+        assert_eq!(
+            connect_tcp("127.0.0.1", port, connect_deadline, 8, false, None, true).unwrap_err(),
+            HttpError::AddressPolicyRefused
+        );
+        connect_tcp("127.0.0.1", port, connect_deadline, 8, false, None, false)
+            .expect("the same name must still connect when the policy is not applied");
+
+        listener.set_nonblocking(true).unwrap();
+        listener
+            .accept()
+            .expect("the unpoliced connection must have reached the listener");
     }
 
     #[test]

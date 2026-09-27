@@ -720,6 +720,12 @@ pub enum HttpError {
     ConnectionReset,
     /// Name resolution produced no usable address.
     DnsFailure,
+    /// Resolution succeeded but every answer was refused by the address policy.
+    ///
+    /// This is not a resolution failure: the name resolved, and the policy declined what it resolved
+    /// to. Keeping it apart from [`HttpError::DnsFailure`] is what lets a reading tell a name that
+    /// could not be resolved from a public name whose answer was a local address.
+    AddressPolicyRefused,
     /// No resolved address accepted a connection.
     ConnectFailure,
     /// The TLS handshake failed before any HTTP exchange.
@@ -743,6 +749,8 @@ pub enum HttpError {
 pub enum TransportStage {
     /// Name resolution produced no usable address.
     Dns,
+    /// Resolution succeeded but the address policy refused every answer.
+    AddressPolicy,
     /// No resolved address accepted a TCP connection.
     Connect,
     /// The TLS handshake failed before any HTTP exchange.
@@ -1327,6 +1335,11 @@ impl<H, T, A> CdnClient<H, T, A> {
                 failure: RetryFailure::InvalidResponse,
                 stage: TransportStage::Dns,
             },
+            HttpError::AddressPolicyRefused => CdnError::Transport {
+                candidate,
+                failure: RetryFailure::InvalidResponse,
+                stage: TransportStage::AddressPolicy,
+            },
             HttpError::ConnectFailure => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::ConnectionClosed,
@@ -1648,6 +1661,8 @@ impl CdnError {
         }
         match self {
             Self::Transport { failure, stage, .. } => {
+                // `AddressPolicy` is deliberately absent from the stage set below: for one name and one
+                // policy the refusal is deterministic, so an in-run retry repeats the same answer.
                 clears(*failure)
                     || matches!(
                         stage,
@@ -1670,6 +1685,10 @@ impl CdnError {
                 stage: TransportStage::Dns,
                 ..
             } => Some("transport_dns"),
+            Self::Transport {
+                stage: TransportStage::AddressPolicy,
+                ..
+            } => Some("transport_address_policy"),
             Self::Transport {
                 stage: TransportStage::Connect,
                 ..
@@ -2307,6 +2326,14 @@ mod tests {
             };
             assert!(error.is_transient(), "{stage:?} must be worth another pass");
         }
+        // An answer the policy refuses is deterministic for one name and one policy, so an in-run retry
+        // cannot change it and it stays out of the transient set.
+        let refused = CdnError::Transport {
+            candidate: "cdn-1-https".to_owned(),
+            failure: RetryFailure::InvalidResponse,
+            stage: TransportStage::AddressPolicy,
+        };
+        assert!(!refused.is_transient());
         // An answer the service actually produced stays its decision, under the same word.
         let answered = CdnError::HttpStatus {
             candidate: "cdn-1-https".to_owned(),
@@ -2326,6 +2353,7 @@ mod tests {
         for http_error in [
             HttpError::Other,
             HttpError::DnsFailure,
+            HttpError::AddressPolicyRefused,
             HttpError::TlsFailure,
         ] {
             let http = FakeClient::new([Err(http_error), Ok((200, Some(2), vec![b"ok".to_vec()]))]);
@@ -2818,6 +2846,12 @@ mod tests {
                 HttpError::DnsFailure,
                 TransportStage::Dns,
                 "transport_dns",
+                RetryFailure::InvalidResponse,
+            ),
+            (
+                HttpError::AddressPolicyRefused,
+                TransportStage::AddressPolicy,
+                "transport_address_policy",
                 RetryFailure::InvalidResponse,
             ),
             (

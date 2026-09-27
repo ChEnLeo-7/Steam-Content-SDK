@@ -5977,6 +5977,10 @@ mod tests {
         // values only.
         for (stage, expected) in [
             (sc_cdn::TransportStage::Dns, "transport_dns"),
+            (
+                sc_cdn::TransportStage::AddressPolicy,
+                "transport_address_policy",
+            ),
             (sc_cdn::TransportStage::Connect, "transport_connect"),
             (sc_cdn::TransportStage::Tls, "transport_tls"),
             (sc_cdn::TransportStage::Other, "transport"),

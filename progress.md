@@ -4271,3 +4271,18 @@ own bridge - were both defeated by a policy meant for directory names.
 Verification: `./scripts/check.sh` exit 0, **773 passed / 0 failed**. Still missing: a regression test that drives
 `connect_tcp` through a loopback proxy with `must_be_public` set, which is the test that would have caught this;
 the http.rs test module has the loopback harness for it.
+
+
+**§CD5ai - the policy refusal has its own name now (2026-09-27).** §CD5ah left one ambiguity: a name that
+resolved but whose every answer the public-address policy refused was reported as `HttpError::DnsFailure`, so the
+device text could not tell a resolution failure from a policy refusal. It can now:
+`HttpError::AddressPolicyRefused` (`crates/sc-cdn/src/lib.rs`) is its own transport stage,
+`TransportStage::AddressPolicy`, with the word `transport_address_policy`, and the download message already
+appends the stage word (see §CD5ag). The new stage is deliberately **not** transient: for one name and one policy
+the refusal is deterministic, so an in-run retry cannot change it, while the candidate-level failover still moves
+on to the next host (`a_transport_failure_with_a_permanent_retry_word_still_fails_over` now covers it).
+
+Verification: `./scripts/check.sh` exit 0, **775 passed / 0 failed**. The regression test
+`a_host_supplied_proxy_on_a_non_public_address_is_still_connected` drives the loopback harness with the public
+policy stated on the request while the proxy sits on loopback; reverting the §CD5ah exemption to
+`request.must_be_public` makes it fail, and restoring it makes it pass, which is what pins the fix.
