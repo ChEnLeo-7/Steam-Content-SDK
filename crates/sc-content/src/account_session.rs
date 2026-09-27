@@ -409,7 +409,8 @@ struct RestorableSession {
 ///
 /// The manifest fetch is a CDN request like a chunk fetch, so it takes the host's proxy policy; a host that
 /// declared none keeps the direct connection the device readings proved reachable, rather than the CDN
-/// client's system-proxy default that refuses every candidate before connecting.
+/// client's system-proxy default that refuses every candidate before connecting. Its phase budget is its own,
+/// because a manifest is not a chunk: see `resolution_manifest_timeouts`.
 fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
     sc_cdn::CdnConfig {
         auth_placement: sc_cdn::AuthPlacement::Query,
@@ -422,7 +423,47 @@ fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
             },
             None => sc_cdn::ProxyPolicy::Direct,
         },
+        timeouts: resolution_manifest_timeouts(proxy.is_some()),
         ..sc_cdn::CdnConfig::default()
+    }
+}
+
+/// The phase budget one manifest attempt runs under.
+///
+/// The general policy sizes every phase for a multi-megabyte chunk, and the resolution pays for that sizing
+/// whenever a candidate never answers. A device reading put about 25 seconds between the download command and
+/// the manifest with no content byte transferred, and the only phase budgets short enough to fit that window
+/// are the connection and response-head ones: first-byte, no-progress and the body-derived total are each
+/// longer than the whole window on their own, so the wait was one candidate's establishment or head allowance
+/// spent in full. A manifest is a small document fetched once from a node that either answers or does not, so
+/// this policy gives a candidate ten seconds of establishment instead of twenty and lets the walk move on.
+///
+/// The absolute deadlines are what a request actually spends, and they are chosen so every allowance that
+/// governs a *working* transfer is unchanged: the first body byte is still allowed 35 seconds from the
+/// request's start and a body still gets 30 seconds between progress events. Behind a host-supplied proxy the
+/// connect is one LAN hop to that proxy, so it keeps five seconds; on a direct route it keeps the general ten,
+/// because a cold mobile socket to an edge can legitimately take seconds to come up.
+///
+/// A manifest states no length, so its total is derived from the body ceiling rather than from anything the
+/// request says, and the general 64 KiB/s floor turns the 64 MiB ceiling into eighteen minutes. No manifest is
+/// that large and a body that trickles at that rate is not serving, so the floor is raised and the total
+/// becomes 30 + 64 + 10 seconds.
+fn resolution_manifest_timeouts(through_proxy: bool) -> sc_cdn::TimeoutPolicy {
+    let (connect, first_byte) = if through_proxy {
+        // 5 + 5 + 25 keeps the general policy's 35-second first-byte offset.
+        (Duration::from_secs(5), Duration::from_secs(25))
+    } else {
+        // 10 + 5 + 20 keeps it too, with the general connect allowance.
+        (Duration::from_secs(10), Duration::from_secs(20))
+    };
+    sc_cdn::TimeoutPolicy {
+        connect,
+        headers: Duration::from_secs(5),
+        first_byte,
+        no_progress: Duration::from_secs(30),
+        total_base: Duration::from_secs(30),
+        minimum_throughput_bytes_per_second: 1024 * 1024,
+        total_slack: Duration::from_secs(10),
     }
 }
 
@@ -5886,6 +5927,60 @@ mod tests {
         // The session carries the host input the resolver reads when it builds that configuration.
         let provider = offline_provider().with_cdn_proxy("proxy.test", 8_080);
         assert_eq!(provider.cdn_proxy(), Some(("proxy.test", 8_080)));
+    }
+
+    /// The resolution's manifest attempt is budgeted as a small document, and the absolute offsets it produces
+    /// are what a silent candidate actually costs the host.
+    ///
+    /// The reading this pins is the one a device produced: about 25 seconds between the download command and
+    /// the manifest, no content byte transferred. Every offset below is asserted in absolute terms, because
+    /// those are the deadlines a request spends rather than the per-phase durations that build them.
+    #[test]
+    fn the_resolution_manifest_fetch_abandons_a_silent_candidate_early() {
+        let general = sc_cdn::TimeoutPolicy::default()
+            .deadlines_for(sc_cdn::CdnConfig::default().body_limits.max_body_bytes, 0)
+            .expect("the general body ceiling is within checked range");
+        assert_eq!(general.headers, Duration::from_secs(20));
+        assert_eq!(general.first_byte, Duration::from_secs(35));
+        assert_eq!(general.total, Duration::from_secs(1064));
+
+        let proxied = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080)));
+        let deadlines = proxied
+            .timeouts
+            .deadlines_for(
+                proxied.body_limits.max_body_bytes,
+                proxied.observed_throughput_bytes_per_second,
+            )
+            .expect("the general body ceiling is within checked range");
+        assert_eq!(deadlines.connect, Duration::from_secs(5));
+        // Establishment, which is the proxy's tunnel answer, the handshake and then the response head, is over
+        // at ten seconds where the general policy allowed twenty. That one budget is the whole saving: the walk
+        // spends it per candidate that never answers.
+        assert_eq!(deadlines.headers, Duration::from_secs(10));
+        assert!(deadlines.headers < general.headers);
+        // Everything that governs a working transfer keeps the general policy's allowance.
+        assert_eq!(deadlines.first_byte, general.first_byte);
+        assert_eq!(deadlines.no_progress, general.no_progress);
+        // A manifest states no length, so without a floor its total would be the general eighteen minutes.
+        assert_eq!(deadlines.total, Duration::from_secs(104));
+        assert!(deadlines.total < general.total);
+
+        let direct = resolution_cdn_config(None);
+        let deadlines = direct
+            .timeouts
+            .deadlines_for(
+                direct.body_limits.max_body_bytes,
+                direct.observed_throughput_bytes_per_second,
+            )
+            .expect("the general body ceiling is within checked range");
+        // A direct route keeps the general connect allowance, because a cold mobile socket to an edge is not a
+        // LAN hop to a proxy; the head allowance is still the short one.
+        assert_eq!(deadlines.connect, Duration::from_secs(10));
+        assert_eq!(deadlines.headers, Duration::from_secs(15));
+        assert!(deadlines.headers < general.headers);
+        assert_eq!(deadlines.first_byte, general.first_byte);
+        assert_eq!(deadlines.no_progress, general.no_progress);
+        assert_eq!(deadlines.total, Duration::from_secs(104));
     }
 
     #[tokio::test]

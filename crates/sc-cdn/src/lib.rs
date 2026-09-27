@@ -14,10 +14,8 @@ pub mod pem;
 pub use pem::{pem_certificates, PemError};
 
 use sc_download::{ChunkSource, DownloadError};
-pub use sc_transport::RetryFailure;
-use sc_transport::{
-    BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass, TimeoutPolicy,
-};
+use sc_transport::{BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass};
+pub use sc_transport::{RetryFailure, TimeoutPolicy};
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId};
 use std::fmt;
 use std::net::IpAddr;
@@ -2633,6 +2631,45 @@ mod tests {
         assert_eq!(
             client.telemetry.last_successful_candidate.as_deref(),
             Some("second")
+        );
+    }
+
+    /// A candidate that accepts the transport and then never answers the head is abandoned, and the manifest
+    /// fetch continues on the next one.
+    ///
+    /// This is the shape a device showed as a long resolving stage with no content byte transferred: the walk
+    /// spends one response-head allowance per node that stops speaking, so the head budget is the number that
+    /// decides how long a host waits before the next node is tried. The failure stays a failover class, and the
+    /// manifest that was fetched is the later candidate's. Synthetic hosts only.
+    #[test]
+    fn a_head_timeout_moves_the_manifest_fetch_on_to_the_next_candidate() {
+        let http = FakeClient::new([
+            Err(HttpError::HeadersTimeout),
+            Ok((200, Some(2), vec![b"ok".to_vec()])),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("cdn-0-https", "one.example", 0),
+                candidate("cdn-1-https", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[0]
+            .url
+            .starts_with("https://one.example/"));
+        assert!(client.http.requests[1]
+            .url
+            .starts_with("https://two.example/"));
+        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(
+            client.telemetry.last_successful_candidate.as_deref(),
+            Some("cdn-1-https")
         );
     }
 
