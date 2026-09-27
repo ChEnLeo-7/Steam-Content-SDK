@@ -4286,3 +4286,29 @@ Verification: `./scripts/check.sh` exit 0, **775 passed / 0 failed**. The regres
 `a_host_supplied_proxy_on_a_non_public_address_is_still_connected` drives the loopback harness with the public
 policy stated on the request while the proxy sits on loopback; reverting the §CD5ah exemption to
 `request.must_be_public` makes it fail, and restoring it makes it pass, which is what pins the fix.
+
+
+**§CD5aj - a silent proxy could hold the resolution phase for eighteen minutes (2026-09-27).** A device sat in
+the app's `解析中` stage for a long time before any transfer. That label covers the SDK session, the app's own
+workshop read, and the task's `Resolving` phase (the app maps `CONNECTING | AUTHENTICATING | RESOLVING` onto it),
+so the wait could have been anywhere in that chain. The defect found in code is in the first network step of the
+resolution: every CDN candidate is HTTPS-first, this device routes CDN traffic through a configured proxy, and
+`open_proxy_tunnel` threw the request's header budget away (`let headers_deadline = total_deadline`) and read the
+tunnel answer, and then ran the TLS handshake, under the *total* deadline.
+
+For a manifest request there is no expected body length (`sc-cdn/src/lib.rs:439-446`), so the attempt budgets it
+against `BodyLimits::max_body_bytes` (64 MiB) and `TimeoutPolicy::deadlines_for` yields
+`30 s + ceil(64 MiB / 64 KiB) + 10 s = 1064 s`. A proxy that accepted the socket and then said nothing therefore
+held `解析中` for up to about eighteen minutes **per candidate, serially**, with zero bytes transferred.
+
+The establishment step (proxy tunnel answer plus handshake) now runs under the request's `connect + headers`
+budget, which is 20 seconds in production, so a stalled handshake fails over as
+`ConnectTimeout at transport_connect` - a failover class - instead of waiting out a body budget.
+`a_silent_proxy_costs_the_header_budget_not_the_body_deadline` and
+`a_proxy_that_answers_the_tunnel_and_stops_costs_the_establishment_budget` pin it against a loopback endpoint
+that holds the socket; reverting the hunks makes both fail.
+
+Verification: `./scripts/check.sh` exit 0, **778 passed / 0 failed**. Not built or read on a device yet, so the
+observed wait is not yet attributed: the fix bounds a real unbounded wait inside the resolution window, and the
+reading that would say which step consumed the seconds needs one line in the application, logging the task event
+kind it currently polls and discards.

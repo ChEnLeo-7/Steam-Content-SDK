@@ -232,6 +232,7 @@ impl HttpClient for TlsHttpClient {
             connect_host,
             connect_port,
             connect_deadline,
+            headers_deadline,
             total_deadline,
             self.config.max_address_candidates,
             request,
@@ -321,6 +322,12 @@ enum Transport {
 
 /// Opens one fresh connection to the request's authority, optionally through a proxy tunnel, and drives
 /// the TLS handshake when the target scheme calls for it.
+///
+/// Everything up to a usable transport - the proxy's tunnel answer and the TLS handshake - runs under
+/// `establish_deadline`, the request's own connect-and-headers budget. It is deliberately not the body-derived
+/// total: that total is the response-size ceiling divided by a throughput floor, which for a manifest request
+/// is minutes, and it is exactly the budget a proxy that accepts the socket and then says nothing would spend
+/// inside the resolution phase. Every read after the transport is up re-applies its own phase deadline.
 #[allow(clippy::too_many_arguments)]
 fn connect_connection(
     client_config: &Arc<ClientConfig>,
@@ -328,6 +335,7 @@ fn connect_connection(
     connect_host: &str,
     connect_port: u16,
     connect_deadline: Instant,
+    establish_deadline: Instant,
     total_deadline: Instant,
     max_address_candidates: u32,
     request: &HttpRequest,
@@ -350,18 +358,20 @@ fn connect_connection(
         // transferred. `address_override` is exempt for the same reason - it is the host's own input.
         request.must_be_public && !through_proxy,
     )?;
-    // A TLS target behind a proxy needs a tunnel before any TLS record is written.
-    if through_proxy && target.tls {
-        open_proxy_tunnel(&stream, target, request, total_deadline)?;
-    }
+    // The establishment read and write timeouts are set before the tunnel is written and the handshake is
+    // driven, so both are bounded by that same budget rather than by the socket's own default of no timeout.
     let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
-    set_write_timeout(&socket, total_deadline)?;
+    set_write_timeout(&socket, establish_deadline)?;
     set_read_timeout(
         &socket,
+        establish_deadline,
         total_deadline,
-        total_deadline,
-        HttpError::TotalDeadlineExceeded,
+        HttpError::ConnectTimeout,
     )?;
+    // A TLS target behind a proxy needs a tunnel before any TLS record is written.
+    if through_proxy && target.tls {
+        open_proxy_tunnel(&stream, target, request, establish_deadline, total_deadline)?;
+    }
     let transport = if target.tls {
         let server_name = ServerName::try_from(target.host.clone())
             .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
@@ -600,14 +610,20 @@ enum TargetForm {
     Absolute,
 }
 
-/// Opens a tunnel through the connected proxy for a TLS target.
+/// Opens a tunnel through the connected proxy for a TLS target and reads its answer.
 ///
 /// The proxy is answered its own request and its status is read before any TLS record is written, so a
 /// proxy that refuses the tunnel is reported as a proxy failure rather than as a TLS failure.
+///
+/// The tunnel's answer is a response head, so the request's `headers` deadline is the budget it belongs to.
+/// Reading it under the body-derived total made the proxy handshake the one step of a request with no phase
+/// bound at all: a proxy that accepts the socket and then stays silent held a manifest request for minutes,
+/// which a host renders as the same resolving stage it shows before the first content byte exists.
 fn open_proxy_tunnel(
     stream: &TcpStream,
     target: &ParsedUrl,
     request: &HttpRequest,
+    headers_deadline: Instant,
     total_deadline: Instant,
 ) -> Result<(), HttpError> {
     // A tunnel authority always carries the port, including 443: the proxy routes the tunnel on it.
@@ -623,7 +639,6 @@ fn open_proxy_tunnel(
     writer
         .flush()
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
-    let headers_deadline = total_deadline;
     let mut reader = stream;
     let (head, _) = read_headers(
         &mut reader,
@@ -1290,6 +1305,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use sc_transport::{BodyLimits, RequestDeadlines};
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
     use std::thread;
 
@@ -1809,6 +1825,125 @@ mod tests {
         );
         assert!(captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"));
         assert!(matches!(result, Err(HttpError::ProxyFailure)));
+    }
+
+    /// A loopback endpoint that accepts one connection and then stays silent until the caller releases it.
+    ///
+    /// `reply` is written only once the request head has arrived, which is how a proxy that answers the tunnel
+    /// and then stops speaking is shaped; without one the endpoint never answers at all. Holding the socket
+    /// until the caller has the request's result keeps a client that waits on the wrong deadline from turning
+    /// a regression into a hanging join - it fails the caller's elapsed assertion instead.
+    fn a_silent_endpoint(
+        reply: Option<&'static [u8]>,
+    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            if let Some(reply) = reply {
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while find_bytes(&request, b"\r\n\r\n").is_none() {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => request.extend_from_slice(&buffer[..count]),
+                    }
+                }
+                let _ = stream.write_all(reply);
+                let _ = stream.flush();
+            }
+            while !flag.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        (port, released, server)
+    }
+
+    /// The request an HTTPS manifest fetch writes through the host's proxy.
+    fn proxied_manifest_request(port: u16, deadlines: RequestDeadlines) -> HttpRequest {
+        let mut prepared = request(String::new(), None);
+        prepared.url = "https://cdn.example/depot/11/manifest/22".to_owned();
+        prepared.authorization = None;
+        prepared.proxy = ProxyPolicy::Http {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        prepared.deadlines = deadlines;
+        prepared
+    }
+
+    /// Phase budgets far below the total, so a test can tell which one a request actually left on.
+    ///
+    /// A real manifest request carries a total of minutes, because that total is the response-size ceiling
+    /// divided by a throughput floor rather than anything to do with the manifest; the gap between phases is
+    /// what this keeps visible.
+    fn short_deadlines() -> RequestDeadlines {
+        RequestDeadlines {
+            connect: Duration::from_millis(200),
+            headers: Duration::from_millis(300),
+            first_byte: Duration::from_millis(300),
+            no_progress: Duration::from_millis(300),
+            total: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn a_silent_proxy_costs_the_header_budget_not_the_body_deadline() {
+        // The proxy's answer to CONNECT is a response head. Reading it under the body-derived total gave the
+        // one step before any content byte no phase bound at all, and for a manifest request that total is
+        // minutes: a gateway proxy that accepts the socket and never answers held the resolution phase for as
+        // long as it liked. The header budget is where that wait belongs.
+        let (port, released, server) = a_silent_endpoint(None);
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        let prepared = proxied_manifest_request(port, short_deadlines());
+        let started = Instant::now();
+        let result = client.get(&prepared);
+        let elapsed = started.elapsed();
+        released.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), HttpError::HeadersTimeout);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a tunnel answer belongs to the header budget, not the total deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_proxy_that_answers_the_tunnel_and_stops_costs_the_establishment_budget() {
+        // A proxy can complete the tunnel and then never speak TLS. The handshake is the last part of
+        // establishment, so it is bounded by the same connect-and-headers budget rather than by the total: a
+        // manifest request otherwise spends minutes here as well, with the host still showing the resolving
+        // stage and no byte of content moved.
+        let (port, released, server) =
+            a_silent_endpoint(Some(b"HTTP/1.1 200 Connection Established\r\n\r\n"));
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        let prepared = proxied_manifest_request(port, short_deadlines());
+        let started = Instant::now();
+        let result = client.get(&prepared);
+        let elapsed = started.elapsed();
+        released.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(HttpError::TlsFailure(_))),
+            "the handshake is the step that stopped: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the handshake belongs to the establishment budget, not the total deadline: {elapsed:?}"
+        );
     }
 
     #[test]
