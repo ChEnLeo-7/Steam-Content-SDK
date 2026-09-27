@@ -701,7 +701,7 @@ impl sc_content::ContentChunkSourceFactory for CancellableSourceFactory {
     fn open(
         &self,
         target: &sc_content::ContentTarget,
-    ) -> Result<Box<dyn sc_content::ChunkSource + Send>, sc_types::SdkError> {
+    ) -> Result<Box<dyn sc_content::SharedChunkSource + Send + Sync>, sc_types::SdkError> {
         Ok(Box::new(CancellableSource {
             inner: self.inner.open(target)?,
             cancelled: Arc::clone(&self.cancelled),
@@ -711,18 +711,33 @@ impl sc_content::ContentChunkSourceFactory for CancellableSourceFactory {
 
 /// A chunk source that stops asking once its stream was cancelled.
 struct CancellableSource {
-    inner: Box<dyn sc_content::ChunkSource + Send>,
+    inner: Box<dyn sc_content::SharedChunkSource + Send + Sync>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl sc_content::ChunkSource for CancellableSource {
-    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, sc_content::DownloadError> {
-        // Checked before every fetch, which covers the reader's retry attempts too: a cancelled read reports
-        // `Cancelled` instead of repeating the candidate walk the host just asked to abandon.
+impl sc_content::SharedChunkSource for CancellableSource {
+    fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, sc_content::DownloadError> {
+        self.check_cancelled()?;
+        self.inner.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(
+        &self,
+        chunk: &ManifestChunk,
+    ) -> Result<sc_content::ChunkFetch, sc_content::DownloadError> {
+        self.check_cancelled()?;
+        self.inner.fetch_with_telemetry(chunk)
+    }
+}
+
+impl CancellableSource {
+    /// Checked before every fetch, which covers the reader's retry attempts too: a cancelled read reports
+    /// `Cancelled` instead of repeating the candidate walk the host just asked to abandon.
+    fn check_cancelled(&self) -> Result<(), sc_content::DownloadError> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(sc_content::DownloadError::Cancelled);
         }
-        self.inner.fetch(chunk)
+        Ok(())
     }
 }
 
@@ -2262,18 +2277,15 @@ mod tests {
         struct CountingSource {
             fetches: Arc<AtomicU64>,
         }
-        impl sc_content::ChunkSource for CountingSource {
-            fn fetch(
-                &mut self,
-                _chunk: &ManifestChunk,
-            ) -> Result<Vec<u8>, sc_content::DownloadError> {
+        impl sc_content::SharedChunkSource for CountingSource {
+            fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, sc_content::DownloadError> {
                 self.fetches.fetch_add(1, Ordering::Relaxed);
                 Ok(Vec::new())
             }
         }
         let fetches = Arc::new(AtomicU64::new(0));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut source = CancellableSource {
+        let source = CancellableSource {
             inner: Box::new(CountingSource {
                 fetches: Arc::clone(&fetches),
             }),
@@ -2288,11 +2300,11 @@ mod tests {
             compression: ChunkCompression::Stored,
         };
 
-        assert!(sc_content::ChunkSource::fetch(&mut source, &chunk).is_ok());
+        assert!(sc_content::SharedChunkSource::fetch(&source, &chunk).is_ok());
         assert_eq!(fetches.load(Ordering::Relaxed), 1);
 
         cancelled.store(true, Ordering::Release);
-        let error = sc_content::ChunkSource::fetch(&mut source, &chunk).unwrap_err();
+        let error = sc_content::SharedChunkSource::fetch(&source, &chunk).unwrap_err();
         assert!(
             matches!(error, sc_content::DownloadError::Cancelled),
             "{error:?}"

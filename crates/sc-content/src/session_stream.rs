@@ -8,9 +8,7 @@
 //! Nothing here exposes a Depot Key, a CDN token, or a URL: the caller names content and a file path and gets
 //! bytes back.
 
-use std::sync::Mutex;
-
-use sc_download::{ChunkSource, DownloadError, SharedChunkSource};
+use sc_download::{ChunkFetch, DownloadError, SharedChunkSource};
 use sc_stream::{RangeStream, RangeStreamConfig};
 use sc_types::{ErrorCode, SdkError};
 use sc_types::{ManifestChunk, RelativePath};
@@ -20,31 +18,29 @@ use crate::{
     ContentResolver,
 };
 
-/// A factory-opened source shared behind one lock, which is the interior mutability a reader needs.
+/// Owns one factory-opened source so both planes can hold it: a stream reads it, a download shares it.
 ///
-/// The download plane owns its source exclusively; a range stream is read from several positions in sequence and
-/// may be read from more than one host thread, so the exclusive source is wrapped once instead of being opened
-/// per read.
+/// A factory hands out a source that is already safe to read from several workers - the CDN source's own client
+/// pool provides that - so sharing costs no lock here. Wrapping it in one would re-serialize exactly what the
+/// pool exists to overlap.
 pub struct SharedOpenedSource {
-    inner: Mutex<Box<dyn ChunkSource + Send>>,
+    inner: Box<dyn SharedChunkSource + Send + Sync>,
 }
 
 impl SharedOpenedSource {
-    /// Wraps one opened source for shared reads.
-    pub fn new(source: Box<dyn ChunkSource + Send>) -> Self {
-        Self {
-            inner: Mutex::new(source),
-        }
+    /// Wraps one opened source.
+    pub fn new(source: Box<dyn SharedChunkSource + Send + Sync>) -> Self {
+        Self { inner: source }
     }
 }
 
 impl SharedChunkSource for SharedOpenedSource {
     fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        let mut source = self
-            .inner
-            .lock()
-            .map_err(|_| DownloadError::Source("the chunk source lock is poisoned".to_owned()))?;
-        source.fetch(chunk)
+        self.inner.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.inner.fetch_with_telemetry(chunk)
     }
 }
 
@@ -256,8 +252,8 @@ mod tests {
         payloads: HashMap<ChunkId, Vec<u8>>,
     }
 
-    impl ChunkSource for FixedSource {
-        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+    impl SharedChunkSource for FixedSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             self.payloads
                 .get(&chunk.id)
                 .cloned()
@@ -273,7 +269,7 @@ mod tests {
         fn open(
             &self,
             _target: &crate::ContentTarget,
-        ) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
             Ok(Box::new(FixedSource {
                 payloads: self.payloads.clone(),
             }))

@@ -14,9 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sc_download::{ChunkFetch, ChunkSource, DownloadConfig, DownloadError, DownloadOutcome};
+use sc_download::{DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource};
 use sc_runtime::{CancellationToken, EventBus};
-use sc_types::{ErrorCode, ManifestChunk, SdkError, TaskEvent, TaskState};
+use sc_types::{ErrorCode, SdkError, TaskEvent, TaskState};
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
@@ -83,7 +83,14 @@ where
 /// Supplies the encoded payloads for a resolved target.
 pub trait ContentChunkSourceFactory: Send + Sync {
     /// Opens a source for one target. The caller owns the returned source for the run.
-    fn open(&self, target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError>;
+    ///
+    /// The source is shared rather than exclusive because the download engine prefetches chunks on several
+    /// workers: a factory that could only hand out an exclusive source would make the host's chunk concurrency
+    /// a promise the engine cannot keep.
+    fn open(
+        &self,
+        target: &ContentTarget,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError>;
 }
 
 /// Decides where one depot's files and journal live.
@@ -129,19 +136,6 @@ impl DownloadLayout for DepotDirectoryLayout {
             u64::from(content.app_id),
             u64::from(content.depot_id)
         ))
-    }
-}
-
-/// Makes a boxed source a concrete one, because the engine's entry point is generic over a sized source.
-struct BoxedChunkSource(Box<dyn ChunkSource + Send>);
-
-impl ChunkSource for BoxedChunkSource {
-    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        self.0.fetch(chunk)
-    }
-
-    fn fetch_with_telemetry(&mut self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        self.0.fetch_with_telemetry(chunk)
     }
 }
 
@@ -268,7 +262,7 @@ impl DownloadProvider for SessionDownloadProvider {
             .with_chunk_concurrency(request.chunk_concurrency);
             drop(target);
 
-            let mut source = BoxedChunkSource(source);
+            let source = crate::session_stream::SharedOpenedSource::new(source);
             // A host-held control lets the same task be paused and resumed; without one the provider still owns
             // the cancellation bridge below.
             let control = request.control.clone().unwrap_or_default();
@@ -285,7 +279,7 @@ impl DownloadProvider for SessionDownloadProvider {
                 },
             );
             let run = tokio::task::spawn_blocking(move || {
-                download_depot(depot_request, &mut source, &control, None)
+                download_depot(depot_request, &source, &control, None)
             })
             .await;
             watcher.abort();
@@ -414,7 +408,10 @@ impl CdnContentSourceFactory {
 }
 
 impl ContentChunkSourceFactory for CdnContentSourceFactory {
-    fn open(&self, target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
+    fn open(
+        &self,
+        target: &ContentTarget,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
         let trust_roots = self.trust_roots_pem.clone();
@@ -663,8 +660,8 @@ mod tests {
         }
     }
 
-    impl ChunkSource for FailingSource {
-        fn fetch(&mut self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+    impl SharedChunkSource for FailingSource {
+        fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             Err(self.error.error())
         }
     }
@@ -674,7 +671,10 @@ mod tests {
     }
 
     impl ContentChunkSourceFactory for FailingFactory {
-        fn open(&self, _target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
+        fn open(
+            &self,
+            _target: &ContentTarget,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
             Ok(Box::new(FailingSource { error: self.error }))
         }
     }
@@ -683,8 +683,8 @@ mod tests {
         payloads: HashMap<ChunkId, Vec<u8>>,
     }
 
-    impl ChunkSource for FixedSource {
-        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+    impl SharedChunkSource for FixedSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
             self.payloads
                 .get(&chunk.id)
                 .cloned()
@@ -697,7 +697,10 @@ mod tests {
     }
 
     impl ContentChunkSourceFactory for FixedFactory {
-        fn open(&self, _target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
+        fn open(
+            &self,
+            _target: &ContentTarget,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
             Ok(Box::new(FixedSource {
                 payloads: self.payloads.clone(),
             }))

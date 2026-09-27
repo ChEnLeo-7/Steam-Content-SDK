@@ -9,10 +9,14 @@ use std::sync::{Condvar, Mutex};
 /// How many CDN clients one shared source keeps alive at once.
 ///
 /// This is a ceiling on *live* clients, not on concurrent fetches: a fetch that finds the budget spent waits for
-/// a client to come back rather than opening another one. Eight keeps a single item's fetch wide enough to use a
-/// normal broadband link while staying far below what a CDN would read as abuse, and it holds no matter what
-/// concurrency the download engine was configured with.
-pub const MAX_LIVE_CLIENTS: usize = 8;
+/// a client to come back rather than opening another. Clients are built only when a fetch cannot reuse an idle
+/// one, so the pool never opens more sockets than the host's own window has chunks in flight - the ceiling only
+/// decides at which point a host's request stops being honoured.
+///
+/// It is therefore set to the top of the range the Android host offers for "chunks per download" (12-48, see
+/// `safeChunkConcurrency` in the application): a smaller ceiling silently turned every setting above it into the
+/// same number, which is a promise the application's own copy could not keep.
+pub const MAX_LIVE_CLIENTS: usize = 48;
 
 /// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet.
 pub type CdnClientBuilder<H, T, A> =
@@ -204,6 +208,19 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        self.pool.fetch(chunk)
+    }
+}
+
+/// The same source through the shared reader trait, which is what lets one opened source serve several
+/// download workers at once: its fetches already go through the client pool, so sharing it costs no extra lock.
+impl<H, T, A> SharedChunkSource for EncodedCdnSource<H, T, A>
+where
+    H: HttpClient + Send,
+    T: TrustProvider + Send,
+    A: AuthorizationRefresher + Send,
+{
+    fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
         self.pool.fetch(chunk)
     }
 }

@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let request = DepotDownloadRequest::new(manifest.clone(), &root, "output", &journal);
     let result = download_depot(
         request,
-        &mut SyntheticSource::new(&payloads),
+        &SyntheticSource::new(&payloads),
         &TaskControl::default(),
         Some(&bus),
     )?;
@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut second_receiver = second_bus.subscribe();
     let second = download_depot(
         DepotDownloadRequest::new(manifest, &root, "output", &journal),
-        &mut SyntheticSource::new(&payloads),
+        &SyntheticSource::new(&payloads),
         &TaskControl::default(),
         Some(&second_bus),
     )?;

@@ -22,11 +22,13 @@ use sc_types::{
     TaskEvent, TaskId, TaskProgress, TaskState,
 };
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Instant;
 
 pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
@@ -626,8 +628,21 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
         let budget = usize::try_from(schedule.max_in_flight()).unwrap_or(usize::MAX);
-        let mut provider = WaveProvider::new(source, control, request.plan.manifest(), budget);
-        self.run_with_provider(request, control, &order, &mut provider)
+        // The workers have to outlive the loop that feeds them, so they are scoped to this call rather than
+        // detached: the provider stops and joins them as it is dropped, and nothing is still fetching once the
+        // result is returned.
+        let workers = FetchWorkers::new();
+        std::thread::scope(|scope| {
+            let mut provider = WaveProvider::new(
+                scope,
+                &workers,
+                source,
+                control,
+                request.plan.manifest(),
+                budget,
+            );
+            self.run_with_provider(request, control, &order, &mut provider)
+        })
     }
 
     fn run_with_provider<P: PayloadProvider>(
@@ -1208,36 +1223,147 @@ impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
     }
 }
 
-/// Prefetches bounded waves of pending chunks concurrently and serves them in execution order.
+/// Work the resident fetch workers pull from, and the results they publish back.
 ///
-/// At most one wave (`max_in_flight` chunks) is held in memory, so the memory ceiling is the budget
-/// times the chunk size. A worker that is already fetching is never interrupted; cancellation is
-/// observed between waves and inside the loop, which keeps commit semantics unchanged.
-struct WaveProvider<'a, C: SharedChunkSource> {
-    source: &'a C,
-    control: &'a TaskControl,
-    manifest: &'a DepotManifest,
-    budget: usize,
-    pending: Vec<ChunkKey>,
-    next_wave: usize,
-    ready: BTreeMap<ChunkKey, Result<ChunkFetch, DownloadError>>,
+/// One queue and one result map are shared by every worker: the queue decides *when* a chunk is fetched (in
+/// plan order), the map decides only *which* result the loop may consume next. Keeping those apart is what
+/// lets a chunk that finished early wait in the map instead of blocking the ones behind it.
+struct FetchWorkers {
+    queue: Mutex<VecDeque<ChunkKey>>,
+    results: Mutex<BTreeMap<ChunkKey, Result<ChunkFetch, DownloadError>>>,
+    signal: Condvar,
+    stopping: AtomicBool,
+    live: AtomicUsize,
 }
 
-impl<'a, C: SharedChunkSource> WaveProvider<'a, C> {
+impl FetchWorkers {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            results: Mutex::new(BTreeMap::new()),
+            signal: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            live: AtomicUsize::new(0),
+        }
+    }
+
+    /// Adds one key to the fetched-in-plan-order queue. The caller has already counted it in the window.
+    fn push(&self, key: ChunkKey) {
+        match self.queue.lock() {
+            Ok(mut queue) => queue.push_back(key),
+            Err(poisoned) => poisoned.into_inner().push_back(key),
+        }
+        self.signal.notify_all();
+    }
+
+    /// Takes the next key, or `None` once the provider has stopped handing out work.
+    ///
+    /// A worker blocks here rather than exiting when the window is briefly empty, which is what makes the pool
+    /// resident for the whole run. The queue is drained before the stop flag is read, so work that was already
+    /// dispatched still completes; a lock poisoned by a panicking sibling is recovered from, because the queue
+    /// itself is still consistent and losing the run over a diagnostic is worse than carrying on.
+    fn next_key(&self) -> Option<ChunkKey> {
+        let mut queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(key) = queue.pop_front() {
+                return Some(key);
+            }
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            queue = match self.signal.wait(queue) {
+                Ok(queue) => queue,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    /// Publishes one fetched chunk for the consuming loop.
+    fn publish(&self, key: ChunkKey, result: Result<ChunkFetch, DownloadError>) {
+        match self.results.lock() {
+            Ok(mut results) => {
+                results.insert(key, result);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().insert(key, result);
+            }
+        }
+        self.signal.notify_all();
+    }
+
+    /// Stops handing out work and drops what has not been started, so a cancelled or paused run does not keep
+    /// fetching chunks nobody will ever read.
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        match self.queue.lock() {
+            Ok(mut queue) => queue.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+        self.signal.notify_all();
+    }
+}
+
+/// Counts a worker out on every exit path, including a panic, and wakes a provider that is waiting on a result
+/// no living worker can produce.
+struct WorkerExit<'a> {
+    workers: &'a FetchWorkers,
+}
+
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        self.workers.live.fetch_sub(1, Ordering::AcqRel);
+        self.workers.signal.notify_all();
+    }
+}
+
+/// Prefetches a bounded window of pending chunks on resident fetch workers and serves them in plan order.
+///
+/// The window is what bounds memory, exactly as the wave version bounded it: at most `budget` fetched but
+/// unconsumed chunks are held, so the ceiling stays the budget times the chunk size. What changed is where the
+/// waiting happens. A wave spawned `budget` threads and joined every one of them before the loop could consume
+/// the first result, so the slowest chunk in the wave delayed every chunk behind it - even though the loop was
+/// going to consume them in plan order - and a worker that had already finished sat idle until its wave ended.
+/// Here the workers live for the whole run, the loop waits only for the chunk it asked for, fetching continues
+/// ahead in plan order while it commits, and no chunk waits on a sibling it does not depend on.
+///
+/// A worker that is already fetching is never interrupted: cancellation stops new work from being dispatched and
+/// stops workers from taking anything further, which keeps commit semantics unchanged.
+struct WaveProvider<'scope, 'env, C: SharedChunkSource> {
+    scope: &'scope Scope<'scope, 'env>,
+    workers: &'env FetchWorkers,
+    source: &'env C,
+    control: &'env TaskControl,
+    manifest: &'env DepotManifest,
+    budget: usize,
+    pending: Vec<ChunkKey>,
+    dispatched: usize,
+    outstanding: BTreeSet<ChunkKey>,
+    handles: Vec<ScopedJoinHandle<'scope, ()>>,
+}
+
+impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     fn new(
-        source: &'a C,
-        control: &'a TaskControl,
-        manifest: &'a DepotManifest,
+        scope: &'scope Scope<'scope, 'env>,
+        workers: &'env FetchWorkers,
+        source: &'env C,
+        control: &'env TaskControl,
+        manifest: &'env DepotManifest,
         budget: usize,
     ) -> Self {
         Self {
+            scope,
+            workers,
             source,
             control,
             manifest,
             budget: budget.max(1),
             pending: Vec::new(),
-            next_wave: 0,
-            ready: BTreeMap::new(),
+            dispatched: 0,
+            outstanding: BTreeSet::new(),
+            handles: Vec::new(),
         }
     }
 
@@ -1251,57 +1377,86 @@ impl<'a, C: SharedChunkSource> WaveProvider<'a, C> {
             ))
     }
 
-    /// Fetches the next wave of pending keys, at most `budget` of them, concurrently.
-    fn prefetch_wave(&mut self) -> Result<(), DownloadError> {
-        if self.next_wave >= self.pending.len() {
-            return Ok(());
-        }
-        let start = self.next_wave;
-        let end = start.saturating_add(self.budget).min(self.pending.len());
-        self.next_wave = end;
-        let wave = self.pending[start..end].to_vec();
-
+    /// Starts one worker, which stays alive until the provider is dropped.
+    ///
+    /// The first key is handed to this thread rather than queued. A worker that starts first would otherwise
+    /// drain the shared queue and run a whole window by itself whenever the source answers quickly, which is
+    /// exactly the serial behavior the window exists to avoid; a key per thread up to the budget keeps the
+    /// window spread across workers without ever creating more threads than the budget allows.
+    fn spawn_worker(&mut self, first: ChunkKey) {
+        let workers = self.workers;
         let source = self.source;
-        let control = self.control;
         let manifest = self.manifest;
-        let mut results: Vec<(ChunkKey, Result<ChunkFetch, DownloadError>)> =
-            Vec::with_capacity(wave.len());
-        std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(wave.len());
-            for key in &wave {
-                if control.is_cancelled() {
-                    break;
-                }
-                let key = *key;
-                let chunk = match manifest
-                    .files
-                    .get(key.file_index as usize)
-                    .and_then(|file| file.chunks.get(key.chunk_index as usize))
-                {
-                    Some(chunk) => chunk,
-                    None => {
-                        results.push((
-                            key,
-                            Err(DownloadError::PlanInvalid(
-                                "schedule key is not in the plan",
-                            )),
-                        ));
-                        continue;
+        self.workers.live.fetch_add(1, Ordering::AcqRel);
+        self.handles.push(self.scope.spawn(move || {
+            let _exit = WorkerExit { workers };
+            let mut handed = Some(first);
+            while let Some(key) = handed.take().or_else(|| workers.next_key()) {
+                // Lookup and fetch both run inside the guard: a panic has to become *this* chunk's error
+                // result, because the loop is waiting on that key and no other worker will produce it.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    match manifest
+                        .files
+                        .get(key.file_index as usize)
+                        .and_then(|file| file.chunks.get(key.chunk_index as usize))
+                    {
+                        Some(chunk) => source.fetch_with_telemetry(chunk),
+                        None => Err(DownloadError::PlanInvalid(
+                            "schedule key is not in the plan",
+                        )),
                     }
-                };
-                workers.push((key, scope.spawn(move || source.fetch_with_telemetry(chunk))));
+                }))
+                .unwrap_or_else(|_| Err(DownloadError::Source("chunk worker panicked".to_owned())));
+                workers.publish(key, outcome);
             }
-            for (key, worker) in workers {
-                let result = worker.join().unwrap_or_else(|_| {
-                    Err(DownloadError::Source("chunk worker panicked".to_owned()))
-                });
-                results.push((key, result));
+        }));
+    }
+
+    /// Fills the window from the pending list in plan order, adding workers only to cover the window.
+    fn dispatch(&mut self) {
+        while self.outstanding.len() < self.budget && self.dispatched < self.pending.len() {
+            if self.control.is_cancelled() {
+                break;
             }
-        });
-        for (key, result) in results {
-            self.ready.insert(key, result);
+            let key = self.pending[self.dispatched];
+            self.dispatched += 1;
+            self.outstanding.insert(key);
+            // A dedicated thread until the pool is at the budget, the shared queue after that: the pool is
+            // per run, not per window, so this creates at most `budget` threads however many windows run.
+            if self.handles.len() < self.budget {
+                self.spawn_worker(key);
+            } else {
+                self.workers.push(key);
+            }
         }
-        Ok(())
+    }
+
+    /// Waits for one dispatched key's result, leaving every other chunk in flight alone.
+    ///
+    /// The keys are dispatched in plan order and consumed in plan order, so waiting for the key the loop asked
+    /// for never waits for a chunk behind it, which is the whole difference from a wave barrier.
+    fn take(&mut self, key: ChunkKey) -> Option<Result<ChunkFetch, DownloadError>> {
+        if !self.outstanding.remove(&key) {
+            return None;
+        }
+        let mut results = match self.workers.results.lock() {
+            Ok(results) => results,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(result) = results.remove(&key) {
+                return Some(result);
+            }
+            if self.workers.live.load(Ordering::Acquire) == 0 {
+                // No worker can produce it any more, so the caller falls back to fetching it directly rather
+                // than waiting for a result that will never arrive.
+                return None;
+            }
+            results = match self.workers.signal.wait(results) {
+                Ok(results) => results,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
     }
 
     /// Fetches one key alone, for work that was not prefetched.
@@ -1311,9 +1466,23 @@ impl<'a, C: SharedChunkSource> WaveProvider<'a, C> {
     }
 }
 
-impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, C> {
+/// Joining every worker as the provider is dropped is what keeps a fetch from outliving the loop that asked for
+/// it: the window is cleared, the workers are told to stop taking new keys, and the ones already fetching are
+/// waited for, exactly as the wave version waited for its in-flight threads.
+impl<C: SharedChunkSource> Drop for WaveProvider<'_, '_, C> {
+    fn drop(&mut self) {
+        self.workers.stop();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
     fn plan_pending(&mut self, pending: &[ChunkKey]) {
         self.pending = pending.to_vec();
+        self.dispatched = 0;
+        self.outstanding.clear();
     }
 
     fn fetch(
@@ -1321,13 +1490,13 @@ impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, C> {
         key: ChunkKey,
         _chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
-        if let Some(result) = self.ready.remove(&key) {
+        if let Some(result) = self.take(key) {
             return result;
         }
-        // The loop consumes pending keys in order, so an uncached key starts the next wave.
-        if self.pending.get(self.next_wave) == Some(&key) {
-            self.prefetch_wave()?;
-            if let Some(result) = self.ready.remove(&key) {
+        // The loop consumes pending keys in order, so an uncached key starts the next window.
+        if self.pending.get(self.dispatched) == Some(&key) {
+            self.dispatch();
+            if let Some(result) = self.take(key) {
                 return result;
             }
         }
@@ -2129,6 +2298,107 @@ mod tests {
         let _ = fs::remove_dir_all(serial_root);
         let _ = fs::remove_dir_all(concurrent_root);
         let _ = fs::remove_dir_all(adapted_root);
+    }
+
+    /// Wraps the observing source with a gate on one chunk, so a test can tell whether the chunk dispatched in
+    /// front of it was served on its own.
+    struct GatedSharedSource {
+        inner: ObservingSharedSource,
+        gate_id: ChunkId,
+        gate: std::sync::Mutex<bool>,
+        signal: std::sync::Condvar,
+        tripped: AtomicBool,
+    }
+
+    impl GatedSharedSource {
+        fn new(inner: ObservingSharedSource, gate_id: ChunkId) -> Self {
+            Self {
+                inner,
+                gate_id,
+                gate: std::sync::Mutex::new(false),
+                signal: std::sync::Condvar::new(),
+                tripped: AtomicBool::new(false),
+            }
+        }
+
+        fn release(&self) {
+            *self.gate.lock().unwrap() = true;
+            self.signal.notify_all();
+        }
+
+        /// Whether the gate had to open itself, which is what the regression looks like.
+        fn tripped(&self) -> bool {
+            self.tripped.load(Ordering::Acquire)
+        }
+    }
+
+    impl SharedChunkSource for GatedSharedSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            if chunk.id == self.gate_id {
+                let mut open = self.gate.lock().unwrap();
+                while !*open {
+                    // A wave implementation would serve the chunk in front of this one only after this one
+                    // finished, so the wait is bounded: a regression must fail the test rather than hang it.
+                    let (guard, timeout) = self
+                        .signal
+                        .wait_timeout(open, std::time::Duration::from_secs(5))
+                        .unwrap();
+                    open = guard;
+                    if timeout.timed_out() {
+                        self.tripped.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            self.inner.fetch(chunk)
+        }
+    }
+
+    /// The loop must not wait for a chunk behind the one it asked for.
+    ///
+    /// The wave version spawned a whole wave and joined every thread before it served the first result, so one
+    /// slow chunk delayed every chunk dispatched in front of it and left the network idle while the loop caught
+    /// up. Serving the requested key on its own is what removes that.
+    #[test]
+    fn a_chunk_behind_the_requested_one_does_not_gate_it() {
+        let (manifest, _) = fixture();
+        let order: Vec<ChunkKey> = (0..manifest.files[0].chunks.len() as u32)
+            .map(|chunk_index| ChunkKey {
+                file_index: 0,
+                chunk_index,
+            })
+            .collect();
+        assert!(
+            order.len() >= 2,
+            "this test needs a file with at least two chunks"
+        );
+        let gate_id = manifest.files[0].chunks[1].id;
+        let mut inner = ObservingSharedSource::new();
+        for chunk in &manifest.files[0].chunks {
+            inner.insert(chunk.id, b"payload");
+        }
+        let source = GatedSharedSource::new(inner, gate_id);
+        let control = TaskControl::default();
+        let workers = FetchWorkers::new();
+        std::thread::scope(|scope| {
+            let mut provider = WaveProvider::new(scope, &workers, &source, &control, &manifest, 2);
+            provider.plan_pending(&order);
+            let first = provider
+                .fetch(order[0], &manifest.files[0].chunks[0])
+                .expect("the requested chunk must be served");
+            assert_eq!(first.payload, b"payload");
+            assert!(
+                !source.tripped(),
+                "the requested chunk waited for the chunk dispatched behind it"
+            );
+            // The gated chunk is still in flight here, which is the point: it was fetched alongside the first
+            // one and is now waiting in the result map, not blocking it.
+            source.release();
+            let second = provider
+                .fetch(order[1], &manifest.files[0].chunks[1])
+                .expect("the gated chunk must be served once released");
+            assert_eq!(second.payload, b"payload");
+        });
     }
 
     fn schedule_from(request: &DownloadRequest) -> DownloadSchedule {

@@ -3972,3 +3972,48 @@ building past the ceiling). No device reading yet: this is an SDK-side change wi
 Android preview AAR that carries it has not been built. Remaining in the same audit: the wave spawn/join
 barrier in `crates/sc-download/src/lib.rs:1254-1303` (S2), decoding after the join instead of inside the
 worker (S3), per-wave thread churn (S4), and the application copy that promises "单项目分块并发" (A1).
+
+
+**§CD5y - the composed download was never concurrent (2026-09-27).** Reading the path the application
+actually takes found the reason the settings page could not keep its own promise: `download_depot` built a
+schedule from the host's `chunk_concurrency` and then called `engine.run_with_schedule`, whose provider is
+`DirectProvider` - one chunk at a time on the calling thread (`crates/sc-content/src/composition.rs:118-128`
+before this change). `chunk_concurrency` therefore decided only the *order* of a strictly serial run. The
+engine's concurrent provider (`run_concurrent`, `WaveProvider`) had **no caller anywhere in the workspace**:
+`crates/sc-download/src/lib.rs` was the only file mentioning it, so the prefetch path existed for tests and
+nothing else. The Android setting offers 12/16/24/32/48 chunks per download
+(`DownloadSettingsContent.kt:112`, clamped to 12-48 by `safeChunkConcurrency`, `SteamDownloadModels.kt:62-68`)
+and drove an engine that fetched one chunk at a time.
+
+What landed:
+
+- `crates/sc-content/src/composition.rs:123`: `download_depot<S: SharedChunkSource>` takes the source
+  **shared**, and the non-zero-concurrency arm now calls `engine.run_concurrent` (`:149`). Zero keeps the
+  engine's serial order through `SerialSharedSource` (`:109`), which forwards telemetry so the no-prefetch run
+  still reports the source's retry traffic.
+- `crates/sc-content/src/session_download.rs`: `ContentChunkSourceFactory::open` hands out
+  `Box<dyn SharedChunkSource + Send + Sync>` instead of an exclusive `Box<dyn ChunkSource + Send>`. The
+  CDN factory already owned a shareable source; what made the seam exclusive was the old engine entry point.
+- `crates/sc-content/src/cdn_chunk_source.rs`: `EncodedCdnSource` now implements `SharedChunkSource`, so one
+  opened source serves several workers through its client pool.
+- `crates/sc-content/src/session_stream.rs:26`: `SharedOpenedSource` no longer wraps the source in a `Mutex`.
+  It was there because the factory handed out an exclusive source; keeping it now would re-serialize exactly
+  what the pool exists to overlap. The reader still sees one read at a time by construction.
+- `crates/sc-content-ffi/src/lib.rs`: the cancellation wrapper (`CancellableSource`) moved to the shared trait
+  and checks the flag in both fetch entry points.
+- `crates/sc-download/src/lib.rs:621`: `run_concurrent` now scopes a **resident** worker set for the whole run
+  (`:1231`, `:1386`, `:1416`, `:1438`). The old wave spawned `budget` threads, joined every one, and only then
+  let the loop consume the first result, so the slowest chunk of a wave delayed every chunk behind it and the
+  network went idle while the loop caught up. Now the window is still bounded by `max_in_flight` (a key per
+  worker up to the budget, then the shared queue), the loop waits only for the chunk it asked for, fetching
+  continues ahead in plan order while it decodes and commits, and the threads are never recreated.
+- `crates/sc-content/src/cdn_chunk_source.rs:19`: the client-pool ceiling is 48, the top of the range the
+  application offers, instead of 8. Clients are built lazily, so the pool still opens no more sockets than the
+  host's window has chunks in flight; the smaller ceiling silently collapsed every setting above it onto 8.
+
+Verification: `./scripts/check.sh` exit 0, **764 passed / 0 failed**. Two tests are new and would have failed
+against the previous wiring: `composition::tests::a_composed_download_really_fetches_chunks_concurrently`
+(`:316`, peak in-flight > 1 with `chunk_concurrency = 4`, which the exclusive provider cannot reach) and
+`tests::a_chunk_behind_the_requested_one_does_not_gate_it` (`crates/sc-download/src/lib.rs:2363`, the chunk in
+front must be served while the one behind it is still gated). **No device reading yet**: the whole change is
+inside the SDK, so it reaches the application only through a new preview AAR, and no build was requested.

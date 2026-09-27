@@ -10,13 +10,13 @@ use crate::chunk_reader::SourceChunkReader;
 use crate::events::{publish, ContentEvent};
 use crate::DownloadResult;
 use sc_download::{
-    ChunkSource, DownloadConfig, DownloadEngine, DownloadError, DownloadPlan, DownloadRequest,
-    SchedulePolicy, SharedChunkSource, TaskControl,
+    ChunkFetch, ChunkSource, DownloadConfig, DownloadEngine, DownloadError, DownloadPlan,
+    DownloadRequest, SchedulePolicy, SharedChunkSource, TaskControl,
 };
 use sc_runtime::EventBus;
 use sc_storage::FileStorage;
 use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
-use sc_types::{DepotManifest, ManifestFile};
+use sc_types::{DepotManifest, ManifestChunk, ManifestFile};
 use std::path::PathBuf;
 
 /// Everything one composed depot download needs, with no live provider inside it.
@@ -101,9 +101,28 @@ impl DepotDownloadRequest {
 /// source's own retry ceiling. The returned [`DownloadResult`] is the business summary - durably committed
 /// bytes only - while the engine's own counts, including recovery and cache reuse, are published on the bus as
 /// [`ContentEvent::DownloadFinished`] when one is supplied.
-pub fn download_depot<S: ChunkSource>(
+/// Presents a shared source through the exclusive trait, for the run that asked for no prefetching.
+///
+/// The engine's own serial order is reached through `ChunkSource`, and this adapter is the only way to get
+/// there from a source that is safe to share. It adds neither a worker thread nor a payload copy, and it
+/// forwards telemetry so the serial run still reports the source's own retry traffic.
+struct SerialSharedSource<'a, S: SharedChunkSource> {
+    source: &'a S,
+}
+
+impl<S: SharedChunkSource> ChunkSource for SerialSharedSource<'_, S> {
+    fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        self.source.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(&mut self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.source.fetch_with_telemetry(chunk)
+    }
+}
+
+pub fn download_depot<S: SharedChunkSource>(
     request: DepotDownloadRequest,
-    source: &mut S,
+    source: &S,
     control: &TaskControl,
     events: Option<&EventBus<ContentEvent>>,
 ) -> Result<DownloadResult, DownloadError> {
@@ -116,15 +135,18 @@ pub fn download_depot<S: ChunkSource>(
     };
     let engine = DownloadEngine::new(storage, request.config);
     let result = if request.chunk_concurrency == 0 {
-        engine.run(&download, source, control)?
+        // Zero asks for no prefetching at all, so the engine keeps its own serial order.
+        let mut serial = SerialSharedSource { source };
+        engine.run(&download, &mut serial, control)?
     } else {
         // One budget for the whole run, so the concurrency the host asked for is the concurrency the engine
-        // holds in flight - never one budget per file.
+        // holds in flight - never one budget per file. The run really is concurrent: an earlier version built
+        // this schedule and then ran the exclusive path, which reordered a one-chunk-wide run and nothing more.
         let schedule = download.plan.schedule(SchedulePolicy {
             max_in_flight: request.chunk_concurrency,
             ..SchedulePolicy::default()
         })?;
-        engine.run_with_schedule(&download, source, control, &schedule)?
+        engine.run_concurrent(&download, source, control, &schedule)?
     };
     publish(
         events,
@@ -265,6 +287,75 @@ mod tests {
         FakeSource { payloads }
     }
 
+    /// Counts how many chunks of one run are in flight at the same time.
+    struct ObservingSharedSource {
+        payloads: HashMap<ChunkId, Vec<u8>>,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl SharedChunkSource for ObservingSharedSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(current, Ordering::AcqRel);
+            // Long enough that a serial run cannot reach a peak above one, however it is scheduled.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    /// The composed download has to really prefetch: a host that asks for a chunk concurrency gets concurrent
+    /// fetches, not a reordered serial run. The composition root used to build the schedule and then call the
+    /// exclusive entry point, so `chunk_concurrency` changed only the order and the network stayed one chunk
+    /// wide - which is exactly what this test would have caught.
+    #[test]
+    fn a_composed_download_really_fetches_chunks_concurrently() {
+        let pieces: Vec<Vec<u8>> = (0..4_u8).map(|index| vec![index + 1; 64]).collect();
+        let mut chunks = Vec::new();
+        let mut payloads = HashMap::new();
+        let mut offset = 0_u64;
+        for (index, piece) in pieces.iter().enumerate() {
+            let piece_chunk = chunk(u8::try_from(index + 1).unwrap(), offset, piece);
+            offset += u64::try_from(piece.len()).unwrap();
+            payloads.insert(piece_chunk.id, piece.clone());
+            chunks.push(piece_chunk);
+        }
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![ManifestFile {
+                path: RelativePath::new("one.txt").unwrap(),
+                size: offset,
+                flags: 0,
+                chunks,
+            }],
+        );
+        let source = ObservingSharedSource {
+            payloads,
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        };
+        let root = root();
+        let request =
+            DepotDownloadRequest::new(manifest, &root, "output", root.join("checkpoint.journal"))
+                .with_chunk_concurrency(4);
+
+        let result = download_depot(request, &source, &TaskControl::default(), None).unwrap();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        let peak = source.peak.load(Ordering::Acquire);
+        assert!(
+            peak > 1,
+            "the composed path fetched one chunk at a time (peak {peak})"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_composed_download_publishes_the_file_and_reports_its_terminal_state() {
         let payload = b"composed payload";
@@ -280,7 +371,7 @@ mod tests {
 
         let result = download_depot(
             request,
-            &mut source(payload),
+            &source(payload),
             &TaskControl::default(),
             Some(&bus),
         )
@@ -320,7 +411,7 @@ mod tests {
                 "output",
                 root.join("checkpoint.journal"),
             ),
-            &mut source(payload),
+            &source(payload),
             &TaskControl::default(),
             Some(&second_bus),
         )
@@ -354,7 +445,7 @@ mod tests {
         );
 
         let result =
-            download_depot(request, &mut source(payload), &TaskControl::default(), None).unwrap();
+            download_depot(request, &source(payload), &TaskControl::default(), None).unwrap();
 
         assert_eq!(result.committed_bytes, 5);
     }
@@ -409,7 +500,7 @@ mod tests {
             root.join("checkpoint.journal"),
         );
 
-        let outcome = download_depot(request, &mut source(payload), &TaskControl::default(), None);
+        let outcome = download_depot(request, &source(payload), &TaskControl::default(), None);
         #[cfg(unix)]
         match outcome {
             Err(DownloadError::Storage(_)) => {}
