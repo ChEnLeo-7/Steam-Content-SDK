@@ -808,6 +808,29 @@ pub struct CdnTelemetry {
     pub last_successful_candidate: Option<String>,
 }
 
+impl CdnTelemetry {
+    /// Folds another client's counters into this one.
+    ///
+    /// One download now runs its chunks across several clients so the fetches are actually concurrent, while
+    /// the host reads one set of numbers for the whole run. Counters add, the peak concurrency keeps the
+    /// largest observed value rather than the sum (each client's peak is its own), and the latest successful
+    /// candidate is whichever client reported one most recently.
+    pub fn merge(&mut self, other: &Self) {
+        self.attempts = self.attempts.saturating_add(other.attempts);
+        self.successes = self.successes.saturating_add(other.successes);
+        self.failovers = self.failovers.saturating_add(other.failovers);
+        self.authorization_refreshes = self
+            .authorization_refreshes
+            .saturating_add(other.authorization_refreshes);
+        self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
+        self.active_requests = self.active_requests.saturating_add(other.active_requests);
+        self.peak_active_requests = self.peak_active_requests.max(other.peak_active_requests);
+        if other.last_successful_candidate.is_some() {
+            self.last_successful_candidate = other.last_successful_candidate.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CandidateState {
     candidate: CdnCandidate,
