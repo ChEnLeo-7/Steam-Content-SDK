@@ -4249,3 +4249,25 @@ already existed and the download path was the one place that dropped it, and bec
 message is only ever *the last one tried* (`last_failure`, `crates/sc-cdn/src/lib.rs:1080`), never proof of how
 many the depot offered. That single line turns the next device reading from "InvalidResponse" into "which layer,
 out of how many hosts".
+
+
+**§CD5ah - the address policy was refusing the host's own proxy (2026-09-27).** `CdnConfig::address_policy`
+defaults to `AddressPolicy::PublicOnly` (`crates/sc-cdn/src/lib.rs:559-566,882`), and `connect_connection` passes
+`request.must_be_public` into `connect_tcp` for *every* connection - including a connection whose `connect_host`
+is the operator's proxy, because `connect_host` is the proxy host whenever the request goes through one
+(`crates/sc-cdn/src/http.rs:229-240`). A proxy is by nature an endpoint the host chose deliberately and is often
+on the LAN or on loopback, so the policy refused the one address the host knows works: a gateway proxy at
+`192.168.2.1` was filtered as a non-public answer, the request failed as `HttpError::DnsFailure`, and the device
+reported it as `transport failed: InvalidResponse` after a long resolution budget with no byte transferred. The
+code already exempts `address_override` for exactly this reason - "A pin is the host's own input, so the address
+policy never applies to it" - and the proxy now gets the same treatment
+(`request.must_be_public && !through_proxy`).
+
+`AddressPolicy::Any` exists for "a host that deliberately routes through its own bridge or a loopback fixture"
+(`crates/sc-cdn/src/lib.rs:564-565`) and **no production code selects it** - only a test config does (`:1895`),
+while the default is asserted at `:2009-2014`. So the two ways a host can supply its own route - a proxy, or its
+own bridge - were both defeated by a policy meant for directory names.
+
+Verification: `./scripts/check.sh` exit 0, **773 passed / 0 failed**. Still missing: a regression test that drives
+`connect_tcp` through a loopback proxy with `must_be_public` set, which is the test that would have caught this;
+the http.rs test module has the loopback harness for it.

@@ -342,7 +342,13 @@ fn connect_connection(
         max_address_candidates,
         request.prefer_ipv4,
         address_override,
-        request.must_be_public,
+        // The policy is about a *directory* name resolving into the local network, never about the operator's
+        // own proxy: a proxy is an endpoint the host configured deliberately and is often on the LAN or on
+        // loopback, so applying the policy to it refuses the one address the host knows works. It did: a
+        // gateway proxy at 192.168.2.1 was filtered as a non-public answer, the request failed as
+        // `DnsFailure`, and the device showed it as `transport failed: InvalidResponse` with no byte
+        // transferred. `address_override` is exempt for the same reason - it is the host's own input.
+        request.must_be_public && !through_proxy,
     )?;
     // A TLS target behind a proxy needs a tunnel before any TLS record is written.
     if through_proxy && target.tls {
