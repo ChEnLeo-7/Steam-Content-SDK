@@ -4207,3 +4207,45 @@ answers, so the retry is the right shape and the open question is which layer it
 candidate and the word but not the stage, while the SDK already carries `transport_stage_word()`; adding it to
 the message is the next cheap reading. Worth noting for the meantime: each attempt resumes from the durable
 prefix, so repeated host retries accumulate progress rather than starting over.
+
+
+**§CD5ag - three deep reviews, one refuted hypothesis, and the instrument that ends the guessing (2026-09-27).**
+Three read-only reviews ran in parallel over the SDK transport path, the candidate supply chain, and the
+application's execution context. Their findings, plus two measurements taken here, narrow the ~52 s failure to a
+single class and correct one of my own changes.
+
+Established:
+
+- **The device text is variant-conclusive.** `CDN candidate … transport failed: InvalidResponse` can only be
+  `CdnError::Transport { failure: RetryFailure::InvalidResponse }`, produced solely by `map_http_error` for
+  `HttpError::Other`, `DnsFailure`, or `TlsFailure` (`crates/sc-cdn/src/lib.rs:1319-1339`). A truncated body would
+  read `response was invalid: …`, a status `returned HTTP status N`, a deadline its own word - so the failure is a
+  *setup or connection-level* transport failure, not a timeout we configured and not a short read.
+- **No byte was ever committed.** The application shows `正在测速` exactly while the status is `DOWNLOADING` and its
+  measured rate is zero (`DownloadsScreen.kt:1021-1028`, `FormalWorkshopDownloadWorker.kt:785-796`), and the user's
+  screenshots show it for the whole failing run: the transfer never delivered a usable chunk in those 52 seconds.
+- **`getaddrinfo` has no deadline at all** (`crates/sc-cdn/src/http.rs:666-668`); the connect deadline bounds only
+  `connect_timeout` (`:697-709`), contradicting the phase deadline it is documented to enforce.
+- **A DNS hijack exists here, but not for the phone.** Plaintext DNS on this network answers
+  `cdn.steamstatic.com` and `steamcontent.com` with `198.18.4.168/169` from every resolver including 1.1.1.1 and
+  8.8.8.8 (RFC 2544 space, unroutable), while AliDNS's *encrypted* endpoint answers the truth
+  (`shared.valve.map.fastly.net` → `146.75.115.52`). The phone itself resolves `cdn.steamstatic.com` to that same
+  real Fastly address over its own private DNS, and `steamcdn-a.akamaihd.net` to real Akamai addresses. So the
+  device is not resolving through the hijack, and a DNS-poisoning explanation is **refuted** for it.
+- **The CDN was reachable today for manifest requests**: the item that failed with `manifest_non_portable_path`
+  proves its manifest bytes arrived and were decoded. Whatever fails is specific to the chunk requests.
+- **My `rotate_paired` change does not do what its comment says**: `select_candidate` orders by immutable
+  `candidate.rank` (`crates/sc-cdn/src/lib.rs:1131-1134`), so every fresh client still prefers record 0 and the
+  rotation only flips the https/http tie-break. The comments in `cdn_chunk_source.rs` and `session_download.rs`
+  claiming otherwise are wrong and must not stand.
+- **No application-side timer, lock, or scheduler setting fires near 50 s**, and the one mechanism that provably
+  explains the earlier `invalid task handle` is an engine release under a live task (`sc_engine_release` drops the
+  engine's tasks, `crates/sc-content-ffi/src/lib.rs:883-908`), reachable from the session domain's own
+  `releaseSession` or a competing `SteamContentSdkEngine.open()` on the shared instance.
+
+Instrument (committed with this entry): the download failure text now carries the network layer and the candidate
+count - `… transport failed: InvalidResponse at transport_tls, candidates=6` - because `transport_stage_word()`
+already existed and the download path was the one place that dropped it, and because a candidate named in the
+message is only ever *the last one tried* (`last_failure`, `crates/sc-cdn/src/lib.rs:1080`), never proof of how
+many the depot offered. That single line turns the next device reading from "InvalidResponse" into "which layer,
+out of how many hosts".

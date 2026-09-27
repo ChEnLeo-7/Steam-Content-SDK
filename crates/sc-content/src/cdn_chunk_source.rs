@@ -156,9 +156,10 @@ where
     /// holding a client while its error is being formatted or propagated.
     pub fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
         let mut client = self.checkout()?;
+        let candidates = client.access().candidates.len();
         let outcome = client
             .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(source_failure);
+            .map_err(|error| source_failure(error, candidates));
         // Draining the client's counters as it returns is what stops a reused client's cumulative totals from
         // being counted again on every later fetch.
         let telemetry = client.take_telemetry();
@@ -239,11 +240,26 @@ where
 /// an invalid range, or a refused authorization is the service's own answer. Keeping the two apart is what stops
 /// a permanent failure being repeated once per outer attempt - and, for a range reader, what stops a playback
 /// failure costing four full passes over the candidate set.
-fn source_failure(error: sc_cdn::CdnError) -> DownloadError {
+fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
+    let summary = describe_source_failure(&error, candidates);
     if error.is_transient() {
-        DownloadError::Source(error.to_string())
+        DownloadError::Source(summary)
     } else {
-        DownloadError::SourcePermanent(error.to_string())
+        DownloadError::SourcePermanent(summary)
+    }
+}
+
+/// Adds what the CDN client knows and its message leaves out: the network layer it stopped at, and how many
+/// candidates the depot offered.
+///
+/// Both are what a device reading needs and neither is a host, a token, or a URL: the stage word is one of
+/// `transport_dns`, `transport_tls`, `transport_connect`, and the count is a number. A transport failure that
+/// names only the candidate and the word cannot tell a refused handshake from a connection the peer cut
+/// mid-body, and a candidate that is the *last one tried* looks the same as a depot that offered exactly one.
+fn describe_source_failure(error: &sc_cdn::CdnError, candidates: usize) -> String {
+    match error.transport_stage_word() {
+        Some(stage) => format!("{error} at {stage}, candidates={candidates}"),
+        None => format!("{error}, candidates={candidates}"),
     }
 }
 
@@ -353,6 +369,32 @@ mod tests {
             checksum,
             compression: ChunkCompression::Stored,
         }
+    }
+
+    /// The failure text carries the layer and the candidate count, because those are the two things a device
+    /// reading cannot otherwise know: the word `InvalidResponse` covers DNS, TLS, and an unplaceable transport
+    /// failure alike, and a candidate named in the text may be the last one tried rather than the only one.
+    #[test]
+    fn a_transport_failure_names_its_layer_and_the_candidate_count() {
+        let error = sc_cdn::CdnError::Transport {
+            candidate: "cdn-2-https".to_owned(),
+            failure: sc_cdn::RetryFailure::InvalidResponse,
+            stage: sc_cdn::TransportStage::Tls,
+        };
+        let text = describe_source_failure(&error, 6);
+        assert!(text.contains("cdn-2-https"), "{text}");
+        assert!(text.contains("transport_tls"), "{text}");
+        assert!(text.contains("candidates=6"), "{text}");
+
+        // A failure the host client could not place says so by carrying no stage word at all.
+        let unplaced = sc_cdn::CdnError::Transport {
+            candidate: "cdn-2-https".to_owned(),
+            failure: sc_cdn::RetryFailure::InvalidResponse,
+            stage: sc_cdn::TransportStage::Other,
+        };
+        let text = describe_source_failure(&unplaced, 1);
+        assert!(text.contains("candidates=1"), "{text}");
+        assert!(!text.contains("transport_dns"), "{text}");
     }
 
     /// A payload that does not decode is a content failure, not a transport one: the family the FFI carries is
