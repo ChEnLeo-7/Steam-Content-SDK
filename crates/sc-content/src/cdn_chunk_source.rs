@@ -18,9 +18,11 @@ use std::sync::{Condvar, Mutex};
 /// same number, which is a promise the application's own copy could not keep.
 pub const MAX_LIVE_CLIENTS: usize = 48;
 
-/// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet.
+/// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet, and hands
+/// it the client's ordinal so a builder can vary what that client starts with - the candidate order, above all,
+/// which would otherwise point every client in a run at the same host.
 pub type CdnClientBuilder<H, T, A> =
-    Box<dyn Fn() -> Result<CdnClient<H, T, A>, DownloadError> + Send + Sync>;
+    Box<dyn Fn(usize) -> Result<CdnClient<H, T, A>, DownloadError> + Send + Sync>;
 
 /// Reads the telemetry a pooled client accumulated. The pool takes those counters as an argument to
 /// [`CdnClientPool::checkin`] rather than reading them off the client itself, which keeps the pool generic over
@@ -41,7 +43,7 @@ struct PoolState<C> {
 /// Each client's telemetry is folded into the pool's total as the client comes back, so the counters still
 /// describe the whole run rather than one slice of it.
 pub struct CdnClientPool<C> {
-    builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>,
+    builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
     state: Mutex<PoolState<C>>,
     ready: Condvar,
     telemetry: Mutex<CdnTelemetry>,
@@ -54,7 +56,10 @@ impl<C> CdnClientPool<C> {
     /// Taking a built client rather than only a builder is what keeps a bad trust bundle or an unusable client
     /// configuration a failure at open time, where the caller can still report it, instead of a surprise on the
     /// first chunk.
-    pub fn new(first: C, builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>) -> Self {
+    pub fn new(
+        first: C,
+        builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
+    ) -> Self {
         Self::with_budget(first, builder, MAX_LIVE_CLIENTS)
     }
 
@@ -62,7 +67,7 @@ impl<C> CdnClientPool<C> {
     /// hand out a client would deadlock every fetch instead of failing one.
     pub fn with_budget(
         first: C,
-        builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>,
+        builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
         budget: usize,
     ) -> Self {
         Self {
@@ -103,8 +108,10 @@ impl<C> CdnClientPool<C> {
             }
             if state.live < self.budget {
                 state.live += 1;
+                // The seeded client is ordinal zero, so the first client the builder makes is ordinal one.
+                let ordinal = state.live - 1;
                 drop(state);
-                return match (self.builder)() {
+                return match (self.builder)(ordinal) {
                     Ok(client) => Ok(client),
                     Err(error) => {
                         // The budget slot was taken for a client that now does not exist. Giving it back before
@@ -362,6 +369,7 @@ mod tests {
     struct FakeClient {
         id: usize,
         telemetry: CdnTelemetry,
+        ordinal: usize,
     }
 
     /// What the real pool does with a client as it comes back: drain its counters, then hand them to checkin.
@@ -377,12 +385,14 @@ mod tests {
             FakeClient {
                 id: 0,
                 telemetry: CdnTelemetry::default(),
+                ordinal: 0,
             },
-            Box::new(move || {
+            Box::new(move |ordinal: usize| {
                 let id = counter.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(FakeClient {
                     id,
                     telemetry: CdnTelemetry::default(),
+                    ordinal,
                 })
             }),
             budget,
@@ -422,6 +432,23 @@ mod tests {
             6,
             "1 + 2 + 3 attempts must all be counted"
         );
+    }
+
+    /// Every client after the seeded one is told its own ordinal, which is what lets a builder vary the
+    /// candidate order per client instead of pointing a whole run at one host.
+    #[test]
+    fn each_built_client_is_told_its_own_ordinal() {
+        let (pool, _built) = counting_pool(4);
+        // All four are held at once: returning one would hand the same client back, and no other would exist.
+        let held: Vec<FakeClient> = (0..4)
+            .map(|_| pool.checkout().expect("the pool has budget for four"))
+            .collect();
+        let mut ordinals: Vec<usize> = held.iter().map(|client| client.ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, vec![0, 1, 2, 3]);
+        for client in held {
+            pool.checkin(client, CdnTelemetry::default());
+        }
     }
 
     /// A fetch that arrives with the budget spent waits for a client instead of opening one, and the wait ends

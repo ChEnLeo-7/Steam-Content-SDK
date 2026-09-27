@@ -80,6 +80,21 @@ where
     }
 }
 
+/// Rotates a depot's candidate list and its authorizations together, by one client's ordinal.
+///
+/// The two lists are index-aligned, so they only ever move together, and only when they agree in length. A pool
+/// that started every client at index zero aimed a whole run's connections at one host; rotating per client
+/// spreads them over the hosts the depot already offers, and changes nothing for a client that has a single
+/// candidate or whose lists disagree.
+pub(crate) fn rotate_paired<A, B>(candidates: &mut [A], authorizations: &mut [B], rotation: usize) {
+    if candidates.len() <= 1 || candidates.len() != authorizations.len() {
+        return;
+    }
+    let offset = rotation % candidates.len();
+    candidates.rotate_left(offset);
+    authorizations.rotate_left(offset);
+}
+
 /// Supplies the encoded payloads for a resolved target.
 pub trait ContentChunkSourceFactory: Send + Sync {
     /// Opens a source for one target. The caller owns the returned source for the run.
@@ -468,11 +483,20 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         // One client is built here so a bad trust bundle or configuration still fails at open time, and the same
         // inputs rebuild a client when the pool finds its budget spent: a chunk source that shared one client
         // serialized every fetch, which turned the engine's configured concurrency into a single connection.
+        let base_access = access.clone();
         let builder: crate::cdn_chunk_source::CdnClientBuilder<
             sc_cdn::TlsHttpClient,
             crate::account_session::OperatorTrustProfile,
             sc_cdn::NoAuthorizationRefresh,
-        > = Box::new(move || {
+        > = Box::new(move |rotation: usize| {
+            // Each client in a run starts at a different candidate, so a run's connections are spread over the
+            // depot's hosts instead of all landing on the first one.
+            let mut access = base_access.clone();
+            rotate_paired(
+                &mut access.candidates,
+                &mut access.candidate_authorizations,
+                rotation,
+            );
             let http = sc_cdn::TlsHttpClient::from_pem_bundle(
                 trust_roots.as_slice(),
                 sc_cdn::TlsHttpClientConfig::default(),
@@ -512,6 +536,29 @@ mod tests {
     /// keyed by app and depot alone is one journal for two different downloads. The path has to carry the
     /// manifest: that mismatch is what a device reported as `Steam Content SDK download failed (storage):
     /// checkpoint identity mismatch` on the second item of `app 431960 depot 431960`.
+    #[test]
+    fn candidate_rotation_moves_both_lists_together() {
+        let mut candidates = [1_u8, 2, 3];
+        let mut authorizations = [11_u8, 22, 33];
+        rotate_paired(&mut candidates, &mut authorizations, 1);
+        assert_eq!(candidates, [2, 3, 1]);
+        assert_eq!(authorizations, [22, 33, 11], "the pair must stay aligned");
+
+        // A single candidate, or lists that disagree, are left exactly as they are: rotating one without the
+        // other would bind an authorization to the wrong host.
+        let mut one = [1_u8];
+        let mut one_authorization = [11_u8];
+        rotate_paired(&mut one, &mut one_authorization, 5);
+        assert_eq!(one, [1]);
+        assert_eq!(one_authorization, [11]);
+
+        let mut mismatched = [1_u8, 2];
+        let mut short = [11_u8];
+        rotate_paired(&mut mismatched, &mut short, 1);
+        assert_eq!(mismatched, [1, 2]);
+        assert_eq!(short, [11]);
+    }
+
     #[test]
     fn a_journal_path_is_per_manifest_not_per_depot() {
         let layout = DepotDirectoryLayout::new("/tmp/sc-layout");

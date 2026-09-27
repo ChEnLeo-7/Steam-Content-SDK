@@ -4107,3 +4107,17 @@ family and the same retry advice for both**. The split is therefore engine-inter
 retry possible - but a host cannot tell a permanent CDN refusal from a transient one. Left as it is and recorded
 rather than changed: giving the host that distinction is an ABI-visible decision that belongs in an ADR.
 
+
+**§CD5ac - a run's connections are spread over the depot's hosts (2026-09-27).** Making the composed download
+concurrent (§CD5y) also meant that every client in the pool started at the first candidate, because each one was
+built from the same `DepotAccess` in discovery order: a 48-chunk window therefore aimed 48 simultaneous
+connections at one host. `CdnClientBuilder` now receives the client's ordinal, and both construction sites rotate
+the depot's candidate list - and its index-aligned authorizations, in lockstep - by that ordinal before building
+the client (`rotate_paired`, `crates/sc-content/src/session_download.rs`). The first client keeps discovery order,
+the second starts at the second candidate, and failover still walks the rest in order, so nothing about one
+client's behavior changes except which host it tries first. `candidate_rotation_moves_both_lists_together` pins
+the lockstep rule, including the two cases where rotation is refused (a single candidate, or lists that disagree
+in length), and `each_built_client_is_told_its_own_ordinal` pins the ordinal the pool hands out.
+
+Verification for both: `./scripts/check.sh` exit 0, **771 passed / 0 failed**. Neither has a device reading yet;
+both need the next preview AAR.
