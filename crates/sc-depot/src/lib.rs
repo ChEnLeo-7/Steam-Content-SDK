@@ -534,6 +534,11 @@ pub enum ContentManifestError {
         file: u64,
         field: &'static str,
     },
+    /// Retained in the error vocabulary, and no longer produced by validation.
+    ///
+    /// It refused a non-ASCII file name; file names are content, and the path rules that matter are about shape
+    /// rather than bytes. The reason string `manifest_non_portable_path` stays mapped so a host that matches on
+    /// it keeps compiling and keeps its behaviour.
     NonPortablePath {
         file: u64,
     },
@@ -908,9 +913,13 @@ pub fn validate_content_manifest(
                 limit: limits.max_path_bytes,
             });
         }
-        if !filename.is_ascii() {
-            return Err(ContentManifestError::NonPortablePath { file: file_index });
-        }
+        // A file name is content, and content is not ASCII: Workshop items routinely ship Chinese, Japanese, or
+        // accented names, and requiring ASCII refused the whole manifest for them - a device reported it as
+        // `content corrupted: content resolution failed at manifest_decode (manifest=manifest_non_portable_path)`
+        // for an item whose only sin was a non-ASCII name. What protects storage is the *shape* of the path,
+        // which `normalize_filename` still enforces above: UTF-8, relative, no drive prefix, no traversal. The
+        // bytes are validated as UTF-8 by that call, so a name that is not valid UTF-8 is still refused as an
+        // invalid path.
         let filename = normalize_filename(filename)
             .map_err(|_| ContentManifestError::InvalidPath { file: file_index })?;
         if !paths.insert(filename.clone()) {
@@ -4517,22 +4526,23 @@ mod tests {
             Err(ContentManifestError::MissingFileSize { file: 0 })
         );
 
+        // A non-ASCII file name is ordinary content, and it must survive validation unchanged: refusing it made
+        // every Workshop item with a Chinese or Japanese file name undownloadable.
         let (metadata, mut payload) = real_manifest_fixture();
-        payload.mappings[0].filename = Some("media/Σ.bin".to_owned());
-        assert_eq!(
-            validate_content_manifest(
-                ContentManifestIdentity {
-                    app_id: AppId::new(7),
-                    depot_id: DepotId::new(8),
-                    manifest_id: ManifestId::new(9),
-                },
-                &metadata,
-                &payload,
-                &real_manifest_signature(),
-                ContentManifestLimits::default(),
-            ),
-            Err(ContentManifestError::NonPortablePath { file: 0 })
-        );
+        payload.mappings[0].filename = Some("media/Σ 中文.png".to_owned());
+        let validated = validate_content_manifest(
+            ContentManifestIdentity {
+                app_id: AppId::new(7),
+                depot_id: DepotId::new(8),
+                manifest_id: ManifestId::new(9),
+            },
+            &metadata,
+            &payload,
+            &real_manifest_signature(),
+            ContentManifestLimits::default(),
+        )
+        .expect("a non-ASCII file name is content, not an unpublishable path");
+        assert_eq!(validated.files()[0].filename().as_str(), "media/Σ 中文.png");
 
         let (metadata, payload) = real_manifest_fixture();
         let metadata_bytes = metadata

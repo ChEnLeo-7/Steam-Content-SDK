@@ -4121,3 +4121,33 @@ in length), and `each_built_client_is_told_its_own_ordinal` pins the ordinal the
 
 Verification for both: `./scripts/check.sh` exit 0, **771 passed / 0 failed**. Neither has a device reading yet;
 both need the next preview AAR.
+
+
+**§CD5ad - a file name is content, not an unpublishable path (2026-09-27).** Three items were queued on the
+device build from §CD5ab. The one that previously failed on the journal reached the network and failed for a
+different reason; a second failed with
+
+```
+18:57:26.250 E/WallHubDownload: java.lang.IllegalStateException: Steam Content SDK download failed
+                 (content corrupted): content resolution failed at manifest_decode
+                 (manifest=manifest_non_portable_path)
+```
+
+`sc-depot`'s manifest validation refused any file whose name was not ASCII (`if !filename.is_ascii()`,
+`crates/sc-depot/src/lib.rs:911`), so a Workshop item whose content ships a Chinese, Japanese, or accented file
+name could not be downloaded at all - and it was reported as *corrupted content*, which is what the person
+watching saw. The rule was stricter than anything under it: `RelativePath::new` (`crates/sc-types/src/lib.rs:228`)
+accepts UTF-8 and enforces shape (non-empty, relative, no drive prefix, no traversal), and
+`normalize_filename` (`crates/sc-depot/src/lib.rs:2207`) validates the bytes as UTF-8 before that. What protects
+storage is the shape, not the alphabet.
+
+The ASCII rejection is gone; an invalid UTF-8 or unsafe shape is still refused, as `manifest_invalid_path`. The
+`NonPortablePath` variant stays in the error vocabulary with the reason string `manifest_non_portable_path`
+mapped, because a host may match on it, and its doc now says plainly that validation no longer produces it. The
+test that fixed the old policy (`crates/sc-depot/src/lib.rs:4519`) is now an acceptance test: a manifest naming
+`media/Σ 中文.png` validates and the name survives unchanged. The application's own ASCII uses are for binary
+formats (MPKG magic, tex headers, cache markers), not for manifest paths, so nothing downstream re-imposes the
+rule; whether the ZIP export writes those entry names as UTF-8 is a separate question the conversion reading
+will answer.
+
+Verification: `./scripts/check.sh` exit 0, **771 passed / 0 failed**. Not built or read on a device yet.
