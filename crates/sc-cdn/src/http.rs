@@ -1,4 +1,4 @@
-use super::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use super::{HttpClient, HttpError, HttpRequest, HttpResponse, TlsFailureKind};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use sc_transport::{Header, InMemoryByteSource, Response};
@@ -363,17 +363,17 @@ fn connect_connection(
         HttpError::TotalDeadlineExceeded,
     )?;
     let transport = if target.tls {
-        let server_name =
-            ServerName::try_from(target.host.clone()).map_err(|_| HttpError::TlsFailure)?;
+        let server_name = ServerName::try_from(target.host.clone())
+            .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
         let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
-            .map_err(|_| HttpError::TlsFailure)?;
+            .map_err(|error| HttpError::TlsFailure(classify_tls_error(&error)))?;
         // Drive the handshake on the plain socket first, so a certificate, name, or protocol
         // failure is placed at the TLS layer instead of surfacing later as a generic I/O error
         // that a redacted reading cannot tell apart from a socket failure.
         while connection.is_handshaking() {
             connection
                 .complete_io(&mut stream)
-                .map_err(|_| HttpError::TlsFailure)?;
+                .map_err(|error| HttpError::TlsFailure(classify_tls_io_error(&error)))?;
         }
         Transport::Tls(Box::new(StreamOwned::new(connection, stream)))
     } else {
@@ -386,6 +386,34 @@ fn connect_connection(
         socket,
         transport,
     })
+}
+
+/// Classifies a rustls handshake error into the reason a redacted reading needs.
+///
+/// A trust refusal and an alert from the peer are the two facts an operator can act on - the first is
+/// often a gateway intercepting TLS with a chain this bundle's roots do not cover - and every handshake
+/// failure otherwise collapses into one word that names neither. The classification reads error values
+/// only; no subject, issuer, or host ever leaves this function.
+fn classify_tls_error(error: &rustls::Error) -> TlsFailureKind {
+    match error {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => {
+            TlsFailureKind::Trust
+        }
+        rustls::Error::AlertReceived(_) => TlsFailureKind::Alert,
+        _ => TlsFailureKind::Other,
+    }
+}
+
+/// Recovers the rustls error `complete_io` wrapped in an `io::Error` and classifies it.
+///
+/// `complete_io` places handshake errors in the I/O error's source, and a handshake that fails for a
+/// trust reason is otherwise indistinguishable from a connection reset mid-handshake. An I/O failure
+/// with no rustls error under it is a socket failure and stays unclassified.
+fn classify_tls_io_error(error: &io::Error) -> TlsFailureKind {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+        .map_or(TlsFailureKind::Other, classify_tls_error)
 }
 
 /// Runs one prepared request over an established connection and reports whether the connection can serve
@@ -1451,6 +1479,46 @@ mod tests {
         // Plain HTTP is accepted now that a node may require it; an unsupported scheme is still refused.
         request.url = "ftp://localhost/chunk".to_owned();
         assert!(matches!(client.get(&request), Err(HttpError::Other)));
+    }
+
+    #[test]
+    fn a_tls_handshake_failure_keeps_the_reason_the_peer_gave() {
+        // Every handshake failure collapsed into one word, so a gateway presenting a chain these roots
+        // do not cover read exactly like a connection reset mid-handshake. The classifier reads the
+        // rustls error - including the one `complete_io` wraps in an I/O error - and leaves a plain
+        // socket failure unclassified. Synthetic values only.
+        assert_eq!(
+            classify_tls_error(&rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            )),
+            crate::TlsFailureKind::Trust
+        );
+        assert_eq!(
+            classify_tls_error(&rustls::Error::AlertReceived(
+                rustls::AlertDescription::HandshakeFailure
+            )),
+            crate::TlsFailureKind::Alert
+        );
+        // A certificate problem that is not a trust problem keeps the unclassified word, so the trust
+        // word stays specific rather than covering every rejected certificate.
+        assert_eq!(
+            classify_tls_error(&rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired
+            )),
+            crate::TlsFailureKind::Other
+        );
+        // `complete_io` places the rustls error in the I/O error's source, and the classifier has to
+        // reach it rather than report the wrapper as an unplaceable failure.
+        let wrapped = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert_eq!(
+            classify_tls_io_error(&wrapped),
+            crate::TlsFailureKind::Trust
+        );
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(classify_tls_io_error(&reset), crate::TlsFailureKind::Other);
     }
 
     /// Feeds the given read boundaries through one decoder and returns its completeness and decoded body.

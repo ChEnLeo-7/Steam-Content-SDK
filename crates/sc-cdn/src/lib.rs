@@ -701,6 +701,22 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
+/// Why a TLS handshake failed, when the host HTTP client can place it.
+///
+/// A peer whose chain does not lead to a trusted root and a peer that ends the handshake with an alert
+/// are different operational facts - the first is often a gateway intercepting TLS with a certificate
+/// the platform accepts as a user certificate but this bundle does not - and both otherwise read as one
+/// `transport_tls` word. The kind is a fixed category and never carries a subject, issuer, or host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsFailureKind {
+    /// The peer's chain did not lead to a trusted root: an unknown issuer.
+    Trust,
+    /// The peer sent a TLS alert that ended the handshake.
+    Alert,
+    /// Any other handshake failure, or one the host client cannot place.
+    Other,
+}
+
 /// Typed failures from an injected HTTP implementation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpError {
@@ -728,8 +744,8 @@ pub enum HttpError {
     AddressPolicyRefused,
     /// No resolved address accepted a connection.
     ConnectFailure,
-    /// The TLS handshake failed before any HTTP exchange.
-    TlsFailure,
+    /// The TLS handshake failed before any HTTP exchange, with the reason when it can be placed.
+    TlsFailure(TlsFailureKind),
     /// Proxy setup or forwarding failed.
     ProxyFailure,
     /// Request was cancelled.
@@ -755,6 +771,10 @@ pub enum TransportStage {
     Connect,
     /// The TLS handshake failed before any HTTP exchange.
     Tls,
+    /// The TLS handshake failed because the peer's chain did not lead to a trusted root.
+    TlsTrust,
+    /// The TLS handshake failed on a TLS alert the peer sent.
+    TlsAlert,
     /// Any other transport failure, or one the host client cannot place.
     Other,
 }
@@ -1345,10 +1365,14 @@ impl<H, T, A> CdnClient<H, T, A> {
                 failure: RetryFailure::ConnectionClosed,
                 stage: TransportStage::Connect,
             },
-            HttpError::TlsFailure => CdnError::Transport {
+            HttpError::TlsFailure(kind) => CdnError::Transport {
                 candidate,
                 failure: RetryFailure::InvalidResponse,
-                stage: TransportStage::Tls,
+                stage: match kind {
+                    TlsFailureKind::Trust => TransportStage::TlsTrust,
+                    TlsFailureKind::Alert => TransportStage::TlsAlert,
+                    TlsFailureKind::Other => TransportStage::Tls,
+                },
             },
             HttpError::ConnectTimeout => CdnError::Transport {
                 candidate,
@@ -1666,7 +1690,11 @@ impl CdnError {
                 clears(*failure)
                     || matches!(
                         stage,
-                        TransportStage::Dns | TransportStage::Tls | TransportStage::Other
+                        TransportStage::Dns
+                            | TransportStage::Tls
+                            | TransportStage::TlsTrust
+                            | TransportStage::TlsAlert
+                            | TransportStage::Other
                     )
             }
             Self::HttpStatus { failure, .. } => clears(*failure),
@@ -1697,6 +1725,14 @@ impl CdnError {
                 stage: TransportStage::Tls,
                 ..
             } => Some("transport_tls"),
+            Self::Transport {
+                stage: TransportStage::TlsTrust,
+                ..
+            } => Some("transport_tls_trust"),
+            Self::Transport {
+                stage: TransportStage::TlsAlert,
+                ..
+            } => Some("transport_tls_alert"),
             _ => None,
         }
     }
@@ -2317,6 +2353,8 @@ mod tests {
         for stage in [
             TransportStage::Dns,
             TransportStage::Tls,
+            TransportStage::TlsTrust,
+            TransportStage::TlsAlert,
             TransportStage::Other,
         ] {
             let error = CdnError::Transport {
@@ -2354,7 +2392,7 @@ mod tests {
             HttpError::Other,
             HttpError::DnsFailure,
             HttpError::AddressPolicyRefused,
-            HttpError::TlsFailure,
+            HttpError::TlsFailure(TlsFailureKind::Trust),
         ] {
             let http = FakeClient::new([Err(http_error), Ok((200, Some(2), vec![b"ok".to_vec()]))]);
             let mut client = CdnClient::new(
@@ -2387,7 +2425,7 @@ mod tests {
         // request code in cleartext to the host whose TLS just failed. Another authority must still be tried.
         // Synthetic hosts and values only.
         let http = FakeClient::new([
-            Err(HttpError::TlsFailure),
+            Err(HttpError::TlsFailure(TlsFailureKind::Trust)),
             Ok((200, Some(3), vec![b"new".to_vec()])),
         ]);
         let candidates = vec![
@@ -2514,7 +2552,7 @@ mod tests {
         // record the second request would prefer `http://one.example/` over the HTTPS candidate that just
         // failed - the downgrade the rule exists to prevent. Synthetic hosts and values only.
         let http = FakeClient::new([
-            Err(HttpError::TlsFailure),
+            Err(HttpError::TlsFailure(TlsFailureKind::Trust)),
             Ok((200, Some(3), vec![b"new".to_vec()])),
             Ok((200, Some(3), vec![b"con".to_vec()])),
         ]);
@@ -2867,7 +2905,19 @@ mod tests {
                 RetryFailure::ConnectTimeout,
             ),
             (
-                HttpError::TlsFailure,
+                HttpError::TlsFailure(TlsFailureKind::Trust),
+                TransportStage::TlsTrust,
+                "transport_tls_trust",
+                RetryFailure::InvalidResponse,
+            ),
+            (
+                HttpError::TlsFailure(TlsFailureKind::Alert),
+                TransportStage::TlsAlert,
+                "transport_tls_alert",
+                RetryFailure::InvalidResponse,
+            ),
+            (
+                HttpError::TlsFailure(TlsFailureKind::Other),
                 TransportStage::Tls,
                 "transport_tls",
                 RetryFailure::InvalidResponse,

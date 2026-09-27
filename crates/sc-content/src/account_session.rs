@@ -5983,6 +5983,8 @@ mod tests {
             ),
             (sc_cdn::TransportStage::Connect, "transport_connect"),
             (sc_cdn::TransportStage::Tls, "transport_tls"),
+            (sc_cdn::TransportStage::TlsTrust, "transport_tls_trust"),
+            (sc_cdn::TransportStage::TlsAlert, "transport_tls_alert"),
             (sc_cdn::TransportStage::Other, "transport"),
         ] {
             let error = sc_cdn::CdnError::Transport {

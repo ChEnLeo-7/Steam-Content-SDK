@@ -253,10 +253,10 @@ fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
 /// candidates the depot offered.
 ///
 /// Both are what a device reading needs and neither is a host, a token, or a URL: the stage word is one of
-/// `transport_dns`, `transport_address_policy`, `transport_tls`, `transport_connect`, and the count is a
-/// number. A transport failure that names only the candidate and the word cannot tell a refused handshake
-/// from a connection the peer cut mid-body, and a candidate that is the *last one tried* looks the same as a
-/// depot that offered exactly one.
+/// `transport_dns`, `transport_address_policy`, `transport_connect`, `transport_tls_trust`,
+/// `transport_tls_alert`, `transport_tls`, and the count is a number. A transport failure that names only
+/// the candidate and the word cannot tell a refused handshake from a connection the peer cut mid-body, and a
+/// candidate that is the *last one tried* looks the same as a depot that offered exactly one.
 fn describe_source_failure(error: &sc_cdn::CdnError, candidates: usize) -> String {
     match error.transport_stage_word() {
         Some(stage) => format!("{error} at {stage}, candidates={candidates}"),
@@ -375,17 +375,41 @@ mod tests {
     /// The failure text carries the layer and the candidate count, because those are the two things a device
     /// reading cannot otherwise know: the word `InvalidResponse` covers DNS, TLS, and an unplaceable transport
     /// failure alike, and a candidate named in the text may be the last one tried rather than the only one.
+    ///
+    /// The TLS trust word is the one a device gateway produces: it is the reason a chain this build's roots
+    /// do not cover has to read differently from a handshake the peer cut.
     #[test]
     fn a_transport_failure_names_its_layer_and_the_candidate_count() {
         let error = sc_cdn::CdnError::Transport {
             candidate: "cdn-2-https".to_owned(),
             failure: sc_cdn::RetryFailure::InvalidResponse,
-            stage: sc_cdn::TransportStage::Tls,
+            stage: sc_cdn::TransportStage::TlsTrust,
         };
         let text = describe_source_failure(&error, 6);
         assert!(text.contains("cdn-2-https"), "{text}");
-        assert!(text.contains("transport_tls"), "{text}");
+        assert!(text.contains("transport_tls_trust"), "{text}");
         assert!(text.contains("candidates=6"), "{text}");
+
+        // An alert from the peer is its own TLS reason, so the text names it rather than leaving both
+        // handshake failures under the same word.
+        let alerted = sc_cdn::CdnError::Transport {
+            candidate: "cdn-2-https".to_owned(),
+            failure: sc_cdn::RetryFailure::InvalidResponse,
+            stage: sc_cdn::TransportStage::TlsAlert,
+        };
+        let text = describe_source_failure(&alerted, 6);
+        assert!(text.contains("transport_tls_alert"), "{text}");
+        assert!(text.contains("candidates=6"), "{text}");
+
+        // A handshake failure the classifier could not place keeps the unclassified TLS word.
+        let unclassified = sc_cdn::CdnError::Transport {
+            candidate: "cdn-2-https".to_owned(),
+            failure: sc_cdn::RetryFailure::InvalidResponse,
+            stage: sc_cdn::TransportStage::Tls,
+        };
+        let text = describe_source_failure(&unclassified, 6);
+        assert!(text.contains("transport_tls"), "{text}");
+        assert!(!text.contains("transport_tls_trust"), "{text}");
 
         // A refused answer is its own layer, so the text names the policy instead of reading as a name
         // that did not resolve.
