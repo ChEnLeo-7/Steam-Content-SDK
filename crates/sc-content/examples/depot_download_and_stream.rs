@@ -123,6 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &SyntheticSource::new(&payloads),
         &TaskControl::default(),
         Some(&bus),
+        None,
     )?;
     let written = fs::read(root.join("output").join("synthetic/file.txt"))?;
     println!(
@@ -141,6 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &SyntheticSource::new(&payloads),
         &TaskControl::default(),
         Some(&second_bus),
+        None,
     )?;
     println!("warm download: committed_bytes={}", second.committed_bytes);
     println!(

@@ -16,7 +16,7 @@ use sc_download::{
 use sc_runtime::EventBus;
 use sc_storage::FileStorage;
 use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
-use sc_types::{DepotManifest, ManifestChunk, ManifestFile};
+use sc_types::{ChunkId, DepotManifest, ManifestChunk, ManifestFile, TaskProgress};
 use std::path::PathBuf;
 
 /// Everything one composed depot download needs, with no live provider inside it.
@@ -120,11 +120,18 @@ impl<S: SharedChunkSource> ChunkSource for SerialSharedSource<'_, S> {
     }
 }
 
+/// Runs one composed depot download and optionally reports each committed chunk to `progress`.
+///
+/// `progress` is the relay a session-backed provider uses to publish `TaskEvent::ChunkProgress` while the run
+/// is still in flight: it receives the engine's own committed-byte snapshot after each durable checkpoint, so a
+/// host's determinate bar advances during the transfer instead of only at the end. The bytes that crossed the
+/// wire never travel with it, and a caller with no host to inform passes `None`.
 pub fn download_depot<S: SharedChunkSource>(
     request: DepotDownloadRequest,
     source: &S,
     control: &TaskControl,
     events: Option<&EventBus<ContentEvent>>,
+    progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
 ) -> Result<DownloadResult, DownloadError> {
     let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
     let plan = DownloadPlan::new(request.manifest)?;
@@ -137,7 +144,7 @@ pub fn download_depot<S: SharedChunkSource>(
     let result = if request.chunk_concurrency == 0 {
         // Zero asks for no prefetching at all, so the engine keeps its own serial order.
         let mut serial = SerialSharedSource { source };
-        engine.run(&download, &mut serial, control)?
+        engine.run_with_progress(&download, &mut serial, control, progress)?
     } else {
         // One budget for the whole run, so the concurrency the host asked for is the concurrency the engine
         // holds in flight - never one budget per file. The run really is concurrent: an earlier version built
@@ -146,7 +153,7 @@ pub fn download_depot<S: SharedChunkSource>(
             max_in_flight: request.chunk_concurrency,
             ..SchedulePolicy::default()
         })?;
-        engine.run_concurrent(&download, source, control, &schedule)?
+        engine.run_concurrent_with_progress(&download, source, control, &schedule, progress)?
     };
     publish(
         events,
@@ -345,9 +352,28 @@ mod tests {
             DepotDownloadRequest::new(manifest, &root, "output", root.join("checkpoint.journal"))
                 .with_chunk_concurrency(4);
 
-        let result = download_depot(request, &source, &TaskControl::default(), None).unwrap();
+        // The concurrent path is the one a device turns on, so its relay is asserted here too: the commit path
+        // reports each chunk as it becomes durable, whatever order the prefetchers return them in, so the
+        // committed count is the same 64-byte staircase a serial run produces.
+        let mut committed = Vec::new();
+        let mut progress = |_chunk_id: ChunkId, snapshot: TaskProgress| {
+            committed.push(snapshot.committed_bytes);
+        };
+        let result = download_depot(
+            request,
+            &source,
+            &TaskControl::default(),
+            None,
+            Some(&mut progress),
+        )
+        .unwrap();
 
         assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            committed,
+            vec![64, 128, 192, 256],
+            "progress: {committed:?}"
+        );
         let peak = source.peak.load(Ordering::Acquire);
         assert!(
             peak > 1,
@@ -374,6 +400,7 @@ mod tests {
             &source(payload),
             &TaskControl::default(),
             Some(&bus),
+            None,
         )
         .unwrap();
 
@@ -414,6 +441,7 @@ mod tests {
             &source(payload),
             &TaskControl::default(),
             Some(&second_bus),
+            None,
         )
         .unwrap();
         assert_eq!(second.committed_bytes, 16);
@@ -444,8 +472,14 @@ mod tests {
             root.join("checkpoint.journal"),
         );
 
-        let result =
-            download_depot(request, &source(payload), &TaskControl::default(), None).unwrap();
+        let result = download_depot(
+            request,
+            &source(payload),
+            &TaskControl::default(),
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(result.committed_bytes, 5);
     }
@@ -500,7 +534,13 @@ mod tests {
             root.join("checkpoint.journal"),
         );
 
-        let outcome = download_depot(request, &source(payload), &TaskControl::default(), None);
+        let outcome = download_depot(
+            request,
+            &source(payload),
+            &TaskControl::default(),
+            None,
+            None,
+        );
         #[cfg(unix)]
         match outcome {
             Err(DownloadError::Storage(_)) => {}

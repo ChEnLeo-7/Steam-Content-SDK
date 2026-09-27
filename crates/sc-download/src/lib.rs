@@ -600,9 +600,26 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         source: &mut C,
         control: &TaskControl,
     ) -> Result<DownloadResult, DownloadError> {
+        self.run_with_progress(request, source, control, None)
+    }
+
+    /// Runs a request and hands each durably committed chunk to a caller-supplied progress sink.
+    ///
+    /// The engine already counts committed bytes for its own task vector, so a host that renders a determinate
+    /// bar needs no second computation: the sink receives that same snapshot immediately after the chunk's
+    /// checkpoint is appended, and a caller with no host to inform passes `None` and gets exactly the old
+    /// behavior. The snapshot is a handful of counters by value - the payload never travels with it - and the
+    /// sink is called at most once per committed chunk.
+    pub fn run_with_progress<C: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut C,
+        control: &TaskControl,
+        progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+    ) -> Result<DownloadResult, DownloadError> {
         let order = request.plan.order().to_vec();
         let mut provider = DirectProvider { source };
-        self.run_with_provider(request, control, &order, &mut provider)
+        self.run_with_provider(request, control, &order, &mut provider, progress)
     }
 
     /// Runs a request in an explicit chunk order while keeping the same durability semantics.
@@ -620,7 +637,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
         let mut provider = DirectProvider { source };
-        self.run_with_provider(request, control, &order, &mut provider)
+        self.run_with_provider(request, control, &order, &mut provider, None)
     }
 
     /// Runs a request with bounded concurrent prefetching in front of the serial commit path.
@@ -634,6 +651,21 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         source: &C,
         control: &TaskControl,
         schedule: &DownloadSchedule,
+    ) -> Result<DownloadResult, DownloadError> {
+        self.run_concurrent_with_progress(request, source, control, schedule, None)
+    }
+
+    /// Runs a request with bounded concurrent prefetching and reports each committed chunk to `progress`.
+    ///
+    /// The sink sees the commit path's own order, not the prefetch order: a chunk is reported only once its
+    /// checkpoint is durable, so a host can never render more progress than the run could resume from.
+    pub fn run_concurrent_with_progress<C: SharedChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &C,
+        control: &TaskControl,
+        schedule: &DownloadSchedule,
+        progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     ) -> Result<DownloadResult, DownloadError> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
@@ -651,7 +683,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 request.plan.manifest(),
                 budget,
             );
-            self.run_with_provider(request, control, &order, &mut provider)
+            self.run_with_provider(request, control, &order, &mut provider, progress)
         })
     }
 
@@ -661,6 +693,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         control: &TaskControl,
         order: &[ChunkKey],
         provider: &mut P,
+        mut progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     ) -> Result<DownloadResult, DownloadError> {
         let task_number = NEXT_TASK_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -945,6 +978,12 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             task.events.push(TaskEvent::CheckpointCommitted {
                 committed_bytes: task.progress.committed_bytes,
             });
+            // The relay a host actually polls: the engine's own event vector stays internal, and this is the
+            // same durable count the journal just accepted. It runs after the append, so a host can never
+            // render more progress than an interrupted run could resume from.
+            if let Some(sink) = progress.as_mut() {
+                sink(chunk.id, task.progress);
+            }
         }
 
         phase(&mut task, TaskState::Verifying);

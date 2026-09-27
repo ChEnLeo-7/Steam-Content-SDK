@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use sc_download::{DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource};
 use sc_runtime::{CancellationToken, EventBus};
-use sc_types::{ErrorCode, SdkError, TaskEvent, TaskState};
+use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState};
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
@@ -302,8 +302,19 @@ impl DownloadProvider for SessionDownloadProvider {
                     state: TaskState::Downloading,
                 },
             );
+            // The run reports each durably committed chunk here so the host's determinate bar advances during
+            // the transfer, not only when the terminal checkpoint lands. The event is published on the
+            // provider's own bus, and every progress event is published from this thread while the run is
+            // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
+            let progress_events = events.clone();
             let run = tokio::task::spawn_blocking(move || {
-                download_depot(depot_request, &source, &control, None)
+                let mut progress = |chunk_id: ChunkId, progress: TaskProgress| {
+                    publish(
+                        &progress_events,
+                        TaskEvent::ChunkProgress { chunk_id, progress },
+                    );
+                };
+                download_depot(depot_request, &source, &control, None, Some(&mut progress))
             })
             .await;
             watcher.abort();
@@ -870,21 +881,33 @@ mod tests {
             u64::try_from(expected.len()).unwrap()
         );
 
+        let total = u64::try_from(expected.len()).unwrap();
         let mut kinds: Vec<&'static str> = Vec::new();
+        let mut progress: Vec<(ChunkId, u64)> = Vec::new();
         while let Ok(event) = receiver.try_recv() {
-            kinds.push(match event {
-                TaskEvent::TaskCreated { .. } => "created",
-                TaskEvent::PhaseChanged { state } => match state {
+            match event {
+                TaskEvent::TaskCreated { .. } => kinds.push("created"),
+                TaskEvent::PhaseChanged { state } => kinds.push(match state {
                     TaskState::Resolving => "resolving",
                     TaskState::Downloading => "downloading",
                     TaskState::Completed => "completed",
                     _ => "phase",
-                },
-                TaskEvent::ManifestResolved { .. } => "manifest_resolved",
-                TaskEvent::CheckpointCommitted { .. } => "checkpoint",
-                TaskEvent::Completed => "done",
-                _ => "other",
-            });
+                }),
+                TaskEvent::ManifestResolved { .. } => kinds.push("manifest_resolved"),
+                TaskEvent::CheckpointCommitted { .. } => kinds.push("checkpoint"),
+                TaskEvent::ChunkProgress {
+                    chunk_id,
+                    progress: snapshot,
+                } => {
+                    // A mid-run report carries the run's own total, which is what lets a host render a
+                    // fraction during the transfer instead of a bare counter.
+                    assert_eq!(snapshot.total_decoded_bytes, Some(total));
+                    progress.push((chunk_id, snapshot.committed_bytes));
+                    kinds.push("progress");
+                }
+                TaskEvent::Completed => kinds.push("done"),
+                _ => kinds.push("other"),
+            }
         }
         assert!(kinds.contains(&"resolving"), "events: {kinds:?}");
         assert!(kinds.contains(&"manifest_resolved"), "events: {kinds:?}");
@@ -896,9 +919,117 @@ mod tests {
         assert!(!kinds.contains(&"created"), "events: {kinds:?}");
         assert!(!kinds.contains(&"done"), "events: {kinds:?}");
 
+        // Every committed chunk reaches the host's bus while the run is in flight, in commit order, with a
+        // committed count that only grows and whose last report is the item's own total. That is exactly the
+        // sequence a determinate progress bar needs, and the first report is short of the total, so the bar
+        // moves before the run ends rather than jumping from 0 to 100 when it does.
+        assert_eq!(progress.len(), pieces.len(), "progress: {progress:?}");
+        assert!(
+            progress.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+            "committed bytes must not go backwards: {progress:?}"
+        );
+        assert_eq!(
+            progress.last().map(|(_, committed)| *committed),
+            Some(total)
+        );
+        assert!(progress[0].1 < total, "progress: {progress:?}");
+        assert_eq!(
+            progress
+                .iter()
+                .map(|(chunk_id, _)| *chunk_id)
+                .collect::<Vec<_>>(),
+            pieces.iter().map(|(chunk, _)| chunk.id).collect::<Vec<_>>(),
+            "each report names the chunk that just committed"
+        );
+
         let published = root.join("7-8").join("one.txt");
         let written = std::fs::read(&published).expect("published file");
         assert_eq!(written, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A per-chunk stream is a burst, and the bus is a fixed ring: an app polling every 250 ms falls behind
+    /// while thousands of chunks commit. The ring drops the *oldest* events for a lagging cursor, so the
+    /// intermediate progress reports can be missed - a bar that skips forward is still a bar - but the terminal
+    /// events are published after the run returns and can never be interleaved with progress, so they cannot be
+    /// the ones dropped. This pins that down: a run whose progress far outnumbers the bus capacity still ends
+    /// with the total and the completed phase waiting on the host's cursor.
+    #[tokio::test]
+    async fn a_progress_burst_cannot_displace_the_terminal_events() {
+        let pieces: Vec<(ManifestChunk, Vec<u8>)> =
+            (1..=200_u8).map(|id| payload(id, &[id])).collect();
+        let total: u64 = pieces
+            .iter()
+            .map(|(chunk, _)| chunk.uncompressed_size)
+            .sum();
+        let root = root();
+        let provider = SessionDownloadProvider::new(
+            Arc::new(FixedResolver {
+                target: target(&pieces),
+            }),
+            Arc::new(FixedFactory {
+                payloads: pieces
+                    .iter()
+                    .map(|(chunk, data)| (chunk.id, data.clone()))
+                    .collect(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+        // Deliberately far smaller than the burst: the receiver starts at the oldest event and is not read
+        // until the run is over, which is the worst case an app polling on a slow cadence can produce.
+        let bus = EventBus::new(4).expect("bus");
+        let mut receiver = bus.subscribe();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let cancellation = engine
+            .create_task()
+            .expect("task handle")
+            .cancellation_token();
+        let result = provider
+            .start(
+                DownloadRequest::new(ContentId::new(
+                    AppId::new(7),
+                    DepotId::new(8),
+                    ManifestId::new(9),
+                )),
+                cancellation,
+                bus.clone(),
+            )
+            .await
+            .expect("download");
+        assert_eq!(result.committed_bytes, total);
+
+        let mut dropped = 0_u64;
+        let mut terminal_committed = None;
+        let mut saw_completed_phase = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(TaskEvent::CheckpointCommitted { committed_bytes }) => {
+                    terminal_committed = Some(committed_bytes);
+                }
+                Ok(TaskEvent::PhaseChanged {
+                    state: TaskState::Completed,
+                }) => saw_completed_phase = true,
+                Ok(_) => {}
+                Err(sc_runtime::EventBusError::Overflow { dropped: count }) => dropped += count,
+                // `Empty` means the cursor is drained; nothing here ever closes this bus.
+                Err(_) => break,
+            }
+        }
+        assert!(
+            dropped > 0,
+            "the burst must actually overflow the ring, or the test proves nothing"
+        );
+        assert_eq!(
+            terminal_committed,
+            Some(total),
+            "the terminal checkpoint must survive the burst with the run's total"
+        );
+        assert!(
+            saw_completed_phase,
+            "the terminal phase must survive the burst"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
