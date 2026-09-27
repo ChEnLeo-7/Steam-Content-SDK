@@ -4151,3 +4151,34 @@ rule; whether the ZIP export writes those entry names as UTF-8 is a separate que
 will answer.
 
 Verification: `./scripts/check.sh` exit 0, **771 passed / 0 failed**. Not built or read on a device yet.
+
+
+**§CD5ae - a transport failure was the service's decision, and it never was (2026-09-27).** Three items were
+retried on the AAR 0.1.63 build at the same time. All three reached `DOWNLOADING` - including the item §CD5ad
+unblocked, so a non-ASCII file name is no longer a refusal - all three overlapped in time, and all three failed
+with the same text:
+
+```
+Steam Content SDK download failed (network): chunk source refused the request:
+CDN candidate cdn-2-https transport failed: InvalidResponse
+```
+
+What made it a finding rather than flakiness is the *duration*: `c38f96cf` failed 58.0 s after its `DOWNLOADING`
+phase, `b93fa997` 57.7 s after, and `d6e85e00` 57.6 s after, for items of 5.3 MB, 19.3 MB, and 41.4 MB. The same
+number for different sizes rules out a size-dependent end and points at a stall. It also rules out the retry
+added in §CD5ab: three attempts would have taken roughly three times as long.
+
+The chain: `map_http_error` reports a name-resolution, TLS, or unplaceable host failure as
+`CdnError::Transport { failure: RetryFailure::InvalidResponse, stage }` (`crates/sc-cdn/src/lib.rs:1321-1337`),
+and `is_transient` judged the *word* alone - `InvalidResponse` is not in its `clears` list - so
+`source_failure` produced `SourcePermanent`, and the engine's bounded retry, which only repeats
+`DownloadError::Source`, never fired. A connection that never came up was being reported to the layer above as
+the service's own answer.
+
+`is_transient` now judges a transport failure by where it stopped as well as by its word: `Dns`, `Tls`, and
+`Other` happen before any answer exists and can clear on a later pass. A status the service actually produced is
+still permanent, under the same word. `a_transport_failure_before_an_answer_is_transient` pins both halves.
+
+Verification: `./scripts/check.sh` exit 0, **772 passed / 0 failed**. Not built yet; whether the stall itself is
+caused by the connection burst is the open question, and the application can now be told to try one chunk at a
+time (§CD5ad's floor change) to answer it.

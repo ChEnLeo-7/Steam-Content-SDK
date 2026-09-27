@@ -1622,6 +1622,13 @@ impl CdnError {
     /// later retry can clear, while a status, a malformed answer, an invalid range, or a refused authorization
     /// is the service's answer and repeats identically. The reader ceilings that consume this exist for the
     /// first group; repeating the second once per outer attempt multiplied requests and delayed playback.
+    ///
+    /// A *transport* failure is judged by where it stopped, not only by its word. Name resolution, a TLS
+    /// handshake, and a failure the host client cannot place all happen before the service answers, and they
+    /// share the `InvalidResponse` word with an unusable answer; treating that word as permanent made a
+    /// device's every download end after one pass - the same 58 seconds into each of three items of different
+    /// sizes, with no second attempt - because a stalled or refused connection was reported as the service's
+    /// own decision. A status the service actually produced is still its decision.
     pub const fn is_transient(&self) -> bool {
         /// The failures that can clear on their own: a dropped or timed-out connection, or a node stating that
         /// the same request may be made again later.
@@ -1640,7 +1647,14 @@ impl CdnError {
             )
         }
         match self {
-            Self::Transport { failure, .. } | Self::HttpStatus { failure, .. } => clears(*failure),
+            Self::Transport { failure, stage, .. } => {
+                clears(*failure)
+                    || matches!(
+                        stage,
+                        TransportStage::Dns | TransportStage::Tls | TransportStage::Other
+                    )
+            }
+            Self::HttpStatus { failure, .. } => clears(*failure),
             // A proxy failure is the local transport, not the service's answer.
             Self::Proxy { .. } => true,
             _ => false,
@@ -2272,6 +2286,34 @@ mod tests {
             client.telemetry.last_successful_candidate.as_deref(),
             Some("second")
         );
+    }
+
+    /// A transport failure stopped before the service answered, so a later pass can clear it.
+    ///
+    /// Three device downloads of different sizes each ended 58 seconds in with no second attempt, because the
+    /// transport layers share the `InvalidResponse` word with an unusable answer and that word is a permanent
+    /// class on its own. Where the failure stopped is what separates them.
+    #[test]
+    fn a_transport_failure_before_an_answer_is_transient() {
+        for stage in [
+            TransportStage::Dns,
+            TransportStage::Tls,
+            TransportStage::Other,
+        ] {
+            let error = CdnError::Transport {
+                candidate: "cdn-1-https".to_owned(),
+                failure: RetryFailure::InvalidResponse,
+                stage,
+            };
+            assert!(error.is_transient(), "{stage:?} must be worth another pass");
+        }
+        // An answer the service actually produced stays its decision, under the same word.
+        let answered = CdnError::HttpStatus {
+            candidate: "cdn-1-https".to_owned(),
+            status: 500,
+            failure: RetryFailure::InvalidResponse,
+        };
+        assert!(!answered.is_transient());
     }
 
     #[test]
