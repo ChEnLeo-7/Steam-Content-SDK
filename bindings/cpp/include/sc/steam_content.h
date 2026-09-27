@@ -130,6 +130,16 @@ enum {
   SC_SESSION_PUMP_IDLE = 0,
   SC_SESSION_PUMP_READ = 1,
 };
+/* How a pending logon challenge may be confirmed. The values are what sc_session_choose_guard takes; the
+   bits are what sc_session_guard_choices reports. */
+enum {
+  SC_SESSION_GUARD_EMAIL_CODE = 1,
+  SC_SESSION_GUARD_DEVICE_CODE = 2,
+  SC_SESSION_GUARD_DEVICE_CONFIRMATION = 3,
+  SC_SESSION_GUARD_EMAIL_CODE_BIT = 1u << 0,
+  SC_SESSION_GUARD_DEVICE_CODE_BIT = 1u << 1,
+  SC_SESSION_GUARD_DEVICE_CONFIRMATION_BIT = 1u << 2,
+};
 /* Download task states, mirroring the Rust task state. Appended, never renumbered. */
 enum {
   SC_TASK_STATE_QUEUED = 0,
@@ -1051,6 +1061,10 @@ SC_API sc_status sc_session_maintain(sc_session_handle session, uint32_t auto_re
 SC_API sc_status sc_session_pump(sc_session_handle session, sc_session_pump_result* out);
 /* Re-establishes the session from the retained token. Nothing is re-sent automatically. */
 SC_API sc_status sc_session_reconnect(sc_session_handle session, sc_session_reconnect_result* out);
+/* Every confirmation the pending logon challenge allows, as a mask of SC_SESSION_GUARD_*_BIT; 0 means none. */
+SC_API sc_status sc_session_guard_choices(sc_session_handle session, uint64_t* out_mask);
+/* Selects which of those confirmations this logon uses; takes an SC_SESSION_GUARD_* value. */
+SC_API sc_status sc_session_choose_guard(sc_session_handle session, uint32_t choice);
 SC_API sc_status sc_session_last_error(sc_session_handle session, uint8_t* out, size_t capacity,
                                        size_t* out_length);
 SC_API sc_status sc_session_release(sc_session_handle session);
