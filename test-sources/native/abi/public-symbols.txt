@@ -80,3 +80,6 @@ sc_player_profile_field_read
 sc_player_profile_text_copy
 sc_player_profiles_release
 sc_player_playtime_read
+sc_session_maintain
+sc_session_pump
+sc_session_reconnect

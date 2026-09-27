@@ -3792,7 +3792,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// decides what is due. A due heartbeat is sent, and a heartbeat timeout is reported as
     /// [`SessionMaintenance::TimedOut`] unless the caller opts in to automatic reconnection, because
     /// silently reconnecting can hide a network or policy problem. Reconnection reuses the retained
-    /// refresh token and never re-sends an operation.
+    /// refresh token and never re-sends an operation. Either way a connection the peer has stopped
+    /// answering is published as `Disconnected`, so a host that did not opt in still learns the session is
+    /// gone instead of reading `Authenticated` from a link that will refuse every later read.
     pub async fn maintain(
         &self,
         policy: AutoReconnectPolicy,
@@ -3826,14 +3828,23 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 if client.heartbeat_decision() != AsyncHeartbeatDecision::Send {
                     return Ok(SessionMaintenance::Idle);
                 }
-                client
-                    .send_heartbeat(true)
-                    .await
-                    .map_err(Self::map_client_error)?;
+                if let Err(error) = client.send_heartbeat(true).await {
+                    // A heartbeat that could not be written means the link is gone rather than that the send
+                    // was unlucky: publishing the loss is what lets a host rebuild the session instead of
+                    // leaving every later read to answer `temporarily_unavailable`.
+                    drop(client);
+                    self.transition(ConnectionState::Disconnected);
+                    return Err(Self::map_client_error(error));
+                }
                 Ok(SessionMaintenance::HeartbeatSent)
             }
             AsyncHeartbeatDecision::TimedOut => {
                 if policy == AutoReconnectPolicy::Disabled {
+                    // A peer that stopped answering is not an established session any more, so the loss is
+                    // published even when the host did not opt in to reconnection. A state that kept claiming
+                    // `Authenticated` here is what made the device answer every later read with
+                    // `temporarily_unavailable` and recover only on a process restart.
+                    self.transition(ConnectionState::Disconnected);
                     return Ok(SessionMaintenance::TimedOut);
                 }
                 let outcome = self.reconnect().await?;
@@ -3849,7 +3860,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ///
     /// A heartbeat is a write, and a connection whose socket is never drained is closed by the peer, which is
     /// what ended a live manifest run after its data plane. A read that times out is an idle link: it reports
-    /// [`SessionPump::Idle`] and leaves the connection and its framing state untouched.
+    /// [`SessionPump::Idle`] and leaves the connection and its framing state untouched. A read that fails
+    /// because the link itself is gone publishes `Disconnected`, which is how a host that drains the session
+    /// learns the connection died instead of continuing to read a session that claims `Authenticated`.
     pub async fn pump(&self) -> Result<SessionPump, SessionError> {
         let mut client = self.client.lock().await;
         match client.receive_typed().await {
@@ -3859,10 +3872,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             Err(AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
                 AsyncTcpChannelError::ReadTimeout,
             ))) => Ok(SessionPump::Idle),
-            // A read that failed for another reason is reported, not turned into a state change: the session's
-            // state changes when an operation fails, and a passive drain that flipped it to `Disconnected`
-            // made the next probe refuse before it sent anything.
-            Err(error) => Err(Self::map_client_error(error)),
+            // A read that failed while the link is still up is reported without a state change: the session's
+            // state changes when an operation fails, and a passive drain that flipped it on every error made
+            // the next probe refuse before it sent anything. A read that failed because the link itself is
+            // gone is the connection loss, and leaving the session claiming `Authenticated` here is what made
+            // every later read answer `temporarily_unavailable` until the process restarted.
+            Err(error) => {
+                let dead = !client.is_connected();
+                drop(client);
+                if dead {
+                    self.transition(ConnectionState::Disconnected);
+                }
+                Err(Self::map_client_error(error))
+            }
         }
     }
 

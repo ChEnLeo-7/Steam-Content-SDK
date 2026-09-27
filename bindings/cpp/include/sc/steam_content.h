@@ -117,6 +117,19 @@ enum {
   SC_SESSION_FAILURE_CANCELLED = 6,
   SC_SESSION_FAILURE_INTERNAL = 7,
 };
+/* What one host-scheduled maintenance step did. Appended, never renumbered. */
+enum {
+  SC_SESSION_MAINTENANCE_IDLE = 0,
+  SC_SESSION_MAINTENANCE_HEARTBEAT_SENT = 1,
+  SC_SESSION_MAINTENANCE_TIMED_OUT = 2,
+  SC_SESSION_MAINTENANCE_RECONNECTED = 3,
+  SC_SESSION_MAINTENANCE_SESSION_ENDED = 4,
+};
+/* What one host-scheduled drain found. Appended, never renumbered. */
+enum {
+  SC_SESSION_PUMP_IDLE = 0,
+  SC_SESSION_PUMP_READ = 1,
+};
 /* Download task states, mirroring the Rust task state. Appended, never renumbered. */
 enum {
   SC_TASK_STATE_QUEUED = 0,
@@ -290,6 +303,32 @@ typedef struct sc_session_challenge {
   uint64_t id_length;
   uint64_t uri_length;
 } sc_session_challenge;
+
+/* Result of one host-scheduled maintenance step (SC_SESSION_MAINTENANCE_*). */
+typedef struct sc_session_maintenance_result {
+  uint32_t struct_size;
+  uint32_t step;
+  uint64_t replayable_requests;
+  uint64_t abandoned_requests;
+  int32_t service_result;
+  uint32_t service_result_present;
+} sc_session_maintenance_result;
+
+/* Result of one host-scheduled drain (SC_SESSION_PUMP_*). */
+typedef struct sc_session_pump_result {
+  uint32_t struct_size;
+  uint32_t outcome;
+  uint32_t messages;
+  uint32_t reserved;
+} sc_session_pump_result;
+
+/* What a reconnect abandoned. Reconnecting never re-sends an operation. */
+typedef struct sc_session_reconnect_result {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t replayable_requests;
+  uint64_t abandoned_requests;
+} sc_session_reconnect_result;
 
 /* Versioned frame struct: the caller sets struct_size to sizeof(sc_engine_info). */
 typedef struct sc_engine_info {
@@ -1005,6 +1044,13 @@ SC_API sc_status sc_session_restore(sc_session_handle session, const uint8_t* ac
                                     size_t account_name_length, const uint8_t* token,
                                     size_t token_length);
 SC_API sc_status sc_session_logout(sc_session_handle session);
+/* Performs one host-scheduled maintenance step. Non-zero auto_reconnect opts in to rebuilding the session. */
+SC_API sc_status sc_session_maintain(sc_session_handle session, uint32_t auto_reconnect,
+                                     sc_session_maintenance_result* out);
+/* Drains whatever the peer already sent. An idle link reports SC_SESSION_PUMP_IDLE and is left untouched. */
+SC_API sc_status sc_session_pump(sc_session_handle session, sc_session_pump_result* out);
+/* Re-establishes the session from the retained token. Nothing is re-sent automatically. */
+SC_API sc_status sc_session_reconnect(sc_session_handle session, sc_session_reconnect_result* out);
 SC_API sc_status sc_session_last_error(sc_session_handle session, uint8_t* out, size_t capacity,
                                        size_t* out_length);
 SC_API sc_status sc_session_release(sc_session_handle session);
@@ -1169,6 +1215,24 @@ class session {
                              reinterpret_cast<const std::uint8_t*>(token.data()), token.size()));
   }
   void logout() const { check(sc_session_logout(value_)); }
+  sc_session_maintenance_result maintain(bool auto_reconnect) const {
+    sc_session_maintenance_result value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_maintain(value_, auto_reconnect ? 1u : 0u, &value));
+    return value;
+  }
+  sc_session_pump_result pump() const {
+    sc_session_pump_result value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_pump(value_, &value));
+    return value;
+  }
+  sc_session_reconnect_result reconnect() const {
+    sc_session_reconnect_result value{};
+    value.struct_size = sizeof(value);
+    check(sc_session_reconnect(value_, &value));
+    return value;
+  }
   std::string last_error() const {
     std::size_t length = 0;
     check(sc_session_last_error(value_, nullptr, 0, &length));

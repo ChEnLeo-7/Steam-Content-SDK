@@ -3830,3 +3830,64 @@ the session state never moves, and neither the in-app retry nor another read re-
 next thing to read is that path - whether a client close publishes a session-state change the app acts on, and
 whether a `temporarily_unavailable` answer (whose own retry advice is `Immediately`) is supposed to rebuild the
 session or the client.
+
+### CD5w: CD5v's Premise Was Wrong - The Heartbeats Were Never Sent (2026-09-27, source only, device reading owed)
+
+Reading that path settles it, and it **refutes CD5v**. The async client was not sending heartbeats at all.
+
+Every heartbeat send in the tree is behind `maintain`: `send_heartbeat` is called from the maintenance step
+(`crates/sc-content/src/account_session.rs:3830`) and from `AsyncCmClient::poll_heartbeat`
+(`crates/sc-protocol/src/async_client.rs:1228-1240`), and the second has **no production caller** - only its own
+two tests (`async_client.rs:5939`, `:5972`). `heartbeat_decision()` is likewise only read by those two
+(`account_session.rs:3819`, `:3826`; `async_client.rs:1229`). `maintain` itself has no production caller either:
+its callers are tests and the Rust live harness (`test-sources/harness/auth-live/src/main.rs:1499`), and the
+harness states the design in its own comment - "Heartbeats are host-scheduled by design: nothing ticks inside
+the provider, so a host that never calls `maintain` leaves an idle connection to be closed by the peer"
+(`main.rs:1418-1423`). So the 30 s / 90 s default policy (`async_client.rs:606-619`) existed and was never
+exercised on the device.
+
+The reason the host could not call it is an ABI gap. The session capability mask advertises `RECONNECT` and
+`MAINTENANCE` (`crates/sc-content-ffi/src/session.rs:30`, `:32`; mapped at `:225-244`), and the account provider
+reports both `available: true` (`account_session.rs:4105-4115`) - but the session family exported no
+`maintain`, `pump`, or `reconnect` at all, so a host that negotiated honestly was told the operations existed
+and had nothing to call. That matches ADR 0025 section 4 keeping the schedule host-owned, except the host had no
+way to own it.
+
+Everything else in CD5v stands, and the device reading is consistent with this one: `phase_signed_in` at
+`09:30:23.703`, the last successful read at `09:31:52.799`, the first refusal at `09:31:55.494`, 28 refusals
+after it, and **no** session-state line anywhere between them (Android `docs/development-log.md`, entry
+2026-09-27 (14)).
+
+**The fix, source only.** Two halves, and neither is claimed as verified.
+
+* *The core publishes the loss.* `pump` now transitions to `Disconnected` when a read failed **because the link
+  is gone**, tested with `AsyncCmClient::is_connected` after the failed read, so a read that fails on a live link
+  is still reported without a state change (`account_session.rs:3866`). `maintain` transitions on a heartbeat
+  timeout and on a heartbeat that could not be written (`:3830`, `:3835-3838`). The test that pinned the old
+  behaviour - `session.state()` still `Authenticated` after `TimedOut` (`crates/sc-content/src/lib.rs:3678-3682`)
+  - now asserts `Disconnected`, and the liveness test asserts that draining a closed link publishes the loss.
+* *The host can drive it.* The family gains `sc_session_maintain(session, auto_reconnect, out)`,
+  `sc_session_pump(session, out)`, and `sc_session_reconnect(session, out)`, with three versioned output structs
+  (`sc_session_maintenance_result` 32 bytes, `sc_session_pump_result` 16, `sc_session_reconnect_result` 24 - the
+  `_result` suffix exists because a C typedef and a function share one namespace, which the ABI layout check
+  caught by refusing to compile) and appended ordinals. ABI minor moves 27 -> 28; the conformance allowlist
+  gains three symbols (84 exports) and `abi_layout.c` pins the three layouts. The header, the Kotlin binding, and
+  the JNI bridge carry them, so the Android host can call them. The decision record is ADR 0035.
+
+**What is not claimed.** No device has driven these calls yet. The offline evidence is: `./scripts/check.sh`
+exit 0 with **754 tests passed, 0 failed** (formatting and Clippy clean); `./scripts/check-abi.sh` reporting
+"ABI conformance passed (layout, symbols, shared/static linkage, version, errors, C names)" with the allowlist
+now at **84 exports** and `nm` showing `sc_session_maintain`, `sc_session_pump`, and `sc_session_reconnect` in
+the built library; and `./scripts/check-bindings.sh` passing the clean C/C++, .NET, and Node consumers (its Java
+consumer is an environment skip here because no AAR can be built in this container). The tests that pin the new
+behaviour are `session_maintenance_sends_a_due_heartbeat_and_recovers_from_a_timeout` and
+`session_liveness_probe_reports_the_round_a_connection_dies_on` (both `crates/sc-content/src/lib.rs`, the second
+now asserting that draining a closed link publishes the loss) plus
+`host_scheduled_maintenance_pump_and_reconnect_run_through_the_abi` and
+`session_structs_reject_a_size_below_the_minimum` (`crates/sc-content-ffi/src/session.rs`).
+
+The next device build owes a reading that calls `sc_session_maintain` on a live CM and shows (a) that an idle
+connection is kept alive past the old 92-second death, and (b) that a killed link publishes `Disconnected`
+instead of leaving `phase_signed_in` over a dead socket. Until that reading exists, this is a fix point, not a
+fix.
+

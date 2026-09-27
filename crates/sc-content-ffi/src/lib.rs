@@ -66,9 +66,12 @@ const ABI_MAJOR: u16 = 0;
 // search tag say whether it is asked for or excluded, and 26 lets a search name a creation window and a
 // language while the trend-window vocabulary becomes a real window, and 27 appends the tag groups an item must
 // satisfy (the group list is a size-tolerant tail, so an older caller is read as naming none; the details read
-// also fills the two interaction rows a live read left unknown); no earlier signature or ordinal changed
-// (ADR 0024).
-const ABI_MINOR: u16 = 27;
+// also fills the two interaction rows a live read left unknown), and 28 exports the host-scheduled session
+// maintenance, drain, and reconnect calls the session capability mask already advertised, so a host can keep a
+// connection alive and learn when it has gone (three new symbols and three new output structs; no earlier
+// signature, struct offset, or ordinal changed; ADR 0035). No earlier change in this list altered a signature
+// or ordinal (ADR 0024).
+const ABI_MINOR: u16 = 28;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

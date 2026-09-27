@@ -1285,6 +1285,21 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
 
     data class Challenge(val kind: Int, val idLength: Long, val uriLength: Long)
 
+    /** What one host-scheduled maintenance step did; [step] is a [SessionMaintenanceStep]. */
+    data class Maintenance(
+        val step: Int,
+        val replayableRequests: Long,
+        val abandonedRequests: Long,
+        val serviceResult: Int,
+        val serviceResultPresent: Boolean,
+    )
+
+    /** What one host-scheduled drain found; [outcome] is a [SessionPumpOutcome]. */
+    data class Pump(val outcome: Int, val messages: Int)
+
+    /** What a reconnect abandoned. Reconnecting never re-sends an operation. */
+    data class Reconnect(val replayableRequests: Long, val abandonedRequests: Long)
+
     fun capabilities(): Capabilities {
         val raw = NativeBindings.sessionCapabilities(requireOpen())
         return Capabilities(raw[0], raw[1])
@@ -1340,6 +1355,39 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
 
     fun logout() {
         NativeBindings.sessionLogout(requireOpen())
+    }
+
+    /**
+     * Performs one host-scheduled maintenance step.
+     *
+     * The SDK runs no background loop of its own, so this call is what keeps an established connection alive
+     * and what recovers it once the peer has stopped answering. [autoReconnect] opts in to rebuilding the
+     * session from the retained token after a timeout; without it the timeout is reported as
+     * [SessionMaintenanceStep.TIMED_OUT] and the session still moves off `AUTHENTICATED`, with the change
+     * arriving as a [SessionEventKind.STATE_CHANGED] event. A host that never calls this leaves an idle
+     * connection to be closed by the peer.
+     */
+    fun maintain(autoReconnect: Boolean): Maintenance {
+        val raw = NativeBindings.sessionMaintain(requireOpen(), autoReconnect)
+        return Maintenance(
+            step = raw[0].toInt(),
+            replayableRequests = raw[1],
+            abandonedRequests = raw[2],
+            serviceResult = raw[3].toInt(),
+            serviceResultPresent = raw[4] != 0L,
+        )
+    }
+
+    /** Drains whatever the peer already sent. [Pump.outcome] is [SessionPumpOutcome.IDLE] for an idle link. */
+    fun pump(): Pump {
+        val raw = NativeBindings.sessionPump(requireOpen())
+        return Pump(outcome = raw[0].toInt(), messages = raw[1].toInt())
+    }
+
+    /** Re-establishes the session from the retained token. Nothing is re-sent automatically. */
+    fun reconnect(): Reconnect {
+        val raw = NativeBindings.sessionReconnect(requireOpen())
+        return Reconnect(replayableRequests = raw[0], abandonedRequests = raw[1])
     }
 
     /**
@@ -1665,6 +1713,21 @@ object SessionEventKind {
     const val COMMAND_FAILED: Int = 6
 }
 
+/** What one host-scheduled maintenance step did, mirroring the C constants. */
+object SessionMaintenanceStep {
+    const val IDLE: Int = 0
+    const val HEARTBEAT_SENT: Int = 1
+    const val TIMED_OUT: Int = 2
+    const val RECONNECTED: Int = 3
+    const val SESSION_ENDED: Int = 4
+}
+
+/** What one host-scheduled drain found, mirroring the C constants. */
+object SessionPumpOutcome {
+    const val IDLE: Int = 0
+    const val READ: Int = 1
+}
+
 /** Session lifecycle states, mirroring the C constants. */
 object SessionState {
     const val DISCONNECTED: Int = 0
@@ -1956,6 +2019,9 @@ internal object NativeBindings {
     @JvmSynthetic external fun sessionRespondToChallenge(session: Long, challengeId: ByteArray, answer: ByteArray)
     @JvmSynthetic external fun sessionRestore(session: Long, accountName: ByteArray, token: ByteArray)
     @JvmSynthetic external fun sessionLogout(session: Long)
+    @JvmSynthetic external fun sessionMaintain(session: Long, autoReconnect: Boolean): LongArray
+    @JvmSynthetic external fun sessionPump(session: Long): LongArray
+    @JvmSynthetic external fun sessionReconnect(session: Long): LongArray
     @JvmSynthetic external fun sessionRefreshToken(session: Long): ByteArray?
     @JvmSynthetic external fun sessionLastError(session: Long): ByteArray?
     @JvmSynthetic external fun sessionRelease(session: Long)

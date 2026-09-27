@@ -1608,6 +1608,78 @@ Java_io_steamcontent_sdk_NativeBindings_sessionLogout(JNIEnv* env, jobject insta
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
+/* One host-scheduled maintenance step. The SDK runs no background loop, so without this call an idle
+   connection is left to be closed by the peer and a dead one is never noticed. */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionMaintain(JNIEnv* env, jobject instance, jlong session,
+                                                         jboolean auto_reconnect) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  sc_session_maintenance_result maintenance = {0};
+  maintenance.struct_size = (uint32_t)sizeof(maintenance);
+  sc_status status = sc_session_maintain((sc_session_handle)session, auto_reconnect ? 1u : 0u,
+                                          &maintenance);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[5] = {(jlong)maintenance.step, (jlong)maintenance.replayable_requests,
+                     (jlong)maintenance.abandoned_requests, (jlong)maintenance.service_result,
+                     (jlong)maintenance.service_result_present};
+  jlongArray result = (*env)->NewLongArray(env, 5);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+  return result;
+}
+
+/* Drains whatever the peer already sent. An idle link reports the idle outcome and is left untouched. */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionPump(JNIEnv* env, jobject instance, jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  sc_session_pump_result pump = {0};
+  pump.struct_size = (uint32_t)sizeof(pump);
+  sc_status status = sc_session_pump((sc_session_handle)session, &pump);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[2] = {(jlong)pump.outcome, (jlong)pump.messages};
+  jlongArray result = (*env)->NewLongArray(env, 2);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  return result;
+}
+
+/* Re-establishes the session from the retained token. Nothing is re-sent automatically. */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionReconnect(JNIEnv* env, jobject instance,
+                                                          jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return NULL;
+  }
+  sc_session_reconnect_result reconnect = {0};
+  reconnect.struct_size = (uint32_t)sizeof(reconnect);
+  sc_status status = sc_session_reconnect((sc_session_handle)session, &reconnect);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[2] = {(jlong)reconnect.replayable_requests, (jlong)reconnect.abandoned_requests};
+  jlongArray result = (*env)->NewLongArray(env, 2);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  return result;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_sessionLastError(JNIEnv* env, jobject instance,
                                                           jlong session) {

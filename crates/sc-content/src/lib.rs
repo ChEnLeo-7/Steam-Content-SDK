@@ -3673,13 +3673,14 @@ mod tests {
             );
 
             // Past the timeout the decision is reported, and a host that did not opt in keeps control
-            // of the session instead of being silently reconnected.
+            // of the session instead of being silently reconnected - but it is told the connection is gone
+            // rather than left reading `Authenticated` from a link that will refuse every later read.
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert_eq!(
                 session.maintain(AutoReconnectPolicy::Disabled).await.unwrap(),
                 SessionMaintenance::TimedOut
             );
-            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
 
             // Opting in re-establishes the session from the retained token.
             let recovered = session.maintain(AutoReconnectPolicy::Enabled).await.unwrap();
@@ -3871,6 +3872,15 @@ mod tests {
             for round in &report.rounds {
                 assert_eq!(round.product_info_responses_seen, 0);
             }
+
+            // The probe is diagnostics only, so the session still claims the connection it can no longer use.
+            // Draining it is the host-side observation, and that is where the dead link has to become the state
+            // change a host acts on: a session that kept claiming `Authenticated` over a closed connection is
+            // what made the device answer every later read with `temporarily_unavailable` until it restarted.
+            assert_eq!(session.state().unwrap(), SessionState::Authenticated);
+            let drained = session.pump().await;
+            assert!(drained.is_err(), "a closed link is not an idle read");
+            assert_eq!(session.state().unwrap(), SessionState::Disconnected);
             server.await.unwrap();
         });
     }

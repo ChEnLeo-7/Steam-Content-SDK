@@ -10,9 +10,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sc_content::{
-    AccountPasswordProvider, AuthenticationChallenge, BoxFuture, ChallengeResponse,
-    ConnectionState, ContentError, LoginRequest, SecretText, Session, SessionCapability,
-    SessionCapabilityReport, SessionError, SessionEvent,
+    AccountPasswordProvider, AuthenticationChallenge, AutoReconnectPolicy, BoxFuture,
+    ChallengeResponse, ConnectionState, ContentError, LoginRequest, SecretText, Session,
+    SessionCapability, SessionCapabilityReport, SessionError, SessionEvent, SessionMaintenance,
+    SessionPump,
 };
 use sc_runtime::EventReceiver;
 use sc_types::ErrorCode;
@@ -68,6 +69,24 @@ pub mod session_failure {
     pub const INTERNAL: u64 = 7;
 }
 
+/// What one host-scheduled maintenance step did. Appended, never renumbered.
+///
+/// A host drives maintenance because the SDK runs no background loop of its own (ADR 0025 section 4), so
+/// these ordinals are the only description of a step it ever gets.
+pub mod session_maintenance_step {
+    pub const IDLE: u32 = 0;
+    pub const HEARTBEAT_SENT: u32 = 1;
+    pub const TIMED_OUT: u32 = 2;
+    pub const RECONNECTED: u32 = 3;
+    pub const SESSION_ENDED: u32 = 4;
+}
+
+/// What one host-scheduled drain found. Appended, never renumbered.
+pub mod session_pump_outcome {
+    pub const IDLE: u32 = 0;
+    pub const READ: u32 = 1;
+}
+
 /// A versioned per-operation capability report.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -107,10 +126,49 @@ pub struct ScSessionChallenge {
     pub uri_length: u64,
 }
 
+/// A versioned result of one host-scheduled maintenance step.
+///
+/// `step` is a `session_maintenance_step` ordinal. The two request counts are filled only by
+/// `RECONNECTED`; `service_result` is filled only by `SESSION_ENDED` when the service named a result, and
+/// `service_result_present` says whether it did, because zero is a valid service result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScSessionMaintenanceResult {
+    pub struct_size: u32,
+    pub step: u32,
+    pub replayable_requests: u64,
+    pub abandoned_requests: u64,
+    pub service_result: i32,
+    pub service_result_present: u32,
+}
+
+/// A versioned result of one host-scheduled drain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScSessionPumpResult {
+    pub struct_size: u32,
+    pub outcome: u32,
+    pub messages: u32,
+    pub reserved: u32,
+}
+
+/// A versioned summary of what a reconnect abandoned. Reconnecting never re-sends an operation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScSessionReconnectResult {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub replayable_requests: u64,
+    pub abandoned_requests: u64,
+}
+
 const CAPABILITIES_SIZE: u32 = std::mem::size_of::<ScSessionCapabilities>() as u32;
 const STATE_SIZE: u32 = std::mem::size_of::<ScSessionState>() as u32;
 const EVENT_SIZE: u32 = std::mem::size_of::<ScSessionEvent>() as u32;
 const CHALLENGE_SIZE: u32 = std::mem::size_of::<ScSessionChallenge>() as u32;
+const MAINTENANCE_SIZE: u32 = std::mem::size_of::<ScSessionMaintenanceResult>() as u32;
+const PUMP_SIZE: u32 = std::mem::size_of::<ScSessionPumpResult>() as u32;
+const RECONNECT_SIZE: u32 = std::mem::size_of::<ScSessionReconnectResult>() as u32;
 const KNOWN_CAPABILITIES: u64 = session_capability::STATE
     | session_capability::EVENTS
     | session_capability::ANONYMOUS_LOGIN
@@ -1057,6 +1115,234 @@ pub unsafe extern "C" fn sc_session_logout(session: u64) -> ScStatus {
     })
 }
 
+/// Performs one host-scheduled maintenance step.
+///
+/// The SDK runs no background loop of its own, so an established connection is only kept alive, and only
+/// recovered, when the host calls this on its own schedule (ADR 0025 section 4). A non-zero `auto_reconnect`
+/// opts in to rebuilding the session from the retained token once the connection has timed out; zero reports
+/// the timeout instead. Either way a peer that has stopped answering moves the session off `Authenticated`
+/// and publishes the change as a `STATE_CHANGED` event, so a host that did not opt in still learns the
+/// connection is gone rather than reading `Authenticated` from a link that will refuse every later read.
+///
+/// # Safety
+/// `out` must point to a writable `sc_session_maintenance` whose `struct_size` is set.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_maintain(
+    session: u64,
+    auto_reconnect: u32,
+    out: *mut ScSessionMaintenanceResult,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("session maintenance output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if let Err(status) = check_size(declared, MAINTENANCE_SIZE) {
+            return status;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let policy = if auto_reconnect == 0 {
+            AutoReconnectPolicy::Disabled
+        } else {
+            AutoReconnectPolicy::Enabled
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.maintain(policy).await);
+        });
+        let maintenance = match receiver.recv() {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Unsupported;
+            }
+            Err(_) => {
+                set_error("the session did not answer the maintenance step");
+                return ScStatus::Internal;
+            }
+        };
+        let (step, replayable, abandoned, service_result, service_result_present) =
+            match maintenance {
+                SessionMaintenance::Idle => {
+                    (session_maintenance_step::IDLE, 0_u64, 0_u64, 0_i32, 0_u32)
+                }
+                SessionMaintenance::HeartbeatSent => {
+                    (session_maintenance_step::HEARTBEAT_SENT, 0, 0, 0, 0)
+                }
+                SessionMaintenance::TimedOut => (session_maintenance_step::TIMED_OUT, 0, 0, 0, 0),
+                SessionMaintenance::Reconnected {
+                    replayable_requests,
+                    abandoned_requests,
+                } => (
+                    session_maintenance_step::RECONNECTED,
+                    u64::try_from(replayable_requests).unwrap_or(u64::MAX),
+                    u64::try_from(abandoned_requests).unwrap_or(u64::MAX),
+                    0,
+                    0,
+                ),
+                SessionMaintenance::SessionEnded { result } => (
+                    session_maintenance_step::SESSION_ENDED,
+                    0,
+                    0,
+                    result.unwrap_or(0),
+                    u32::from(result.is_some()),
+                ),
+            };
+        unsafe {
+            std::ptr::write(
+                out,
+                ScSessionMaintenanceResult {
+                    struct_size: declared,
+                    step,
+                    replayable_requests: replayable,
+                    abandoned_requests: abandoned,
+                    service_result,
+                    service_result_present,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Drains whatever the peer has already sent, without sending anything.
+///
+/// This is the read half of session maintenance: a heartbeat writes and this reads, so a host that runs both
+/// on its own schedule keeps an established connection alive through a long data-plane phase. An idle link
+/// reports `IDLE` and is left untouched. A link that has actually gone is reported as a failure and publishes
+/// the loss as a `STATE_CHANGED` event, which is how a host that only drains learns the connection died.
+///
+/// # Safety
+/// `out` must point to a writable `sc_session_pump` whose `struct_size` is set.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_pump(session: u64, out: *mut ScSessionPumpResult) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("session pump output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if let Err(status) = check_size(declared, PUMP_SIZE) {
+            return status;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.pump().await);
+        });
+        let pumped = match receiver.recv() {
+            Ok(Ok(value)) => value,
+            // A drain that failed because the link is gone has already published the state change; the host
+            // reads the same status an in-flight read would have produced.
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Unsupported;
+            }
+            Err(_) => {
+                set_error("the session did not answer the drain");
+                return ScStatus::Internal;
+            }
+        };
+        let (outcome, messages) = match pumped {
+            SessionPump::Idle => (session_pump_outcome::IDLE, 0_u32),
+            SessionPump::Read { messages } => (session_pump_outcome::READ, messages),
+        };
+        unsafe {
+            std::ptr::write(
+                out,
+                ScSessionPumpResult {
+                    struct_size: declared,
+                    outcome,
+                    messages,
+                    reserved: 0,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Re-establishes the session after a connection loss using the retained refresh token.
+///
+/// The pair of counts describes what the reconnect abandoned: pending requests the caller had marked safe to
+/// re-issue, and pending requests dropped without a response. Nothing is re-sent automatically, so a host
+/// re-issues what it marked safe. Without a retained token this reports a failure, because only the host can
+/// obtain a new one.
+///
+/// # Safety
+/// `out` must point to a writable `sc_session_reconnect` whose `struct_size` is set.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_reconnect(
+    session: u64,
+    out: *mut ScSessionReconnectResult,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("session reconnect output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if let Err(status) = check_size(declared, RECONNECT_SIZE) {
+            return status;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.reconnect().await);
+        });
+        let outcome = match receiver.recv() {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Unsupported;
+            }
+            Err(_) => {
+                set_error("the session did not answer the reconnect");
+                return ScStatus::Internal;
+            }
+        };
+        unsafe {
+            std::ptr::write(
+                out,
+                ScSessionReconnectResult {
+                    struct_size: declared,
+                    reserved: 0,
+                    replayable_requests: u64::try_from(outcome.replayable_requests)
+                        .unwrap_or(u64::MAX),
+                    abandoned_requests: u64::try_from(outcome.abandoned_requests)
+                        .unwrap_or(u64::MAX),
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
 /// Copies the last redacted session diagnostic into a caller-owned buffer.
 ///
 /// # Safety
@@ -1207,6 +1493,8 @@ mod tests {
                     (SessionCapability::Logout, true),
                     (SessionCapability::AnonymousLogin, false),
                     (SessionCapability::SessionRestore, true),
+                    (SessionCapability::Maintenance, true),
+                    (SessionCapability::Reconnect, true),
                 ]
                 .into_iter()
                 .map(|(capability, available)| SessionCapabilityDescriptor {
@@ -1223,6 +1511,39 @@ mod tests {
 
         fn account_id<'a>(&'a self) -> BoxFuture<'a, Option<u64>> {
             Box::pin(async move { *self.account_id.lock().expect("account id") })
+        }
+
+        fn maintain<'a>(
+            &'a self,
+            policy: AutoReconnectPolicy,
+        ) -> BoxFuture<'a, Result<SessionMaintenance, SessionError>> {
+            Box::pin(async move {
+                if policy == AutoReconnectPolicy::Enabled {
+                    self.set_state(ConnectionState::Authenticated);
+                    return Ok(SessionMaintenance::Reconnected {
+                        replayable_requests: 3,
+                        abandoned_requests: 4,
+                    });
+                }
+                self.set_state(ConnectionState::Disconnected);
+                Ok(SessionMaintenance::TimedOut)
+            })
+        }
+
+        fn pump<'a>(&'a self) -> BoxFuture<'a, Result<SessionPump, SessionError>> {
+            Box::pin(async move { Ok(SessionPump::Read { messages: 7 }) })
+        }
+
+        fn reconnect<'a>(
+            &'a self,
+        ) -> BoxFuture<'a, Result<sc_content::ReconnectOutcome, SessionError>> {
+            Box::pin(async move {
+                self.set_state(ConnectionState::Authenticated);
+                Ok(sc_content::ReconnectOutcome {
+                    replayable_requests: 5,
+                    abandoned_requests: 6,
+                })
+            })
         }
 
         fn metrics(&self) -> Option<SessionMetrics> {
@@ -1741,6 +2062,117 @@ mod tests {
             unsafe { sc_session_get_challenge(session, &mut challenge) },
             ScStatus::InvalidStructSize
         );
+        let mut maintenance = ScSessionMaintenanceResult {
+            struct_size: 4,
+            ..ScSessionMaintenanceResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_maintain(session, 0, &mut maintenance) },
+            ScStatus::InvalidStructSize
+        );
+        assert_eq!(maintenance.step, 0);
+        let mut pump = ScSessionPumpResult {
+            struct_size: 4,
+            ..ScSessionPumpResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_pump(session, &mut pump) },
+            ScStatus::InvalidStructSize
+        );
+        let mut reconnect = ScSessionReconnectResult {
+            struct_size: 4,
+            ..ScSessionReconnectResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_reconnect(session, &mut reconnect) },
+            ScStatus::InvalidStructSize
+        );
+
+        assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
+        let _ = provider.take_password();
+    }
+
+    #[test]
+    fn host_scheduled_maintenance_pump_and_reconnect_run_through_the_abi() {
+        let provider = Arc::new(FakeSession::new(false, false));
+        let slot = Arc::new(SlotPasswordProvider::new());
+        let engine = ContentEngine::new(options_with(Arc::clone(&provider), Arc::clone(&slot)))
+            .expect("engine");
+        let token = register_engine_for_test(engine, Arc::clone(&slot)).expect("registered");
+        let mut session = 0_u64;
+        assert_eq!(
+            unsafe { sc_session_create(token, &mut session) },
+            ScStatus::Ok
+        );
+
+        // The capability mask advertised both operations before the calls existed, which is the defect this
+        // test pins: a host that negotiates honestly must find a call behind every bit it was offered.
+        let mut capabilities = ScSessionCapabilities {
+            struct_size: CAPABILITIES_SIZE,
+            ..ScSessionCapabilities::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_get_capabilities(session, &mut capabilities) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            capabilities.available & session_capability::MAINTENANCE,
+            session_capability::MAINTENANCE
+        );
+        assert_eq!(
+            capabilities.available & session_capability::RECONNECT,
+            session_capability::RECONNECT
+        );
+
+        // A host that did not opt in to reconnection is told the timeout, and the state it produced came from
+        // the provider rather than from this layer.
+        provider.set_state(ConnectionState::Authenticated);
+        let mut maintenance = ScSessionMaintenanceResult {
+            struct_size: MAINTENANCE_SIZE,
+            ..ScSessionMaintenanceResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_maintain(session, 0, &mut maintenance) },
+            ScStatus::Ok
+        );
+        assert_eq!(maintenance.step, session_maintenance_step::TIMED_OUT);
+        assert_eq!(maintenance.replayable_requests, 0);
+        assert_eq!(maintenance.service_result_present, 0);
+
+        // Opting in reports what the reconnect abandoned.
+        let mut reconnected = ScSessionMaintenanceResult {
+            struct_size: MAINTENANCE_SIZE,
+            ..ScSessionMaintenanceResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_maintain(session, 1, &mut reconnected) },
+            ScStatus::Ok
+        );
+        assert_eq!(reconnected.step, session_maintenance_step::RECONNECTED);
+        assert_eq!(reconnected.replayable_requests, 3);
+        assert_eq!(reconnected.abandoned_requests, 4);
+
+        // A drain reports what it read, and an idle link would report the idle outcome.
+        let mut pump = ScSessionPumpResult {
+            struct_size: PUMP_SIZE,
+            ..ScSessionPumpResult::default()
+        };
+        assert_eq!(unsafe { sc_session_pump(session, &mut pump) }, ScStatus::Ok);
+        assert_eq!(pump.outcome, session_pump_outcome::READ);
+        assert_eq!(pump.messages, 7);
+
+        // A direct reconnect reports the same disposition the maintenance path did.
+        let mut reconnect = ScSessionReconnectResult {
+            struct_size: RECONNECT_SIZE,
+            ..ScSessionReconnectResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_reconnect(session, &mut reconnect) },
+            ScStatus::Ok
+        );
+        assert_eq!(reconnect.replayable_requests, 5);
+        assert_eq!(reconnect.abandoned_requests, 6);
 
         assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
