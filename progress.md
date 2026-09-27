@@ -4043,3 +4043,35 @@ per depot, which is what the layout documents; the journal cannot, because a dep
 
 Verification: `./scripts/check.sh` exit 0, **765 passed / 0 failed**. No device reading of the fix yet: it
 needs a preview AAR (0.1.62) and an application build, neither of which has been requested.
+
+
+**§CD5aa - a foreign journal is a restart, not a failure (2026-09-27).** The manifest-keyed path removes the
+cause of §CD5z, but not the class: the engine's run path opened the journal with `CheckpointJournal::open(...)?`
+and returned the error with the file still in place, so *any* journal that is not this run's - a leftover from
+a different manifest, a file from an older journal format, a hand-copied path - failed the download forever.
+`reconcile` already discarded an unusable journal and reported it (`reconcile`, `crates/sc-download/src/lib.rs`
+before this change), but the composed download never calls `reconcile`, so that tolerance was unreachable on
+the path the application takes.
+
+The run path now discards a journal that names another manifest and starts over on a fresh one. The guard is
+deliberately **only** `StorageError::CheckpointIdentityMismatch`: the first attempt reused
+`journal_is_unusable`, which also covers `InvalidCheckpoint` and `RecordTooLarge`, and that silently turned
+damage into a re-download - `corrupt_checkpoint_is_rejected_before_restart_and_cleanup_allows_a_fresh_run`
+caught it (a corrupted record must still stop the run with its typed error; a host that prefers to start over
+calls `reconcile`, which reports what it discarded). The narrower arm keeps both contracts.
+
+Observation worth keeping: `CheckpointJournal::open` does not compare the stored header against the run at
+all - identity is checked per *record* during replay (`crates/sc-storage/src/lib.rs:1194-1200`) - which is why
+a fixture for this case has to append a record, and why a header-only foreign journal replays as an empty
+journal rather than as a mismatch.
+
+Two regression tests, both of which reproduce the device's own error text
+(`SdkError { code: CheckpointInvalid, summary: Utf8Text("checkpoint identity mismatch") }`) when either half is
+reverted:
+- `crates/sc-download/src/lib.rs`: `a_journal_for_another_manifest_is_discarded_instead_of_failing_the_run`;
+- `crates/sc-content/src/session_download.rs`: `a_provider_serves_two_items_of_one_depot`, which seeds the
+  depot's own journal path with another manifest's record and then runs two items of that depot through one
+  provider, one after the other.
+
+Verification: `./scripts/check.sh` exit 0, **767 passed / 0 failed**. Still no device reading: both halves need
+preview AAR 0.1.62 and an application build.

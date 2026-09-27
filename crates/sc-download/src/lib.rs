@@ -676,12 +676,32 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             manifest_id: request.plan.manifest.manifest_id,
         });
 
-        let (mut journal, replay) = CheckpointJournal::open(
+        let (mut journal, replay) = match CheckpointJournal::open(
             &request.checkpoint_path,
             request.plan.manifest.app_id,
             request.plan.manifest.depot_id,
             request.plan.manifest.manifest_id,
-        )?;
+        ) {
+            Ok(opened) => opened,
+            // A journal that names another manifest is not damage, it is a different download: nothing in it
+            // may be replayed, so the run starts over on a fresh file instead of refusing. The run path used to
+            // return the error and leave the file in place, which made every later attempt fail identically.
+            //
+            // Damage is deliberately *not* in this arm: a journal that fails its own checksum or holds an
+            // oversized record still stops the run with its typed error, and a host that would rather start
+            // over calls `reconcile`, which discards and reports it. Silent re-downloads are the wrong answer
+            // to a read error.
+            Err(StorageError::CheckpointIdentityMismatch) => {
+                CheckpointJournal::remove(&request.checkpoint_path)?;
+                CheckpointJournal::open(
+                    &request.checkpoint_path,
+                    request.plan.manifest.app_id,
+                    request.plan.manifest.depot_id,
+                    request.plan.manifest.manifest_id,
+                )?
+            }
+            Err(error) => return Err(DownloadError::Storage(error)),
+        };
         if replay.recovered_torn_tail() {
             task.events.push(TaskEvent::CheckpointRecovered {
                 discarded_tail_bytes: replay.discarded_tail_bytes,
@@ -2014,6 +2034,59 @@ mod tests {
         assert!(root.join("output/nested/two.txt").is_file());
         // The entry named a directory that the file below it already created, so the run leaves a directory.
         assert!(root.join("output/nested").is_dir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A journal left by another manifest must not brick this one.
+    ///
+    /// Every record is manifest-bound and replay refuses one that disagrees, so a file left by a different
+    /// download of the same depot cannot be replayed - but refusing the run and leaving the file in place (what
+    /// the run path used to do) made every later attempt fail identically. Reconciliation already discarded
+    /// such a file; the run now does too, and the download completes on a fresh journal.
+    #[test]
+    fn a_journal_for_another_manifest_is_discarded_instead_of_failing_the_run() {
+        let root = root();
+        let (manifest, mut source) = fixture();
+        let request = request(&root, manifest);
+        // A file one earlier item of the same depot would have left: its records name another manifest.
+        let (mut foreign, _) = CheckpointJournal::open(
+            &request.checkpoint_path,
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(99),
+        )
+        .unwrap();
+        foreign
+            .append(CheckpointRecord {
+                identity: CheckpointIdentity {
+                    app_id: AppId::new(1),
+                    depot_id: DepotId::new(2),
+                    manifest_id: ManifestId::new(99),
+                    file_index: 0,
+                    chunk_index: 0,
+                    chunk_id: ChunkId::from_bytes([9; 20]),
+                    offset: 0,
+                    compressed_size: 5,
+                    uncompressed_size: 5,
+                    checksum: 0,
+                },
+                committed_bytes: 5,
+            })
+            .unwrap();
+        drop(foreign);
+        assert!(request.checkpoint_path.exists());
+
+        let engine =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default());
+        let result = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .expect("a foreign journal must not fail the download");
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output").join("one.txt")).unwrap(),
+            b"alphabravo!"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

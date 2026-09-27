@@ -598,6 +598,15 @@ mod tests {
     }
 
     fn target(payloads: &[(ManifestChunk, Vec<u8>)]) -> ContentTarget {
+        target_with_manifest(payloads, 9)
+    }
+
+    /// The same fixture with a chosen manifest, because two Workshop items of one application are one app and
+    /// one depot with two manifests.
+    fn target_with_manifest(
+        payloads: &[(ManifestChunk, Vec<u8>)],
+        manifest_id: u64,
+    ) -> ContentTarget {
         // A real plan requires contiguous offsets, so the fixture lays its chunks out the way a manifest does.
         let mut offset = 0_u64;
         let chunks: Vec<ManifestChunk> = payloads
@@ -613,7 +622,7 @@ mod tests {
         let manifest = DepotManifest::new(
             AppId::new(7),
             DepotId::new(8),
-            ManifestId::new(9),
+            ManifestId::new(manifest_id),
             vec![ManifestFile {
                 path: RelativePath::new("one.txt").expect("path"),
                 size: payloads
@@ -625,7 +634,7 @@ mod tests {
             }],
         );
         ContentTarget::new(
-            ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
+            ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(manifest_id)),
             manifest,
             FIXTURE_KEY,
             12,
@@ -655,6 +664,29 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                 )))
+            })
+        }
+    }
+
+    /// Resolves each content identity to its own manifest, so one provider can serve two items of one depot.
+    struct PerContentResolver {
+        targets: HashMap<ContentId, Arc<ContentTarget>>,
+    }
+
+    impl ContentResolver for PerContentResolver {
+        fn resolve<'a>(
+            &'a self,
+            content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+            let target = self.targets.get(&content).cloned();
+            Box::pin(async move {
+                target.ok_or(ContentResolutionError {
+                    stage: crate::ContentResolutionStage::ManifestFetch,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                })
             })
         }
     }
@@ -886,6 +918,96 @@ mod tests {
             "an unsafe destination must not be created"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two items of one application are one app and one depot with two manifests.
+    ///
+    /// A device reported the second item of `app 431960 depot 431960` failing with `checkpoint identity
+    /// mismatch` on every attempt, because both items used one journal path while every record in it is
+    /// manifest-bound. One provider has to serve both, one after the other, on one storage root.
+    #[tokio::test]
+    async fn a_provider_serves_two_items_of_one_depot() {
+        let first = b"first item";
+        let second = b"second item";
+        let first_pieces = vec![payload(1, first)];
+        let second_pieces = vec![payload(2, second)];
+        let root = root();
+        let first_target = Arc::new(target_with_manifest(&first_pieces, 9));
+        let second_target = Arc::new(target_with_manifest(&second_pieces, 10));
+        let mut payloads = HashMap::new();
+        for pieces in [&first_pieces, &second_pieces] {
+            for (chunk, data) in pieces {
+                payloads.insert(chunk.id, data.clone());
+            }
+        }
+        let mut targets = HashMap::new();
+        targets.insert(first_target.identity(), Arc::clone(&first_target));
+        targets.insert(second_target.identity(), Arc::clone(&second_target));
+        let provider = SessionDownloadProvider::new(
+            Arc::new(PerContentResolver { targets }),
+            Arc::new(FixedFactory { payloads }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+        // What an earlier, unfinished download of another item leaves behind: the depot's own journal path
+        // with records naming a different manifest. The device's second item met exactly this file, and a
+        // finished run removes its own journal, so an interrupted one is what strands it.
+        let (mut stale, _) = sc_storage::CheckpointJournal::open(
+            root.join("7-8.journal"),
+            AppId::new(7),
+            DepotId::new(8),
+            ManifestId::new(11),
+        )
+        .expect("stale journal");
+        stale
+            .append(sc_storage::CheckpointRecord {
+                identity: sc_storage::CheckpointIdentity {
+                    app_id: AppId::new(7),
+                    depot_id: DepotId::new(8),
+                    manifest_id: ManifestId::new(11),
+                    file_index: 0,
+                    chunk_index: 0,
+                    chunk_id: ChunkId::from_bytes([9; 20]),
+                    offset: 0,
+                    compressed_size: 4,
+                    uncompressed_size: 4,
+                    checksum: 0,
+                },
+                committed_bytes: 4,
+            })
+            .expect("append the stale record");
+        drop(stale);
+
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let bus = EventBus::new(32).expect("bus");
+
+        for (content, destination, expected) in [
+            (first_target.identity(), "item-one", first.as_slice()),
+            (second_target.identity(), "item-two", second.as_slice()),
+        ] {
+            let cancellation = engine
+                .create_task()
+                .expect("task handle")
+                .cancellation_token();
+            let result = provider
+                .start(
+                    DownloadRequest::new(content).with_destination(destination),
+                    cancellation,
+                    bus.clone(),
+                )
+                .await
+                .expect("both items of one depot must download");
+            assert_eq!(
+                result.committed_bytes,
+                u64::try_from(expected.len()).unwrap()
+            );
+            assert_eq!(
+                std::fs::read(root.join(destination).join("one.txt")).unwrap(),
+                expected
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A failed resolution carries the failing stage's own family, so a network failure does not tell the host
