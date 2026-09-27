@@ -3907,11 +3907,19 @@ fix.
 
 So CD5v's defect is closed: the silence is gone and the connection lasts an order of magnitude longer.
 
-**One follow-up this reading exposed.** The automatic rebuild failed and nobody can say why:
-`session_rebuild_failed error=IllegalStateException` is the whole line, because the app's `record` prints an
-exception's class name and the JNI bridge puts the SDK's own text in the exception
-(`bindings/android/src/main/c/sc_content_jni.c:32-35`). Printing that reason - the same `sdk=` treatment the
-logon paths already get - is the next change; whether the rebuild then succeeds is the reading after it.
+**The follow-up that reading exposed, and its answer (2026-09-27, application `bfb699c`).** The app now records
+the SDK's own text on a refused rebuild, and hands a refusal to its restore path rather than ending the session.
+A 23-minute unattended run exercised every branch, and all of them recovered with no restart. The reason was
+`sdk=protocol adapter failed` - the in-place `reconnect` could not re-establish the connection, which is exactly
+what the hand-off covers. Recovery readings, in order: `11:53:54.129 session_lost` ->
+`11:54:04.133 session_rebuild_failed sdk=protocol adapter failed` -> `phase_signing_in` -> `credential_load …
+stage=restore` -> `11:54:04.970 phase_signed_in` (under a second); then `11:54:24.973 session_lost` ->
+`11:54:31.652 session_rebuilt`; then `12:07:38.088 session_lost` -> `12:07:46.553 session_rebuilt`. 58 ticks,
+three losses, three recoveries, healthy at the end. An outage cost a single ~11-second window of failed reads
+(59 refusals, 58 of them in the minute the link died under a 发现 page load), which is the honest cost of a
+20-second schedule: recovery is automatic but not instantaneous. Android `docs/development-log.md`, entries
+(19)-(21).
+
 
 
 **Built and installed, still not driven (2026-09-27).** The worker published **AAR 0.1.59**

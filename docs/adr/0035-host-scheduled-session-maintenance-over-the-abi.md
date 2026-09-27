@@ -87,9 +87,11 @@ Make the advertisement true, and make a dead link say so.
 - Nothing about ADR 0025 section 4 changes: the SDK still runs no background loop, the schedule is still the
   host's, and a host that never calls `maintain` still leaves an idle connection to be closed by the peer.
   The difference is that the host now *can* call it.
-- Verification status: **verified on the device** (2026-09-27, application `5c793f2`, AAR `0.1.59`). With the
-  host driving `maintain`/`pump` on a 20 s schedule an idle connection stayed alive **4 m 08 s** against the
-  ~89-92 s it died at before, kept serving reads throughout, and a link that finally did go was published as
-  `session_lost` -> `phase_failed` instead of leaving `Authenticated` over a dead socket. The rebuild path
-  itself still fails and needs a reason line before it can be judged - see progress.md section CD5w for both
-  readings.
+- Verification status: **verified on the device** (2026-09-27, AAR `0.1.59` with application `5c793f2` and then
+  `bfb699c`). With the host driving `maintain`/`pump` on a 20 s schedule an idle connection stayed alive
+  **4 m 08 s** against the ~89-92 s it died at before and kept serving reads throughout; in a later 23-minute
+  run it survived three separate deaths, each published rather than hidden behind `Authenticated` and each
+  recovered automatically - twice by `reconnect` and once by the host's restore path after a rebuild the service
+  refused with `protocol adapter failed`. No recovery needed a process restart. An outage still costs a short
+  window of failed reads until the next tick, which is the honest cost of a host-owned schedule. See progress.md
+  section CD5w for the readings.
