@@ -3891,6 +3891,29 @@ connection is kept alive past the old 92-second death, and (b) that a killed lin
 instead of leaving `phase_signed_in` over a dead socket. Until that reading exists, this is a fix point, not a
 fix.
 
+**Verified on the device (2026-09-27, application `5c793f2`).** The host half landed - the app now drives
+`maintain`/`pump` from a 20 s loop and rebuilds once when a tick finds the session unauthenticated (Android
+`docs/development-log.md`, entry (17)) - and the reading it owed was taken. Both claims hold:
+
+* **An idle connection is kept alive past the old death.** `phase_signed_in` at `10:29:28.448`, then one
+  `session_maintenance sdk=pump=read step=heartbeat_sent` every ~20.0 s with nothing else running, and the
+  session still serving reads at `10:32:27` (`rows=20 of 20`, rails `EXACT`) - **0 read failures** until the
+  connection finally went at `10:33:36.431`, which is **4 m 08 s** after sign-in against the ~89-92 s this
+  build's predecessors died at. Keeping the socket drained is visibly part of it: `pump=read` on every tick
+  means the CM's own heartbeats were being read, so the SDK's `last_received` clock stayed fresh.
+* **A dead link is published, not swallowed.** `10:33:46.796 pump=failed step=failed` -> `10:33:46.797
+  session_lost` -> `10:33:47.518 session_rebuild_failed` -> `10:33:47.522 phase_failed`. The session no longer
+  reports `Authenticated` over a dead socket, and the app no longer reports `phase_signed_in` over one either.
+
+So CD5v's defect is closed: the silence is gone and the connection lasts an order of magnitude longer.
+
+**One follow-up this reading exposed.** The automatic rebuild failed and nobody can say why:
+`session_rebuild_failed error=IllegalStateException` is the whole line, because the app's `record` prints an
+exception's class name and the JNI bridge puts the SDK's own text in the exception
+(`bindings/android/src/main/c/sc_content_jni.c:32-35`). Printing that reason - the same `sdk=` treatment the
+logon paths already get - is the next change; whether the rebuild then succeeds is the reading after it.
+
+
 **Built and installed, still not driven (2026-09-27).** The worker published **AAR 0.1.59**
 (`sha256=9dec83d8fa4d0bf6d0f00a586bf4f1542c24bc8dc2d204e95f558ea4aa421253`) with its own conformance reporting
 `SC_WIN_ABI_LAYOUT=OK`, `SC_WIN_ABI_SYMBOLS=OK count=84`, `SC_WIN_SDK_CHECK=OK`, `SC_WIN_PARTIAL=none`,
