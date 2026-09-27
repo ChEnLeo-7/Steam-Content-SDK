@@ -1,12 +1,166 @@
 //! Chunk sources that fetch through the CDN: one for readers that need decoded payloads, one for the
 //! download engine that decodes what it fetches.
 
-use sc_cdn::{AuthorizationRefresher, CdnClient, HttpClient, TrustProvider};
+use sc_cdn::{AuthorizationRefresher, CdnClient, CdnTelemetry, HttpClient, TrustProvider};
 use sc_download::{ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::ManifestChunk;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
-/// Fetches chunks through a CDN client and hands the **encoded** payloads a download engine decodes.
+/// How many CDN clients one shared source keeps alive at once.
+///
+/// This is a ceiling on *live* clients, not on concurrent fetches: a fetch that finds the budget spent waits for
+/// a client to come back rather than opening another one. Eight keeps a single item's fetch wide enough to use a
+/// normal broadband link while staying far below what a CDN would read as abuse, and it holds no matter what
+/// concurrency the download engine was configured with.
+pub const MAX_LIVE_CLIENTS: usize = 8;
+
+/// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet.
+pub type CdnClientBuilder<H, T, A> =
+    Box<dyn Fn() -> Result<CdnClient<H, T, A>, DownloadError> + Send + Sync>;
+
+/// Reads the telemetry a pooled client accumulated. The pool takes those counters as an argument to
+/// [`CdnClientPool::checkin`] rather than reading them off the client itself, which keeps the pool generic over
+/// whatever holds the client and keeps the counters from being dropped with the request that produced them.
+struct PoolState<C> {
+    idle: Vec<C>,
+    live: usize,
+}
+
+/// A bounded pool of CDN clients that a shared chunk source checks out one fetch at a time.
+///
+/// One client behind one mutex made the engine's `chunk_concurrency` a no-op: every worker thread queued on the
+/// same lock, so an item moved one chunk at a time however many threads the host had started, and a single
+/// stalled TLS read stopped all of them. A pool keeps the per-client state that must not be duplicated - the
+/// candidate order learned from failovers, the plaintext exclusions - while letting up to [`MAX_LIVE_CLIENTS`]
+/// fetches overlap, and an idle client is reused instead of rebuilt.
+///
+/// Each client's telemetry is folded into the pool's total as the client comes back, so the counters still
+/// describe the whole run rather than one slice of it.
+pub struct CdnClientPool<C> {
+    builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>,
+    state: Mutex<PoolState<C>>,
+    ready: Condvar,
+    telemetry: Mutex<CdnTelemetry>,
+    budget: usize,
+}
+
+impl<C> CdnClientPool<C> {
+    /// Starts a pool around an already-built client, which is also the first client it hands out.
+    ///
+    /// Taking a built client rather than only a builder is what keeps a bad trust bundle or an unusable client
+    /// configuration a failure at open time, where the caller can still report it, instead of a surprise on the
+    /// first chunk.
+    pub fn new(first: C, builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>) -> Self {
+        Self::with_budget(first, builder, MAX_LIVE_CLIENTS)
+    }
+
+    /// Starts a pool with an explicit ceiling. A ceiling of zero is raised to one, because a pool that can never
+    /// hand out a client would deadlock every fetch instead of failing one.
+    pub fn with_budget(
+        first: C,
+        builder: Box<dyn Fn() -> Result<C, DownloadError> + Send + Sync>,
+        budget: usize,
+    ) -> Self {
+        Self {
+            builder,
+            state: Mutex::new(PoolState {
+                idle: vec![first],
+                live: 1,
+            }),
+            ready: Condvar::new(),
+            telemetry: Mutex::new(CdnTelemetry::default()),
+            budget: budget.max(1),
+        }
+    }
+
+    /// Returns the telemetry of every client that has come back so far, plus the ones still checked out.
+    pub fn telemetry(&self) -> CdnTelemetry {
+        match self.telemetry.lock() {
+            Ok(total) => total.clone(),
+            // A poisoned lock means a fetcher panicked while returning a client. The counters are diagnostics,
+            // so an empty total is a better answer than a panic on a reporting path.
+            Err(_) => CdnTelemetry::default(),
+        }
+    }
+
+    /// Waits for a client, building one first if the budget still has room.
+    ///
+    /// The wait is what turns "more threads than clients" into queueing rather than into an unbounded number of
+    /// sockets. It is bounded by the pool's own budget, so it cannot outlast the fetch that will release a
+    /// client by more than one client's own timeouts.
+    fn checkout(&self) -> Result<C, DownloadError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| pool_error("chunk source pool lock is poisoned"))?;
+        loop {
+            if let Some(client) = state.idle.pop() {
+                return Ok(client);
+            }
+            if state.live < self.budget {
+                state.live += 1;
+                drop(state);
+                return match (self.builder)() {
+                    Ok(client) => Ok(client),
+                    Err(error) => {
+                        // The budget slot was taken for a client that now does not exist. Giving it back before
+                        // returning is what keeps one build failure from permanently shrinking the pool.
+                        if let Ok(mut state) = self.state.lock() {
+                            state.live = state.live.saturating_sub(1);
+                        }
+                        self.ready.notify_one();
+                        Err(error)
+                    }
+                };
+            }
+            state = self
+                .ready
+                .wait(state)
+                .map_err(|_| pool_error("chunk source pool lock is poisoned"))?;
+        }
+    }
+
+    /// Folds a returned client's counters into the pool's total and makes it available again.
+    fn checkin(&self, client: C, telemetry: CdnTelemetry) {
+        if let Ok(mut total) = self.telemetry.lock() {
+            total.merge(&telemetry);
+        }
+        match self.state.lock() {
+            Ok(mut state) => state.idle.push(client),
+            Err(_) => return,
+        }
+        self.ready.notify_one();
+    }
+}
+
+impl<H, T, A> CdnClientPool<CdnClient<H, T, A>>
+where
+    H: HttpClient,
+    T: TrustProvider,
+    A: AuthorizationRefresher,
+{
+    /// Fetches one chunk on a pooled client, returning the client even when the fetch fails.
+    ///
+    /// The client goes back before the caller sees the result, which is what keeps a slow or failed chunk from
+    /// holding a client while its error is being formatted or propagated.
+    pub fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        let mut client = self.checkout()?;
+        let outcome = client
+            .fetch_chunk(chunk.id, chunk.compressed_size)
+            .map_err(source_failure);
+        // Draining the client's counters as it returns is what stops a reused client's cumulative totals from
+        // being counted again on every later fetch.
+        let telemetry = client.take_telemetry();
+        self.checkin(client, telemetry);
+        outcome
+    }
+}
+
+fn pool_error(message: &str) -> DownloadError {
+    DownloadError::SourcePermanent(message.to_owned())
+}
+
+/// Fetches chunks through CDN clients and hands the **encoded** payloads a download engine decodes.
 ///
 /// The download engine owns decoding - its `ChunkSource` contract is "a source of encoded payloads", and it
 /// applies the manifest's compressed size, the payload's own compression magic, and the decompressed checksum
@@ -15,15 +169,31 @@ use std::sync::Mutex;
 /// before a byte was written; a device reading reported it as `content corrupted: encoded size is 46356,
 /// expected 46416` - the decoded length beside the encoded one.
 pub struct EncodedCdnSource<H, T, A> {
-    client: Mutex<CdnClient<H, T, A>>,
+    pool: CdnClientPool<CdnClient<H, T, A>>,
 }
 
 impl<H, T, A> EncodedCdnSource<H, T, A> {
-    /// Wraps a client.
-    pub const fn new(client: CdnClient<H, T, A>) -> Self {
+    /// Wraps a built client and the builder that replaces it when the pool needs another.
+    pub fn new(first: CdnClient<H, T, A>, builder: CdnClientBuilder<H, T, A>) -> Self {
         Self {
-            client: Mutex::new(client),
+            pool: CdnClientPool::new(first, builder),
         }
+    }
+
+    /// Wraps a built client with an explicit ceiling on live clients.
+    pub fn with_budget(
+        first: CdnClient<H, T, A>,
+        builder: CdnClientBuilder<H, T, A>,
+        budget: usize,
+    ) -> Self {
+        Self {
+            pool: CdnClientPool::with_budget(first, builder, budget),
+        }
+    }
+
+    /// The telemetry of every client this source has used.
+    pub fn telemetry(&self) -> CdnTelemetry {
+        self.pool.telemetry()
     }
 }
 
@@ -34,13 +204,7 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        let mut client = self
-            .client
-            .lock()
-            .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
-        client
-            .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(source_failure)
+        self.pool.fetch(chunk)
     }
 }
 
@@ -59,24 +223,47 @@ fn source_failure(error: sc_cdn::CdnError) -> DownloadError {
     }
 }
 
-/// Fetches chunks through a CDN client and hands back decoded payloads.
+/// Fetches chunks through CDN clients and hands back decoded payloads.
 ///
 /// A streaming reader validates a chunk against the checksum the manifest states, and that checksum covers
 /// the **decompressed** payload, so the source has to decode before returning: fetch, decrypt, decompress
-/// by the payload's own magic, and verify against the manifest's checksum. The client is behind a mutex
-/// because this boundary is shared, which serializes fetches and is the honest cost of that sharing.
+/// by the payload's own magic, and verify against the manifest's checksum. The fetch itself runs on a pooled
+/// client, and the client goes back to the pool before the decode, so decoding one chunk overlaps the fetch of
+/// the next instead of holding the only client while it runs.
 pub struct DecodingCdnSource<H, T, A> {
-    client: Mutex<CdnClient<H, T, A>>,
+    pool: CdnClientPool<CdnClient<H, T, A>>,
     depot_key: [u8; 32],
 }
 
 impl<H, T, A> DecodingCdnSource<H, T, A> {
-    /// Wraps a client and the granted Depot key.
-    pub const fn new(client: CdnClient<H, T, A>, depot_key: [u8; 32]) -> Self {
+    /// Wraps a built client, the granted Depot key, and the builder that replaces the client.
+    pub fn new(
+        first: CdnClient<H, T, A>,
+        depot_key: [u8; 32],
+        builder: CdnClientBuilder<H, T, A>,
+    ) -> Self {
         Self {
-            client: Mutex::new(client),
+            pool: CdnClientPool::new(first, builder),
             depot_key,
         }
+    }
+
+    /// Wraps a built client with an explicit ceiling on live clients.
+    pub fn with_budget(
+        first: CdnClient<H, T, A>,
+        depot_key: [u8; 32],
+        builder: CdnClientBuilder<H, T, A>,
+        budget: usize,
+    ) -> Self {
+        Self {
+            pool: CdnClientPool::with_budget(first, builder, budget),
+            depot_key,
+        }
+    }
+
+    /// The telemetry of every client this source has used.
+    pub fn telemetry(&self) -> CdnTelemetry {
+        self.pool.telemetry()
     }
 }
 
@@ -100,13 +287,7 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        let mut client = self
-            .client
-            .lock()
-            .map_err(|_| DownloadError::Source("chunk source lock is poisoned".to_owned()))?;
-        let payload = client
-            .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(source_failure)?;
+        let payload = self.pool.fetch(chunk)?;
         decode_payload(&payload, chunk, &self.depot_key)
     }
 }
@@ -136,6 +317,8 @@ fn decode_payload(
 mod tests {
     use super::*;
     use sc_types::{ChunkCompression, ChunkId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn chunk_of(checksum: u32) -> ManifestChunk {
         ManifestChunk {
@@ -156,5 +339,98 @@ mod tests {
             .expect_err("a payload that does not decode must fail");
         assert_eq!(error.code(), sc_types::ErrorCode::ContentCorrupted);
         assert!(!error.sdk_error().is_retryable());
+    }
+
+    /// The pool's own client stand-in: an identity and the counters a real client would have gathered.
+    struct FakeClient {
+        id: usize,
+        telemetry: CdnTelemetry,
+    }
+
+    /// What the real pool does with a client as it comes back: drain its counters, then hand them to checkin.
+    fn release(pool: &CdnClientPool<FakeClient>, mut client: FakeClient) {
+        let telemetry = std::mem::take(&mut client.telemetry);
+        pool.checkin(client, telemetry);
+    }
+
+    fn counting_pool(budget: usize) -> (Arc<CdnClientPool<FakeClient>>, Arc<AtomicUsize>) {
+        let built = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&built);
+        let pool = CdnClientPool::with_budget(
+            FakeClient {
+                id: 0,
+                telemetry: CdnTelemetry::default(),
+            },
+            Box::new(move || {
+                let id = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(FakeClient {
+                    id,
+                    telemetry: CdnTelemetry::default(),
+                })
+            }),
+            budget,
+        );
+        (Arc::new(pool), built)
+    }
+
+    /// Returning a client makes it the next one handed out, so a run does not rebuild a client per chunk and
+    /// does not lose the per-client state that must not be duplicated.
+    #[test]
+    fn a_returned_client_is_the_next_one_handed_out() {
+        let (pool, built) = counting_pool(1);
+        let first = pool.checkout().expect("the seeded client is available");
+        assert_eq!(first.id, 0, "the built client is the first one handed out");
+        release(&pool, first);
+        let second = pool.checkout().expect("the returned client is available");
+        assert_eq!(second.id, 0, "the same client comes back");
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            0,
+            "reuse must not build another client"
+        );
+    }
+
+    /// Counters gathered on a client are folded into the pool when it comes back, so the pool's total describes
+    /// every fetch rather than the last one.
+    #[test]
+    fn a_returned_clients_telemetry_is_folded_into_the_pool_total() {
+        let (pool, _built) = counting_pool(1);
+        for attempts in 1..=3_u64 {
+            let mut client = pool.checkout().expect("the seeded client is available");
+            client.telemetry.attempts = attempts;
+            release(&pool, client);
+        }
+        assert_eq!(
+            pool.telemetry().attempts,
+            6,
+            "1 + 2 + 3 attempts must all be counted"
+        );
+    }
+
+    /// A fetch that arrives with the budget spent waits for a client instead of opening one, and the wait ends
+    /// when the checked-out client comes back.
+    #[test]
+    fn a_fetch_beyond_the_budget_waits_for_a_client_to_return() {
+        let (pool, _built) = counting_pool(1);
+        let held = pool.checkout().expect("the seeded client is available");
+        let waiter = Arc::clone(&pool);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let client = waiter.checkout();
+            let _ = sender.send(client.is_ok());
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a checkout without budget must wait rather than build past the ceiling"
+        );
+        release(&pool, held);
+        assert_eq!(
+            receiver.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "returning a client must release the waiting checkout"
+        );
+        handle.join().expect("the waiting thread must finish");
     }
 }

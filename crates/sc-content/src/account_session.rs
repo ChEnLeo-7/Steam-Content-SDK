@@ -2081,11 +2081,43 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                 http,
                                                 OperatorTrustProfile,
                                                 sc_cdn::NoAuthorizationRefresh,
-                                                stream_access,
-                                                stream_config,
+                                                stream_access.clone(),
+                                                stream_config.clone(),
                                             ) {
+                                                // The same inputs rebuild a client if the pool ever needs a
+                                                // second one; this probe reads one bounded range, so it in
+                                                // practice stays on the client built here.
+                                                let stream_roots = bundle.clone();
+                                                let builder: crate::cdn_chunk_source::CdnClientBuilder<
+                                                    sc_cdn::TlsHttpClient,
+                                                    OperatorTrustProfile,
+                                                    sc_cdn::NoAuthorizationRefresh,
+                                                > = Box::new(move || {
+                                                    let http = sc_cdn::TlsHttpClient::from_pem_bundle(
+                                                        stream_roots.as_slice(),
+                                                        sc_cdn::TlsHttpClientConfig::default(),
+                                                    )
+                                                    .map_err(|_| {
+                                                        sc_download::DownloadError::SourcePermanent(
+                                                            "the trust bundle is not usable".to_owned(),
+                                                        )
+                                                    })?;
+                                                    sc_cdn::CdnClient::new(
+                                                        http,
+                                                        OperatorTrustProfile,
+                                                        sc_cdn::NoAuthorizationRefresh,
+                                                        stream_access.clone(),
+                                                        stream_config.clone(),
+                                                    )
+                                                    .map_err(|_| {
+                                                        sc_download::DownloadError::SourcePermanent(
+                                                            "the CDN client could not be built"
+                                                                .to_owned(),
+                                                        )
+                                                    })
+                                                });
                                                 let source = crate::DecodingCdnSource::new(
-                                                    client, depot_key,
+                                                    client, depot_key, builder,
                                                 );
                                                 let wanted = file.size.min(PROBE_STREAM_BYTES);
                                                 if let Ok(mut stream) = sc_stream::RangeStream::new(

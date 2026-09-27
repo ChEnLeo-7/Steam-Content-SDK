@@ -417,8 +417,10 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
     fn open(&self, target: &ContentTarget) -> Result<Box<dyn ChunkSource + Send>, SdkError> {
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
+        let trust_roots = self.trust_roots_pem.clone();
+        let proxy = self.proxy.clone();
         let http = sc_cdn::TlsHttpClient::from_pem_bundle(
-            self.trust_roots_pem.as_slice(),
+            trust_roots.as_slice(),
             sc_cdn::TlsHttpClientConfig::default(),
         )
         .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?;
@@ -428,11 +430,11 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             manifest_id: identity.manifest_id,
             depot_key,
             manifest_request_code,
-            candidates,
-            candidate_authorizations: authorizations,
+            candidates: candidates.to_vec(),
+            candidate_authorizations: authorizations.to_vec(),
         };
         let config = sc_cdn::CdnConfig {
-            proxy: match &self.proxy {
+            proxy: match &proxy {
                 Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                     host: host.clone(),
                     port: *port,
@@ -448,8 +450,8 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             http,
             crate::account_session::OperatorTrustProfile,
             sc_cdn::NoAuthorizationRefresh,
-            access,
-            config,
+            access.clone(),
+            config.clone(),
         )
         .map_err(|_| {
             SdkError::new(
@@ -457,15 +459,41 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
                 "the CDN client could not be built",
             )
         })?;
+        // One client is built here so a bad trust bundle or configuration still fails at open time, and the same
+        // inputs rebuild a client when the pool finds its budget spent: a chunk source that shared one client
+        // serialized every fetch, which turned the engine's configured concurrency into a single connection.
+        let builder: crate::cdn_chunk_source::CdnClientBuilder<
+            sc_cdn::TlsHttpClient,
+            crate::account_session::OperatorTrustProfile,
+            sc_cdn::NoAuthorizationRefresh,
+        > = Box::new(move || {
+            let http = sc_cdn::TlsHttpClient::from_pem_bundle(
+                trust_roots.as_slice(),
+                sc_cdn::TlsHttpClientConfig::default(),
+            )
+            .map_err(|_| {
+                DownloadError::SourcePermanent("the trust bundle is not usable".to_owned())
+            })?;
+            sc_cdn::CdnClient::new(
+                http,
+                crate::account_session::OperatorTrustProfile,
+                sc_cdn::NoAuthorizationRefresh,
+                access.clone(),
+                config.clone(),
+            )
+            .map_err(|_| {
+                DownloadError::SourcePermanent("the CDN client could not be built".to_owned())
+            })
+        });
         // Which payload the source hands back is the only difference between the two arms: the download engine
         // decodes what it fetches, and a streaming reader needs the decoded bytes because the manifest's
         // checksum covers them.
         if self.decoding {
             return Ok(Box::new(crate::cdn_chunk_source::DecodingCdnSource::new(
-                client, depot_key,
+                client, depot_key, builder,
             )));
         }
-        let source = crate::cdn_chunk_source::EncodedCdnSource::new(client);
+        let source = crate::cdn_chunk_source::EncodedCdnSource::new(client, builder);
         Ok(Box::new(source))
     }
 }

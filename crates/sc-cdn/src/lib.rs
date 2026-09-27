@@ -973,6 +973,15 @@ impl<H, T, A> CdnClient<H, T, A> {
         &self.telemetry
     }
 
+    /// Drains the accumulated telemetry, leaving zeroed counters behind.
+    ///
+    /// A pool that reuses one client for many fetches needs the counters *since the last time it looked*: reading
+    /// them repeatedly with [`CdnClient::telemetry`] would count the same earlier requests once per fetch, and a
+    /// drained client starts the next interval from zero.
+    pub fn take_telemetry(&mut self) -> CdnTelemetry {
+        std::mem::take(&mut self.telemetry)
+    }
+
     /// Returns active load for a sanitized candidate identifier.
     pub fn candidate_active_requests(&self, id: &str) -> Option<u64> {
         self.candidates

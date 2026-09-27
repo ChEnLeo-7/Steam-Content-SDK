@@ -3938,3 +3938,37 @@ content-type refusal went from 6 to 0 on the identical discover scenario (Androi
 `docs/development-log.md`, entry 2026-09-27 (16)).
 
 
+
+
+**§CD5x - the CDN chunk path stopped serializing itself (2026-09-27).** A code audit of the download chain
+found that `EncodedCdnSource` and `DecodingCdnSource` each held exactly one `CdnClient` behind a `Mutex` and
+took that lock for the whole of `fetch_chunk` (`crates/sc-content/src/cdn_chunk_source.rs:17-44` before this
+change). Every chunk fetch in a run therefore queued on one lock, so the engine's configured
+`chunk_concurrency` (the application sets 24) decided only how many threads waited: one chunk moved at a time,
+bandwidth was pinned near a single connection, and one stalled TLS read stopped the whole item. The per-client
+state that must *not* be duplicated - the candidate order learned from failovers and the plaintext exclusions -
+is why the lock was there, so the fix keeps that state and removes the serialization instead of dropping the
+sharing.
+
+What landed:
+
+- `crates/sc-cdn/src/lib.rs`: `CdnClient::take_telemetry` (`:976`) drains a client's counters. A pool that
+  reuses one client for many fetches has to read the interval since it last looked; reading cumulative counters
+  once per fetch would count every earlier request again. `CdnTelemetry::merge` (`:818`, added in `fb84aae`)
+  folds one drained interval into the pool's total.
+- `crates/sc-content/src/cdn_chunk_source.rs`: `CdnClientPool` holds at most `MAX_LIVE_CLIENTS = 8` clients,
+  hands an idle one back out before building another, and parks a fetch on a `Condvar` when the budget is spent
+  rather than opening an unbounded number of sockets. `EncodedCdnSource`/`DecodingCdnSource` now take the built
+  client plus a `CdnClientBuilder` closure; the eager client keeps a bad trust bundle an **open-time** failure,
+  and the closure rebuilds a client from the same inputs only when the pool needs a ninth. The decoding source
+  returns its client to the pool *before* decoding, so a decode now overlaps the next fetch instead of holding
+  the only client.
+- Construction sites: `crates/sc-content/src/session_download.rs:417-500` (the download engine's source) and
+  `crates/sc-content/src/account_session.rs:2080-2135` (the bounded-range streaming probe).
+
+Verification: `./scripts/check.sh` exit 0, **762 passed / 0 failed** (759 before; the three new tests are the
+pool's reuse, the drained-telemetry total, and a checkout that must wait for a returned client instead of
+building past the ceiling). No device reading yet: this is an SDK-side change with no ABI surface, and the
+Android preview AAR that carries it has not been built. Remaining in the same audit: the wave spawn/join
+barrier in `crates/sc-download/src/lib.rs:1254-1303` (S2), decoding after the join instead of inside the
+worker (S3), per-wave thread churn (S4), and the application copy that promises "单项目分块并发" (A1).
