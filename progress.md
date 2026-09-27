@@ -4075,3 +4075,35 @@ reverted:
 
 Verification: `./scripts/check.sh` exit 0, **767 passed / 0 failed**. Still no device reading: both halves need
 preview AAR 0.1.62 and an application build.
+
+
+**§CD5ab - one dropped connection no longer fails the run (2026-09-27).** The device download in §CD5z's
+follow-up run ended with
+
+```
+18:43:55.266 E/WallHubDownload: java.lang.IllegalStateException: Steam Content SDK download failed (network):
+                 chunk source refused the request: CDN candidate cdn-2-https transport failed: InvalidResponse
+```
+
+after roughly 43 seconds of progress callbacks. That is the *designed* outcome of a transient source failure:
+`source_failure` classifies it as retryable, the engine returns it, and the host is expected to retry - and the
+retry resumes from the durable prefix (`retryable_cdn_source_failure_resumes_after_the_durable_prefix`). What it
+means in practice, though, is that a single DNS or TLS hiccup on one connection ends the download and asks the
+person watching to press retry. The CDN client has already walked every candidate it has by the time the engine
+sees the error, so one more pass is exactly what the transient class is worth.
+
+The engine now retries a chunk whose source reports [`DownloadError::Source`] up to
+`TRANSIENT_FETCH_ATTEMPTS = 3` attempts, counting each extra attempt in `telemetry.retry_count` and re-checking
+cancel and pause between attempts. A permanent failure, a decode failure, or a cancellation is returned as it is.
+`a_transient_source_failure_is_retried_within_the_run` pins the absorption, and
+`a_permanent_source_failure_is_not_retried` pins the one attempt a permanent answer gets. The existing resume
+test now uses a failure that outlives the bound (`CdnTransientFailureSource { remaining: TRANSIENT_FETCH_ATTEMPTS }`),
+because its subject is the *host's* retry resuming from the durable prefix, and that contract only starts once the
+in-run attempts are spent.
+
+One observation that fell out of writing those tests: `Source` and `SourcePermanent` both map to
+`ErrorCode::CdnUnavailable`, and `sdk_error()` builds the value from the code alone, so **the host sees the same
+family and the same retry advice for both**. The split is therefore engine-internal - which is what makes the new
+retry possible - but a host cannot tell a permanent CDN refusal from a transient one. Left as it is and recorded
+rather than changed: giving the host that distinction is an ABI-visible decision that belongs in an ADR.
+

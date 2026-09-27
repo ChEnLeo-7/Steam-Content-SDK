@@ -35,6 +35,16 @@ pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How many attempts one chunk gets while its source reports a *transient* failure.
+///
+/// A dropped socket, a timeout, or a DNS or TLS hiccup is what [`DownloadError::Source`] means, and by the time
+/// the engine sees it the CDN client has already walked every candidate it has. Retrying here is what keeps one
+/// bad connection from failing a whole run and pushing the recovery onto the person watching it; the bound is
+/// what keeps a genuinely dead link from looping, and what leaves the host's own retry meaningful: a failure
+/// that survives these attempts still ends the run as retryable, and the next run resumes from the durable
+/// prefix rather than from nothing.
+const TRANSIENT_FETCH_ATTEMPTS: u32 = 3;
+
 /// A location within a manifest file.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChunkKey {
@@ -832,9 +842,32 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 chunk.uncompressed_size,
                 self.config.budgets.max_write_buffer_bytes,
             )?;
-            let fetched = telemetry
-                .network
-                .observe(&self.clock, || provider.fetch(*key, chunk))?;
+            let mut attempt = 1_u32;
+            let fetched = loop {
+                let outcome = telemetry
+                    .network
+                    .observe(&self.clock, || provider.fetch(*key, chunk));
+                match outcome {
+                    Ok(fetched) => break fetched,
+                    Err(error)
+                        if attempt < TRANSIENT_FETCH_ATTEMPTS
+                            && matches!(error, DownloadError::Source(_)) =>
+                    {
+                        // A transient failure is the one class a fresh pass can change, and the retry is
+                        // counted where a host reads retry traffic. A permanent failure, a decode failure, or
+                        // a cancellation is returned as it is: repeating it would only waste the link.
+                        attempt += 1;
+                        telemetry.retry_count = checked_add(telemetry.retry_count, 1)?;
+                        if control.is_cancelled() {
+                            return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
+                        }
+                        if control.is_paused() {
+                            return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
             telemetry.duplicate_bytes =
                 checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
@@ -2821,18 +2854,38 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct CdnFailureOnceSource {
+    /// Fails one chunk transiently a bounded number of times, then serves it.
+    struct CdnTransientFailureSource {
         source: InMemoryChunkSource,
         failure_id: ChunkId,
-        failed: bool,
+        remaining: u32,
     }
 
-    impl ChunkSource for CdnFailureOnceSource {
+    impl ChunkSource for CdnTransientFailureSource {
         fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-            if chunk.id == self.failure_id && !self.failed {
-                self.failed = true;
+            if chunk.id == self.failure_id && self.remaining > 0 {
+                self.remaining -= 1;
                 return Err(DownloadError::Source(
                     "synthetic retryable CDN failure".to_owned(),
+                ));
+            }
+            self.source.fetch(chunk)
+        }
+    }
+
+    /// Fails one chunk permanently, which must never be retried.
+    struct CdnPermanentFailureSource {
+        source: InMemoryChunkSource,
+        failure_id: ChunkId,
+        fetches: u64,
+    }
+
+    impl ChunkSource for CdnPermanentFailureSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            if chunk.id == self.failure_id {
+                self.fetches = self.fetches.saturating_add(1);
+                return Err(DownloadError::SourcePermanent(
+                    "synthetic permanent CDN failure".to_owned(),
                 ));
             }
             self.source.fetch(chunk)
@@ -3312,6 +3365,60 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// A transient source failure is absorbed inside the run instead of failing it.
+    ///
+    /// A dropped connection used to end the whole download and make the person watching press retry; the CDN
+    /// client has already walked its candidates by then, so one more pass from the engine is what a transient
+    /// class is worth. The attempt is reported as retry traffic.
+    #[test]
+    fn a_transient_source_failure_is_retried_within_the_run() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let mut source = CdnTransientFailureSource {
+            source,
+            failure_id: ChunkId::from_bytes([2; 20]),
+            remaining: 1,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let result = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap();
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(result.telemetry.retry_count, 1);
+        assert!(!request.checkpoint_path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A permanent failure is not retried: the service already answered.
+    #[test]
+    fn a_permanent_source_failure_is_not_retried() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let mut source = CdnPermanentFailureSource {
+            source,
+            failure_id: ChunkId::from_bytes([2; 20]),
+            fetches: 0,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let error = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap_err();
+
+        assert_eq!(source.fetches, 1, "a permanent failure is attempted once");
+        // The host sees the same family for both source failures - `Source` and `SourcePermanent` share
+        // `CdnUnavailable` and therefore the same retry advice - so the split is what the *engine* decides with,
+        // which is exactly what this test pins: a permanent answer is not asked again inside the run.
+        assert_eq!(error.code(), ErrorCode::CdnUnavailable);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn retryable_cdn_source_failure_resumes_after_the_durable_prefix() {
         let root = root();
@@ -3319,10 +3426,11 @@ mod tests {
         let (manifest, source) = fixture();
         let request = request(&root, manifest);
         let failed_id = ChunkId::from_bytes([2; 20]);
-        let mut source = CdnFailureOnceSource {
+        // More failures than one run retries: the run has to end retryably so the host's retry can resume.
+        let mut source = CdnTransientFailureSource {
             source,
             failure_id: failed_id,
-            failed: false,
+            remaining: TRANSIENT_FETCH_ATTEMPTS,
         };
         let engine = DownloadEngine::new(storage, DownloadConfig::default());
 
