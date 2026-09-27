@@ -130,11 +130,20 @@ impl DownloadLayout for DepotDirectoryLayout {
         )
     }
 
+    /// The journal is keyed by the whole content identity, the manifest included.
+    ///
+    /// Its own records are manifest-bound: the header carries the app, the depot, and the manifest, and a
+    /// record that disagrees is refused rather than replayed. Keying the path by app and depot alone made
+    /// every item of one application share a journal - a Workshop item resolves to its consumer app's depot,
+    /// so every Wallpaper Engine item is `app 431960 depot 431960` - and the second item of an app opened the
+    /// first item's journal and failed every attempt with `checkpoint identity mismatch`. A manifest-bound
+    /// path also lets two items of the same depot download at the same time without sharing resume state.
     fn checkpoint_path(&self, content: ContentId) -> PathBuf {
         self.root.join(format!(
-            "{}-{}.journal",
+            "{}-{}-{}.journal",
             u64::from(content.app_id),
-            u64::from(content.depot_id)
+            u64::from(content.depot_id),
+            u64::from(content.manifest_id)
         ))
     }
 }
@@ -498,6 +507,35 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two Workshop items of one application are the same app and depot with different manifests, so a journal
+    /// keyed by app and depot alone is one journal for two different downloads. The path has to carry the
+    /// manifest: that mismatch is what a device reported as `Steam Content SDK download failed (storage):
+    /// checkpoint identity mismatch` on the second item of `app 431960 depot 431960`.
+    #[test]
+    fn a_journal_path_is_per_manifest_not_per_depot() {
+        let layout = DepotDirectoryLayout::new("/tmp/sc-layout");
+        let first = ContentId::new(
+            AppId::new(431_960),
+            DepotId::new(431_960),
+            ManifestId::new(1),
+        );
+        let second = ContentId::new(
+            AppId::new(431_960),
+            DepotId::new(431_960),
+            ManifestId::new(2),
+        );
+        assert_ne!(
+            layout.checkpoint_path(first),
+            layout.checkpoint_path(second),
+            "two items of one depot must not share a journal"
+        );
+        assert_eq!(
+            layout.checkpoint_path(first),
+            layout.checkpoint_path(first),
+            "the same content must keep its own journal so a resume can find it"
+        );
+    }
     /// One trust bundle, two arms: the download factory hands out encoded payloads and the streaming one
     /// decoded, which is the single difference between them.
     #[test]
@@ -946,9 +984,11 @@ mod tests {
         let content = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
         assert_eq!(layout.storage_root(content), PathBuf::from("/tmp/wallhub"));
         assert_eq!(layout.destination(content), "7-8");
+        // The journal carries the manifest, unlike the destination: one depot directory can hold several
+        // manifests (every Workshop item of an application is one depot), but a journal belongs to exactly one.
         assert_eq!(
             layout.checkpoint_path(content),
-            PathBuf::from("/tmp/wallhub/7-8.journal")
+            PathBuf::from("/tmp/wallhub/7-8-9.journal")
         );
     }
 

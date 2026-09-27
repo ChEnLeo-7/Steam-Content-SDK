@@ -4017,3 +4017,29 @@ against the previous wiring: `composition::tests::a_composed_download_really_fet
 `tests::a_chunk_behind_the_requested_one_does_not_gate_it` (`crates/sc-download/src/lib.rs:2363`, the chunk in
 front must be served while the one behind it is still gated). **No device reading yet**: the whole change is
 inside the SDK, so it reaches the application only through a new preview AAR, and no build was requested.
+
+
+**§CD5z - a second Workshop item could never download (2026-09-27).** A device log from the installed 0.1.60
+build (`09-27 17:37:33.711` and again at `17:37:37.989`, tag `WallHubDownload`) reports
+`java.lang.IllegalStateException: Steam Content SDK download failed (storage): checkpoint identity mismatch`
+on every attempt at Workshop item `3779168864`, whose own resolution line names the content identity:
+`download served by=steam-content-sdk app=431960 depot=431960`. A Workshop item resolves to its consumer
+app's depot, so **every** item of an application shares one app and one depot, and
+`DepotDirectoryLayout::checkpoint_path` keyed the journal by exactly those two numbers
+(`crates/sc-content/src/session_download.rs:127-133` before this change): `<root>/431960-431960.journal` for
+all of them. The journal's own records are manifest-bound - `CheckpointJournal::replay` refuses a header whose
+`(app, depot, manifest)` disagrees with the run (`crates/sc-storage/src/lib.rs:1194-1200`) - so the second
+item of an app opened the first item's journal and failed, and every retry failed identically because nothing
+on the mismatch path ever removed the file. One download per application was the real ceiling, independent of
+the concurrency settings.
+
+The fix keys the journal by the whole content identity, the manifest included
+(`crates/sc-content/src/session_download.rs`): two items of one depot now get their own journals and can
+download at the same time without sharing resume state, re-running the same item still finds its own journal,
+and an item whose manifest was updated starts clean instead of meeting a stale journal. The destination stays
+per depot, which is what the layout documents; the journal cannot, because a depot holds several manifests.
+`a_journal_path_is_per_manifest_not_per_depot` is the regression test, and
+`the_layout_keeps_every_depot_in_its_own_directory` now asserts the manifest-bearing name.
+
+Verification: `./scripts/check.sh` exit 0, **765 passed / 0 failed**. No device reading of the fix yet: it
+needs a preview AAR (0.1.62) and an application build, neither of which has been requested.
