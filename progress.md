@@ -3891,3 +3891,19 @@ connection is kept alive past the old 92-second death, and (b) that a killed lin
 instead of leaving `phase_signed_in` over a dead socket. Until that reading exists, this is a fix point, not a
 fix.
 
+**Built and installed, still not driven (2026-09-27).** The worker published **AAR 0.1.59**
+(`sha256=9dec83d8fa4d0bf6d0f00a586bf4f1542c24bc8dc2d204e95f558ea4aa421253`) with its own conformance reporting
+`SC_WIN_ABI_LAYOUT=OK`, `SC_WIN_ABI_SYMBOLS=OK count=84`, `SC_WIN_SDK_CHECK=OK`, `SC_WIN_PARTIAL=none`,
+`SC_WIN_RESULT=OK`, so the additive ABI is confirmed by a second toolchain. The Android release build at
+`e113516` carries it (`lib/arm64-v8a/libsc_content_ffi.so` = `883b0cb53d79de1ee5052399a0351726c2c02bc671448644b37f4a29e6391751`,
+byte-identical to the AAR's), and the AAR really exposes the calls (`SteamSession.maintain/pump/reconnect`,
+`NativeBindings.sessionMaintain/sessionPump/sessionReconnect`). **The defect is nevertheless unchanged on that
+build**, exactly as predicted: only the six startup session lines appear, `phase_signed_in` at `10:10:49.355`
+with nothing after it, and the first `temporarily_unavailable` at `10:12:18.211` - 89 seconds later, then 26
+refusals. The application does not call the new entry points yet, so no heartbeat is sent and a closed link
+still publishes nothing. The reading this section owes therefore needs one more application change - the host
+side of ADR 0035 - before it can be taken. The same device run did verify the other fix in that build: the
+content-type refusal went from 6 to 0 on the identical discover scenario (Android
+`docs/development-log.md`, entry 2026-09-27 (16)).
+
+
