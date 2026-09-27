@@ -1680,6 +1680,39 @@ Java_io_steamcontent_sdk_NativeBindings_sessionReconnect(JNIEnv* env, jobject in
   return result;
 }
 
+/* Every confirmation the pending logon challenge allows, as a bitmask; 0 means none is pending. The set is
+   the service's answer for the account, so the caller offers exactly these. */
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionGuardChoices(JNIEnv* env, jobject instance,
+                                                             jlong session) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return 0;
+  }
+  uint64_t choices = 0;
+  sc_status status = sc_session_guard_choices((sc_session_handle)session, &choices);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)choices;
+}
+
+/* Selects which of the reported confirmations this logon uses. The session publishes its challenge again
+   with the selection, so the caller re-renders from what it asked for. */
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_sessionChooseGuard(JNIEnv* env, jobject instance, jlong session,
+                                                            jint choice) {
+  (void)instance;
+  if (session <= 0) {
+    throw_argument(env, "session handle must be positive");
+    return;
+  }
+  sc_status status = sc_session_choose_guard((sc_session_handle)session, (uint32_t)choice);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_sessionLastError(JNIEnv* env, jobject instance,
                                                           jlong session) {

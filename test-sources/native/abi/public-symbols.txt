@@ -83,3 +83,5 @@ sc_player_playtime_read
 sc_session_maintain
 sc_session_pump
 sc_session_reconnect
+sc_session_guard_choices
+sc_session_choose_guard

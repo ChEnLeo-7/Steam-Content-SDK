@@ -35,7 +35,7 @@ use sc_runtime::{CapabilityReport as RuntimeCapabilityReport, Engine};
 pub use sc_session::{
     AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
     ConnectionState, HeartbeatDecision, PendingFailure, SecretText, ServiceCapability,
-    SessionError, SessionEvent,
+    SessionError, SessionEvent, SteamGuardChoice,
 };
 pub use sc_types::{
     AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, WorkshopId,
@@ -1277,6 +1277,29 @@ pub trait SessionProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SessionError>>;
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>>;
 
+    /// Every confirmation the provider's pending challenge may be answered with.
+    ///
+    /// The default reports none, so a provider with no pending challenge - or one that predates this
+    /// question - answers an empty set rather than inventing one.
+    fn guard_choices<'a>(&'a self) -> BoxFuture<'a, Vec<SteamGuardChoice>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Selects another confirmation for the pending challenge.
+    ///
+    /// The default reports an unsupported operation. An implementation must only accept a choice it reported
+    /// from [`SessionProvider::guard_choices`].
+    fn choose_guard<'a>(
+        &'a self,
+        _choice: SteamGuardChoice,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async {
+            Err(SessionError::UnsupportedSchema {
+                capability: ServiceCapability("guard_choice".to_owned()),
+            })
+        })
+    }
+
     /// Re-establishes the physical connection and session after a connection loss.
     ///
     /// The default reports an unsupported operation. An implementation must abandon pending request
@@ -1697,6 +1720,33 @@ impl Session {
         })?;
         provider
             .respond_to_challenge(response)
+            .await
+            .map_err(ContentError::Session)
+    }
+
+    /// Every confirmation the pending challenge may be answered with, empty when none is pending.
+    ///
+    /// A host offers these so the account holder can pick how to confirm: an approval in the Steam mobile app,
+    /// a code from the mobile authenticator, or a code Steam emailed. The provider selects one of them itself
+    /// when the challenge is published.
+    pub async fn guard_choices(&self) -> Result<Vec<SteamGuardChoice>, ContentError> {
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session guard choices", Capability::SessionControlPlane)
+        })?;
+        Ok(provider.guard_choices().await)
+    }
+
+    /// Selects another confirmation for the pending challenge.
+    ///
+    /// Only a choice [`Session::guard_choices`] reported is accepted; the provider publishes the challenge
+    /// again so a host re-renders from what it selected.
+    pub async fn choose_guard(&self, choice: SteamGuardChoice) -> Result<(), ContentError> {
+        self.require(SessionCapability::ChallengeResponse, "session guard choice")?;
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            ContentError::unsupported("session guard choice", Capability::SessionControlPlane)
+        })?;
+        provider
+            .choose_guard(choice)
             .await
             .map_err(ContentError::Session)
     }

@@ -13,7 +13,7 @@ use sc_content::{
     AccountPasswordProvider, AuthenticationChallenge, AutoReconnectPolicy, BoxFuture,
     ChallengeResponse, ConnectionState, ContentError, LoginRequest, SecretText, Session,
     SessionCapability, SessionCapabilityReport, SessionError, SessionEvent, SessionMaintenance,
-    SessionPump,
+    SessionPump, SteamGuardChoice,
 };
 use sc_runtime::EventReceiver;
 use sc_types::ErrorCode;
@@ -85,6 +85,48 @@ pub mod session_maintenance_step {
 pub mod session_pump_outcome {
     pub const IDLE: u32 = 0;
     pub const READ: u32 = 1;
+}
+
+/// How a pending logon challenge may be confirmed. Appended, never renumbered.
+///
+/// The ordinals are what `sc_session_choose_guard` takes; the bits are what `sc_session_guard_choices`
+/// reports. Both name the same three things, and they are genuinely different flows rather than three
+/// spellings of one: an emailed code, a code from the mobile authenticator, and an approval tapped in the
+/// Steam mobile app.
+pub mod session_guard_choice {
+    /// A code Steam emailed to the account's address.
+    pub const EMAIL_CODE: u32 = 1;
+    /// A code from the account's Steam Guard mobile authenticator.
+    pub const DEVICE_CODE: u32 = 2;
+    /// An approval tapped in the Steam mobile app.
+    pub const DEVICE_CONFIRMATION: u32 = 3;
+
+    pub const EMAIL_CODE_BIT: u64 = 1 << 0;
+    pub const DEVICE_CODE_BIT: u64 = 1 << 1;
+    pub const DEVICE_CONFIRMATION_BIT: u64 = 1 << 2;
+}
+
+fn guard_choice_bit(choice: SteamGuardChoice) -> u64 {
+    match choice {
+        SteamGuardChoice::EmailCode => session_guard_choice::EMAIL_CODE_BIT,
+        SteamGuardChoice::DeviceCode => session_guard_choice::DEVICE_CODE_BIT,
+        SteamGuardChoice::DeviceConfirmation => session_guard_choice::DEVICE_CONFIRMATION_BIT,
+    }
+}
+
+fn guard_choice_mask(choices: &[SteamGuardChoice]) -> u64 {
+    choices
+        .iter()
+        .fold(0_u64, |mask, choice| mask | guard_choice_bit(*choice))
+}
+
+fn guard_choice_for_ordinal(ordinal: u32) -> Option<SteamGuardChoice> {
+    match ordinal {
+        session_guard_choice::EMAIL_CODE => Some(SteamGuardChoice::EmailCode),
+        session_guard_choice::DEVICE_CODE => Some(SteamGuardChoice::DeviceCode),
+        session_guard_choice::DEVICE_CONFIRMATION => Some(SteamGuardChoice::DeviceConfirmation),
+        _ => None,
+    }
 }
 
 /// A versioned per-operation capability report.
@@ -1095,6 +1137,94 @@ pub unsafe extern "C" fn sc_session_refresh_token(
         }
         unsafe { *out_length = bytes.len() };
         ScStatus::Ok
+    })
+}
+
+/// Reports every confirmation the pending logon challenge may be answered with, as a bitmask.
+///
+/// The bits are the `session_guard_choice` ones: an emailed code, a code from the Steam Guard mobile
+/// authenticator, and an approval tapped in the Steam mobile app. Zero means no challenge is pending. The
+/// set is the service's answer for this account, so a host offers exactly these - which is what lets an
+/// account holder whose account allows an approval in the mobile app choose to type a code instead, and the
+/// other way round.
+///
+/// # Safety
+/// `out_mask` must point to writable storage for one mask.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_guard_choices(session: u64, out_mask: *mut u64) -> ScStatus {
+    catch_abi(|| {
+        if out_mask.is_null() {
+            set_error("session guard choices output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.guard_choices().await);
+        });
+        let choices = match receiver.recv() {
+            Ok(Ok(choices)) => choices,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Unsupported;
+            }
+            Err(_) => {
+                set_error("the session did not answer the guard choices");
+                return ScStatus::Internal;
+            }
+        };
+        unsafe { *out_mask = guard_choice_mask(&choices) };
+        ScStatus::Ok
+    })
+}
+
+/// Selects which of the reported confirmations this logon will use.
+///
+/// Only a choice `sc_session_guard_choices` reported is accepted. The session publishes its challenge again
+/// with the selection, so a host re-renders from what it asked for; an account that was being asked for a
+/// code and is switched to a mobile approval - or the reverse - is therefore one call away.
+///
+/// # Safety
+/// The session token is an opaque registry token validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_session_choose_guard(session: u64, choice: u32) -> ScStatus {
+    catch_abi(|| {
+        let Some(choice) = guard_choice_for_ordinal(choice) else {
+            set_error("the guard choice is not email code, device code, or device confirmation");
+            return ScStatus::InvalidArgument;
+        };
+        let entry = match entry_for(session) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let target = Arc::clone(&entry);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = sender.send(target.session.choose_guard(choice).await);
+        });
+        match receiver.recv() {
+            Ok(Ok(())) => ScStatus::Ok,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                ScStatus::Unsupported
+            }
+            Err(_) => {
+                set_error("the session did not answer the guard choice");
+                ScStatus::Internal
+            }
+        }
     })
 }
 

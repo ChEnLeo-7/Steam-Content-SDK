@@ -369,6 +369,32 @@ impl Drop for SecretText {
     }
 }
 
+/// One way Steam will let this logon be confirmed.
+///
+/// The three are genuinely different flows rather than three spellings of one: an emailed code, a code read
+/// out of the account's Steam Guard mobile authenticator, and an approval tapped in the Steam mobile app.
+/// Which of them an account may use is the service's answer, not the client's choice, and an account can allow
+/// several at once - so a host is told the whole set and which one was selected, and may select another.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SteamGuardChoice {
+    /// A code Steam emailed to the account's address.
+    EmailCode,
+    /// A code from the account's Steam Guard mobile authenticator.
+    DeviceCode,
+    /// An approval tapped in the Steam mobile app.
+    DeviceConfirmation,
+}
+
+impl SteamGuardChoice {
+    /// Every choice, in the order a host should offer them: the one that needs nothing read out first.
+    pub const ALL: [Self; 3] = [Self::DeviceConfirmation, Self::DeviceCode, Self::EmailCode];
+
+    /// Whether this choice is confirmed by the account holder entering a code.
+    pub fn is_code(self) -> bool {
+        matches!(self, Self::EmailCode | Self::DeviceCode)
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum AuthenticationChallenge {
     Email {

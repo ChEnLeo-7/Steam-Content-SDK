@@ -1391,6 +1391,26 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
     }
 
     /**
+     * Every confirmation the pending logon challenge may be answered with, as a bitmask of
+     * [SessionGuardChoice] bits; 0 means no challenge is pending.
+     *
+     * The set is the service's answer for this account, so a caller offers exactly these. The provider selects
+     * one itself when it publishes the challenge; this is what lets the account holder pick another, such as
+     * typing a code instead of approving in the mobile app.
+     */
+    fun guardChoices(): Long = NativeBindings.sessionGuardChoices(requireOpen())
+
+    /**
+     * Selects which of [guardChoices] this logon will use.
+     *
+     * The session publishes its challenge again with the selection, so a caller re-renders from what it asked
+     * for. A choice the service did not offer is refused.
+     */
+    fun chooseGuard(choice: Int) {
+        NativeBindings.sessionChooseGuard(requireOpen(), choice)
+    }
+
+    /**
      * Returns the refresh token this session retained after a logon, or null when it has none.
      *
      * A host persists this in its own encrypted store so a later start restores without a password. The value
@@ -1728,6 +1748,23 @@ object SessionPumpOutcome {
     const val READ: Int = 1
 }
 
+/**
+ * How a pending logon challenge may be confirmed, mirroring the C constants.
+ *
+ * These are genuinely different flows: [EMAIL_CODE] is a code Steam emailed, [DEVICE_CODE] is a code from the
+ * Steam Guard mobile authenticator, and [DEVICE_CONFIRMATION] is an approval tapped in the Steam mobile app.
+ * A host offers whichever of them the service allows for the account.
+ */
+object SessionGuardChoice {
+    const val EMAIL_CODE: Int = 1
+    const val DEVICE_CODE: Int = 2
+    const val DEVICE_CONFIRMATION: Int = 3
+
+    const val EMAIL_CODE_BIT: Long = 1L shl 0
+    const val DEVICE_CODE_BIT: Long = 1L shl 1
+    const val DEVICE_CONFIRMATION_BIT: Long = 1L shl 2
+}
+
 /** Session lifecycle states, mirroring the C constants. */
 object SessionState {
     const val DISCONNECTED: Int = 0
@@ -2022,6 +2059,8 @@ internal object NativeBindings {
     @JvmSynthetic external fun sessionMaintain(session: Long, autoReconnect: Boolean): LongArray
     @JvmSynthetic external fun sessionPump(session: Long): LongArray
     @JvmSynthetic external fun sessionReconnect(session: Long): LongArray
+    @JvmSynthetic external fun sessionGuardChoices(session: Long): Long
+    @JvmSynthetic external fun sessionChooseGuard(session: Long, choice: Int)
     @JvmSynthetic external fun sessionRefreshToken(session: Long): ByteArray?
     @JvmSynthetic external fun sessionLastError(session: Long): ByteArray?
     @JvmSynthetic external fun sessionRelease(session: Long)

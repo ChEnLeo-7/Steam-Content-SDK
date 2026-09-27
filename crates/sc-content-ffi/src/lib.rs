@@ -69,9 +69,11 @@ const ABI_MAJOR: u16 = 0;
 // also fills the two interaction rows a live read left unknown), and 28 exports the host-scheduled session
 // maintenance, drain, and reconnect calls the session capability mask already advertised, so a host can keep a
 // connection alive and learn when it has gone (three new symbols and three new output structs; no earlier
-// signature, struct offset, or ordinal changed; ADR 0035). No earlier change in this list altered a signature
-// or ordinal (ADR 0024).
-const ABI_MINOR: u16 = 28;
+// signature, struct offset, or ordinal changed; ADR 0035), and 29 lets a host see every confirmation a logon
+// challenge allows and select one of them, so an account whose owner approves in the Steam mobile app is no
+// longer asked to type a code and an account holder who prefers a code can still ask for one (two new symbols;
+// ADR 0036). No earlier change in this list altered a signature or ordinal (ADR 0024).
+const ABI_MINOR: u16 = 29;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

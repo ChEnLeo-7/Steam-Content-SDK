@@ -3,7 +3,7 @@ use crate::product_info::{read_product_info, ProductInfoError};
 use crate::{
     AutoReconnectPolicy, BoxFuture, LoginRequest, ReconnectOutcome, SessionCapability,
     SessionCapabilityDescriptor, SessionCapabilityReport, SessionMaintenance, SessionProvider,
-    SessionPump,
+    SessionPump, SteamGuardChoice,
 };
 use sc_protocol::{
     encrypt_password, AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError,
@@ -305,7 +305,10 @@ struct PendingAuthentication {
     request_id: Vec<u8>,
     steamid: u64,
     challenge_id: String,
+    /// The confirmation currently selected, which is what a submitted code is validated as.
     code_type: AuthSessionGuardType,
+    /// Every confirmation the service said this account may use, so a host can select another one.
+    allowed: Vec<SteamGuardChoice>,
     interval: Duration,
 }
 
@@ -574,10 +577,8 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             })?;
         let steamid = begin.steamid.unwrap_or(0);
         let interval = bounded_poll_interval(begin.interval);
-        let challenge = begin
-            .allowed_confirmations
-            .iter()
-            .find_map(challenge_for_confirmation);
+        let allowed = allowed_choices(&begin.allowed_confirmations);
+        let challenge = preferred_confirmation(&begin.allowed_confirmations);
         if let Some((challenge, code_type)) = challenge {
             let challenge_id = format!("steam-auth:{client_id}");
             let event_challenge = match challenge {
@@ -591,33 +592,24 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                     challenge_id: challenge_id.clone(),
                 },
             };
-            *self.pending.lock().await = Some(PendingAuthentication {
+            let pending = PendingAuthentication {
                 account_name: account_name_for_session.clone(),
                 client_id,
                 request_id: request_id.clone(),
                 steamid,
-                challenge_id: challenge_id.clone(),
+                challenge_id,
                 code_type,
+                allowed,
                 interval,
-            });
+            };
+            *self.pending.lock().await = Some(pending.clone());
             self.events
                 .publish(SessionEvent::AuthenticationChallenge(event_challenge))
                 .map_err(|_| SessionError::Closed)?;
             if matches!(challenge, ChallengeKind::DeviceConfirmation) {
-                return self
-                    .poll_until_authenticated(
-                        &mut client,
-                        PendingAuthentication {
-                            account_name: account_name_for_session,
-                            client_id,
-                            request_id,
-                            steamid,
-                            challenge_id,
-                            code_type,
-                            interval,
-                        },
-                    )
-                    .await;
+                // Waiting for an approval the host may replace with a code: this poll stops as soon as the
+                // selection stops being a device confirmation, which is how a manual choice takes over.
+                return self.poll_until_authenticated(&mut client, pending).await;
             }
             return Ok(());
         }
@@ -631,6 +623,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                 steamid,
                 challenge_id: String::new(),
                 code_type: AuthSessionGuardType::None,
+                allowed,
                 interval,
             },
         )
@@ -642,7 +635,18 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         client: &mut AsyncCmClient<C>,
         mut pending: PendingAuthentication,
     ) -> Result<(), SessionError> {
+        // A poll that began on a device confirmation is waiting for an approval the host may replace with a
+        // code, so it yields as soon as the selection changes. A poll that began after a code was submitted is
+        // waiting for that code's own result and must run to its end.
+        let awaiting_confirmation = pending.code_type == AuthSessionGuardType::DeviceConfirmation;
         for attempt in 0..120_u32 {
+            if awaiting_confirmation
+                && self.pending.lock().await.as_ref().is_some_and(|current| {
+                    current.code_type != AuthSessionGuardType::DeviceConfirmation
+                })
+            {
+                return Ok(());
+            }
             if attempt != 0 {
                 tokio::time::sleep(pending.interval).await;
             }
@@ -4407,6 +4411,57 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn guard_choices<'a>(&'a self) -> BoxFuture<'a, Vec<SteamGuardChoice>> {
+        Box::pin(async move {
+            self.pending
+                .lock()
+                .await
+                .as_ref()
+                .map(|pending| pending.allowed.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Selects another confirmation the service said this account may use.
+    ///
+    /// Selecting a code is what lets an account whose owner prefers to type a Steam Guard code do so instead of
+    /// approving in the mobile app; selecting the confirmation back is the reverse. Only a choice the service
+    /// offered is accepted, and the selection is published again as a challenge so a host re-renders from it.
+    fn choose_guard<'a>(
+        &'a self,
+        choice: SteamGuardChoice,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            let (challenge_id, changed) = {
+                let mut pending = self.pending.lock().await;
+                let pending = pending.as_mut().ok_or(SessionError::AdapterFailure)?;
+                if !pending.allowed.contains(&choice) {
+                    return Err(SessionError::UnsupportedSchema {
+                        capability: ServiceCapability("guard_choice_not_allowed".to_owned()),
+                    });
+                }
+                let code_type = guard_type_for_choice(choice);
+                let changed = pending.code_type != code_type;
+                pending.code_type = code_type;
+                (pending.challenge_id.clone(), changed)
+            };
+            if !changed {
+                return Ok(());
+            }
+            let challenge = match choice {
+                SteamGuardChoice::EmailCode => AuthenticationChallenge::Email { challenge_id },
+                SteamGuardChoice::DeviceCode => AuthenticationChallenge::Mobile { challenge_id },
+                SteamGuardChoice::DeviceConfirmation => {
+                    AuthenticationChallenge::DeviceConfirmation { challenge_id }
+                }
+            };
+            self.events
+                .publish(SessionEvent::AuthenticationChallenge(challenge))
+                .map(|_| ())
+                .map_err(|_| SessionError::Closed)
+        })
+    }
+
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             let _operation = self.begin_operation("logout").await;
@@ -4437,7 +4492,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChallengeKind {
     Email,
     Mobile,
@@ -4462,11 +4517,141 @@ fn challenge_for_confirmation(
     }
 }
 
+/// The service's own type for a choice. Total, because a choice is always one of the three.
+fn guard_type_for_choice(choice: SteamGuardChoice) -> AuthSessionGuardType {
+    match choice {
+        SteamGuardChoice::EmailCode => AuthSessionGuardType::EmailCode,
+        SteamGuardChoice::DeviceCode => AuthSessionGuardType::DeviceCode,
+        SteamGuardChoice::DeviceConfirmation => AuthSessionGuardType::DeviceConfirmation,
+    }
+}
+
+/// Every confirmation the service said this account may use.
+fn allowed_choices(
+    confirmations: &[sc_protocol::AuthenticationAllowedConfirmation],
+) -> Vec<SteamGuardChoice> {
+    SteamGuardChoice::ALL
+        .into_iter()
+        .filter(|choice| {
+            let wanted = guard_type_for_choice(*choice) as i32;
+            confirmations
+                .iter()
+                .any(|confirmation| confirmation.confirmation_type == Some(wanted))
+        })
+        .collect()
+}
+
+/// The confirmation to select when the host has not selected one.
+///
+/// An approval tapped in the Steam mobile app wins whenever the account allows it. Steam's own list order is
+/// not a contract - the schema carries `allowed_confirmations` as a plain `repeated` field with no ordering
+/// note - so taking the first entry, which this used to do, announced an emailed or authenticator code for an
+/// account whose owner had configured the phone approval. Every other case keeps the service's order.
+fn preferred_confirmation(
+    confirmations: &[sc_protocol::AuthenticationAllowedConfirmation],
+) -> Option<(ChallengeKind, AuthSessionGuardType)> {
+    let mapped: Vec<(ChallengeKind, AuthSessionGuardType)> = confirmations
+        .iter()
+        .filter_map(challenge_for_confirmation)
+        .collect();
+    mapped
+        .iter()
+        .find(|(kind, _)| matches!(kind, ChallengeKind::DeviceConfirmation))
+        .or_else(|| mapped.first())
+        .copied()
+}
+
 fn bounded_poll_interval(interval: Option<f32>) -> Duration {
     let seconds = interval
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(1.0);
     Duration::from_secs_f32(seconds.clamp(0.25, 60.0))
+}
+
+#[cfg(test)]
+mod guard_choice_tests {
+    use super::*;
+
+    fn allowed(value: AuthSessionGuardType) -> sc_protocol::AuthenticationAllowedConfirmation {
+        sc_protocol::AuthenticationAllowedConfirmation {
+            confirmation_type: Some(value as i32),
+            associated_message: None,
+        }
+    }
+
+    #[test]
+    fn a_mobile_approval_is_selected_even_when_a_code_is_listed_first() {
+        // Steam's list order is not a contract, and the account whose owner approves in the mobile app used to
+        // be told to type a code whenever an emailed or authenticator code happened to be listed first.
+        let confirmations = vec![
+            allowed(AuthSessionGuardType::EmailCode),
+            allowed(AuthSessionGuardType::DeviceConfirmation),
+        ];
+        assert_eq!(
+            preferred_confirmation(&confirmations),
+            Some((
+                ChallengeKind::DeviceConfirmation,
+                AuthSessionGuardType::DeviceConfirmation
+            ))
+        );
+        // The host is told the whole set, in the order it should offer them.
+        assert_eq!(
+            allowed_choices(&confirmations),
+            vec![
+                SteamGuardChoice::DeviceConfirmation,
+                SteamGuardChoice::EmailCode
+            ]
+        );
+    }
+
+    #[test]
+    fn an_authenticator_code_is_selected_when_it_is_all_that_is_offered() {
+        let confirmations = vec![allowed(AuthSessionGuardType::DeviceCode)];
+        assert_eq!(
+            preferred_confirmation(&confirmations),
+            Some((ChallengeKind::Mobile, AuthSessionGuardType::DeviceCode))
+        );
+        assert_eq!(
+            allowed_choices(&confirmations),
+            vec![SteamGuardChoice::DeviceCode]
+        );
+    }
+
+    #[test]
+    fn an_email_code_is_selected_when_it_is_all_that_is_offered() {
+        let confirmations = vec![allowed(AuthSessionGuardType::EmailCode)];
+        assert_eq!(
+            preferred_confirmation(&confirmations),
+            Some((ChallengeKind::Email, AuthSessionGuardType::EmailCode))
+        );
+        assert_eq!(
+            allowed_choices(&confirmations),
+            vec![SteamGuardChoice::EmailCode]
+        );
+    }
+
+    #[test]
+    fn a_confirmation_type_this_build_does_not_offer_is_not_a_choice() {
+        // EmailConfirmation and MachineToken are real service types this build cannot answer, so an account
+        // that allows only one of them keeps the poll fallback instead of being offered a choice.
+        let confirmations = vec![
+            allowed(AuthSessionGuardType::EmailConfirmation),
+            allowed(AuthSessionGuardType::MachineToken),
+        ];
+        assert_eq!(preferred_confirmation(&confirmations), None);
+        assert!(allowed_choices(&confirmations).is_empty());
+    }
+
+    #[test]
+    fn only_the_two_code_choices_are_codes() {
+        assert!(SteamGuardChoice::EmailCode.is_code());
+        assert!(SteamGuardChoice::DeviceCode.is_code());
+        assert!(!SteamGuardChoice::DeviceConfirmation.is_code());
+        assert_eq!(
+            guard_type_for_choice(SteamGuardChoice::DeviceConfirmation),
+            AuthSessionGuardType::DeviceConfirmation
+        );
+    }
 }
 
 /// Builds the credential-authentication request for one account logon.
