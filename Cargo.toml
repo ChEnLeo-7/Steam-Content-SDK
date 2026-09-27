@@ -55,3 +55,8 @@ sc-workshop = { path = "crates/sc-workshop" }
 sc-session = { path = "crates/sc-session" }
 sc-services = { path = "crates/sc-services" }
 sc-proto = { path = "crates/sc-proto" }
+
+# A published library is not a debugging session: the debug information dwarfs the code it describes (92.6 MiB
+# against 8.0 MiB of text in the Android core before this), and nothing at run time reads it.
+[profile.release]
+strip = "debuginfo"

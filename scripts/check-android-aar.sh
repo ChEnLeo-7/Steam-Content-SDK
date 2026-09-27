@@ -95,8 +95,25 @@ if [ "${SC_AAR_GRADLE_OFFLINE:-1}" = "0" ]; then
   gradle_offline=""
 fi
 
-cargo build -p sc-content-ffi --target aarch64-linux-android --offline --locked
-cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${native_dir}/"
+# An optimized, stripped core. This used to build the dev profile, which compiled the code unoptimized and
+# linked 92.6 MiB of DWARF into a 104 MiB library - 89% of every published APK, and debug information the
+# loader never reads. The exported symbols live in the dynamic table, which stripping keeps.
+cargo build -p sc-content-ffi --release --target aarch64-linux-android --offline --locked
+cp "${CARGO_TARGET_DIR}/aarch64-linux-android/release/libsc_content_ffi.so" "${native_dir}/"
+
+# Strip the debug information here rather than relying on the profile, so the published artifact is lean
+# whatever the toolchain's own strip support is. --strip-debug leaves the dynamic symbol table alone, which is
+# what the loader resolves the exported calls through and what the ABI conformance check reads.
+strip_bin="${ndk_bin}/llvm-strip"
+if [ ! -x "${strip_bin}" ] && [ -x "${strip_bin}.exe" ]; then
+  strip_bin="${strip_bin}.exe"
+fi
+if [ -x "${strip_bin}" ]; then
+  "${strip_bin}" --strip-debug "${native_dir}/libsc_content_ffi.so"
+  printf '%s\n' "SC_ANDROID_AAR_STRIP=OK libsc_content_ffi.so"
+else
+  printf '%s\n' "SC_ANDROID_AAR_STRIP=SKIPPED no llvm-strip under ${ndk_bin}; the library keeps its debug information" >&2
+fi
 
 "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" \
   -shared -fPIC -O2 -Wall -Wextra -Werror \
@@ -106,6 +123,9 @@ cp "${CARGO_TARGET_DIR}/aarch64-linux-android/debug/libsc_content_ffi.so" "${nat
   -L"${native_dir}" -lsc_content_ffi \
   -Wl,--no-undefined -Wl,-z,defs -Wl,-soname,libsc_content_jni.so \
   -o "${native_dir}/libsc_content_jni.so"
+if [ -x "${strip_bin}" ]; then
+  "${strip_bin}" --strip-debug "${native_dir}/libsc_content_jni.so"
+fi
 
 "${gradle}" ${gradle_offline} --no-daemon --project-cache-dir "${project_cache}" -p bindings/android clean
 typedef_dir="${PWD}/target/build/android-aar/gradle/intermediates/annotations_typedef_file/release/extractReleaseAnnotations"
