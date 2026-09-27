@@ -4182,3 +4182,28 @@ still permanent, under the same word. `a_transport_failure_before_an_answer_is_t
 Verification: `./scripts/check.sh` exit 0, **772 passed / 0 failed**. Not built yet; whether the stall itself is
 caused by the connection burst is the open question, and the application can now be told to try one chunk at a
 time (§CD5ad's floor change) to answer it.
+
+
+**§CD5af - the stall is not the connection burst, and the retry fires (2026-09-27).** Verified on the AAR
+0.1.64 build, which carries §CD5ae's classification fix and the application's chunk-concurrency range down to
+one. Three items were retried twice, once at the application's default of 12 and once at 1.
+
+- **At 1, the application's queue worked**: three workers started, one reached `DOWNLOADING`, and the other two
+  stayed in `等待中` until it failed - which is also the reading that the range change reached the store, since
+  the value now survives being written.
+- **The stall is not the burst.** The single active download, with one chunk in flight, still failed 51.6 s after
+  its `DOWNLOADING` phase, on the same candidate `cdn-2-https`. Whatever ends these connections at ~52 s is not
+  the number of connections.
+- **The classification fix is live and the retry fires.** The error text changed family: the same failure used to
+  read `chunk source refused the request: ...` (`DownloadError::SourcePermanent`, `crates/sc-download/src/lib.rs`),
+  and now reads `chunk source failed: ...` (`DownloadError::Source`, the transient family). Its duration changed
+  with it: the second item ran 2 m 37.7 s before failing, which is three attempts of the same ~52 s stall - the
+  bounded retry added in §CD5ab, now reachable because §CD5ae classified the failure as transient.
+
+What that leaves: a CDN host that drops the transport layer ~52 s into a transfer on every attempt, independent
+of concurrency. Nothing in the SDK's own deadlines explains it (they are per-request phase deadlines, and the
+failure is a `Transport` variant rather than a timeout word), and the failure is decided before the service
+answers, so the retry is the right shape and the open question is which layer it stops at. The display names the
+candidate and the word but not the stage, while the SDK already carries `transport_stage_word()`; adding it to
+the message is the next cheap reading. Worth noting for the meantime: each attempt resumes from the durable
+prefix, so repeated host retries accumulate progress rather than starting over.
