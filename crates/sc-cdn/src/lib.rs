@@ -365,6 +365,27 @@ impl DepotAccess {
         Ok(())
     }
 
+    /// Permutes candidates and their authorizations together, and re-ranks them to the new order.
+    ///
+    /// Candidate selection orders by rank before list position, so moving the list without its ranks left the
+    /// directory's own order in force and every client in a run still started at the same record; the rotation
+    /// spread no connection at all. Re-ranking to the new positions is what makes the move visible to
+    /// selection. The two lists move together and only when they agree in length, because an authorization is
+    /// bound to the host it was granted for.
+    pub fn rotate(&mut self, rotation: usize) {
+        if self.candidates.len() <= 1
+            || self.candidates.len() != self.candidate_authorizations.len()
+        {
+            return;
+        }
+        let offset = rotation % self.candidates.len();
+        self.candidates.rotate_left(offset);
+        self.candidate_authorizations.rotate_left(offset);
+        for (index, candidate) in self.candidates.iter_mut().enumerate() {
+            candidate.rank = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+    }
+
     fn authorization_for(&self, candidate_id: &str) -> Option<&CandidateAuthorization> {
         self.candidate_authorizations
             .iter()
@@ -2338,6 +2359,39 @@ mod tests {
         assert_eq!(
             client.telemetry.last_successful_candidate.as_deref(),
             Some("second")
+        );
+    }
+
+    /// A rotated access has to move selection with it, not only the list.
+    ///
+    /// Selection orders by rank before list position, so a rotation that left the ranks alone still asked the
+    /// directory's first record first and a whole run's clients landed on one host. Each pooled client rotates
+    /// the access by its own ordinal, so this is the one effect the rotation exists for.
+    #[test]
+    fn a_rotated_access_asks_a_different_host_first() {
+        let http = FakeClient::new([
+            Ok((200, Some(3), vec![b"two".to_vec()])),
+            Ok((200, Some(3), vec![b"one".to_vec()])),
+        ]);
+        let mut material = access(vec![
+            candidate("first", "one.example", 0),
+            candidate("second", "two.example", 1),
+        ]);
+        material.rotate(1);
+        // The rotated head is the second host, and it now carries the lowest rank, so it is what selection
+        // asks first.
+        assert_eq!(material.candidates[0].id(), "second");
+        assert_eq!(
+            material.candidate_authorizations[0].candidate_id(),
+            "second"
+        );
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"two");
+        assert!(
+            client.http.requests[0].url.contains("two.example"),
+            "the rotated head must be asked first: {}",
+            client.http.requests[0].url
         );
     }
 

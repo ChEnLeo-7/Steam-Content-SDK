@@ -2136,11 +2136,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                     sc_cdn::NoAuthorizationRefresh,
                                                 > = Box::new(move |rotation: usize| {
                                                     let mut stream_access = stream_base_access.clone();
-                                                    crate::session_download::rotate_paired(
-                                                        &mut stream_access.candidates,
-                                                        &mut stream_access.candidate_authorizations,
-                                                        rotation,
-                                                    );
+                                                    stream_access.rotate(rotation);
                                                     let http = sc_cdn::TlsHttpClient::from_pem_bundle(
                                                         stream_roots.as_slice(),
                                                         sc_cdn::TlsHttpClientConfig::default(),
