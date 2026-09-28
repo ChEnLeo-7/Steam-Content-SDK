@@ -146,6 +146,14 @@ impl DownloadState {
         }
     }
 
+    /// Requests cancellation on the control shared by every run of this task.
+    ///
+    /// A resume starts a new runtime task behind the same token, so a cancel that only reached the handle
+    /// captured at creation never reached the live run; the control is what outlives the run.
+    pub(crate) fn cancel(&self) {
+        self.control.cancel();
+    }
+
     /// Applies one event to the snapshot. Returns the ABI event to surface, when there is one.
     fn apply(&mut self, event: TaskEvent) -> Option<(u32, u64)> {
         match event {
@@ -473,12 +481,17 @@ pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
                 return ScStatus::Internal;
             }
         };
-        state.control.resume();
         if state.state != task_state::PAUSED {
             // Either the pause had not reached a boundary yet, so clearing it is the whole resume, or the task
             // already ended on its own and there is nothing to restart.
+            //
+            // The control is deliberately left alone on this path: clearing it also clears the cancellation
+            // latch the engine shares with every run of this task, so a resume that changed nothing could
+            // un-cancel a live run.
+            state.control.clear_pause();
             return ScStatus::Ok;
         }
+        state.control.resume();
         let engine_entry = match lock(engines(), "engine") {
             Ok(registry) => registry.get(&owner).cloned(),
             Err(status) => return status,
@@ -755,11 +768,25 @@ mod tests {
                 let _ = events.publish(TaskEvent::PhaseChanged {
                     state: TaskState::Downloading,
                 });
-                // Wait for the host to ask for a pause, bounded so a resumed run still finishes promptly and a
-                // broken test cannot hang the suite.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-                while !control.is_paused() && std::time::Instant::now() < deadline {
+                // Wait for the host to ask for a pause or a cancel, bounded so a resumed run still finishes
+                // promptly and a broken test cannot hang the suite. The bound is generous because the host's
+                // request shares a lock with every other task poll, so a busy suite can delay it.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_000);
+                while !control.is_paused()
+                    && !control.is_cancelled()
+                    && std::time::Instant::now() < deadline
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                if control.is_cancelled() {
+                    let _ = events.publish(TaskEvent::PhaseChanged {
+                        state: TaskState::Cancelled,
+                    });
+                    let _ = events.publish(TaskEvent::Cancelled);
+                    return Ok(DownloadResult {
+                        committed_bytes: 0,
+                        outcome: sc_content::DownloadOutcome::Cancelled,
+                    });
                 }
                 if control.is_paused() {
                     let _ = events.publish(TaskEvent::PhaseChanged {
@@ -846,7 +873,9 @@ mod tests {
 
         // Resuming starts a second run over the same request, which completes.
         assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A resumed run waits longer for a host action before completing on its own, so the deadline here is
+        // wider than the wait it can no longer beat.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut saw_completed = false;
         let mut seen: Vec<u32> = Vec::new();
         while !saw_completed && std::time::Instant::now() < deadline {
@@ -872,6 +901,58 @@ mod tests {
         assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+    }
+
+    /// A cancel must reach the run a resume started, which is a new runtime task behind the same token.
+    ///
+    /// `sc_task_cancel` cancelled the handle captured when the token was created, so after a pause and a resume
+    /// the live run was never stopped: the host was told the download was cancelled while it kept fetching and
+    /// could still report completed. The control is shared across every run of one task, so the cancel has to
+    /// reach that too.
+    #[test]
+    fn a_resumed_run_stops_when_the_host_cancels() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = engine_with_pausable_provider(Arc::clone(&runs));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        // Pause before the first run reaches its own wait: the pause is a request the run observes whenever it
+        // gets there, so this does not depend on the host winning a race against a 500 ms window.
+        assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::Ok);
+        assert!(
+            wait_for_task_event(task, task_event_kind::PAUSED),
+            "the first run must pause"
+        );
+        assert_eq!(task_state_of(task), task_state::PAUSED);
+
+        // The resume starts a second run behind the same token; the cancel that follows must stop it.
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert!(
+            wait_for_task_event(task, task_event_kind::CANCELLED),
+            "the resumed run must report cancellation, saw state={} runs={}",
+            task_state_of(task),
+            runs.load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(task_state_of(task), task_state::CANCELLED);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+    }
+
+    /// Polls until one event kind arrives, or the deadline passes.
+    fn wait_for_task_event(task: u64, kind: u32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            if unsafe { sc_task_poll_event(task, &mut event, 20) } == ScStatus::Ok
+                && event.kind == kind
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn task_state_of(task: u64) -> u32 {

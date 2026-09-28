@@ -415,6 +415,14 @@ impl TaskControl {
         self.inner.cancelled.store(false, Ordering::Release);
     }
 
+    /// Clears a prior pause request without touching a cancellation.
+    ///
+    /// A host that resumes a run the pause never reached only wants the pause gone. Clearing the cancellation
+    /// latch as well is what let a resume undo a cancel the host had already issued against a live run.
+    pub fn clear_pause(&self) {
+        self.inner.paused.store(false, Ordering::Release);
+    }
+
     /// Requests cancellation.  Durable checkpoints remain available for a later resume.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
@@ -750,13 +758,16 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 discarded_tail_bytes: replay.discarded_tail_bytes,
             });
         }
+        // A resumed journal can hold a record for every chunk of the plan, so membership is a set: scanning the
+        // plan order once per record made the resume path quadratic in exactly the case the journal exists for.
+        let planned: BTreeSet<ChunkKey> = order.iter().copied().collect();
         let mut durable = BTreeMap::new();
         for record in replay.records {
             let key = ChunkKey {
                 file_index: record.identity.file_index,
                 chunk_index: record.identity.chunk_index,
             };
-            if order.contains(&key) {
+            if planned.contains(&key) {
                 durable.insert(key, record);
             }
         }
@@ -766,6 +777,13 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             .collect();
         let mut published = vec![false; request.plan.manifest.files.len()];
         for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
+            // A manifest entry for a directory is not content: it has no chunks and is never published, and
+            // the directory itself is created by publishing the files under it. Opening it as a sink or a
+            // source is what made a run over an existing destination fail with `storage path is unsafe`, and
+            // staging one is what left a zero-byte `.part` behind for every directory in the manifest.
+            if file.is_directory() {
+                continue;
+            }
             let file_index =
                 u32::try_from(file_index).map_err(|_| DownloadError::ArithmeticOverflow)?;
             let staging = request.staging_for(file_index)?;
@@ -988,7 +1006,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
 
         phase(&mut task, TaskState::Verifying);
         for (file_index, file) in request.plan.manifest.files.iter().enumerate() {
-            if published[file_index] {
+            if published[file_index] || file.is_directory() {
                 continue;
             }
             let sink = sinks[file_index]
@@ -2106,6 +2124,58 @@ mod tests {
         assert!(root.join("output/nested/two.txt").is_file());
         // The entry named a directory that the file below it already created, so the run leaves a directory.
         assert!(root.join("output/nested").is_dir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A destination that already holds the manifest's tree must be re-downloadable, not fatal.
+    ///
+    /// A run over a kept destination meets a directory entry as a path that exists and is not a file, and
+    /// `open_source` refuses that, so the run stopped with `storage path is unsafe` before it published
+    /// anything. The entry has no content, so it must be passed over like the publication loop does.
+    #[test]
+    fn a_directory_entry_does_not_fail_a_run_over_an_existing_destination() {
+        let root = root();
+        let (manifest, mut source) = fixture();
+        let mut files = manifest.files.clone();
+        files.push(ManifestFile {
+            path: RelativePath::new("nested").unwrap(),
+            size: 0,
+            flags: DEPOT_FILE_FLAG_DIRECTORY,
+            chunks: Vec::new(),
+        });
+        let manifest =
+            DepotManifest::new(AppId::new(1), DepotId::new(2), ManifestId::new(3), files);
+        let request = request(&root, manifest);
+        let storage = FileStorage::new(&root).unwrap();
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        engine
+            .run(&request, &mut source, &TaskControl::default())
+            .expect("the first run must complete");
+        assert!(root.join("output/nested").is_dir());
+
+        // Drop the resume state but keep the destination: the second run has to re-verify what is there, and
+        // the directory the manifest names already exists.
+        CheckpointJournal::remove(&request.checkpoint_path).unwrap();
+        fs::remove_dir_all(root.join(".sc-staging")).unwrap();
+        let storage = FileStorage::new(&root).unwrap();
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+        let second = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .expect("a run over an existing destination must not fail");
+        assert_eq!(second.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+
+        // Nothing may be staged for a directory entry, so publication leaves its staging directory empty.
+        let mut leftovers: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root.join(".sc-staging/output")) {
+            for entry in entries.flatten() {
+                leftovers.push(entry.path());
+            }
+        }
+        assert!(leftovers.is_empty(), "staging left {leftovers:?}");
         let _ = fs::remove_dir_all(root);
     }
 

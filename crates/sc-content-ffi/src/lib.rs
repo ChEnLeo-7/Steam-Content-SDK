@@ -1419,6 +1419,15 @@ pub unsafe extern "C" fn sc_task_cancel(task: u64) -> ScStatus {
         Ok(registry) => match registry.get(&task) {
             Some(entry) => {
                 entry.handle.cancel();
+                // The runtime handle belongs to the run that existed when the token was created. A resume
+                // starts a new run against the same token, so cancelling only that handle left a resumed run
+                // fetching after the host had cancelled it, and the host was still shown a completed task.
+                // The control is shared with every run of this task, so it is what reaches the live one.
+                if let Some(state) = entry.download.as_ref() {
+                    if let Ok(state) = state.lock() {
+                        state.cancel();
+                    }
+                }
                 ScStatus::Ok
             }
             None => invalid_handle("task"),
