@@ -4312,3 +4312,80 @@ Verification: `./scripts/check.sh` exit 0, **778 passed / 0 failed**. Not built 
 observed wait is not yet attributed: the fix bounds a real unbounded wait inside the resolution window, and the
 reading that would say which step consumed the seconds needs one line in the application, logging the task event
 kind it currently polls and discards.
+
+
+**§CD5ak - one audit of the download plane, five fixes, and eleven findings left standing (2026-09-28).** A full
+audit of the download path (resolution, composition, the run, the FFI task family, plus the app's reading of it)
+produced five defects that were fixed and committed, and a ranked backlog that was not. The five, with the
+evidence that pins each:
+
+1. **Candidate rotation was inert.** `select_candidate` orders by `(active, failures, rank, index)`
+   (`crates/sc-cdn/src/lib.rs:1176-1179`), and the rotation helper moved each client's candidate vector **without
+   re-ranking it**, so all 48 pooled clients still asked the directory's first host first - the whole point of
+   §CD5x's pool was defeated at the first connection. `DepotAccess::rotate` (`crates/sc-cdn/src/lib.rs:375`) now
+   rotates candidates and authorizations and re-ranks; both callers use it.
+   `sc-cdn::tests::a_rotated_access_asks_a_different_host_first` (`:2371`) fails if the re-rank is reverted.
+2. **A cancel after a pause-then-resume was lost.** The FFI captured the run's handle once at creation
+   (`crates/sc-content-ffi/src/download.rs:362-372`); `sc_task_resume` started a new run on a new handle and
+   updated only `state.task`, while `sc_task_cancel` cancelled the stale handle
+   (`crates/sc-content-ffi/src/lib.rs:1421`), so a cancelled download kept fetching and could report
+   `COMPLETED`. `sc_task_cancel` now also cancels the task's shared `TaskControl`
+   (`crates/sc-content-ffi/src/lib.rs:1426-1431`, `DownloadState::cancel`).
+   `sc-content-ffi::download::tests::a_resumed_run_stops_when_the_host_cancels` (`:913`) pins it.
+3. **A no-op resume cleared the cancellation latch.** `TaskControl::resume` cleared `cancelled` as well as
+   `paused` (`crates/sc-download/src/lib.rs:413-416`) and ran before the state check, so a resume that changed
+   nothing could un-cancel a live run. `clear_pause` (`:422`) is now what a no-op resume calls; the full latch is
+   cleared only when a new run actually starts from `PAUSED`. `a_paused_task_resumes_with_a_new_run`
+   (`crates/sc-content-ffi/src/download.rs:830`) still covers the resume itself.
+4. **A manifest's directory entries were opened as staging sinks.** Neither the sink loop nor the verify loop
+   skipped `is_directory()` entries, so a run over a **kept** destination met an existing directory,
+   `open_source` returned `UnsafePath` (`crates/sc-storage/src/lib.rs:819-821`), and that was fatal
+   (`crates/sc-download/src/lib.rs:814`) - the whole run failed on a file it should have ignored. Every completed
+   run also leaked a 0-byte `.sc-*.part` per directory entry. Both loops now skip them.
+   `a_directory_entry_does_not_fail_a_run_over_an_existing_destination` (`:2136`) reproduces and pins it, and
+   `a_manifest_directory_entry_is_not_published_as_a_file` (`:2095`) still holds the other half.
+5. **Journal replay was O(records x chunks).** `for record in replay.records { if order.contains(&key) }` scanned
+   the whole plan once per record; it is now one `BTreeSet` (`crates/sc-download/src/lib.rs:763`).
+
+Verification: `./scripts/check.sh` exit 0, **783 passed / 0 failed** (fmt + offline locked workspace suite +
+clippy `-D warnings`). Commits `7b6595f` (fixes 2-5) and `72fa580` (fix 1). Fix 1 changes failover order and is
+flagged for device validation; if the device reading says the new order is worse, it is a one-commit revert.
+
+**The backlog this audit leaves standing**, ranked by consequence, each verified in code and none of them fixed:
+one SDK engine singleton serves both downloads and video playback while `open()` unconditionally closes the
+existing engine (`SteamContentSdkEngine.kt:110-113`, `:284-289`), so opening a preview can kill a live download
+and vice versa (this is the earlier `invalid task handle` failure); `sc_task_poll_event` sleeps while holding the
+process-global task registry mutex (`crates/sc-content-ffi/src/download.rs:598-620`), so the app's 250 ms poll
+serializes every other task ABI call - the shape of the fix is what `sc_session_poll_event` already does
+(`crates/sc-content-ffi/src/session.rs:701-709`); cancelling a QUEUED task while offline leaves a row with no
+available action and no CANCELLED acknowledgement; permanent failures (`SourcePermanent`) are published as
+retryable network (`crates/sc-download/src/lib.rs:1962-1964` -> `TaskFailure.NETWORK`, `download.rs:240-243`), so
+a removed or private item is reported as a network problem; there is no aggregate socket or memory bound
+(3 x `MAX_LIVE_CLIENTS = 48`), requests use the global 64 MiB body budget instead of the expected chunk size, and
+stage budgets are checked after the payload is resident (`crates/sc-download/src/lib.rs:914-918`, prefetch
+workers bypass them at `:1495`) while the app's own `DownloadMemoryBudget` is dead code
+(`DownloadConcurrencyGovernor.kt:123-131; 284-298`); the journal is never deleted by the app (one per content
+identity, shared by two same-identity tasks) and a manifest change leaks the superseded manifest's staged chunks
+because the worker deletes only the destination (`FormalWorkshopDownloadWorker.kt:306-311`); a row stuck in
+`CONVERTING` has no recovery path; downloads reserve no disk space (`preflight_staging` is a no-op because
+`FileStorage` reports `AvailableSpace::Unknown`, `crates/sc-storage/src/lib.rs:152-170`); the governor does not
+wake queued waiters when the concurrency limit is raised (`DownloadConcurrencyGovernor.kt:88-101`); the FFI event
+queue is unbounded and bus overflow is swallowed; and `parseTarget` never verifies the returned
+`publishedfileid` (`SteamWorkshopContentApi.kt:97-143`).
+
+What the audit checked and found clean, so it does not need re-reading: resume identity and the per-chunk Adler-32
+over staged bytes with a whole-file re-verify before publication; every engine slot and permit released on every
+return path (`WaveProvider::drop` stops and joins); the monotonic, non-reusing handle table (double release is
+`InvalidHandle`); no retry multiplication; the `sc-cdn` error classification itself; and no re-entrant deadlock.
+
+**§CD5al - the trust reading closed the loop, and it was the app's input, not the network (2026-09-28).** §CD5ah
+added the word for *why* a handshake failed. The device then said `CDN candidate cdn-2-https transport failed:
+InvalidResponse at transport_tls, candidates=6`: the handshake failed on every candidate offered, which is not a
+timeout, not a DNS answer, and not an address-policy refusal. The device's own resolution was correct, and the
+gateway terminates TLS with a user-installed CA. The application's trust bundle enumerated only
+`/system/etc/security/cacerts`; Android exposes user-installed issuers through the `AndroidCAStore` keystore
+entry set, which the app now reads (`SteamContentSdkEngine.kt:542-578`, `trustBundlePem` pinned by
+`SteamContentSdkTrustBundleTest`). **The first device download then completed** (19.3 MB item, no `transport_tls`
+line). The SDK data plane was never the defect in that failure; the instrumentation added here is what turned a
+permanent input error into a one-line reading. Application-side record: `WallHub for Android/docs/development-log.md`
+entries (26)-(30).
