@@ -96,3 +96,43 @@ Whether a real CM sends a job heartbeat for the service calls we make (the defec
 shows one); whether chunk captures with provenance can be approved at all, which decides finding 4/5's shape;
 whether the device's 302 is a legitimate edge redirect or a gateway interception, which decides whether redirect
 following is ever worth its credential-leak risk; and whether real Steam manifests are permitted as fixtures.
+
+## Every item in one table
+
+`复核` = ✅ means I read both sides myself for that row; 📄 means it comes from the section document with
+`path:line` on both sides and was not re-read here. `批次` = A means worth doing before the next device build,
+B is test-only work, C is optimisation, D is smaller self-contained work.
+
+| id | 分类 | 可优化/可学习点 | 参照（他们 ↔ 我们） | 价值 | 成本·风险 | ABI/ADR | 复核 | 建议批次 |
+|---|---|---|---|---|---|---|---|---|
+| C1 | 缺陷 | 在关联之前处理 job 生命周期消息；心跳是**续期**而不是完成请求 | SteamKit2 `SteamClient.cs:316-321`,`:382-388` ↔ 我们 `sc-protocol/src/router.rs:208-223`,`:251-274`（`JOB_HEARTBEAT=123` 声明于 `lib.rs:387` 却无人处理） | 高：唯一会静默给出错误结果并丢掉关联的一条 | S·低 | 无 | ✅ | A（并进 0.1.70） |
+| C2 | 优化·提速 | 把已存在但生产零调用的 manifest 缓存接进解析路径，并在详情页预热 | DepotDownloader 每个 manifest 落盘 `{depot}_{manifest}.manifest`+`.sha`（`Util.cs:125-206`，但无身份校验/无淘汰）↔ 我们 `sc-storage/src/lib.rs:396`,`:408` 无生产调用者；活路径重抓 `sc-content/src/account_session.rs:1750`,`:1844` | 高：解析热 2 s / 冷 16.9 s，且每次重试都重抓——"点击到真下载"最大项 | M·中（缓存必须当候选人而非真理：原始加密容器 + 重跑身份/信封校验 + 解码失败即淘汰） | 无 | ✅ | C（其后，独立批） |
+| C3 | 缺陷·可观测 | 停止把 `Source` 与 `SourcePermanent` 都折成 `CdnUnavailable` | DepotDownloader 不适用（其错误面是控制台）↔ 我们 `sc-download/src/lib.rs:1980-1990`：403/404 被宣告为"1 s 后重试" | 高：直接决定下一次设备读数能否区分"网络抖动"与"永久拒绝" | S·低（映射到既有 `ErrorCode` 家族 + 既有 `SdkError::retry`） | 不加新 ABI，但 app 按序号分支 → 建议小 ADR | ✅ | A（走小 ADR 后并进 0.1.70） |
+| C4 | 测试 | 每种压缩封套的"黄金编码分块"语料 + 独立产出的哈希 | SteamKit2 固定真实抓包分块 PKZip/VZip/ZStd + 真 depot key（`Tests/DepotChunkFacts.cs:17-109`）↔ 我们的分块 fixture 由自家编码器生成 | 高：格式被共同误读时自测会通过 | S/M·低（合成生成即可，需 provenance 记录） | 无 | 📄 | B |
+| C5 | 测试 | 哈希锁定的入站报文语料，经 decode+route 回放，含 job 生命周期族 | SteamKit2 按文件名编码 EMsg 的真实包（`Tests/PacketFacts.cs:47-79`）↔ 我们只有合成回放（`sc-protocol/src/replay.rs`） | 高：本该抓出 C1 | M·低 | 无 | 📄 | B |
+| C6 | 缺陷·卫生 | 用 `rsa` crate 的 `Oaep` 取代手写 OAEP/MGF1 | SteamKit2 用库实现 ↔ 我们 `sc-protocol/src/steam3.rs:764-786` 手写 MGF1（依赖里已有 `rsa` 0.10） | 中高：全仓最高风险的手写密码学 | S·低（现有 OAEP decode 测试即对照物） | 无 | ✅ | A（并进 0.1.70） |
+| C7 | 优化 | 跨 manifest 的增量复用（按 chunk id + Adler-32） | DepotDownloader 与旧 manifest 比对后复用已装数据（`ContentDownloader.cs:1090-1111`）↔ 我们无任何 delta 路径，改一个块要重下整文件 | 高（大更新时） | L·中（必须重验目标字节） | 无 | ✅ | C（大改动，单独立项） |
+| C8 | 优化 | 按目录报的负载排序候选，并跨运行记住坏 host | DepotDownloader 读惩罚表但**从不写入**（`CDNClientPool.cs:88` 是 TODO）→ 此条属我们自己的扩展 ↔ 我们 `sc-cdn/src/lib.rs:1159` 内存计数、`:1079` 重建即清；`WeightedLoad` 被丢弃（`:541-574`） | 中：这台设备按 host 失败，且每次都要重新踩一遍 | M·低（仅排序） | 无 | ✅ | C |
+| C9 | 卫生 | 关停/drop 时覆盖信道密钥材料 | SteamKit2 直接丢弃不擦除（反面教材）↔ 我们 `sc-protocol/src/steam3.rs:373-378`，而令牌/载荷已是覆盖规则 | 中：磁盘转储与 swap | S·低 | 无 | 📄 | D |
+| C10 | 健壮性 | 遵守服务端给的退避，并对 `RateLimited`/5xx 加有界抖动 | DepotDownloader 无上限、无延迟地重试（反面教材）↔ 我们 `sc-cdn` 抓取循环 | 中（弱网） | S/M·低 | 无 | 📄 | D |
+| C11 | 健壮性 | 给"协议类"候选排除加时限或提供重置 | SteamKit2 的服务器质量可回落 ↔ 我们 `sc-protocol/src/lib.rs:894-899`,`:863-871` 进程内永久排除 | 中：一次坏握手不该长期吊销一个 host | S·低 | 无 | 📄 | D |
+| C12 | 健壮性 | 长服务调用用"有进度就续期"的 deadline | SteamKit2 每个 job 有独立超时并靠心跳续期 ↔ 我们单一墙钟界 | 中 | S/M·低 | 无 | 📄 | D |
+| C13 | 优化 | 聚合在途字节预算（宿主并发不得放大每块上限） | DepotDownloader 无字节上限（只有 ArrayPool 缓冲）↔ 我们 `sc-download` 有每块 64/256 MiB 预算但无聚合上限 | 中（手机上） | M·低 | 无 | 📄 | D |
+| C14 | 功能 | 补全 QR 登录流程 | SteamKit2 有完整流程含中途换 URL（`QrAuthSession.cs:26-42`）↔ 我们 `AuthenticationChallenge::Qr` 存在却无人产出（`sc-session/src/lib.rs:409-412`，`sc-proto/src/authentication.rs:542` 的 `new_challenge_url` 被解析未使用） | 中（无密码/无头登录） | M·低-中（generator lock 先核对） | 需先验 schema 锁 | 📄 | D |
+| C15 | 卫生 | 按主机而非 `transport://host:port` 标记坏节点 | SteamKit2 以 endpoint 记录质量 ↔ 我们按端口粒度，死机会被逐端口走一遍 | 低-中 | S·低 | 无 | 📄 | D |
+
+## Explicitly not to copy
+
+| 他们的做法 | 我们为什么不学 |
+|---|---|
+| 调用方驱动的重连、无宿主调度 | ADR 0025：调度属于宿主 |
+| 硬编码兜底 CM 主机名 | 地址策略与候选来源都要可审计 |
+| 墙钟缓存新鲜度判定 | 需要与权威时间/来源绑定 |
+| 无上限的信封分配 | 我们按 `max_body_bytes` 有界 |
+| 密钥材料 drop 时不擦除 | 我们已有覆盖规则，C9 是把它补齐 |
+| 生成的 .NET 序列化作为线路权威 | 我们的 schema 溯源闭合是既定约束 |
+| 完全没有地址策略 | 我们默认 `PublicOnly`，且代理是显式豁免 |
+| 仅 DEBUG 下的行为测试 | 我们的检查在发布路径也要跑 |
+| 由 host 计算硬件机器标识 | ADR 0010：平台拥有设备身份 |
+| 命中旧 manifest 哈希即信任目标文件、不校验字节 | 我们坚持发布前整文件重验 |
+| 无上限、无延迟的重试循环 | 弱网下会放大拥塞 |
