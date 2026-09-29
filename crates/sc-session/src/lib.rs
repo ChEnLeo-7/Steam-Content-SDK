@@ -129,6 +129,11 @@ impl AuthenticationFailureCause {
     /// silent is worth another attempt - against another candidate, when the plan has one. The protocol-level
     /// causes stay out: a failed handshake or an unexpected message is a defect to report, not a route to
     /// retry.
+    ///
+    /// [Self::CmRoute] is the one that was missing, and the device showed what it costs: a route failure -
+    /// the carrier never reached a CM, so nothing about the credential was judged - arrived as
+    /// `cause=CmRoute (result=None)`, was reported to the host as an authentication failure, and a host that
+    /// clears a credential the service refused deleted a perfectly good stored account over a route hiccup.
     pub const fn is_transport(self) -> bool {
         matches!(
             self,
@@ -137,6 +142,7 @@ impl AuthenticationFailureCause {
                 | Self::TransportIo
                 | Self::TransportOther
                 | Self::Timeout
+                | Self::CmRoute
         )
     }
 }
@@ -1069,5 +1075,20 @@ mod tests {
             64,
             4,
         )
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::AuthenticationFailureCause;
+
+    #[test]
+    fn a_route_failure_is_a_transport_cause_and_a_remote_result_is_not() {
+        // A route failure means the carrier never reached a CM, so nothing was judged about the credential and
+        // the host must be told it may try again; a remote result is the service's own answer about it.
+        assert!(AuthenticationFailureCause::CmRoute.is_transport());
+        assert!(AuthenticationFailureCause::RemoteClosed.is_transport());
+        assert!(!AuthenticationFailureCause::RemoteResult.is_transport());
+        assert!(!AuthenticationFailureCause::Protocol.is_transport());
     }
 }
