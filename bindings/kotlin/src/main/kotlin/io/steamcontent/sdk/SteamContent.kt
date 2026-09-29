@@ -1830,6 +1830,7 @@ object TaskFailure {
     const val AUTHORIZATION: Long = 5
     const val INVALID_INPUT: Long = 6
     const val INTERNAL: Long = 7
+    const val CDN_REFUSED: Long = 8
 }
 
 /** Stable failure ordinals carried by [SessionEventKind.COMMAND_FAILED]. */

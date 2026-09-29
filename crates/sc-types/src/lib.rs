@@ -344,6 +344,11 @@ pub enum ErrorCode {
     InvalidInput,
     LimitExceeded,
     InternalError,
+    /// A source refused this request in a way that repeats: no candidate served it and none will.
+    ///
+    /// Appended, never renumbered, and deliberately distinct from [`Self::CdnUnavailable`]: one is "try
+    /// again", the other is "this will not work until something about the content or the account changes".
+    CdnRefused,
 }
 
 impl ErrorCode {
@@ -373,6 +378,7 @@ impl ErrorCode {
             Self::InvalidInput => "invalid_input",
             Self::LimitExceeded => "limit_exceeded",
             Self::InternalError => "internal_error",
+            Self::CdnRefused => "cdn_refused",
         }
     }
 
@@ -401,7 +407,10 @@ impl ErrorCode {
             | Self::WorkshopAccessDenied
             | Self::DepotNotFound
             | Self::DepotAccessDenied
-            | Self::ManifestUnavailable => RetryAdvice::Never,
+            | Self::ManifestUnavailable
+            // A refusal that repeats is not retried on a timer: the host is told, and whether anything can
+            // change the answer is the host's decision.
+            | Self::CdnRefused => RetryAdvice::Never,
         }
     }
 

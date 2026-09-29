@@ -865,11 +865,17 @@ impl CmDiscovery {
     pub fn is_eligible_at(&self, endpoint: &CmEndpoint, now: Duration) -> bool {
         let key = endpoint.key();
         let health = self.health.get(&key).copied().unwrap_or_default();
-        !health.excluded
-            && self
-                .cooldown_until
-                .get(&key)
-                .is_none_or(|deadline| now >= *deadline)
+        let deadline = self.cooldown_until.get(&key);
+        match (health.excluded, deadline) {
+            // An exclusion that carries a deadline is a long cooldown, not a verdict: one bad handshake must not
+            // retire a host for the life of the process.
+            (true, Some(deadline)) => now >= *deadline,
+            // An exclusion without one is the deliberate policy for a machine the transport could not reach at
+            // all, after the failure threshold was passed.
+            (true, None) => false,
+            (false, Some(deadline)) => now >= *deadline,
+            (false, None) => true,
+        }
     }
 
     /// Records a candidate failure and updates its health.
@@ -897,7 +903,12 @@ impl CmDiscovery {
             | DiscoveryFailure::InvalidEnvelope
             | DiscoveryFailure::ProtocolRejected => {
                 health.excluded = true;
-                self.cooldown_until.remove(&key);
+                // The deadline is what bounds it, so the candidate is offered again after the longest cooldown
+                // this plan configured instead of being excluded until the process ends.
+                let deadline = now
+                    .checked_add(self.cooldown_policy.maximum)
+                    .ok_or_else(|| DiscoveryError::CooldownDeadlineOverflow(key.clone()))?;
+                self.cooldown_until.insert(key.clone(), deadline);
             }
             DiscoveryFailure::ConnectTimeout
             | DiscoveryFailure::NameResolution
@@ -3571,6 +3582,44 @@ mod tests {
         assert_eq!(
             discovery.health(&second).unwrap(),
             DiscoveryHealth::default()
+        );
+    }
+
+    /// One rejected handshake must not retire a candidate for the life of the process.
+    #[test]
+    fn a_protocol_exclusion_lasts_one_cooldown_rather_than_the_process() {
+        let first = CmEndpoint::new("cm-one.invalid", 27017, CmTransport::Tcp).unwrap();
+        let second = CmEndpoint::new("cm-two.invalid", 27018, CmTransport::Tcp).unwrap();
+        let mut discovery = CmDiscovery::with_cooldown(
+            vec![
+                DiscoveryCandidate::new(first.clone(), 10),
+                DiscoveryCandidate::new(second.clone(), 20),
+            ],
+            2,
+            DiscoveryCooldownPolicy {
+                initial: Duration::from_secs(1),
+                maximum: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+
+        discovery
+            .record_failure_at(&first, DiscoveryFailure::ProtocolRejected, Duration::ZERO)
+            .unwrap();
+
+        assert!(discovery.health(&first).unwrap().excluded);
+        assert!(!discovery.is_eligible_at(&first, Duration::from_secs(59)));
+        // The longest cooldown this plan configured is what bounds the exclusion, and after it the candidate is
+        // offered again in rank order.
+        assert!(discovery.is_eligible_at(&first, Duration::from_secs(60)));
+        // Eligible again, but the candidate that has not failed is still asked first: recovery is a return to
+        // the pool, not a way back to the front of it.
+        assert_eq!(
+            discovery
+                .next_at(Duration::from_secs(60))
+                .unwrap()
+                .endpoint(),
+            &second
         );
     }
 

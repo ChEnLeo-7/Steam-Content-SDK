@@ -37,6 +37,8 @@ pub mod task_failure {
     pub const AUTHORIZATION: u64 = 5;
     pub const INVALID_INPUT: u64 = 6;
     pub const INTERNAL: u64 = 7;
+    /// The source refused the request and will keep refusing it. Appended: the seven above keep their values.
+    pub const CDN_REFUSED: u64 = 8;
 }
 
 /// Task states, mirroring `TaskState`. Appended, never renumbered.
@@ -249,6 +251,8 @@ fn failure_ordinal(code: ErrorCode) -> u64 {
         | ErrorCode::NetworkTimeout
         | ErrorCode::NetworkChanged
         | ErrorCode::ProxyFailure => task_failure::NETWORK,
+        // Not the network family: nothing about the connection was wrong - the source answered and refused.
+        ErrorCode::CdnRefused => task_failure::CDN_REFUSED,
         ErrorCode::StorageFull | ErrorCode::StorageUnavailable | ErrorCode::CheckpointInvalid => {
             task_failure::STORAGE
         }
@@ -1163,5 +1167,9 @@ mod tests {
         assert_eq!(task_failure::NETWORK, 2);
         assert_eq!(task_failure::STORAGE, 3);
         assert_eq!(task_failure::CONTENT_CORRUPTED, 4);
+        assert_eq!(task_failure::AUTHORIZATION, 5);
+        assert_eq!(task_failure::INVALID_INPUT, 6);
+        assert_eq!(task_failure::INTERNAL, 7);
+        assert_eq!(task_failure::CDN_REFUSED, 8);
     }
 }

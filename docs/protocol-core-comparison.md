@@ -136,3 +136,15 @@ B is test-only work, C is optimisation, D is smaller self-contained work.
 | 由 host 计算硬件机器标识 | ADR 0010：平台拥有设备身份 |
 | 命中旧 manifest 哈希即信任目标文件、不校验字节 | 我们坚持发布前整文件重验 |
 | 无上限、无延迟的重试循环 | 弱网下会放大拥塞 |
+
+## Attempted and blocked: C6 (let the crypto library own OAEP)
+
+Tried, and backed out with the reason recorded so it is not retried blindly. `rsa 0.10.0-rc.18` implements its
+`Oaep<D>` for a digest from **digest 0.11** (`Cargo.lock`: `rsa` depends on `digest 0.11.3`), while the `sha1`
+this workspace pins (`sha1 0.10.7`) implements **digest 0.10**. `Oaep::<Sha1>::new()` therefore does not satisfy
+its own trait bound and does not compile; the hand-written MGF1 encoder had to be restored.
+
+The change becomes available when the tracked `rsa` upgrade lands (the supply-chain policy already records
+`rsa 0.10.0-rc.18` as a pre-release to be moved to a stable release, `policy.json`), because that is the point
+where the digest families can be aligned. Adding a `sha1` pre-release to force it now is a dependency-source
+decision for the owner, not something to smuggle into a feature build.

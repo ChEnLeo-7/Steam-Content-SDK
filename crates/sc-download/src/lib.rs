@@ -1977,9 +1977,11 @@ impl DownloadError {
             Self::PlanInvalid(_) | Self::ArithmeticOverflow | Self::ClockNotMonotonic => {
                 ErrorCode::InvalidInput
             }
-            Self::Source(_) | Self::SourcePermanent(_) | Self::MissingChunk(_) => {
-                ErrorCode::CdnUnavailable
-            }
+            // A source failure that can clear keeps the network family and its retry advice; a refusal that
+            // repeats gets its own family, because telling a host to retry in a second what the service has
+            // already refused is advice it can only follow forever.
+            Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
+            Self::SourcePermanent(_) => ErrorCode::CdnRefused,
             Self::Cancelled => ErrorCode::Cancelled,
         }
     }
@@ -1995,7 +1997,9 @@ mod tests {
     use super::*;
     use sc_depot::adler32_checksum;
     use sc_storage::{AvailableSpace, FileSink, FileSource, FileStorage};
-    use sc_types::{AppId, ChunkCompression, DepotId, ManifestId, DEPOT_FILE_FLAG_DIRECTORY};
+    use sc_types::{
+        AppId, ChunkCompression, DepotId, ManifestId, RetryAdvice, DEPOT_FILE_FLAG_DIRECTORY,
+    };
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -3521,11 +3525,24 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(source.fetches, 1, "a permanent failure is attempted once");
-        // The host sees the same family for both source failures - `Source` and `SourcePermanent` share
-        // `CdnUnavailable` and therefore the same retry advice - so the split is what the *engine* decides with,
-        // which is exactly what this test pins: a permanent answer is not asked again inside the run.
-        assert_eq!(error.code(), ErrorCode::CdnUnavailable);
+        // The engine decides with the split, and the host is told the same thing: a refusal that repeats has
+        // its own family and no retry advice, so a host cannot be left retrying what the source refused. This
+        // test used to assert `CdnUnavailable` here, which advertised a permanent refusal as retry-in-a-second.
+        assert_eq!(error.code(), ErrorCode::CdnRefused);
+        assert_eq!(error.code().default_retry_advice(), RetryAdvice::Never);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A source failure that can clear keeps the family a host retries on a timer.
+    #[test]
+    fn a_retryable_source_failure_keeps_the_network_family() {
+        let error = DownloadError::Source("cdn candidate failed".to_owned());
+
+        assert_eq!(error.code(), ErrorCode::CdnUnavailable);
+        assert_eq!(
+            error.code().default_retry_advice(),
+            RetryAdvice::AfterDelay { delay_ms: 1_000 }
+        );
     }
 
     #[test]

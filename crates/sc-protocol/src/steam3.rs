@@ -397,6 +397,9 @@ impl AsyncSteam3TcpChannel {
             return Err(Steam3ChannelError::InvalidResult { actual: result });
         }
         self.cipher = Some(SessionCipher::new(session_key));
+        // The stack copy is overwritten as soon as the key has been handed to the cipher, so a core dump or a
+        // swapped page does not carry a second copy of it.
+        session_key.fill(0);
         Ok(())
     }
 
@@ -532,6 +535,14 @@ impl AsyncCmChannel for AsyncSteam3TcpChannel {
 struct SessionCipher {
     aes: Aes256,
     hmac_key: [u8; HMAC_KEY_LEN],
+}
+
+impl Drop for SessionCipher {
+    fn drop(&mut self) {
+        // The HMAC key is this crate's own material, so it is overwritten when the cipher goes away. The AES
+        // key schedule lives inside the `aes` implementation and is not addressable from here.
+        self.hmac_key.fill(0);
+    }
 }
 
 impl SessionCipher {
