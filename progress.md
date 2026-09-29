@@ -4350,6 +4350,10 @@ evidence that pins each:
 Verification: `./scripts/check.sh` exit 0, **783 passed / 0 failed** (fmt + offline locked workspace suite +
 clippy `-D warnings`). Commits `7b6595f` (fixes 2-5) and `72fa580` (fix 1). Fix 1 changes failover order and is
 flagged for device validation; if the device reading says the new order is worse, it is a one-commit revert.
+The same commit also ran this suite on the Windows worker (`SC_WIN_SDK_CHECK=OK`, `SC_WIN_PARTIAL=none`,
+`SC_WIN_RESULT=OK`) and was published as AAR 0.1.69
+(`sha256=0731cd8cc2a0b8e400e8860e848362b188122a42b1e0028ef347f8dcde76a34f`), so the batch is green on both
+toolchains and is in the device image built from `4244d79`.
 
 **The backlog this audit leaves standing**, ranked by consequence, each verified in code and none of them fixed:
 one SDK engine singleton serves both downloads and video playback while `open()` unconditionally closes the
