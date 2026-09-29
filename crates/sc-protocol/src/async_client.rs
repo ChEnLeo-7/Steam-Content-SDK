@@ -104,6 +104,11 @@ pub enum AsyncCmClientError {
         expected: String,
         actual: String,
     },
+    /// The service failed the job a unified-service request was issued on, so it has no answer.
+    ServiceJobFailed {
+        /// The wire Job ID the service reported as failed.
+        job: u64,
+    },
     /// One unified-service request waited past its deadline without a correlated answer.
     ServiceMethodTimeout {
         /// The wait this build allows one service request.
@@ -185,6 +190,9 @@ impl fmt::Display for AsyncCmClientError {
             }
             Self::InvalidUserFilesRequest => {
                 formatter.write_str("the user-files request named no account or page size")
+            }
+            Self::ServiceJobFailed { job } => {
+                write!(formatter, "CM service request failed: the service failed job {job}")
             }
             Self::ServiceMethodTimeout {
                 waited_ms,
@@ -1386,10 +1394,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             });
         let (request_id, _) = self.send_typed_request(&request).await?;
         let started = Instant::now();
+        let mut last_progress = started;
         let mut seen_messages = 0_u32;
         let mut emsg_samples: Vec<u32> = Vec::new();
         loop {
-            if started.elapsed() >= self.config.service_method_timeout {
+            if last_progress.elapsed() >= self.config.service_method_timeout {
                 // The transport read deadline bounds one read, not the request: a CM that keeps sending
                 // unrelated traffic never trips it, so a request whose answer never arrives would wait
                 // forever. This is the bound that makes such a request fail with something to look at.
@@ -1403,6 +1412,30 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 seen_messages = seen_messages.saturating_add(1);
                 if emsg_samples.len() < 8 {
                     emsg_samples.push(received.typed.emsg.value());
+                }
+                // The service's job life cycle arrives on the same Job ID as the answer. A heartbeat means
+                // the job is still alive, so this request's own deadline rests rather than being spent on a
+                // call the service is actively keeping open; a destination-job failure means no answer is
+                // coming at all, so the request fails now instead of waiting for its deadline.
+                if let RouteOutcome::JobHeartbeat {
+                    request_id: beating,
+                    ..
+                } = &received.routed
+                {
+                    if *beating == request_id {
+                        last_progress = Instant::now();
+                    }
+                    continue;
+                }
+                if let RouteOutcome::JobFailed {
+                    request_id: failed,
+                    job,
+                } = &received.routed
+                {
+                    if *failed == request_id {
+                        return Err(AsyncCmClientError::ServiceJobFailed { job: job.get() });
+                    }
+                    continue;
                 }
                 let RouteOutcome::Completed {
                     request_id: completed,
@@ -1495,6 +1528,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         // transport read deadline bounds one read rather than the request, and a CM that keeps sending
         // unrelated traffic never trips it, so the request needs a deadline of its own.
         let started = Instant::now();
+        let mut last_progress = started;
         let mut seen_messages = 0_u32;
         let mut emsg_samples: Vec<u32> = Vec::new();
         let service_wait = Arc::clone(&self.service_wait);
@@ -1524,7 +1558,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             .await?;
         publish(true, 0, &[], false);
         loop {
-            if started.elapsed() >= self.config.service_method_timeout {
+            if last_progress.elapsed() >= self.config.service_method_timeout {
                 publish(true, seen_messages, &emsg_samples, true);
                 return Err(AsyncCmClientError::ServiceMethodTimeout {
                     waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1538,6 +1572,30 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     emsg_samples.push(received.typed.emsg.value());
                 }
                 publish(true, seen_messages, &emsg_samples, false);
+                // The service's job life cycle arrives on the same Job ID as the answer. A heartbeat means
+                // the job is still alive, so this request's own deadline rests rather than being spent on a
+                // call the service is actively keeping open; a destination-job failure means no answer is
+                // coming at all, so the request fails now instead of waiting for its deadline.
+                if let RouteOutcome::JobHeartbeat {
+                    request_id: beating,
+                    ..
+                } = &received.routed
+                {
+                    if *beating == request_id {
+                        last_progress = Instant::now();
+                    }
+                    continue;
+                }
+                if let RouteOutcome::JobFailed {
+                    request_id: failed,
+                    job,
+                } = &received.routed
+                {
+                    if *failed == request_id {
+                        return Err(AsyncCmClientError::ServiceJobFailed { job: job.get() });
+                    }
+                    continue;
+                }
                 let RouteOutcome::Completed {
                     request_id: completed,
                     response_emsg,

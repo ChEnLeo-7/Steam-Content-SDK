@@ -75,6 +75,21 @@ pub enum RouteOutcome {
     },
     /// A message was retained for a higher-level unsolicited-message consumer.
     UnsolicitedQueued,
+    /// The service is still working on a request this client is waiting for.
+    ///
+    /// A job heartbeat is a keep-alive for the job, not its answer. It is reported separately so a caller can
+    /// let its own deadline rest instead of completing the request with a heartbeat body.
+    JobHeartbeat {
+        request_id: RequestId,
+        job: WireJobId,
+    },
+    /// The service failed the job a request was issued on, so no answer is coming.
+    JobFailed {
+        request_id: RequestId,
+        job: WireJobId,
+    },
+    /// A control message that concerned no request this client is waiting for.
+    Ignored { emsg: EMsg },
 }
 
 /// Errors raised while routing decoded messages.
@@ -221,6 +236,39 @@ impl MessageRouter {
             });
         }
 
+        if message.emsg.value() == super::message_ids::JOB_HEARTBEAT {
+            // A job heartbeat says the service is still working on the request that owns this job ID. It is a
+            // keep-alive, never that request's answer - and taking it as one, which is what the correlation
+            // path below would do, completed the request with the heartbeat's body, dropped the correlation,
+            // and made the real answer arrive as `UnknownJob`.
+            return Ok(if target_job.is_none() {
+                RouteOutcome::Ignored { emsg: message.emsg }
+            } else {
+                match self.correlation.get_by_job(target_job) {
+                    Ok((request_id, _)) => RouteOutcome::JobHeartbeat {
+                        request_id,
+                        job: target_job,
+                    },
+                    // A heartbeat for a job nobody waits on - a request that already timed out - is not an
+                    // error, and it must not be queued as an unsolicited message either.
+                    Err(_) => RouteOutcome::Ignored { emsg: message.emsg },
+                }
+            });
+        }
+        if message.emsg.value() == super::message_ids::DEST_JOB_FAILED {
+            // The service gave up on the job, so the request has no answer coming and must stop waiting.
+            return Ok(if target_job.is_none() {
+                RouteOutcome::Ignored { emsg: message.emsg }
+            } else {
+                match self.correlation.complete_by_job(target_job) {
+                    Ok((request_id, _)) => RouteOutcome::JobFailed {
+                        request_id,
+                        job: target_job,
+                    },
+                    Err(_) => RouteOutcome::Ignored { emsg: message.emsg },
+                }
+            });
+        }
         if target_job.is_none() {
             if u64::try_from(self.unsolicited.len()).unwrap_or(u64::MAX)
                 >= self.limits.max_unsolicited
@@ -460,5 +508,158 @@ mod tests {
             })
         );
         assert!(!format!("{router:?}").contains("routing-secret"));
+    }
+
+    /// Builds one basic control message aimed at [job].
+    fn control_message(emsg: u32, job: WireJobId) -> Message<'static> {
+        let encoded = encode_basic_message(
+            EMsg::new(emsg),
+            BasicHeader {
+                source_job: WireJobId::NONE,
+                target_job: job,
+            },
+            b"",
+            limits(),
+        )
+        .unwrap();
+        // The encoded buffer is leaked on purpose: the decoded message borrows it, and these tests keep the
+        // borrow for one assertion only.
+        let encoded: &'static [u8] = Box::leak(encoded.into_boxed_slice());
+        decode_message(encoded, LegacyHeaderKind::Basic, limits()).unwrap()
+    }
+
+    #[test]
+    fn a_job_heartbeat_never_completes_a_pending_request() {
+        // A job heartbeat is the service saying the job is still running. Treating it as the answer - which
+        // the single correlation path used to do - completed the request with the heartbeat body, dropped the
+        // correlation, and made the real answer arrive as `UnknownJob`.
+        let mut router = MessageRouter::new(RouterLimits {
+            max_pending: 2,
+            max_unsolicited: 2,
+            max_body_bytes: 64,
+        })
+        .unwrap();
+        let request = router
+            .register(EMsg::new(crate::message_ids::CLIENT_LOGON))
+            .unwrap();
+        let job = WireJobId::new(0x77);
+        router.bind_job(request, job).unwrap();
+
+        assert_eq!(
+            router
+                .route(control_message(crate::message_ids::JOB_HEARTBEAT, job))
+                .unwrap(),
+            RouteOutcome::JobHeartbeat {
+                request_id: request,
+                job,
+            }
+        );
+        assert_eq!(router.pending_len(), 1, "the request is still waiting");
+        assert_eq!(router.unsolicited_len(), 0);
+
+        let response = encode_basic_message(
+            EMsg::new(crate::message_ids::CLIENT_LOGON_RESPONSE),
+            BasicHeader {
+                source_job: WireJobId::new(0x55),
+                target_job: job,
+            },
+            b"answer",
+            limits(),
+        )
+        .unwrap();
+        let message = decode_message(&response, LegacyHeaderKind::Basic, limits()).unwrap();
+        assert_eq!(
+            router.route(message).unwrap(),
+            RouteOutcome::Completed {
+                request_id: request,
+                request_emsg: EMsg::new(crate::message_ids::CLIENT_LOGON),
+                response_emsg: EMsg::new(crate::message_ids::CLIENT_LOGON_RESPONSE),
+                source_job: WireJobId::new(0x55),
+                target_job: job,
+                body: b"answer".to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_job_heartbeat_for_an_unknown_job_is_ignored() {
+        let mut router = MessageRouter::new(RouterLimits {
+            max_pending: 2,
+            max_unsolicited: 2,
+            max_body_bytes: 64,
+        })
+        .unwrap();
+
+        // Nothing waits on this job: a heartbeat for it must not become a request completion, an error, or a
+        // queued unsolicited message.
+        let outcome = router
+            .route(control_message(
+                crate::message_ids::JOB_HEARTBEAT,
+                WireJobId::new(0x99),
+            ))
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            RouteOutcome::Ignored {
+                emsg: EMsg::new(crate::message_ids::JOB_HEARTBEAT),
+            }
+        );
+        assert_eq!(router.pending_len(), 0);
+        assert_eq!(router.unsolicited_len(), 0);
+    }
+
+    #[test]
+    fn a_destination_job_failure_fails_only_its_own_request() {
+        let mut router = MessageRouter::new(RouterLimits {
+            max_pending: 2,
+            max_unsolicited: 2,
+            max_body_bytes: 64,
+        })
+        .unwrap();
+        let failed = router
+            .register(EMsg::new(crate::message_ids::CLIENT_LOGON))
+            .unwrap();
+        let other = router
+            .register(EMsg::new(crate::message_ids::CLIENT_LOGON))
+            .unwrap();
+        let failed_job = WireJobId::new(0x11);
+        let other_job = WireJobId::new(0x22);
+        router.bind_job(failed, failed_job).unwrap();
+        router.bind_job(other, other_job).unwrap();
+
+        assert_eq!(
+            router
+                .route(control_message(
+                    crate::message_ids::DEST_JOB_FAILED,
+                    failed_job
+                ))
+                .unwrap(),
+            RouteOutcome::JobFailed {
+                request_id: failed,
+                job: failed_job,
+            }
+        );
+        // Only the failed request is gone, and its late answer is no longer accepted as anything.
+        assert_eq!(router.pending_len(), 1);
+        assert_eq!(
+            router.route(control_message(
+                crate::message_ids::DEST_JOB_FAILED,
+                failed_job
+            )),
+            Ok(RouteOutcome::Ignored {
+                emsg: EMsg::new(crate::message_ids::DEST_JOB_FAILED),
+            })
+        );
+        assert_eq!(
+            router.route(control_message(
+                crate::message_ids::JOB_HEARTBEAT,
+                other_job
+            )),
+            Ok(RouteOutcome::JobHeartbeat {
+                request_id: other,
+                job: other_job,
+            })
+        );
     }
 }

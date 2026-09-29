@@ -385,6 +385,8 @@ pub mod message_ids {
     pub const CLIENT_HEARTBEAT: u32 = 703;
     /// Job progress heartbeat, not the connection heartbeat.
     pub const JOB_HEARTBEAT: u32 = 123;
+    /// The service failed the job a request was issued on; the body carries no usable answer.
+    pub const DEST_JOB_FAILED: u32 = 113;
     /// Client logged-off notification.
     pub const CLIENT_LOGGED_OFF: u32 = 757;
     /// Requests the authenticated account's decryption key for one App/Depot pair.
