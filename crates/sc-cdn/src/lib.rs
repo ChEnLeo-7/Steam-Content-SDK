@@ -1124,7 +1124,18 @@ impl<H, T, A> CdnClient<H, T, A> {
                     // retriable class cannot spin.
                     Some(_) => {
                         self.record_candidate_failure(index, &mut attempted)?;
-                        last_failure = Some(error);
+                        // The failure kept is the one the run reports and the class it ends with, so a
+                        // transient failure outranks a later permanent one. One candidate's permanent answer
+                        // - a redirect, a 404 - says nothing about why the others failed, while a dropped
+                        // connection does, and letting the last candidate decide produced two different
+                        // wordings for one underlying condition on the device.
+                        let replaces = match last_failure.as_ref() {
+                            None => true,
+                            Some(previous) => !previous.is_transient() && error.is_transient(),
+                        };
+                        if replaces {
+                            last_failure = Some(error);
+                        }
                     }
                 },
             }
@@ -1654,6 +1665,9 @@ impl CdnError {
             // the first node whose socket or handshake failed end the whole fetch before any other
             // candidate - or the same record's other scheme - was tried.
             Self::Transport { .. } => Some(RetryClass::FailoverCandidate),
+            Self::HttpStatus {
+                status, failure, ..
+            } if (300..=399).contains(status) => Some(RetryClass::FailoverCandidate),
             Self::HttpStatus { failure, .. } => Some(failure.class()),
             Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
             Self::Malformed { .. } => Some(RetryClass::FailoverCandidate),
@@ -1716,7 +1730,17 @@ impl CdnError {
                             | TransportStage::Other
                     )
             }
-            Self::HttpStatus { failure, .. } => clears(*failure),
+            // A redirect is not the service's answer about the content: the node is telling this client to
+            // ask elsewhere, which is the condition another pass can clear. Reading it as a refusal is what
+            // let one redirecting candidate end a whole download on the first pass.
+            Self::HttpStatus {
+                status, failure, ..
+            } =>
+            // Plain comparisons because this is a `const fn`: `RangeInclusive::contains` is not callable
+            // in one yet.
+            {
+                (*status >= 300 && *status <= 399) || clears(*failure)
+            }
             // A proxy failure is the local transport, not the service's answer.
             Self::Proxy { .. } => true,
             _ => false,
@@ -2556,6 +2580,13 @@ mod tests {
                 status: 429,
                 failure: RetryFailure::RateLimited,
             },
+            // A redirect points elsewhere rather than answering about the content, so another pass is worth
+            // its cost. Reading it as a refusal is what let one redirecting candidate end a whole download.
+            CdnError::HttpStatus {
+                candidate: "cdn-0".to_owned(),
+                status: 302,
+                failure: RetryFailure::InvalidResponse,
+            },
             CdnError::Proxy {
                 candidate: "cdn-0".to_owned(),
             },
@@ -2656,6 +2687,60 @@ mod tests {
         assert!(client.http.requests[2]
             .url
             .starts_with("https://two.example/"));
+    }
+
+    #[test]
+    fn a_redirect_on_every_candidate_stays_retryable() {
+        // A 302 is the node pointing this client elsewhere, not a verdict on the content, so the run may
+        // spend its retry ceiling on it - and every candidate must still be tried inside one pass.
+        let http = FakeClient::new([
+            Ok((302, Some(0), Vec::new())),
+            Ok((302, Some(0), Vec::new())),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+
+        let error = client.fetch_manifest().unwrap_err();
+
+        assert!(error.is_transient(), "{error:?}");
+        assert_eq!(client.http.requests.len(), 2);
+    }
+
+    #[test]
+    fn the_reported_failure_is_the_transient_one_not_the_last_candidate() {
+        // The first candidate's connection dropped and the second answered 404. Reporting the 404 - only
+        // because it happened to be last - retires a failure that can clear as one that cannot, which is
+        // exactly how one device run produced both "failed" and "refused" for the same condition.
+        let http = FakeClient::new([
+            Err(HttpError::ConnectionReset),
+            Ok((404, Some(0), Vec::new())),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("first", "one.example", 0),
+                candidate("second", "two.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap();
+
+        let error = client.fetch_manifest().unwrap_err();
+
+        assert!(error.is_transient(), "{error:?}");
+        // The failure kept is the first candidate's, not the 404 the second one answered with.
+        assert!(format!("{error:?}").contains("\"first\""), "{error:?}");
     }
 
     #[test]
