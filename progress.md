@@ -4393,3 +4393,47 @@ entry set, which the app now reads (`SteamContentSdkEngine.kt:542-578`, `trustBu
 line). The SDK data plane was never the defect in that failure; the instrumentation added here is what turned a
 permanent input error into a one-line reading. Application-side record: `WallHub for Android/docs/development-log.md`
 entries (26)-(30).
+
+
+**§CD5am - a redirect ended a run after one pass, and the last candidate decided the wording (2026-09-29).** A device
+run on AAR 0.1.69 queued three items and transferred **nothing**: the log holds four `download served` attempts, zero
+`CHUNK_PROGRESS` events, zero `CHECKPOINT_COMMITTED` events, and no measured rate at any point - 204 progress
+persists, all of them zero. Three attempts failed in the chunk source and one died with `invalid task handle`:
+
+- 2 x `chunk source refused the request: CDN candidate cdn-0-https returned HTTP status 302, candidates=6`
+- 1 x `chunk source failed: CDN candidate cdn-2-https transport failed: InvalidResponse at transport_tls, candidates=6`
+
+**Attribution first: this is not an AAR regression.** The device ran 0.1.69 both at 12:48, when two concurrent
+downloads completed with per-chunk progress (62.2 MB and 46.0 MB, §CD5ak's run), and at 19:06, when these four
+attempts transferred nothing. The SDK is byte-identical between the two (`9388cb77...`), so neither the candidate
+rotation nor anything else in this workspace caused the 19:06 failures; the same commit both worked and failed on
+that network. The two code defects below are real and were fixed, but they are not why the first chunk failed.
+
+**Defect 1: a 3xx was a permanent refusal.** `RetryFailure::from_status` has no 3xx arm, so a redirect became
+`InvalidResponse`; `CdnError::is_transient` reads that class rather than the status, so a 302 produced
+`DownloadError::SourcePermanent` - the run ended after **one** candidate pass instead of spending its three
+(`TRANSIENT_FETCH_ATTEMPTS`). The first hypothesis, that a permanent `RetryClass` stopped failover, was wrong and
+worth recording: `CdnClient::fetch` only distinguishes `Some(_)` from `None` from `retry_class()` and always tries
+the next candidate, so `RetryFailure::class()` is **inert** in the chunk path - a 302 already failed over within a
+pass. What it cost was the retry ceiling and the wording. `is_transient` now treats 300..=399 as clearable and
+`retry_class` says `FailoverCandidate` for it.
+
+**Defect 2: the last candidate decided the run's class.** `last_failure` was overwritten by every failed candidate,
+so the reported error - and with it `Source` vs `SourcePermanent`, and the host's "failed" vs "refused" - was
+whichever candidate happened to be last. One candidate answering 404 or 302 could therefore retire a failure that
+can clear as one that cannot, which is how one run produced both wordings for one underlying condition. A transient
+failure now outranks a later permanent one.
+
+**What remains unexplained, and the instrument that would settle it.** The TLS attempt already spent three passes
+over six candidates - eighteen fetch attempts - and still failed, so no amount of retrying on the client fixes that
+one. With zero bytes committed in every attempt, the open question is whether this network path (a gateway that
+terminates TLS with its own root, §CD5al) can serve a *chunk* request at all at that moment, or whether it can only
+serve some hosts. The reading that would decide it is per-candidate failure classes for one exhausted pass, which
+the SDK does not report today: `describe_source_failure` names one candidate and a count, and the app sees only
+`Source`/`SourcePermanent` coarsened into one network family.
+
+Verification: `./scripts/check.sh` exit 0, **785 passed / 0 failed**. Tests:
+`only_a_transient_failure_is_worth_another_pass` (a 302 is retryable; 404/403 stay permanent),
+`a_redirect_on_every_candidate_stays_retryable` (both candidates are still tried in one pass),
+`the_reported_failure_is_the_transient_one_not_the_last_candidate`. Not a public-ABI change: no FFI or binding
+references these types, so no ADR.
