@@ -2799,6 +2799,33 @@ mod tests {
         let _ = fs::remove_dir_all(second_root);
     }
 
+    #[test]
+    fn drained_fetch_window_does_not_restore_startup_priority() {
+        let _serial = blocking_governor_test_guard();
+        let first_control = TaskControl::default();
+        let second_control = TaskControl::default();
+        let first = TaskPermit::acquire(&first_control).unwrap();
+        first.ready();
+        drop(first.acquire_fetch(1, 1, &first_control, true).unwrap());
+
+        let second = TaskPermit::acquire(&second_control).unwrap();
+        second.ready();
+        assert!(
+            first
+                .acquire_fetch(1, 1, &first_control, false)
+                .unwrap()
+                .is_none(),
+            "a drained incumbent must yield to a task that has never started"
+        );
+        assert!(
+            second
+                .acquire_fetch(1, 1, &second_control, false)
+                .unwrap()
+                .is_some(),
+            "the new task must receive its one startup permit"
+        );
+    }
+
     fn declared_size_request(
         root: &Path,
         base: u8,

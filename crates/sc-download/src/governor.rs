@@ -31,6 +31,7 @@ struct State {
 #[derive(Default)]
 struct TaskState {
     ready: bool,
+    started: bool,
     fetches: usize,
     cohort_member: bool,
 }
@@ -151,9 +152,12 @@ impl TaskPermit {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            let own_fetches = state.tasks.get(&self.id).map_or(0, |task| task.fetches);
+            let (own_fetches, own_started) = state
+                .tasks
+                .get(&self.id)
+                .map_or((0, false), |task| (task.fetches, task.started));
             let startup_waiting = state.tasks.iter().any(|(id, task)| {
-                *id != self.id && task.cohort_member && task.ready && task.fetches == 0
+                *id != self.id && task.cohort_member && task.ready && !task.started
             });
             let bytes_after = state.in_flight_bytes.checked_add(bytes);
             let memory_available = if oversized {
@@ -164,13 +168,14 @@ impl TaskPermit {
             let available = own_fetches < MAX_FETCHES_PER_TASK
                 && state.active_fetches < MAX_ACTIVE_FETCHES
                 && memory_available
-                && (own_fetches == 0 || !startup_waiting);
+                && (!own_started || !startup_waiting);
             if available {
                 let task = state
                     .tasks
                     .get_mut(&self.id)
                     .ok_or(DownloadError::Cancelled)?;
                 task.fetches += 1;
+                task.started = true;
                 state.active_fetches += 1;
                 state.in_flight_bytes = bytes_after.expect("availability checked byte total");
                 #[cfg(test)]
