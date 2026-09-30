@@ -606,10 +606,8 @@ fn engine_options_with_session(
                     wiring.trust_roots_pem,
                     wiring.cdn_proxy,
                 );
-                Ok((
-                    options.with_download_provider(composed.download_provider),
-                    Some(composed.plane),
-                ))
+                let (options, plane) = composed.install_into(options);
+                Ok((options, Some(plane)))
             }
             Some(_) => Ok((options, None)),
             None => Ok((options, None)),

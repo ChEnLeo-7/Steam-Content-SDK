@@ -21,8 +21,8 @@ use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState}
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
-    BoxFuture, CachedResolver, ContentId, ContentResolutionError, ContentTarget, DownloadProvider,
-    DownloadRequest, DownloadResult,
+    BoxFuture, CachedResolver, ContentEngineOptions, ContentId, ContentResolutionError, ContentTarget,
+    DownloadProvider, DownloadRequest, DownloadResult,
 };
 
 /// Operational resolution as an object-safe seam.
@@ -185,10 +185,21 @@ impl SessionContentPlane {
 
 /// Products of composing one authenticated session's complete content data plane.
 pub struct ComposedSessionContentPlane {
-    /// Provider installed into `ContentEngineOptions` for durable downloads.
-    pub download_provider: Arc<dyn DownloadProvider>,
-    /// Opaque shared plane retained for range operations and cache invalidation.
-    pub plane: Arc<SessionContentPlane>,
+    download_provider: Arc<dyn DownloadProvider>,
+    plane: Arc<SessionContentPlane>,
+}
+
+impl ComposedSessionContentPlane {
+    /// Installs the durable download arm and returns the opaque shared range/resolution plane.
+    pub fn install_into(
+        self,
+        options: ContentEngineOptions,
+    ) -> (ContentEngineOptions, Arc<SessionContentPlane>) {
+        (
+            options.with_download_provider(self.download_provider),
+            self.plane,
+        )
+    }
 }
 
 /// Composes the download and range arms over one cached authenticated resolver.
@@ -1678,16 +1689,15 @@ mod tests {
             None,
         );
 
-        composed
-            .plane
+        let (_options, plane) = composed.install_into(ContentEngineOptions::default());
+        plane
             .resolver()
-            .resolve(identity, composed.plane.trust_roots_pem())
+            .resolve(identity, plane.trust_roots_pem())
             .await
             .expect("first resolution");
-        composed
-            .plane
+        plane
             .resolver()
-            .resolve(identity, composed.plane.trust_roots_pem())
+            .resolve(identity, plane.trust_roots_pem())
             .await
             .expect("cached resolution");
 
