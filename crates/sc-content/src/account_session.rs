@@ -5295,16 +5295,13 @@ fn resolution_manifest_identity(
 /// reachable. A record this filter drops is left to the CDN client's own refusal classification and to the
 /// bounded per-record failover instead.
 ///
-/// Filtering is a preference, not a gate. When the rules exclude every record of a non-empty directory, the
-/// unfiltered list is returned with a redacted word naming the rule responsible, so the resolution continues
-/// on the whole directory and a reading taken afterwards can tell that fallback from a directory that yielded
-/// nothing. The word and the surviving-candidate count are the only things a host may read: no record, host,
-/// or count is printed, and a skipped record is never named.
+/// Filtering is an eligibility gate. A proxy endpoint or a record that excludes the requested App is never
+/// retried as an origin. When every record is excluded, the result is empty and a redacted word names the rule;
+/// the word and surviving count are the only host-visible diagnostics.
 ///
-/// The word is `None` when at least one record survived, or when the directory itself is empty - an empty
-/// directory is a genuine failure, not a fallback, and keeps the failure the resolution reported before. When
-/// every excluded record was excluded by the same rule, the word names it; when several rules were
-/// responsible, the word is the generic `no_eligible_candidate_fallback`.
+/// The word is `None` when at least one record survived, or when the directory itself is empty. When every
+/// excluded record was rejected by the same rule, the word names it; mixed refusals use
+/// `no_eligible_candidate`.
 /// Borrows one protocol record as the shared directory-record view.
 ///
 /// Every rule a content-server record answers - whether it serves an App, whether HTTPS is mandatory, which
@@ -6120,11 +6117,8 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_the_filter_excludes_entirely_falls_back_to_every_record() {
-        // Filtering is a preference, not a gate. Every record is excluded - one as a proxy, one for another
-        // App - so the whole directory comes back in its arrival order with a redacted word recording that
-        // the fallback happened, instead of failing the resolution the way a directory that yielded nothing
-        // does. No record, host, or count is named.
+    fn a_directory_the_filter_excludes_entirely_returns_no_candidate() {
+        // Proxy and App allow-list rules are trust boundaries; excluded records never return as origins.
         const REQUESTED_APP: u32 = 7;
         const OTHER_APP: u32 = 8;
         let servers = vec![
@@ -6138,14 +6132,13 @@ mod tests {
             },
         ];
         let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
-        assert_eq!(indices, vec![0, 1]);
-        assert_eq!(fallback, Some("no_eligible_candidate_fallback"));
+        assert!(indices.is_empty());
+        assert_eq!(fallback, Some("no_eligible_candidate"));
     }
 
     #[test]
-    fn a_directory_of_proxies_names_the_proxy_rule_in_the_fallback() {
-        // When one rule accounts for every exclusion the fallback word names it, so a reading says which
-        // rule emptied the eligible set rather than only that one did.
+    fn a_directory_of_proxies_names_the_proxy_refusal() {
+        // When one rule accounts for every exclusion the diagnostic names it.
         const REQUESTED_APP: u32 = 7;
         let servers = vec![
             sc_protocol::ProtoContentServerInfo {
@@ -6158,8 +6151,8 @@ mod tests {
             },
         ];
         let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
-        assert_eq!(indices, vec![0, 1]);
-        assert_eq!(fallback, Some("no_eligible_candidate_proxy_fallback"));
+        assert!(indices.is_empty());
+        assert_eq!(fallback, Some("no_eligible_candidate_proxy"));
     }
 
     #[test]
@@ -6171,16 +6164,16 @@ mod tests {
             ..sc_protocol::ProtoContentServerInfo::default()
         }];
         let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
-        assert_eq!(indices, vec![0]);
-        assert_eq!(fallback, Some("no_eligible_candidate_allowed_app_fallback"));
+        assert!(indices.is_empty());
+        assert_eq!(fallback, Some("no_eligible_candidate_allowed_app"));
     }
 
     #[test]
     fn a_record_that_advertises_no_https_port_is_still_eligible() {
         // The advertised-port rule the content-access path applies in its own context is deliberately not
         // applied here: the working backend does not require one, and a real record's support field states
-        // `mandatory` or nothing rather than a port. A record that states no port must remain a candidate,
-        // and the bounded per-record HTTPS-then-HTTP failover decides what the node actually answers.
+        // `mandatory` or nothing rather than a port. A record that states no port remains an HTTPS candidate;
+        // authorized requests never downgrade to plaintext HTTP.
         const REQUESTED_APP: u32 = 7;
         let servers = vec![sc_protocol::ProtoContentServerInfo {
             https_support: Some("mandatory".to_owned()),

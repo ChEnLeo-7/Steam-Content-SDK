@@ -488,9 +488,7 @@ pub struct ContentServerRecord<'a> {
     pub load: Option<i32>,
 }
 
-/// The schemes a record is asked over when HTTPS is not mandatory, most preferred first.
-const SCHEMES_HTTPS_FIRST: [CandidateScheme; 2] = [CandidateScheme::Https, CandidateScheme::Http];
-/// The schemes a record is asked over when it states that HTTPS is mandatory.
+/// Authorized content requests are HTTPS-only; request codes and node tokens must never enter plaintext URLs.
 const SCHEMES_HTTPS_ONLY: [CandidateScheme; 1] = [CandidateScheme::Https];
 
 impl<'a> ContentServerRecord<'a> {
@@ -519,34 +517,24 @@ impl<'a> ContentServerRecord<'a> {
             .unwrap_or(self.host)
     }
 
-    /// Returns the schemes this record is asked over, most preferred first.
+    /// Returns the only scheme authorized content may use.
     pub fn schemes(&self) -> &'static [CandidateScheme] {
-        if self.mandates_https() {
-            &SCHEMES_HTTPS_ONLY
-        } else {
-            &SCHEMES_HTTPS_FIRST
-        }
+        &SCHEMES_HTTPS_ONLY
     }
 }
 
-/// Selects the records of one directory that may serve `app_id`, preferring the records the service states are
-/// eligible.
+/// Selects the records of one directory that may serve `app_id`.
 ///
-/// A record that describes a proxy endpoint is not a node, and a record that names Apps serves only those. When
-/// the rules exclude every record of a non-empty directory the unfiltered list is returned instead - filtering is
-/// a preference, not a gate - together with a word naming the rule responsible, so a reading can tell a fallback
-/// from a directory that yielded nothing. An empty directory keeps its own failure and reports no fallback word.
-///
-/// The word and the surviving count are the only things a host may read; no record, host, or count is printed.
+/// Proxy endpoints are not origin nodes, and an App allow-list is an eligibility boundary rather than a preference.
+/// If every record is excluded, no candidate is returned; the diagnostic word names the refusing rule without
+/// exposing any record, host, or token.
 pub fn eligible_content_server_indices(
     records: &[ContentServerRecord<'_>],
     app_id: u32,
 ) -> (Vec<usize>, Option<&'static str>) {
     let mut eligible = Vec::new();
-    // Counted rather than remembered per record, so the responsible rule is named only when one rule accounts
-    // for every exclusion and a mixed directory is reported as such instead of blaming a rule that removed only
-    // some of the records. Every word ends in `fallback`, so a failure line carrying one cannot be misread as
-    // the filter refusing the directory rather than falling back to it.
+    // Counted rather than remembered per record, so the diagnostic names one rule only when it accounts for every
+    // exclusion; a mixed directory keeps a neutral refusal word.
     let mut excluded_as_proxy = 0_usize;
     let mut excluded_for_app = 0_usize;
     for (index, record) in records.iter().enumerate() {
@@ -563,14 +551,14 @@ pub fn eligible_content_server_indices(
     if !eligible.is_empty() || records.is_empty() {
         return (eligible, None);
     }
-    let fallback = if excluded_for_app == 0 {
-        "no_eligible_candidate_proxy_fallback"
+    let refusal = if excluded_for_app == 0 {
+        "no_eligible_candidate_proxy"
     } else if excluded_as_proxy == 0 {
-        "no_eligible_candidate_allowed_app_fallback"
+        "no_eligible_candidate_allowed_app"
     } else {
-        "no_eligible_candidate_fallback"
+        "no_eligible_candidate"
     };
-    ((0..records.len()).collect(), Some(fallback))
+    (Vec::new(), Some(refusal))
 }
 
 /// Which resolved addresses a request is allowed to connect to.
@@ -2054,17 +2042,17 @@ mod tests {
         );
         assert_eq!(record(None, false, None, &[]).authority(), "cdn.example");
 
-        // `schemes`: HTTPS first always, with the plain sibling only when the record does not mandate it.
+        // `schemes`: authorization material is never sent over plaintext HTTP.
         assert_eq!(
             record(None, false, Some("mandatory"), &[]).schemes(),
             [CandidateScheme::Https]
         );
         assert_eq!(
             record(None, false, Some("80,443"), &[]).schemes(),
-            [CandidateScheme::Https, CandidateScheme::Http]
+            [CandidateScheme::Https]
         );
 
-        // `eligible_content_server_indices`: the preference, its fallback, and the word that names the rule.
+        // `eligible_content_server_indices`: eligibility is a gate and the word names its refusing rule.
         let mixed = [
             record(None, true, None, &[]),
             record(None, false, None, &APPS),
@@ -2079,7 +2067,7 @@ mod tests {
         let proxies = [record(None, true, None, &[]), record(None, true, None, &[])];
         assert_eq!(
             eligible_content_server_indices(&proxies, 8),
-            (vec![0, 1], Some("no_eligible_candidate_proxy_fallback"))
+            (Vec::new(), Some("no_eligible_candidate_proxy"))
         );
         let wrong_app = [
             record(None, false, None, &APPS),
@@ -2087,10 +2075,7 @@ mod tests {
         ];
         assert_eq!(
             eligible_content_server_indices(&wrong_app, 8),
-            (
-                vec![0, 1],
-                Some("no_eligible_candidate_allowed_app_fallback")
-            )
+            (Vec::new(), Some("no_eligible_candidate_allowed_app"))
         );
         let both = [
             record(None, true, None, &[]),
@@ -2098,7 +2083,7 @@ mod tests {
         ];
         assert_eq!(
             eligible_content_server_indices(&both, 8),
-            (vec![0, 1], Some("no_eligible_candidate_fallback"))
+            (Vec::new(), Some("no_eligible_candidate"))
         );
         assert_eq!(eligible_content_server_indices(&[], 8), (Vec::new(), None));
     }
