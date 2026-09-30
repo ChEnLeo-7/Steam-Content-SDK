@@ -1257,6 +1257,11 @@ Java_io_steamcontent_sdk_NativeBindings_chunkDecode(JNIEnv* env, jobject instanc
     throw_argument(env, "uncompressed length must not be negative");
     return NULL;
   }
+  /* Match sc_depot::DecodeLimits::default before allocating on the managed heap. */
+  if ((uint32_t)uncompressed_length > UINT32_C(268435456)) {
+    throw_argument(env, "uncompressed length exceeds the chunk decode limit");
+    return NULL;
+  }
   jsize key_length = (*env)->GetArrayLength(env, key);
   if (key_length != 0 && key_length != 32) {
     throw_argument(env, "chunk key must be empty or 32 bytes");

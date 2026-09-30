@@ -1881,6 +1881,9 @@ object SessionFailure {
  * which lets a host keep ownership of HTTP transport and CDN authorization.
  */
 object SteamChunkCodec {
+    /** Hard ceiling applied before JNI allocates the decoded byte array. */
+    const val MAX_DECODED_CHUNK_BYTES: Int = 256 * 1024 * 1024
+
     /** Steam's Adler-32 variant, the checksum a manifest states for decompressed chunk bytes. */
     @JvmStatic
     fun checksum(data: ByteArray): Int {
@@ -1909,7 +1912,9 @@ object SteamChunkCodec {
         expectedChecksum: Int,
         uncompressedLength: Int,
     ): ByteArray {
-        require(uncompressedLength >= 0) { "uncompressedLength must not be negative" }
+        require(uncompressedLength in 0..MAX_DECODED_CHUNK_BYTES) {
+            "uncompressedLength exceeds the chunk decode limit"
+        }
         require(key.isEmpty() || key.size == 32) { "key must be empty or 32 bytes" }
         NativeBindings.load()
         return NativeBindings.chunkDecode(encrypted, key, expectedChecksum, uncompressedLength)

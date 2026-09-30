@@ -248,6 +248,17 @@ public final class ConformanceInstrumentation extends Instrumentation {
         } catch (IllegalStateException expected) {
             // The native layer reports a checksum disagreement as a typed failure.
         }
+        try {
+            SteamChunkCodec.decode(
+                chunk,
+                new byte[0],
+                checksum,
+                SteamChunkCodec.MAX_DECODED_CHUNK_BYTES + 1
+            );
+            throw new AssertionError("chunk decode accepted an output above its allocation ceiling");
+        } catch (IllegalArgumentException expected) {
+            // Refused before JNI can allocate the attacker-declared output array.
+        }
     }
 
     /**
