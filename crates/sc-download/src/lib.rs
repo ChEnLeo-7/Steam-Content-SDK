@@ -1356,8 +1356,10 @@ trait PayloadProvider {
 struct DirectProvider<'a, C> {
     source: &'a mut C,
     control: &'a TaskControl,
-    task_permit: TaskPermit,
+    // Rust drops fields in declaration order: the payload lease must release its fetch accounting before
+    // TaskPermit unregisters the task and asserts that no fetches remain.
     held_lease: Option<DecodedLease>,
+    task_permit: TaskPermit,
 }
 
 impl<'a, C> DirectProvider<'a, C> {
@@ -1365,8 +1367,8 @@ impl<'a, C> DirectProvider<'a, C> {
         Ok(Self {
             source,
             control,
-            task_permit: TaskPermit::register()?,
             held_lease: None,
+            task_permit: TaskPermit::register()?,
         })
     }
 }
