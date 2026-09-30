@@ -123,8 +123,9 @@ pub use player::{
 pub use session_stream::{open_content_range_stream, ContentRangeStream, SharedOpenedSource};
 
 pub use session_download::{
-    CdnContentSourceFactory, ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout,
-    DownloadLayout, SessionDownloadProvider,
+    compose_session_content_plane, CdnContentSourceFactory, ComposedSessionContentPlane,
+    ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout, DownloadLayout,
+    SessionContentPlane, SessionDownloadProvider,
 };
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,

@@ -21,8 +21,8 @@ use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState}
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
-    BoxFuture, ContentId, ContentResolutionError, ContentTarget, DownloadProvider, DownloadRequest,
-    DownloadResult,
+    BoxFuture, CachedResolver, ContentId, ContentResolutionError, ContentTarget, DownloadProvider,
+    DownloadRequest, DownloadResult,
 };
 
 /// Operational resolution as an object-safe seam.
@@ -147,6 +147,79 @@ impl DownloadLayout for DepotDirectoryLayout {
             u64::from(content.depot_id),
             u64::from(content.manifest_id)
         ))
+    }
+}
+
+/// One fully composed session content plane shared by downloads and range streams.
+///
+/// The FFI and product bindings retain this opaque value but do not assemble its resolver, CDN source
+/// factories, cache, layout, or download provider. That keeps `sc-content` as the sole composition root.
+pub struct SessionContentPlane {
+    resolver_cache: Arc<CachedResolver>,
+    resolver: Arc<dyn ContentResolver>,
+    stream_sources: Arc<dyn ContentChunkSourceFactory>,
+    trust_roots_pem: Vec<u8>,
+}
+
+impl SessionContentPlane {
+    /// Invalidates resolution material after the owning authenticated session changes generation.
+    pub fn clear_resolution_cache(&self) {
+        self.resolver_cache.clear();
+    }
+
+    /// Resolver shared with the download provider.
+    pub fn resolver(&self) -> &dyn ContentResolver {
+        self.resolver.as_ref()
+    }
+
+    /// Decoding source factory used by range streams.
+    pub fn stream_sources(&self) -> Arc<dyn ContentChunkSourceFactory> {
+        Arc::clone(&self.stream_sources)
+    }
+
+    /// Trust bundle used to validate the manifest resolved for a stream.
+    pub fn trust_roots_pem(&self) -> &[u8] {
+        self.trust_roots_pem.as_slice()
+    }
+}
+
+/// Products of composing one authenticated session's complete content data plane.
+pub struct ComposedSessionContentPlane {
+    /// Provider installed into `ContentEngineOptions` for durable downloads.
+    pub download_provider: Arc<dyn DownloadProvider>,
+    /// Opaque shared plane retained for range operations and cache invalidation.
+    pub plane: Arc<SessionContentPlane>,
+}
+
+/// Composes the download and range arms over one cached authenticated resolver.
+pub fn compose_session_content_plane(
+    resolver: Arc<dyn ContentResolver>,
+    storage_root: impl Into<PathBuf>,
+    trust_roots_pem: Vec<u8>,
+    proxy: Option<(String, u16)>,
+) -> ComposedSessionContentPlane {
+    let resolver_cache = Arc::new(CachedResolver::new(resolver));
+    let resolver: Arc<dyn ContentResolver> = resolver_cache.clone();
+    let mut download_sources = CdnContentSourceFactory::from_pem(trust_roots_pem.clone());
+    let mut stream_sources = CdnContentSourceFactory::decoding_from_pem(trust_roots_pem.clone());
+    if let Some((host, port)) = proxy {
+        download_sources = download_sources.with_proxy(host.clone(), port);
+        stream_sources = stream_sources.with_proxy(host, port);
+    }
+    let provider = SessionDownloadProvider::new(
+        Arc::clone(&resolver),
+        Arc::new(download_sources),
+        Arc::new(DepotDirectoryLayout::new(storage_root)),
+        trust_roots_pem.clone(),
+    );
+    ComposedSessionContentPlane {
+        download_provider: Arc::new(provider),
+        plane: Arc::new(SessionContentPlane {
+            resolver_cache,
+            resolver,
+            stream_sources: Arc::new(stream_sources),
+            trust_roots_pem,
+        }),
     }
 }
 
@@ -902,6 +975,23 @@ mod tests {
     }
 
     /// Resolves each content identity to its own manifest, so one provider can serve two items of one depot.
+    struct CountingResolver {
+        target: Arc<ContentTarget>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContentResolver for CountingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let target = Arc::clone(&self.target);
+            Box::pin(async move { Ok(target) })
+        }
+    }
+
     struct PerContentResolver {
         targets: HashMap<ContentId, Arc<ContentTarget>>,
     }
@@ -1568,6 +1658,41 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn composed_plane_shares_one_resolution_cache_across_content_consumers() {
+        let payloads = vec![payload(1, b"one")];
+        let target = Arc::new(target(&payloads));
+        let identity = target.identity();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver: Arc<dyn ContentResolver> = Arc::new(CountingResolver {
+            target,
+            calls: Arc::clone(&calls),
+        });
+        let root = root();
+        let composed = compose_session_content_plane(
+            resolver,
+            root.clone(),
+            vec![1, 2, 3],
+            None,
+        );
+
+        composed
+            .plane
+            .resolver()
+            .resolve(identity, composed.plane.trust_roots_pem())
+            .await
+            .expect("first resolution");
+        composed
+            .plane
+            .resolver()
+            .resolve(identity, composed.plane.trust_roots_pem())
+            .await
+            .expect("cached resolution");
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

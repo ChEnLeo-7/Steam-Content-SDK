@@ -515,7 +515,13 @@ fn engine_options_with_session(
     password_slot: &Arc<session::SlotPasswordProvider>,
     data_plane: Option<DataPlaneWiring>,
     machine_id: Option<Vec<u8>>,
-) -> Result<(ContentEngineOptions, Option<Arc<StreamPlane>>), ScStatus> {
+) -> Result<
+    (
+        ContentEngineOptions,
+        Option<Arc<sc_content::SessionContentPlane>>,
+    ),
+    ScStatus,
+> {
     let options = ContentEngineOptions {
         runtime: EngineOptions {
             event_capacity: usize::try_from(event_capacity).unwrap_or(64),
@@ -594,38 +600,15 @@ fn engine_options_with_session(
                 // those calls would otherwise ask the service for its own Manifest Request Code - which it
                 // issues sparingly, and which a device reading stopped a playback on. The cache is shared by
                 // the download arm and the stream arm because both resolve the same identity.
-                let resolver_cache = Arc::new(sc_content::CachedResolver::new(resolver));
-                let resolver: Arc<dyn sc_content::ContentResolver> = resolver_cache.clone();
-                let mut download_sources =
-                    sc_content::CdnContentSourceFactory::from_pem(wiring.trust_roots_pem.clone());
-                // A streaming reader validates a chunk against the manifest's own checksum, which covers the
-                // decompressed payload, so its source decodes; the download engine decodes what it fetches, so
-                // its source stays encoded. Both are otherwise the same factory over one trust bundle and one
-                // proxy route.
-                let mut stream_sources = sc_content::CdnContentSourceFactory::decoding_from_pem(
-                    wiring.trust_roots_pem.clone(),
-                );
-                if let Some((host, port)) = wiring.cdn_proxy.clone() {
-                    download_sources = download_sources.with_proxy(host.clone(), port);
-                    stream_sources = stream_sources.with_proxy(host, port);
-                }
-                let download_sources: Arc<dyn sc_content::ContentChunkSourceFactory> =
-                    Arc::new(download_sources);
-                let plane = Arc::new(StreamPlane {
-                    resolver_cache,
-                    resolver: Arc::clone(&resolver),
-                    sources: Arc::new(stream_sources),
-                    trust_roots_pem: wiring.trust_roots_pem.clone(),
-                });
-                let provider = sc_content::SessionDownloadProvider::new(
+                let composed = sc_content::compose_session_content_plane(
                     resolver,
-                    download_sources,
-                    Arc::new(sc_content::DepotDirectoryLayout::new(wiring.storage_root)),
+                    wiring.storage_root,
                     wiring.trust_roots_pem,
+                    wiring.cdn_proxy,
                 );
                 Ok((
-                    options.with_download_provider(Arc::new(provider)),
-                    Some(plane),
+                    options.with_download_provider(composed.download_provider),
+                    Some(composed.plane),
                 ))
             }
             Some(_) => Ok((options, None)),
@@ -659,7 +642,7 @@ pub(crate) struct EngineEntry {
     /// is not reachable from the built engine.
     pub(crate) resolution_plane: bool,
     /// Present when this engine can authorize content, so `RANGE_STREAM` is a real capability.
-    pub(crate) stream_plane: Option<Arc<StreamPlane>>,
+    pub(crate) stream_plane: Option<Arc<sc_content::SessionContentPlane>>,
     events: Mutex<EventReceiver<RuntimeEvent>>,
     gate: Mutex<()>,
     pub(crate) closed: std::sync::atomic::AtomicBool,
@@ -670,7 +653,7 @@ pub(crate) fn clear_engine_resolution_cache(owner: u64) {
         if let Some(entry) = registry.get(&owner) {
             entry.engine.invalidate_session_preparation();
             if let Some(plane) = entry.stream_plane.as_ref() {
-                plane.resolver_cache.clear();
+                plane.clear_resolution_cache();
             }
         }
     }
@@ -693,17 +676,6 @@ struct StreamState {
     body: StreamBody,
     closed: bool,
     cancelled: bool,
-}
-
-/// The pieces a depot-backed range stream needs, kept only when the engine has a session-backed data plane.
-///
-/// The resolver is the same one the download provider uses, so a stream authorizes content through the session
-/// the host already opened; nothing here is reachable from a host except through `sc_stream_open`.
-pub(crate) struct StreamPlane {
-    resolver_cache: Arc<sc_content::CachedResolver>,
-    resolver: Arc<dyn sc_content::ContentResolver>,
-    sources: Arc<dyn sc_content::ContentChunkSourceFactory>,
-    trust_roots_pem: Vec<u8>,
 }
 
 /// Opens chunk sources that observe one stream's cancellation flag between fetches.
@@ -1825,7 +1797,7 @@ pub unsafe extern "C" fn sc_stream_open(
         // built during the open: a cancel during a stalled read has to reach a fetch that is already running.
         let cancelled_flag = Arc::new(AtomicBool::new(false));
         let sources = CancellableSourceFactory {
-            inner: Arc::clone(&plane.sources),
+            inner: plane.stream_sources(),
             cancelled: Arc::clone(&cancelled_flag),
         };
         let retry_limit = if values.retry_limit == 0 {
@@ -1842,11 +1814,11 @@ pub unsafe extern "C" fn sc_stream_open(
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
             let opened = sc_content::open_content_range_stream(
-                plane.resolver.as_ref(),
+                plane.resolver(),
                 &sources,
                 content,
                 &file_path,
-                plane.trust_roots_pem.as_slice(),
+                plane.trust_roots_pem(),
                 config,
                 retry_limit,
             )

@@ -141,9 +141,9 @@ pub unsafe extern "C" fn sc_manifest_files_open(
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
             let listed = list_manifest_files(
-                plane.resolver.as_ref(),
+                plane.resolver(),
                 content,
-                plane.trust_roots_pem.as_slice(),
+                plane.trust_roots_pem(),
             )
             .await;
             let _ = sender.send(listed);
