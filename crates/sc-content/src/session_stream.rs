@@ -142,8 +142,9 @@ impl ContentStreamError {
     /// The error code a binding should report for this failure.
     pub const fn error_code(self) -> ErrorCode {
         match self {
-            Self::UnsafePath | Self::InvalidConfiguration => ErrorCode::InvalidInput,
-            Self::UnknownFile => ErrorCode::ManifestUnavailable,
+            Self::UnsafePath | Self::UnknownFile | Self::InvalidConfiguration => {
+                ErrorCode::InvalidInput
+            }
             Self::Source => ErrorCode::CdnUnavailable,
         }
     }

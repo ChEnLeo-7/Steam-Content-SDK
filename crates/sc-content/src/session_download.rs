@@ -327,7 +327,7 @@ pub async fn build_session_content_engine(
         Some(data_plane) if !data_plane.storage_root.is_empty() => {
             let resolver = options.content_resolver.clone().ok_or_else(|| {
                 ContentError::Sdk(SdkError::new(
-                    ErrorCode::InvalidInput,
+                    ErrorCode::AuthenticationRequired,
                     "this session cannot authorize content",
                 ))
             })?;
@@ -1878,13 +1878,11 @@ mod tests {
 
         let (_options, plane) = composed.install_into(ContentEngineOptions::default());
         plane
-            .resolver()
-            .resolve(identity, plane.trust_roots_pem())
+            .list_manifest_files(identity)
             .await
             .expect("first resolution");
         plane
-            .resolver()
-            .resolve(identity, plane.trust_roots_pem())
+            .list_manifest_files(identity)
             .await
             .expect("cached resolution");
 

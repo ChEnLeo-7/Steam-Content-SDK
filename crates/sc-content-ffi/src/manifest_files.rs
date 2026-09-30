@@ -161,6 +161,19 @@ pub unsafe extern "C" fn sc_manifest_files_open(
             Ok(token) => token,
             Err(status) => return status,
         };
+        let _gate = match engine_entry.gate.lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if engine_entry
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return ScStatus::Closed;
+        }
         match lock(manifest_lists(), "manifest list") {
             Ok(mut registry) => registry.insert(
                 token,

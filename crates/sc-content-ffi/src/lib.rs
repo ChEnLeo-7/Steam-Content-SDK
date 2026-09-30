@@ -575,7 +575,7 @@ pub(crate) struct EngineEntry {
     /// Present when this engine can authorize content, so `RANGE_STREAM` is a real capability.
     pub(crate) stream_plane: Option<Arc<sc_content::SessionContentPlane>>,
     events: Mutex<EventReceiver<RuntimeEvent>>,
-    gate: Mutex<()>,
+    pub(crate) gate: Mutex<()>,
     pub(crate) closed: std::sync::atomic::AtomicBool,
 }
 
@@ -610,6 +610,7 @@ struct StreamState {
 }
 
 struct StreamEntry {
+    owner: Option<u64>,
     state: Mutex<StreamState>,
     /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
     ///
@@ -693,19 +694,13 @@ pub(crate) fn invalid_handle(kind: &str) -> ScStatus {
 
 /// The coarse ABI status for a content failure, taken from the error's own typed family.
 ///
-/// The frame's status set is smaller than `ErrorCode`, so this is the honest coarsening: a caller-input or
-/// unknown-file failure is `InvalidArgument`, a closed or cancelled operation is `Closed`, and a family the
-/// frame cannot express stays `Internal`. What matters is that the family is the one the failing resolution
-/// stage published, not one constant - and `sc_last_error_message` still carries the stage's own text.
+/// The frame's status set is smaller than `ErrorCode`, so this is the honest coarsening: caller input is
+/// `InvalidArgument`, a closed or cancelled operation is `Closed`, and a service/content family the frame cannot
+/// express stays `Internal`. `sc_last_error_message` still carries the failing stage's own text.
 pub(crate) fn status_for_content_error(error: &sc_content::ContentError) -> ScStatus {
     match error {
         sc_content::ContentError::Sdk(inner) => match inner.code {
-            // `ManifestUnavailable` is here because it is also the family an unknown requested file reports;
-            // the resolution stages that share it (product info, the Workshop identity chain) are still a
-            // statement about the identity the caller asked for.
-            sc_types::ErrorCode::InvalidInput | sc_types::ErrorCode::ManifestUnavailable => {
-                ScStatus::InvalidArgument
-            }
+            sc_types::ErrorCode::InvalidInput => ScStatus::InvalidArgument,
             sc_types::ErrorCode::Cancelled => ScStatus::Closed,
             _ => ScStatus::Internal,
         },
@@ -763,6 +758,17 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
     workshop::release_engine_pages(owner);
     player::release_engine_profiles(owner);
     manifest_files::release_engine_manifest_lists(owner);
+    if let Ok(mut registry) = lock(streams(), "stream") {
+        registry.retain(|_, stream| {
+            if stream.owner == Some(owner) {
+                stream.cancelled.cancel();
+                stream.closed.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
     if let Err(error) = entry.engine.close() {
         set_error(error.to_string());
         return ScStatus::Internal;
@@ -1457,6 +1463,7 @@ pub unsafe extern "C" fn sc_stream_preview_create(
             Err(status) => return status,
         };
         let entry = Arc::new(StreamEntry {
+            owner: None,
             state: Mutex::new(StreamState {
                 body: StreamBody::Preview { bytes },
                 closed: false,
@@ -1713,7 +1720,19 @@ pub unsafe extern "C" fn sc_stream_open(
             Ok(token) => token,
             Err(status) => return status,
         };
+        let _gate = match engine_entry.gate.lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if engine_entry.closed.load(Ordering::Acquire) {
+            cancellation.cancel();
+            return ScStatus::Closed;
+        }
         let entry = Arc::new(StreamEntry {
+            owner: Some(engine),
             state: Mutex::new(StreamState {
                 body: StreamBody::Depot(Box::new(stream)),
                 closed: false,
@@ -3040,8 +3059,8 @@ mod tests {
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
-    /// A resolution failure is translated from the family the failing stage published, so a closed
-    /// resolution is `Closed` and an identity failure is `InvalidArgument` rather than one constant status.
+    /// A resolution failure is translated from the family the failing stage published: caller input is
+    /// `InvalidArgument`, cancellation is `Closed`, and service-side manifest failure stays `Internal`.
     #[test]
     fn a_resolution_failure_maps_from_its_own_family() {
         let sdk = |code| sc_content::ContentError::Sdk(sc_types::SdkError::new(code, "diagnostic"));
@@ -3051,7 +3070,7 @@ mod tests {
         );
         assert_eq!(
             status_for_content_error(&sdk(sc_types::ErrorCode::ManifestUnavailable)),
-            ScStatus::InvalidArgument
+            ScStatus::Internal
         );
         assert_eq!(
             status_for_content_error(&sdk(sc_types::ErrorCode::Cancelled)),
