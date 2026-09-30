@@ -2843,18 +2843,14 @@ mod tests {
         drop(first.acquire_fetch(1, 1, &first_control, true).unwrap());
         let second = TaskPermit::register().unwrap();
         second.ready();
-        assert!(
-            first
-                .acquire_fetch(1, 1, &first_control, false)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            second
-                .acquire_fetch(1, 1, &second_control, false)
-                .unwrap()
-                .is_some()
-        );
+        assert!(first
+            .acquire_fetch(1, 1, &first_control, false)
+            .unwrap()
+            .is_none());
+        assert!(second
+            .acquire_fetch(1, 1, &second_control, false)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
