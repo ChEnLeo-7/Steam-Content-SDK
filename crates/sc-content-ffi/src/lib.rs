@@ -3059,6 +3059,31 @@ mod tests {
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);
     }
 
+    #[test]
+    fn releasing_an_engine_removes_its_owned_streams() {
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let owner =
+            register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
+                .expect("registered");
+        let stream = next_handle().expect("stream token");
+        streams().lock().expect("stream registry").insert(
+            stream,
+            Arc::new(StreamEntry {
+                owner: Some(owner),
+                state: Mutex::new(StreamState {
+                    body: StreamBody::Preview { bytes: vec![1] },
+                    closed: false,
+                    cancelled: false,
+                }),
+                cancelled: sc_content::ContentStreamCancellation::default(),
+                closed: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        assert_eq!(unsafe { sc_engine_release(owner) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::InvalidHandle);
+    }
+
     /// A resolution failure is translated from the family the failing stage published: caller input is
     /// `InvalidArgument`, cancellation is `Closed`, and service-side manifest failure stays `Internal`.
     #[test]
