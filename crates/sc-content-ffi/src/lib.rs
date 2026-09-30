@@ -792,6 +792,7 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
     };
     entry.closed.store(true, Ordering::Release);
+    let close_error = entry.engine.close().err();
     let mut in_flight = match entry.in_flight.lock() {
         Ok(count) => count,
         Err(_) => {
@@ -826,16 +827,18 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
             }
         });
     }
-    if let Err(error) = entry.engine.close() {
-        set_error(error.to_string());
-        return ScStatus::Internal;
-    }
-    match lock(tasks(), "task") {
+    let task_status = match lock(tasks(), "task") {
         Ok(mut registry) => {
             registry.retain(|_, task| task.owner != owner);
             ScStatus::Ok
         }
         Err(status) => status,
+    };
+    if let Some(error) = close_error {
+        set_error(error.to_string());
+        ScStatus::Internal
+    } else {
+        task_status
     }
 }
 
