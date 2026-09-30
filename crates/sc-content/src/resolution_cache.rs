@@ -12,6 +12,7 @@
 
 use crate::single_flight::BoundedSingleFlight;
 use crate::{ContentId, ContentResolutionError, ContentResolver, ContentTarget};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ pub const RESOLUTION_CACHE_WINDOW: Duration = Duration::from_secs(300);
 pub struct CachedResolver {
     inner: Arc<dyn ContentResolver>,
     entries: BoundedSingleFlight<ContentId, ContentTarget, ContentResolutionError>,
+    generation: AtomicU64,
 }
 
 impl CachedResolver {
@@ -51,6 +53,7 @@ impl CachedResolver {
         Self {
             inner,
             entries: BoundedSingleFlight::new(window, capacity),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -66,11 +69,13 @@ impl CachedResolver {
 
     /// Drops one identity's prepared target so its next request reauthorizes it.
     pub fn invalidate(&self, content: ContentId) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.entries.invalidate(content);
     }
 
-    /// Drops every prepared target, for example when the owning account session changes.
+    /// Drops every prepared target and fences in-flight producers from an earlier account generation.
     pub fn clear(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.entries.clear();
     }
 }
@@ -82,12 +87,23 @@ impl ContentResolver for CachedResolver {
         trust_roots_pem: &'a [u8],
     ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
         let inner = Arc::clone(&self.inner);
+        let generation = self.generation.load(Ordering::Acquire);
         Box::pin(async move {
-            self.entries
+            let target = self
+                .entries
                 .get_or_try_init(content, || async move {
                     inner.resolve(content, trust_roots_pem).await
                 })
-                .await
+                .await?;
+            if self.generation.load(Ordering::Acquire) != generation {
+                return Err(ContentResolutionError {
+                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                });
+            }
+            Ok(target)
         })
     }
 }
