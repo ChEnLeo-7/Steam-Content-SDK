@@ -19,7 +19,7 @@ The coordinator:
 - applies a global fetch ceiling and a smaller per-task ceiling;
 - grants a new task its first eligible permit before allowing tasks that have ever started to expand when capacity is contested; startup eligibility is monotonic for the task permit lifetime and is not restored when its fetch window temporarily drains;
 - charges checked encoded plus decoded bytes before dispatch and, when the final global fetch slot is contested, yields it to a live peer with fewer cumulatively charged bytes;
-- uses RAII permits so cancellation, errors, panic containment, and normal completion release capacity exactly once;
+- uses linear `EncodedLease` → `DecodedLease` RAII ownership so queued/fetched payloads and their decode/verify/write stage retain the same capacity until the consumer advances; cancellation, errors, panic containment, and normal completion release it exactly once;
 - never waits for a task's full requested concurrency while that task already owns partial capacity;
 - retains the existing deterministic plan order and durable serial commit path.
 

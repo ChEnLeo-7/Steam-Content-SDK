@@ -13,7 +13,7 @@ pub use registry::{
 };
 pub use scheduler::{DownloadSchedule, SchedulePolicy, MAX_CHUNK_CONCURRENCY};
 
-use governor::{FetchPermit, TaskPermit};
+use governor::{DecodedLease, EncodedLease, TaskPermit};
 use sc_depot::{decode_chunk_auto, DecodeLimits, DepotError};
 use sc_storage::{
     CheckpointIdentity, CheckpointJournal, CheckpointRecord, RandomAccessSink, RandomAccessSource,
@@ -1357,6 +1357,7 @@ struct DirectProvider<'a, C> {
     source: &'a mut C,
     control: &'a TaskControl,
     task_permit: TaskPermit,
+    held_lease: Option<DecodedLease>,
 }
 
 impl<'a, C> DirectProvider<'a, C> {
@@ -1365,6 +1366,7 @@ impl<'a, C> DirectProvider<'a, C> {
             source,
             control,
             task_permit: TaskPermit::register()?,
+            held_lease: None,
         })
     }
 }
@@ -1379,7 +1381,8 @@ impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
         _key: ChunkKey,
         chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
-        let _permit = self
+        self.held_lease = None;
+        let lease = self
             .task_permit
             .acquire_fetch(
                 chunk.compressed_size,
@@ -1388,7 +1391,9 @@ impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
                 true,
             )?
             .ok_or(DownloadError::Cancelled)?;
-        self.source.fetch_with_telemetry(chunk)
+        let fetched = self.source.fetch_with_telemetry(chunk);
+        self.held_lease = Some(lease.into_decoded());
+        fetched
     }
 }
 
@@ -1399,12 +1404,12 @@ impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
 /// lets a chunk that finished early wait in the map instead of blocking the ones behind it.
 struct FetchWork {
     key: ChunkKey,
-    permit: FetchPermit,
+    lease: EncodedLease,
 }
 
 struct GovernedFetch {
     result: Result<ChunkFetch, DownloadError>,
-    permit: Option<FetchPermit>,
+    lease: Option<EncodedLease>,
 }
 
 struct FetchWorkers {
@@ -1521,7 +1526,7 @@ struct WaveProvider<'scope, 'env, C: SharedChunkSource> {
     pending: Vec<ChunkKey>,
     dispatched: usize,
     outstanding: BTreeSet<ChunkKey>,
-    held_permit: Option<FetchPermit>,
+    held_lease: Option<DecodedLease>,
     handles: Vec<ScopedJoinHandle<'scope, ()>>,
 }
 
@@ -1546,7 +1551,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
             pending: Vec::new(),
             dispatched: 0,
             outstanding: BTreeSet::new(),
-            held_permit: None,
+            held_lease: None,
             handles: Vec::new(),
         }
     }
@@ -1576,7 +1581,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
             let _exit = WorkerExit { workers };
             let mut handed = Some(first);
             while let Some(work) = handed.take().or_else(|| workers.next_work()) {
-                let FetchWork { key, permit } = work;
+                let FetchWork { key, lease } = work;
                 // Lookup and fetch both run inside the guard: a panic has to become *this* chunk's error
                 // result, because the loop is waiting on that key and no other worker will produce it.
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1596,7 +1601,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                     key,
                     GovernedFetch {
                         result: outcome,
-                        permit: Some(permit),
+                        lease: Some(lease),
                     },
                 );
             }
@@ -1621,7 +1626,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                             key,
                             GovernedFetch {
                                 result: Err(error),
-                                permit: None,
+                                lease: None,
                             },
                         );
                     self.dispatched += 1;
@@ -1630,20 +1635,20 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                 }
             };
             let wait = self.outstanding.is_empty();
-            let permit = match self.task_permit.acquire_fetch(
+            let lease = match self.task_permit.acquire_fetch(
                 chunk.compressed_size,
                 chunk.uncompressed_size,
                 self.control,
                 wait,
             ) {
-                Ok(Some(permit)) => permit,
+                Ok(Some(lease)) => lease,
                 Ok(None) | Err(DownloadError::Cancelled) => break,
                 Err(error) => {
                     self.workers.publish(
                         key,
                         GovernedFetch {
                             result: Err(error),
-                            permit: None,
+                            lease: None,
                         },
                     );
                     self.dispatched += 1;
@@ -1651,7 +1656,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                     continue;
                 }
             };
-            let work = FetchWork { key, permit };
+            let work = FetchWork { key, lease };
             if self.handles.len() < self.budget {
                 self.spawn_worker(work);
             } else {
@@ -1676,7 +1681,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
         };
         loop {
             if let Some(mut result) = results.remove(&key) {
-                self.held_permit = result.permit.take();
+                self.held_lease = result.lease.take().map(EncodedLease::into_decoded);
                 return Some(result.result);
             }
             if self.workers.live.load(Ordering::Acquire) == 0 {
@@ -1696,7 +1701,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
         // A worker can disappear after a key was dispatched (for example after a panic). Its synchronous
         // fallback is still governed, so it cannot bypass aggregate fetch or byte capacity.
         let chunk = self.chunk(key)?;
-        let _permit = self
+        let lease = self
             .task_permit
             .acquire_fetch(
                 chunk.compressed_size,
@@ -1705,7 +1710,9 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                 true,
             )?
             .ok_or(DownloadError::Cancelled)?;
-        self.source.fetch_with_telemetry(chunk)
+        let fetched = self.source.fetch_with_telemetry(chunk);
+        self.held_lease = Some(lease.into_decoded());
+        fetched
     }
 }
 
@@ -1735,7 +1742,7 @@ impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
         _chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
         // The prior payload has left the provider and completed decode/write before the loop asks again.
-        self.held_permit = None;
+        self.held_lease = None;
         if let Some(result) = self.take(key) {
             return result;
         }
@@ -2823,6 +2830,30 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "the new task must receive its one startup permit"
+        );
+    }
+
+    #[test]
+    fn registered_serial_tasks_share_one_shot_startup_fairness() {
+        let _serial = blocking_governor_test_guard();
+        let first_control = TaskControl::default();
+        let second_control = TaskControl::default();
+        let first = TaskPermit::register().unwrap();
+        first.ready();
+        drop(first.acquire_fetch(1, 1, &first_control, true).unwrap());
+        let second = TaskPermit::register().unwrap();
+        second.ready();
+        assert!(
+            first
+                .acquire_fetch(1, 1, &first_control, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            second
+                .acquire_fetch(1, 1, &second_control, false)
+                .unwrap()
+                .is_some()
         );
     }
 

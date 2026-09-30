@@ -141,7 +141,7 @@ impl TaskPermit {
         decoded: u64,
         control: &TaskControl,
         wait: bool,
-    ) -> Result<Option<FetchPermit>, DownloadError> {
+    ) -> Result<Option<EncodedLease>, DownloadError> {
         let bytes = compressed
             .checked_add(decoded)
             .ok_or(DownloadError::ArithmeticOverflow)?;
@@ -157,9 +157,10 @@ impl TaskPermit {
                 .tasks
                 .get(&self.id)
                 .map_or((0, false), |task| (task.fetches, task.started));
-            let startup_waiting = state.tasks.iter().any(|(id, task)| {
-                *id != self.id && task.cohort_member && task.ready && !task.started
-            });
+            let startup_waiting = state
+                .tasks
+                .iter()
+                .any(|(id, task)| *id != self.id && task.ready && !task.started);
             let own_charged = state
                 .tasks
                 .get(&self.id)
@@ -203,9 +204,11 @@ impl TaskPermit {
                         state.peak_in_flight_bytes.max(state.in_flight_bytes);
                     state.peak_fetches_per_task = state.peak_fetches_per_task.max(own_fetches + 1);
                 }
-                return Ok(Some(FetchPermit {
-                    task_id: self.id,
-                    bytes,
+                return Ok(Some(EncodedLease {
+                    permit: FetchPermit {
+                        task_id: self.id,
+                        bytes,
+                    },
                 }));
             }
             if !wait {
@@ -236,8 +239,26 @@ impl Drop for TaskPermit {
     }
 }
 
-/// Capacity attached to one queued, fetching, or fetched-but-not-consumed chunk.
-pub(crate) struct FetchPermit {
+/// Capacity attached to one queued, fetching, or fetched-but-not-consumed encoded chunk.
+pub(crate) struct EncodedLease {
+    permit: FetchPermit,
+}
+
+impl EncodedLease {
+    /// Moves the same linear capacity into decode/verify/write ownership without releasing it.
+    pub(crate) fn into_decoded(self) -> DecodedLease {
+        DecodedLease {
+            _permit: self.permit,
+        }
+    }
+}
+
+/// Capacity owned by a chunk after its encoded payload leaves the network stage.
+pub(crate) struct DecodedLease {
+    _permit: FetchPermit,
+}
+
+struct FetchPermit {
     task_id: u64,
     bytes: u64,
 }
