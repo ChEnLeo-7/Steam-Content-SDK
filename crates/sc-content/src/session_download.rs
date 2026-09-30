@@ -321,7 +321,7 @@ impl DownloadProvider for SessionDownloadProvider {
                 None => self.layout.destination(content),
             };
             let checkpoint_path = self.layout.checkpoint_path(content);
-            let _lease = self.acquire(destination.clone(), checkpoint_path.clone())?;
+            let lease = self.acquire(destination.clone(), checkpoint_path.clone())?;
             let source = self.sources.open(&target)?;
             let depot_request = DepotDownloadRequest::new(
                 manifest,
@@ -356,6 +356,11 @@ impl DownloadProvider for SessionDownloadProvider {
             // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
             let progress_events = events.clone();
             let run = tokio::task::spawn_blocking(move || {
+                // The lease lives with the synchronous writer, not with the async join future. Dropping or
+                // aborting a `DownloadTask` detaches `spawn_blocking` work rather than stopping its thread; if
+                // the future owned this guard, another run could open the same journal and staging files while
+                // that detached writer was still mutating them.
+                let _lease = lease;
                 let mut progress = |chunk_id: ChunkId, progress: TaskProgress| {
                     publish(
                         &progress_events,
@@ -366,10 +371,6 @@ impl DownloadProvider for SessionDownloadProvider {
             })
             .await;
             watcher.abort();
-            // The synchronous pipeline owns every journal/staging mutation. Once it has returned, a resume may
-            // safely acquire the same durable target; release before publishing PAUSED so that event is also the
-            // host's signal that starting the replacement run cannot race the old lease.
-            drop(_lease);
 
             match run {
                 Ok(Ok(result)) if result.paused() => {
@@ -887,6 +888,48 @@ mod tests {
         payloads: HashMap<ChunkId, Vec<u8>>,
     }
 
+    struct BlockingSource {
+        payloads: HashMap<ChunkId, Vec<u8>>,
+        entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl SharedChunkSource for BlockingSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let (entered, entered_wake) = &*self.entered;
+            *entered.lock().expect("entered lock") = true;
+            entered_wake.notify_all();
+            let (release, release_wake) = &*self.release;
+            let mut released = release.lock().expect("release lock");
+            while !*released {
+                released = release_wake.wait(released).expect("release wait");
+            }
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    struct BlockingFactory {
+        payloads: HashMap<ChunkId, Vec<u8>>,
+        entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ContentChunkSourceFactory for BlockingFactory {
+        fn open(
+            &self,
+            _target: &ContentTarget,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+            Ok(Box::new(BlockingSource {
+                payloads: self.payloads.clone(),
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+            }))
+        }
+    }
+
     impl ContentChunkSourceFactory for FixedFactory {
         fn open(
             &self,
@@ -896,6 +939,81 @@ mod tests {
                 payloads: self.payloads.clone(),
             }))
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_download_task_keeps_its_durable_target_leased_until_the_writer_stops() {
+        let pieces = vec![payload(1, b"blocked writer")];
+        let payloads = pieces
+            .iter()
+            .map(|(chunk, data)| (chunk.id, data.clone()))
+            .collect();
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let root = root();
+        let provider = Arc::new(SessionDownloadProvider::new(
+            Arc::new(FixedResolver {
+                target: target(&pieces),
+            }),
+            Arc::new(BlockingFactory {
+                payloads,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            Vec::new(),
+        ));
+        let engine = crate::ContentEngine::new(crate::ContentEngineOptions {
+            download_provider: Some(provider.clone()),
+            ..crate::ContentEngineOptions::default()
+        })
+        .expect("engine");
+        engine.start().expect("start");
+        let task = engine
+            .downloads()
+            .start(DownloadRequest::new(ContentId::new(
+                AppId::new(7),
+                DepotId::new(8),
+                ManifestId::new(9),
+            )))
+            .await
+            .expect("task");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !*entered.0.lock().expect("entered lock") && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            *entered.0.lock().expect("entered lock"),
+            "writer did not start"
+        );
+        drop(task);
+
+        let duplicate = provider.acquire("7-8-9".to_owned(), root.join("7-8-9.journal"));
+        assert_eq!(
+            duplicate
+                .expect_err("the detached blocking writer must retain the lease")
+                .code,
+            ErrorCode::LimitExceeded
+        );
+
+        let (release_lock, release_wake) = &*release;
+        *release_lock.lock().expect("release lock") = true;
+        release_wake.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match provider.acquire("7-8-9".to_owned(), root.join("7-8-9.journal")) {
+                Ok(lease) => {
+                    drop(lease);
+                    break;
+                }
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("writer did not release lease: {error}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

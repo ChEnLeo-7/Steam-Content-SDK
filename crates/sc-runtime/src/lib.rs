@@ -8,7 +8,7 @@ use sc_types::{ErrorCode, SdkError, TaskId};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use tokio::sync::{broadcast, watch, Notify};
 
 /// The maturity label attached to a capability.
@@ -291,6 +291,7 @@ pub struct EventBus<T> {
     closed: Arc<AtomicBool>,
     close_signal: watch::Sender<bool>,
     gate: Arc<Mutex<()>>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     capacity: usize,
 }
 
@@ -301,6 +302,7 @@ impl<T> Clone for EventBus<T> {
             closed: Arc::clone(&self.closed),
             close_signal: self.close_signal.clone(),
             gate: Arc::clone(&self.gate),
+            wake: Arc::clone(&self.wake),
             capacity: self.capacity,
         }
     }
@@ -322,6 +324,7 @@ impl<T: Clone + Send + 'static> EventBus<T> {
             closed: Arc::new(AtomicBool::new(false)),
             close_signal,
             gate: Arc::new(Mutex::new(())),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
             capacity,
         })
     }
@@ -337,6 +340,7 @@ impl<T: Clone + Send + 'static> EventBus<T> {
             receiver: self.sender.subscribe(),
             closed: Arc::clone(&self.closed),
             close_signal: self.close_signal.subscribe(),
+            wake: Arc::clone(&self.wake),
         }
     }
 
@@ -352,10 +356,17 @@ impl<T: Clone + Send + 'static> EventBus<T> {
         if self.closed.load(Ordering::Acquire) {
             return Err(EventBusError::Closed);
         }
-        match self.sender.send(event) {
+        let result = match self.sender.send(event) {
             Ok(receiver_count) => Ok(receiver_count),
             Err(_) => Ok(0),
-        }
+        };
+        let (generation, wake) = &*self.wake;
+        let mut generation = generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        wake.notify_all();
+        result
     }
 
     /// Marks the bus closed.  Existing receivers can drain already queued events first.
@@ -367,6 +378,12 @@ impl<T: Clone + Send + 'static> EventBus<T> {
         let changed = !self.closed.swap(true, Ordering::AcqRel);
         if changed {
             let _ = self.close_signal.send(true);
+            let (generation, wake) = &*self.wake;
+            let mut generation = generation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *generation = generation.wrapping_add(1);
+            wake.notify_all();
         }
         changed
     }
@@ -382,6 +399,33 @@ pub struct EventReceiver<T> {
     receiver: broadcast::Receiver<T>,
     closed: Arc<AtomicBool>,
     close_signal: watch::Receiver<bool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+/// A cloneable synchronous wake handle for a receiver whose events are consumed elsewhere.
+#[derive(Clone)]
+pub struct EventWaitHandle {
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl EventWaitHandle {
+    /// Snapshots the current publication generation before a consumer checks its queue.
+    pub fn generation(&self) -> u64 {
+        *self
+            .wake
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits for publication/closure after `observed`, or until `timeout` expires.
+    pub fn wait_after(&self, observed: u64, timeout: std::time::Duration) {
+        let (generation, wake) = &*self.wake;
+        let current = generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = wake.wait_timeout_while(current, timeout, |value| *value == observed);
+    }
 }
 
 impl<T: Clone + Send + 'static> EventReceiver<T> {
@@ -413,6 +457,13 @@ impl<T: Clone + Send + 'static> EventReceiver<T> {
                     }
                 }
             }
+        }
+    }
+
+    /// Returns a cloneable wake handle for synchronous consumers such as the C ABI.
+    pub fn wait_handle(&self) -> EventWaitHandle {
+        EventWaitHandle {
+            wake: Arc::clone(&self.wake),
         }
     }
 

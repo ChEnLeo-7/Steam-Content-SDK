@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use sc_content::{ContentError, ContentId, DownloadRequest, DownloadTask, MAX_CHUNK_CONCURRENCY};
+use sc_runtime::EventBusError;
 use sc_types::{ErrorCode, TaskEvent, TaskProgress, TaskState};
 
 use crate::{catch_abi, engines, invalid_handle, lock, next_handle, set_error, tasks, ScStatus};
@@ -209,19 +210,36 @@ impl DownloadState {
         }
     }
 
+    /// Queues one mapped event, coalescing advisory high-rate samples while preserving every lifecycle event.
+    fn enqueue(&mut self, mapped: (u32, u64)) {
+        if matches!(
+            mapped.0,
+            task_event_kind::CHUNK_PROGRESS | task_event_kind::THROUGHPUT_UPDATED
+        ) {
+            self.pending.retain(|(kind, _)| *kind != mapped.0);
+        }
+        self.pending.push_back(mapped);
+    }
+
     /// Drains everything the task has published so far into the queue the host polls.
     fn drain(&mut self) {
         let Some(task) = self.task.as_mut() else {
             return;
         };
         let mut drained = Vec::new();
-        while let Ok(event) = task.events().try_recv() {
-            drained.push(event);
+        loop {
+            match task.events().try_recv() {
+                Ok(event) => drained.push(event),
+                // A lag notification advances the broadcast cursor to the oldest retained event. Continue so
+                // terminal/phase events still reach the ABI even when advisory progress overflowed before drain.
+                Err(EventBusError::Overflow { .. }) => continue,
+                Err(EventBusError::Empty | EventBusError::Closed) => break,
+            }
         }
         // The task borrow ends with the loop above, so applying each event can borrow the snapshot again.
         for event in drained {
             if let Some(mapped) = self.apply(event) {
-                self.pending.push_back(mapped);
+                self.enqueue(mapped);
             }
         }
     }
@@ -647,12 +665,23 @@ pub unsafe extern "C" fn sc_task_poll_event(
                 return ScStatus::Internal;
             }
         };
+        // Snapshot publication before draining. An event that arrives after this snapshot is either found by
+        // `drain` or changes the generation that `wait_after` observes, closing both sides of the check/wait race.
+        let wait = state
+            .task
+            .as_ref()
+            .expect("download task exists")
+            .event_wait_handle();
+        let generation = wait.generation();
         state.drain();
         if state.pending.is_empty() && timeout_ms > 0 {
-            // Nothing global or task-local stays locked while the caller's bounded wait elapses. Holding either
-            // lock here serialized cancel/status/pause for unrelated tasks behind one empty poll.
+            // No registry or task-local lock is held during the bounded, publication-wakeable wait.
+
             drop(state);
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+            wait.wait_after(
+                generation,
+                std::time::Duration::from_millis(u64::from(timeout_ms)),
+            );
             let still_registered = match lock(tasks(), "task") {
                 Ok(registry) => registry
                     .get(&task)
@@ -766,6 +795,58 @@ mod tests {
     /// A provider that publishes the same typed events a real one does, so the ABI surface is verifiable without
     /// a session, a CDN, or a filesystem.
     struct FakeDownloadProvider;
+
+    struct BurstDownloadProvider;
+
+    impl DownloadProvider for BurstDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Downloading,
+                });
+                for committed_bytes in 1..=200_u64 {
+                    let _ = events.publish(TaskEvent::ChunkProgress {
+                        chunk_id: ChunkId::from_bytes([committed_bytes as u8; 20]),
+                        progress: TaskProgress {
+                            committed_bytes,
+                            ..TaskProgress::default()
+                        },
+                    });
+                }
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Verifying,
+                });
+                Ok(DownloadResult {
+                    committed_bytes: 200,
+                    outcome: sc_content::DownloadOutcome::Completed,
+                })
+            })
+        }
+    }
+
+    struct DelayedDownloadProvider;
+
+    impl DownloadProvider for DelayedDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Downloading,
+                });
+                Ok(DownloadResult::default())
+            })
+        }
+    }
 
     impl DownloadProvider for FakeDownloadProvider {
         fn start<'a>(
@@ -1067,6 +1148,20 @@ mod tests {
         snapshot.state
     }
 
+    fn engine_with_download_provider(provider: Arc<dyn DownloadProvider>) -> u64 {
+        let options = ContentEngineOptions {
+            download_provider: Some(provider),
+            ..ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered")
+    }
+
     fn engine_with(provider: bool) -> u64 {
         let options = if provider {
             ContentEngineOptions {
@@ -1190,6 +1285,70 @@ mod tests {
         assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn a_progress_burst_is_coalesced_without_losing_phase_or_terminal_events() {
+        let engine = engine_with_download_provider(Arc::new(BurstDownloadProvider));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        // Let the provider finish before the host drains anything, reproducing a slow polling consumer.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while task_state_of(task) != task_state::COMPLETED && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let mut kinds = Vec::new();
+        let mut progress = Vec::new();
+        loop {
+            let mut event = crate::ScEvent::default();
+            match unsafe { sc_task_poll_event(task, &mut event, 0) } {
+                ScStatus::Ok => {
+                    kinds.push(event.kind);
+                    if event.kind == task_event_kind::CHUNK_PROGRESS {
+                        progress.push(event.value);
+                    }
+                }
+                ScStatus::NoEvent => break,
+                other => panic!("unexpected poll result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            progress,
+            vec![200],
+            "only the newest advisory sample is pending"
+        );
+        assert!(kinds.contains(&task_event_kind::PHASE_CHANGED));
+        assert!(kinds.contains(&task_event_kind::COMPLETED));
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn a_timed_poll_wakes_when_the_task_publishes() {
+        let engine = engine_with_download_provider(Arc::new(DelayedDownloadProvider));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        // Consume TaskCreated so the next poll genuinely waits for the delayed provider event.
+        let mut event = crate::ScEvent::default();
+        while unsafe { sc_task_poll_event(task, &mut event, 0) } == ScStatus::Ok {}
+        let started = Instant::now();
+        assert_eq!(
+            unsafe { sc_task_poll_event(task, &mut event, 1_000) },
+            ScStatus::Ok
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "poll slept for its full timeout instead of waking on publication"
+        );
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 

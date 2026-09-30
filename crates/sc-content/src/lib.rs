@@ -792,6 +792,11 @@ impl DownloadTask {
         &mut self.events
     }
 
+    /// Returns a cloneable wake handle for a synchronous task-event poller.
+    pub fn event_wait_handle(&self) -> sc_runtime::EventWaitHandle {
+        self.events.wait_handle()
+    }
+
     /// Waits for provider completion.  Events may still be available before this resolves.
     pub async fn wait(mut self) -> Result<DownloadResult, ContentError> {
         let completion = self.completion.take().ok_or_else(|| {

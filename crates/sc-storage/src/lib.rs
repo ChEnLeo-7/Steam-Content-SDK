@@ -613,6 +613,9 @@ impl ContentCache {
             )?;
             sink.write_at(0, &encoded)?;
             sink.sync()?;
+            // Windows replacement primitives require the source handle to be closed before it can be moved.
+            // The bytes are already durable, so release the staging sink before publication on every platform.
+            drop(sink);
             self.storage.publish(&staging, destination)
         })();
         if result.is_err() {
@@ -862,23 +865,18 @@ impl StorageProvider for FileStorage {
         }
         let destination = self.checked_path(destination)?;
         self.ensure_parent(&destination)?;
-        if destination.exists() {
-            let metadata = fs::symlink_metadata(&destination)?;
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                return Err(StorageError::UnsafePath);
+        let destination_exists = match fs::symlink_metadata(&destination) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
+            {
+                return Err(StorageError::UnsafePath)
             }
-        }
-        match fs::rename(&source, &destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // Unix rename replaces atomically; Windows needs this fallback for an existing
-                // destination because the standard library has no portable replace operation.
-                fs::remove_file(&destination)?;
-                fs::rename(source, &destination)?;
-            }
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(StorageError::Io(error)),
-        }
-        sync_directory(destination.parent())?;
+        };
+        replace_file(&source, &destination, destination_exists)?;
+        sync_directory_chain(destination.parent(), &self.root)?;
         Ok(())
     }
 
@@ -1001,6 +999,101 @@ impl RandomAccessSink for FileSink {
     fn len(&mut self) -> Result<u64, StorageError> {
         Ok(self.length)
     }
+}
+
+#[cfg(not(windows))]
+fn replace_file(
+    source: &Path,
+    destination: &Path,
+    _destination_exists: bool,
+) -> Result<(), StorageError> {
+    fs::rename(source, destination)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(
+    source: &Path,
+    destination: &Path,
+    destination_exists: bool,
+) -> Result<(), StorageError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *const core::ffi::c_void,
+            reserved: *const core::ffi::c_void,
+        ) -> i32;
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let moved = if destination_exists {
+        // ReplaceFileW is Windows' atomic existing-file replacement primitive: the destination is
+        // never deleted before the replacement is installed.
+        unsafe {
+            ReplaceFileW(
+                destination.as_ptr(),
+                source.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        }
+    } else {
+        // A new destination needs only an atomic move; no replacement semantics are involved.
+        unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+    };
+    if moved == 0 {
+        return Err(StorageError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn sync_directory_chain(parent: Option<&Path>, root: &Path) -> Result<(), StorageError> {
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    for directory in parent.ancestors() {
+        sync_published_directory(directory)?;
+        if directory == root {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_published_directory(path: &Path) -> Result<(), StorageError> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_published_directory(_path: &Path) -> Result<(), StorageError> {
+    // Windows directory handles need platform-specific access flags; MoveFileExW with
+    // MOVEFILE_WRITE_THROUGH supplies the supported publication durability boundary there.
+    Ok(())
 }
 
 fn sync_directory(path: Option<&Path>) -> Result<(), StorageError> {
@@ -1575,6 +1668,59 @@ mod tests {
                 available: 16
             })
         ));
+    }
+
+    fn publish_bytes(storage: &FileStorage, staging: &str, destination: &str, bytes: &[u8]) {
+        let staging = RelativePath::new(staging).unwrap();
+        let destination = RelativePath::new(destination).unwrap();
+        let mut sink = storage
+            .open_staging(&staging, u64::try_from(bytes.len()).unwrap())
+            .unwrap();
+        sink.write_at(0, bytes).unwrap();
+        sink.sync().unwrap();
+        drop(sink);
+        storage.publish(&staging, &destination).unwrap();
+    }
+
+    #[test]
+    fn publish_creates_nested_destination_directories() {
+        let root = temp_root();
+        let storage = FileStorage::new(&root).unwrap();
+
+        publish_bytes(
+            &storage,
+            "incoming.part",
+            "one/two/three/content.bin",
+            b"published",
+        );
+
+        let destination = RelativePath::new("one/two/three/content.bin").unwrap();
+        let mut source = storage.open_source(&destination).unwrap();
+        let mut bytes = [0_u8; 9];
+        assert_eq!(source.read_at(0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"published");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn publish_atomically_replaces_an_existing_destination() {
+        let root = temp_root();
+        let storage = FileStorage::new(&root).unwrap();
+
+        publish_bytes(&storage, "first.part", "nested/content.bin", b"old");
+        publish_bytes(
+            &storage,
+            "replacement.part",
+            "nested/content.bin",
+            b"replacement",
+        );
+
+        let destination = RelativePath::new("nested/content.bin").unwrap();
+        let mut source = storage.open_source(&destination).unwrap();
+        let mut bytes = [0_u8; 11];
+        assert_eq!(source.read_at(0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"replacement");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

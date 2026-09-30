@@ -27,11 +27,77 @@ use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Instant;
 
 pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
+
+/// Process-wide ceiling for chunk-fetch workers across all concurrently running tasks.
+///
+/// One task may still request the published maximum of 48, but several such tasks share this budget instead of
+/// each creating another 48 threads, TLS connections, and encoded payload buffers.
+pub const MAX_PROCESS_CHUNK_CONCURRENCY: usize = 48;
+
+#[derive(Default)]
+struct ProcessWorkerBudget {
+    in_use: Mutex<usize>,
+    available: Condvar,
+}
+
+fn process_worker_budget() -> &'static ProcessWorkerBudget {
+    static BUDGET: OnceLock<ProcessWorkerBudget> = OnceLock::new();
+    BUDGET.get_or_init(ProcessWorkerBudget::default)
+}
+
+struct ProcessWorkerPermit;
+
+impl ProcessWorkerPermit {
+    fn acquire(control: &TaskControl) -> Option<Self> {
+        let budget = process_worker_budget();
+        let mut in_use = budget
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *in_use >= MAX_PROCESS_CHUNK_CONCURRENCY {
+            if control.is_cancelled() || control.is_paused() {
+                return None;
+            }
+            let (next, _) = budget
+                .available
+                .wait_timeout(in_use, std::time::Duration::from_millis(20))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_use = next;
+        }
+        *in_use += 1;
+        Some(Self)
+    }
+
+    fn try_acquire() -> Option<Self> {
+        let budget = process_worker_budget();
+        let mut in_use = budget
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *in_use >= MAX_PROCESS_CHUNK_CONCURRENCY {
+            return None;
+        }
+        *in_use += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for ProcessWorkerPermit {
+    fn drop(&mut self) {
+        let budget = process_worker_budget();
+        let mut in_use = budget
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *in_use = in_use.saturating_sub(1);
+        budget.available.notify_one();
+    }
+}
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -916,6 +982,9 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                             return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
                         }
                     }
+                    Err(DownloadError::Cancelled) if control.is_paused() => {
+                        return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+                    }
                     Err(error) => return Err(error),
                 }
             };
@@ -1493,12 +1562,13 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     /// drain the shared queue and run a whole window by itself whenever the source answers quickly, which is
     /// exactly the serial behavior the window exists to avoid; a key per thread up to the budget keeps the
     /// window spread across workers without ever creating more threads than the budget allows.
-    fn spawn_worker(&mut self, first: ChunkKey) {
+    fn spawn_worker(&mut self, first: ChunkKey, permit: ProcessWorkerPermit) {
         let workers = self.workers;
         let source = self.source;
         let manifest = self.manifest;
         self.workers.live.fetch_add(1, Ordering::AcqRel);
         self.handles.push(self.scope.spawn(move || {
+            let _permit = permit;
             let _exit = WorkerExit { workers };
             let mut handed = Some(first);
             while let Some(key) = handed.take().or_else(|| workers.next_key()) {
@@ -1529,15 +1599,33 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                 break;
             }
             let key = self.pending[self.dispatched];
-            self.dispatched += 1;
-            self.outstanding.insert(key);
             // A dedicated thread until the pool is at the budget, the shared queue after that: the pool is
-            // per run, not per window, so this creates at most `budget` threads however many windows run.
+            // per run, not per window, so this creates at most `budget` threads however many windows run. The
+            // process permit is obtained before this key becomes outstanding, so cancellation while waiting for
+            // aggregate capacity cannot strand a key that no worker owns.
             if self.handles.len() < self.budget {
-                self.spawn_worker(key);
+                // The first worker may wait because a task needs one executor to make progress. Additional
+                // workers are opportunistic: blocking while a task already owns permits can deadlock two tasks
+                // that each hold half the process budget and wait for the other half.
+                let permit = if self.handles.is_empty() {
+                    ProcessWorkerPermit::acquire(self.control)
+                } else {
+                    ProcessWorkerPermit::try_acquire()
+                };
+                if let Some(permit) = permit {
+                    self.spawn_worker(key, permit);
+                } else if self.handles.is_empty() {
+                    break;
+                } else {
+                    // This task already has an executor. Feed it instead of waiting for enough process permits
+                    // to fill the whole task-local pool; resident workers consume this bounded queue.
+                    self.workers.push(key);
+                }
             } else {
                 self.workers.push(key);
             }
+            self.dispatched += 1;
+            self.outstanding.insert(key);
         }
     }
 
@@ -1571,6 +1659,10 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
 
     /// Fetches one key alone, for work that was not prefetched.
     fn fetch_single(&mut self, key: ChunkKey) -> Result<ChunkFetch, DownloadError> {
+        // A worker can disappear after a key was dispatched (for example after a panic). Its synchronous
+        // fallback is still a chunk fetch and therefore must use the same process budget; otherwise every run
+        // whose worker failed could bypass the aggregate ceiling. A stopped control does no replacement fetch.
+        let _permit = ProcessWorkerPermit::acquire(self.control).ok_or(DownloadError::Cancelled)?;
         let chunk = self.chunk(key)?;
         self.source.fetch_with_telemetry(chunk)
     }
@@ -1608,6 +1700,9 @@ impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
             self.dispatch();
             if let Some(result) = self.take(key) {
                 return result;
+            }
+            if self.control.is_cancelled() || self.control.is_paused() {
+                return Err(DownloadError::Cancelled);
             }
         }
         self.fetch_single(key)
