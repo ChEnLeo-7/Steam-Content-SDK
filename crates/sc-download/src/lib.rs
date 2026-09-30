@@ -2834,27 +2834,63 @@ mod tests {
         let third_control = TaskControl::default();
         let first = TaskPermit::acquire(&first_control).unwrap();
         first.ready();
-        let mut permits = vec![first.acquire_fetch(4_000_000, 0, &first_control, true).unwrap().unwrap()];
+        let mut permits = vec![first
+            .acquire_fetch(4_000_000, 0, &first_control, true)
+            .unwrap()
+            .unwrap()];
         let second = TaskPermit::acquire(&second_control).unwrap();
         second.ready();
-        permits.push(second.acquire_fetch(1_000_000, 0, &second_control, true).unwrap().unwrap());
+        permits.push(
+            second
+                .acquire_fetch(1_000_000, 0, &second_control, true)
+                .unwrap()
+                .unwrap(),
+        );
         let third = TaskPermit::acquire(&third_control).unwrap();
         third.ready();
-        permits.push(third.acquire_fetch(1_000_000, 0, &third_control, true).unwrap().unwrap());
+        permits.push(
+            third
+                .acquire_fetch(1_000_000, 0, &third_control, true)
+                .unwrap()
+                .unwrap(),
+        );
 
         for _ in 0..4 {
-            permits.push(first.acquire_fetch(4_000_000, 0, &first_control, true).unwrap().unwrap());
+            permits.push(
+                first
+                    .acquire_fetch(4_000_000, 0, &first_control, true)
+                    .unwrap()
+                    .unwrap(),
+            );
         }
         for _ in 0..2 {
-            permits.push(second.acquire_fetch(1_000_000, 0, &second_control, true).unwrap().unwrap());
-            permits.push(third.acquire_fetch(1_000_000, 0, &third_control, true).unwrap().unwrap());
+            permits.push(
+                second
+                    .acquire_fetch(1_000_000, 0, &second_control, true)
+                    .unwrap()
+                    .unwrap(),
+            );
+            permits.push(
+                third
+                    .acquire_fetch(1_000_000, 0, &third_control, true)
+                    .unwrap()
+                    .unwrap(),
+            );
         }
         assert_eq!(governor::snapshot().2, governor::MAX_ACTIVE_FETCHES - 1);
         assert!(
-            first.acquire_fetch(1, 0, &first_control, false).unwrap().is_none(),
+            first
+                .acquire_fetch(1, 0, &first_control, false)
+                .unwrap()
+                .is_none(),
             "the heavily charged task must yield the final process slot"
         );
-        permits.push(second.acquire_fetch(1, 0, &second_control, false).unwrap().unwrap());
+        permits.push(
+            second
+                .acquire_fetch(1, 0, &second_control, false)
+                .unwrap()
+                .unwrap(),
+        );
         assert_eq!(governor::snapshot().2, governor::MAX_ACTIVE_FETCHES);
         drop(permits);
     }
