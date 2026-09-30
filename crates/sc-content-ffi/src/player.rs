@@ -234,12 +234,10 @@ pub unsafe extern "C" fn sc_player_profiles_open(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let client = engine_entry.engine.player();
         if !client.is_available() {
             set_error("this engine has no player plane");
@@ -274,19 +272,6 @@ pub unsafe extern "C" fn sc_player_profiles_open(
                 return ScStatus::Internal;
             }
         };
-        let _gate = match engine_entry.gate.lock() {
-            Ok(gate) => gate,
-            Err(_) => {
-                set_error("engine lifecycle gate is poisoned");
-                return ScStatus::Internal;
-            }
-        };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
         match lock(player_profiles(), "player profiles") {
             Ok(mut registry) => registry.insert(
                 token,
@@ -514,12 +499,10 @@ pub unsafe extern "C" fn sc_player_playtime_read(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let client = engine_entry.engine.player();
         if !client.is_available() {
             set_error("this engine has no player plane");

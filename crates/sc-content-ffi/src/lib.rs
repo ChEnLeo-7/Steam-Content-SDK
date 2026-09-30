@@ -54,7 +54,7 @@ use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
 // 20 appends the VOTED personal list ordinal, 21 lets a page row answer `FILE_SIZE` (the same ordinal a
@@ -577,6 +577,46 @@ pub(crate) struct EngineEntry {
     events: Mutex<EventReceiver<RuntimeEvent>>,
     pub(crate) gate: Mutex<()>,
     pub(crate) closed: std::sync::atomic::AtomicBool,
+    in_flight: Mutex<usize>,
+    in_flight_drained: Condvar,
+}
+
+pub(crate) struct EngineOperationLease {
+    entry: Arc<EngineEntry>,
+}
+
+impl Drop for EngineOperationLease {
+    fn drop(&mut self) {
+        if let Ok(mut count) = self.entry.in_flight.lock() {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.entry.in_flight_drained.notify_all();
+            }
+        }
+    }
+}
+
+pub(crate) fn admit_engine_operation(
+    entry: &Arc<EngineEntry>,
+) -> Result<EngineOperationLease, ScStatus> {
+    let _gate = entry.gate.lock().map_err(|_| {
+        set_error("engine lifecycle gate is poisoned");
+        ScStatus::Internal
+    })?;
+    if entry.closed.load(Ordering::Acquire) {
+        return Err(ScStatus::Closed);
+    }
+    let mut count = entry.in_flight.lock().map_err(|_| {
+        set_error("engine operation counter is poisoned");
+        ScStatus::Internal
+    })?;
+    *count = count.checked_add(1).ok_or_else(|| {
+        set_error("engine operation counter exhausted");
+        ScStatus::Internal
+    })?;
+    Ok(EngineOperationLease {
+        entry: Arc::clone(entry),
+    })
 }
 
 pub(crate) fn clear_engine_resolution_cache(owner: u64) {
@@ -752,6 +792,23 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
     };
     entry.closed.store(true, Ordering::Release);
+    let mut in_flight = match entry.in_flight.lock() {
+        Ok(count) => count,
+        Err(_) => {
+            set_error("engine operation counter is poisoned");
+            return ScStatus::Internal;
+        }
+    };
+    while *in_flight != 0 {
+        in_flight = match entry.in_flight_drained.wait(in_flight) {
+            Ok(count) => count,
+            Err(_) => {
+                set_error("engine operation drain is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+    }
+    drop(in_flight);
     // Child handles die with their owner (ADR 0024).
     session::release_engine_sessions(owner);
     workshop::release_engine_results(owner);
@@ -794,6 +851,8 @@ pub(crate) fn register_engine_for_test(
         events: Mutex::new(engine.events()),
         gate: Mutex::new(()),
         closed: std::sync::atomic::AtomicBool::new(false),
+        in_flight: Mutex::new(0),
+        in_flight_drained: Condvar::new(),
         engine,
         password_slot,
         // A test registers an engine whose providers were injected directly, so it never holds the
@@ -916,6 +975,8 @@ fn create_engine(
         events: Mutex::new(engine.events()),
         gate: Mutex::new(()),
         closed: std::sync::atomic::AtomicBool::new(false),
+        in_flight: Mutex::new(0),
+        in_flight_drained: Condvar::new(),
         engine,
         password_slot,
         resolution_plane,
@@ -1652,12 +1713,10 @@ pub unsafe extern "C" fn sc_stream_open(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let Some(plane) = engine_entry.stream_plane.clone() else {
             set_error("this engine cannot authorize content for streaming");
             return ScStatus::Unsupported;
@@ -1720,17 +1779,6 @@ pub unsafe extern "C" fn sc_stream_open(
             Ok(token) => token,
             Err(status) => return status,
         };
-        let _gate = match engine_entry.gate.lock() {
-            Ok(gate) => gate,
-            Err(_) => {
-                set_error("engine lifecycle gate is poisoned");
-                return ScStatus::Internal;
-            }
-        };
-        if engine_entry.closed.load(Ordering::Acquire) {
-            cancellation.cancel();
-            return ScStatus::Closed;
-        }
         let entry = Arc::new(StreamEntry {
             owner: Some(engine),
             state: Mutex::new(StreamState {

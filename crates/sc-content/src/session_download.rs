@@ -626,39 +626,55 @@ impl DownloadProvider for SessionDownloadProvider {
             });
 
             // Admission happens on the async side so queued downloads do not consume Tokio blocking threads.
-            let execution_slot = loop {
-                if cancellation.is_cancelled() || control.is_cancelled() {
-                    watcher.abort();
-                    return Ok(DownloadResult {
-                        committed_bytes: 0,
-                        outcome: DownloadOutcome::Cancelled,
-                    });
-                }
-                if control.is_paused() {
-                    watcher.abort();
-                    publish(
-                        &events,
-                        TaskEvent::PhaseChanged {
-                            state: TaskState::Paused,
-                        },
-                    );
-                    publish(&events, TaskEvent::Paused);
-                    return Ok(DownloadResult {
-                        committed_bytes: 0,
-                        outcome: DownloadOutcome::Paused,
-                    });
-                }
-                match Arc::clone(process_execution_slots()).try_acquire_owned() {
-                    Ok(slot) => break slot,
-                    Err(tokio::sync::TryAcquireError::NoPermits) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                    Err(tokio::sync::TryAcquireError::Closed) => {
-                        watcher.abort();
-                        return Err(SdkError::new(
-                            ErrorCode::InternalError,
-                            "the download execution queue is closed",
-                        ));
+            // One retained semaphore future preserves FIFO position; the timer only observes the synchronous
+            // pause latch and never re-enters the permit race.
+            let execution_slot = {
+                let permit = Arc::clone(process_execution_slots()).acquire_owned();
+                tokio::pin!(permit);
+                loop {
+                    tokio::select! {
+                        result = &mut permit => {
+                            match result {
+                                Ok(slot) => break slot,
+                                Err(_) => {
+                                    watcher.abort();
+                                    return Err(SdkError::new(
+                                        ErrorCode::InternalError,
+                                        "the download execution queue is closed",
+                                    ));
+                                }
+                            }
+                        }
+                        _ = cancellation.cancelled() => {
+                            watcher.abort();
+                            return Ok(DownloadResult {
+                                committed_bytes: 0,
+                                outcome: DownloadOutcome::Cancelled,
+                            });
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                            if control.is_cancelled() {
+                                watcher.abort();
+                                return Ok(DownloadResult {
+                                    committed_bytes: 0,
+                                    outcome: DownloadOutcome::Cancelled,
+                                });
+                            }
+                            if control.is_paused() {
+                                watcher.abort();
+                                publish(
+                                    &events,
+                                    TaskEvent::PhaseChanged {
+                                        state: TaskState::Paused,
+                                    },
+                                );
+                                publish(&events, TaskEvent::Paused);
+                                return Ok(DownloadResult {
+                                    committed_bytes: 0,
+                                    outcome: DownloadOutcome::Paused,
+                                });
+                            }
+                        }
                     }
                 }
             };

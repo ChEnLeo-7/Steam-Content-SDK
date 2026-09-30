@@ -1112,12 +1112,10 @@ unsafe fn interaction(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let client = engine_entry.engine.workshop();
         if client.capabilities().is_err() {
             set_error("this engine has no Workshop provider");
@@ -1229,12 +1227,10 @@ pub unsafe extern "C" fn sc_workshop_post_comment(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let client = engine_entry.engine.workshop();
         if client.capabilities().is_err() {
             set_error("this engine has no Workshop provider");
@@ -1409,12 +1405,10 @@ unsafe fn workshop_details_into(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let client = engine_entry.engine.workshop();
         if client.capabilities().is_err() {
             set_error("this engine has no Workshop provider");
@@ -1458,19 +1452,6 @@ unsafe fn workshop_details_into(
             }
         };
         let response_source = source_ordinal_of_report(&sourced.report);
-        let _gate = match engine_entry.gate.lock() {
-            Ok(gate) => gate,
-            Err(_) => {
-                set_error("engine lifecycle gate is poisoned");
-                return ScStatus::Internal;
-            }
-        };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
         match lock(workshop_results(), "workshop result") {
             Ok(mut registry) => registry.insert(
                 token,
@@ -2719,12 +2700,10 @@ where
     let Some(engine_entry) = entry else {
         return invalid_handle("engine");
     };
-    if engine_entry
-        .closed
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return ScStatus::Closed;
-    }
+    let _operation = match crate::admit_engine_operation(&engine_entry) {
+        Ok(operation) => operation,
+        Err(status) => return status,
+    };
     let client = engine_entry.engine.workshop();
     if client.capabilities().is_err() {
         set_error("this engine has no Workshop provider");
@@ -2768,19 +2747,6 @@ where
     };
     let next = sourced.value.next.map(|page| page.offset);
     let items = into_items(sourced.value.items);
-    let _gate = match engine_entry.gate.lock() {
-        Ok(gate) => gate,
-        Err(_) => {
-            set_error("engine lifecycle gate is poisoned");
-            return ScStatus::Internal;
-        }
-    };
-    if engine_entry
-        .closed
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return ScStatus::Closed;
-    }
     match lock(workshop_pages(), "workshop page") {
         Ok(mut registry) => registry.insert(
             token,

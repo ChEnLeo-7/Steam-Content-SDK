@@ -118,12 +118,10 @@ pub unsafe extern "C" fn sc_manifest_files_open(
         let Some(engine_entry) = entry else {
             return invalid_handle("engine");
         };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
         let Some(plane) = engine_entry.stream_plane.clone() else {
             set_error("this engine cannot read a depot manifest");
             return ScStatus::Unsupported;
@@ -161,19 +159,6 @@ pub unsafe extern "C" fn sc_manifest_files_open(
             Ok(token) => token,
             Err(status) => return status,
         };
-        let _gate = match engine_entry.gate.lock() {
-            Ok(gate) => gate,
-            Err(_) => {
-                set_error("engine lifecycle gate is poisoned");
-                return ScStatus::Internal;
-            }
-        };
-        if engine_entry
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return ScStatus::Closed;
-        }
         match lock(manifest_lists(), "manifest list") {
             Ok(mut registry) => registry.insert(
                 token,
