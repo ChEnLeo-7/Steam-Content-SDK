@@ -280,7 +280,11 @@ impl PlatformPortReport {
     }
 }
 
-/// Options for constructing a high-level content engine.
+/// Low-level engine wiring for Rust tests and custom embedding adapters.
+///
+/// Product composition must use [`build_session_content_engine`], which installs one Session/Workshop/Player/
+/// Download graph and one shared range plane. These provider slots remain public for existing Rust harnesses; they
+/// are not a second production composition root and are never assembled by the C ABI.
 #[derive(Clone, Default)]
 pub struct ContentEngineOptions {
     /// Runtime options, including the bounded engine event queue capacity.
@@ -1050,7 +1054,10 @@ pub trait RangeReader: Send + Sync {
     ) -> BoxFuture<'a, Result<usize, SdkError>>;
 }
 
-/// An injected stream data-plane implementation.
+/// A low-level injected stream implementation retained for Rust harnesses.
+///
+/// Canonical session engines expose depot range reads through [`SessionContentPlane`]; production adapters must not
+/// install this parallel provider seam.
 pub trait StreamProvider: Send + Sync {
     /// Opens a provider-owned random-access source.
     fn open<'a>(
