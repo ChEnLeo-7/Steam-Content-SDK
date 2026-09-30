@@ -54,6 +54,37 @@ class ApiValidationTest {
     }
 
     @Test
+    fun taskStatusMapsRevisionAndLiveTransferVisibility() {
+        val status = SteamDownloadTask.Status.fromNative(
+            longArrayOf(
+                TaskState.DOWNLOADING.toLong(),
+                4_096L,
+                2_048L,
+                2_048L,
+                1_024L,
+                0L,
+                0L,
+                8_192L,
+                TaskFailure.NONE,
+                7L,
+                16_384L,
+                1L,
+            ),
+        )
+        assertEquals(TaskState.DOWNLOADING, status.state)
+        assertEquals(7L, status.revision)
+        assertEquals(16_384L, status.networkBytesPerSecond)
+        assertEquals(true, status.firstContentReceived)
+    }
+
+    @Test
+    fun taskStatusRejectsAnOldNativePayloadInsteadOfInventingVisibility() {
+        assertThrows(IllegalArgumentException::class.java) {
+            SteamDownloadTask.Status.fromNative(LongArray(9))
+        }
+    }
+
+    @Test
     fun frameConstantsMatchTheCAbi() {
         assertEquals(1L shl 0, AbiFeature.CHUNK_PRIMITIVES)
         assertEquals(1L shl 1, AbiFeature.STRUCT_SIZE_VALIDATION)

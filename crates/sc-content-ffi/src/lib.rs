@@ -72,8 +72,10 @@ const ABI_MAJOR: u16 = 0;
 // signature, struct offset, or ordinal changed; ADR 0035), and 29 lets a host see every confirmation a logon
 // challenge allows and select one of them, so an account whose owner approves in the Steam mobile app is no
 // longer asked to type a code and an account holder who prefers a code can still ask for one (two new symbols;
-// ADR 0036). No earlier change in this list altered a signature or ordinal (ADR 0024).
-const ABI_MINOR: u16 = 29;
+// ADR 0036), and 30 appends task snapshot revision, live network rate, and first-content visibility to
+// `sc_task_status` while preserving its original 72-byte prefix (ADR 0038). No earlier change in this list
+// altered a signature or ordinal (ADR 0024).
+const ABI_MINOR: u16 = 30;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
@@ -592,8 +594,8 @@ fn engine_options_with_session(
                 // those calls would otherwise ask the service for its own Manifest Request Code - which it
                 // issues sparingly, and which a device reading stopped a playback on. The cache is shared by
                 // the download arm and the stream arm because both resolve the same identity.
-                let resolver: Arc<dyn sc_content::ContentResolver> =
-                    Arc::new(sc_content::CachedResolver::new(resolver));
+                let resolver_cache = Arc::new(sc_content::CachedResolver::new(resolver));
+                let resolver: Arc<dyn sc_content::ContentResolver> = resolver_cache.clone();
                 let mut download_sources =
                     sc_content::CdnContentSourceFactory::from_pem(wiring.trust_roots_pem.clone());
                 // A streaming reader validates a chunk against the manifest's own checksum, which covers the
@@ -610,6 +612,7 @@ fn engine_options_with_session(
                 let download_sources: Arc<dyn sc_content::ContentChunkSourceFactory> =
                     Arc::new(download_sources);
                 let plane = Arc::new(StreamPlane {
+                    resolver_cache,
                     resolver: Arc::clone(&resolver),
                     sources: Arc::new(stream_sources),
                     trust_roots_pem: wiring.trust_roots_pem.clone(),
@@ -662,6 +665,17 @@ pub(crate) struct EngineEntry {
     pub(crate) closed: std::sync::atomic::AtomicBool,
 }
 
+pub(crate) fn clear_engine_resolution_cache(owner: u64) {
+    if let Ok(registry) = lock(engines(), "engine") {
+        if let Some(entry) = registry.get(&owner) {
+            entry.engine.invalidate_session_preparation();
+            if let Some(plane) = entry.stream_plane.as_ref() {
+                plane.resolver_cache.clear();
+            }
+        }
+    }
+}
+
 pub(crate) struct TaskEntry {
     pub(crate) owner: u64,
     pub(crate) handle: sc_runtime::TaskHandle,
@@ -686,6 +700,7 @@ struct StreamState {
 /// The resolver is the same one the download provider uses, so a stream authorizes content through the session
 /// the host already opened; nothing here is reachable from a host except through `sc_stream_open`.
 pub(crate) struct StreamPlane {
+    resolver_cache: Arc<sc_content::CachedResolver>,
     resolver: Arc<dyn sc_content::ContentResolver>,
     sources: Arc<dyn sc_content::ContentChunkSourceFactory>,
     trust_roots_pem: Vec<u8>,

@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 27,
+  SC_ABI_MINOR = 30,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -284,6 +284,12 @@ typedef struct sc_task_status {
   uint64_t duplicate_bytes;
   uint64_t total_decoded_bytes;
   uint64_t error_ordinal;
+  /* Appended in ABI minor 30 (ADR 0038). Revision changes only when this task's visible snapshot changes. */
+  uint64_t revision;
+  uint64_t network_bytes_per_second;
+  /* Non-zero once positive network-byte progress has been observed; monotonic for this task. */
+  uint32_t first_content_received;
+  uint32_t reserved;
 } sc_task_status;
 
 /* Versioned session structs: the caller sets struct_size to its own sizeof. */
@@ -365,10 +371,11 @@ SC_API sc_status sc_engine_close(sc_engine_handle engine);
 SC_API sc_status sc_engine_release(sc_engine_handle engine);
 SC_API sc_status sc_task_create(sc_engine_handle engine, sc_task_handle* out);
 SC_API sc_status sc_task_cancel(sc_task_handle task);
-/* Pauses at the next durable chunk boundary. The run ends with its journal in place, so a resume is a new run
-   over the same request rather than a continuation of the old one. */
+/* Accepts a request to pause at the next durable chunk boundary; success is not settlement. Observe a later
+   PAUSED status revision/event. The run ends with its journal in place, so resume starts a new run. */
 SC_API sc_status sc_task_pause(sc_task_handle task);
-/* Clears a pause and, when the run already stopped, starts a new run over the same request. */
+/* Accepts clearing a pending pause or restarting a settled paused run. Observe a later revision/event for the
+   settled state; terminal tasks refuse this control. */
 SC_API sc_status sc_task_resume(sc_task_handle task);
 SC_API sc_status sc_task_release(sc_task_handle task);
 /* One bit per Workshop operation, append-only. The family grows one operation at a time, and a host gates on the

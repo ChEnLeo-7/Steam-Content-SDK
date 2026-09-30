@@ -1883,15 +1883,17 @@ Java_io_steamcontent_sdk_NativeBindings_taskGetStatus(JNIEnv* env, jobject insta
     throw_status(env, status);
     return NULL;
   }
-  jlong values[9] = {
+  jlong values[12] = {
       (jlong)status_snapshot.state,          (jlong)status_snapshot.network_bytes,
       (jlong)status_snapshot.decoded_bytes,  (jlong)status_snapshot.written_bytes,
       (jlong)status_snapshot.committed_bytes, (jlong)status_snapshot.cache_bytes,
       (jlong)status_snapshot.duplicate_bytes, (jlong)status_snapshot.total_decoded_bytes,
-      (jlong)status_snapshot.error_ordinal};
-  jlongArray result = (*env)->NewLongArray(env, 9);
+      (jlong)status_snapshot.error_ordinal,   (jlong)status_snapshot.revision,
+      (jlong)status_snapshot.network_bytes_per_second,
+      (jlong)status_snapshot.first_content_received};
+  jlongArray result = (*env)->NewLongArray(env, 12);
   if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 9, values);
+  (*env)->SetLongArrayRegion(env, result, 0, 12, values);
   return result;
 }
 

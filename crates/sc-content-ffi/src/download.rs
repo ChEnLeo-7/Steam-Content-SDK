@@ -106,6 +106,29 @@ pub struct ScTaskStatus {
     pub duplicate_bytes: u64,
     pub total_decoded_bytes: u64,
     pub error_ordinal: u64,
+    /// Monotonic identity of this snapshot; unchanged reads preserve it (ADR 0038).
+    pub revision: u64,
+    /// Latest useful live network-rate sample, in bytes per second.
+    pub network_bytes_per_second: u64,
+    /// Non-zero after positive network-byte progress has first been observed.
+    pub first_content_received: u32,
+    pub reserved: u32,
+}
+
+/// The status prefix shipped before ADR 0038; every old offset and meaning remains accepted.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScTaskStatusPrefix {
+    struct_size: u32,
+    state: u32,
+    network_bytes: u64,
+    decoded_bytes: u64,
+    written_bytes: u64,
+    committed_bytes: u64,
+    cache_bytes: u64,
+    duplicate_bytes: u64,
+    total_decoded_bytes: u64,
+    error_ordinal: u64,
 }
 
 /// Smallest accepted download request: the first release, without a host destination.
@@ -115,6 +138,7 @@ const FULL_REQUEST_SIZE: u32 = std::mem::size_of::<ScDownloadRequest>() as u32;
 const DESTINATION_OFFSET: usize = MIN_REQUEST_SIZE as usize;
 /// Offset of `destination_length` inside the current request struct.
 const DESTINATION_LENGTH_OFFSET: usize = DESTINATION_OFFSET + std::mem::size_of::<*const u8>();
+const MIN_STATUS_SIZE: u32 = std::mem::size_of::<ScTaskStatusPrefix>() as u32;
 const STATUS_SIZE: u32 = std::mem::size_of::<ScTaskStatus>() as u32;
 
 /// The part of a registry entry that only a download task has.
@@ -126,8 +150,13 @@ pub(crate) struct DownloadState {
     task: Option<DownloadTask>,
     /// Shared with the running provider, so a host pause reaches a durable chunk boundary.
     control: sc_content::TaskControl,
+    /// True from accepted pause until it is explicitly resumed; unlike phase, this survives event coalescing.
+    pause_requested: bool,
     state: u32,
     progress: TaskProgress,
+    revision: u64,
+    network_bytes_per_second: u64,
+    first_content_received: bool,
     error_ordinal: u64,
     error: Option<String>,
     /// Mapped events the host has not polled yet, oldest first.
@@ -141,8 +170,12 @@ impl DownloadState {
             request,
             task: Some(task),
             control,
+            pause_requested: false,
             state: task_state::QUEUED,
             progress: TaskProgress::default(),
+            revision: 0,
+            network_bytes_per_second: 0,
+            first_content_received: false,
             error_ordinal: task_failure::NONE,
             error: None,
             pending: std::collections::VecDeque::new(),
@@ -159,37 +192,64 @@ impl DownloadState {
 
     /// Applies one event to the snapshot. Returns the ABI event to surface, when there is one.
     fn apply(&mut self, event: TaskEvent) -> Option<(u32, u64)> {
-        match event {
+        let before = (
+            self.state,
+            self.progress,
+            self.network_bytes_per_second,
+            self.first_content_received,
+            self.error_ordinal,
+        );
+        let mapped = match event {
             TaskEvent::TaskCreated { .. } => None,
             TaskEvent::PhaseChanged { state } => {
                 self.state = state_ordinal(state);
                 Some((task_event_kind::PHASE_CHANGED, u64::from(self.state)))
             }
-            TaskEvent::AuthenticationRequired => Some((
-                task_event_kind::PHASE_CHANGED,
-                u64::from(task_state::AUTHENTICATING),
-            )),
+            TaskEvent::AuthenticationRequired => {
+                self.state = task_state::AUTHENTICATING;
+                Some((
+                    task_event_kind::PHASE_CHANGED,
+                    u64::from(task_state::AUTHENTICATING),
+                ))
+            }
             TaskEvent::ManifestResolved { .. } => Some((task_event_kind::MANIFEST_RESOLVED, 0)),
             TaskEvent::ChunkProgress { progress, .. } => {
-                self.progress = progress;
-                Some((task_event_kind::CHUNK_PROGRESS, progress.committed_bytes))
+                self.progress = bounded_progress(progress);
+                self.first_content_received |= progress.network_bytes > 0;
+                Some((
+                    task_event_kind::CHUNK_PROGRESS,
+                    self.progress.committed_bytes,
+                ))
             }
             TaskEvent::ThroughputUpdated {
                 network_bytes_per_second,
-            } => Some((
-                task_event_kind::THROUGHPUT_UPDATED,
-                network_bytes_per_second,
-            )),
+            } => {
+                self.network_bytes_per_second = network_bytes_per_second;
+                Some((
+                    task_event_kind::THROUGHPUT_UPDATED,
+                    network_bytes_per_second,
+                ))
+            }
             TaskEvent::RetryScheduled { attempt, .. } => {
                 Some((task_event_kind::RETRY_SCHEDULED, u64::from(attempt)))
             }
             TaskEvent::CheckpointCommitted { committed_bytes } => {
-                self.progress.committed_bytes = committed_bytes;
-                Some((task_event_kind::CHECKPOINT_COMMITTED, committed_bytes))
+                let total = self.progress.total_decoded_bytes;
+                self.progress.committed_bytes = total
+                    .filter(|total| *total != 0)
+                    .map_or(committed_bytes, |total| committed_bytes.min(total));
+                Some((
+                    task_event_kind::CHECKPOINT_COMMITTED,
+                    self.progress.committed_bytes,
+                ))
             }
             TaskEvent::CheckpointRecovered { .. } => None,
-            TaskEvent::Paused => Some((task_event_kind::PAUSED, u64::from(task_state::PAUSED))),
+            TaskEvent::Paused => {
+                self.state = task_state::PAUSED;
+                Some((task_event_kind::PAUSED, u64::from(task_state::PAUSED)))
+            }
             TaskEvent::Resumed => {
+                self.state = task_state::DOWNLOADING;
                 Some((task_event_kind::RESUMED, u64::from(task_state::DOWNLOADING)))
             }
             TaskEvent::Completed => {
@@ -207,7 +267,18 @@ impl DownloadState {
                 self.error_ordinal = task_failure::CANCELLED;
                 Some((task_event_kind::CANCELLED, 0))
             }
+        };
+        let after = (
+            self.state,
+            self.progress,
+            self.network_bytes_per_second,
+            self.first_content_received,
+            self.error_ordinal,
+        );
+        if after != before {
+            self.revision = self.revision.saturating_add(1);
         }
+        mapped
     }
 
     /// Queues one mapped event, coalescing advisory high-rate samples while preserving every lifecycle event.
@@ -243,6 +314,15 @@ impl DownloadState {
             }
         }
     }
+}
+
+fn bounded_progress(mut progress: TaskProgress) -> TaskProgress {
+    if let Some(total) = progress.total_decoded_bytes.filter(|total| *total != 0) {
+        progress.decoded_bytes = progress.decoded_bytes.min(total);
+        progress.written_bytes = progress.written_bytes.min(total);
+        progress.committed_bytes = progress.committed_bytes.min(total);
+    }
+    progress
 }
 
 fn state_ordinal(state: TaskState) -> u32 {
@@ -458,13 +538,14 @@ pub unsafe extern "C" fn sc_task_pause(task: u64) -> ScStatus {
             set_error("this task has no download work to pause");
             return ScStatus::Unsupported;
         };
-        let state = match state.lock() {
+        let mut state = match state.lock() {
             Ok(value) => value,
             Err(_) => {
                 set_error("task state is poisoned");
                 return ScStatus::Internal;
             }
         };
+        state.drain();
         if state.task.is_none() {
             set_error("this task is already paused");
             return ScStatus::InvalidArgument;
@@ -477,6 +558,7 @@ pub unsafe extern "C" fn sc_task_pause(task: u64) -> ScStatus {
             _ => {}
         }
         state.control.pause();
+        state.pause_requested = true;
         ScStatus::Ok
     })
 }
@@ -510,28 +592,28 @@ pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
         // A provider finishes independently of host polling. Consume its final events here so resume observes
         // PAUSED even when the host did not call status or poll between the pause request and this call.
         state.drain();
+        if matches!(
+            state.state,
+            task_state::COMPLETED | task_state::FAILED | task_state::CANCELLED
+        ) {
+            set_error("this task has already finished");
+            return ScStatus::InvalidArgument;
+        }
+        if !state.pause_requested {
+            set_error("this task has no pending pause to resume");
+            return ScStatus::InvalidArgument;
+        }
         if state.state != task_state::PAUSED {
-            // Either the pause had not reached a boundary yet, so clearing it is the whole resume, or the task
-            // already ended on its own and there is nothing to restart.
-            //
-            // The control is deliberately left alone on this path: clearing it also clears the cancellation
-            // latch the engine shares with every run of this task, so a resume that changed nothing could
-            // un-cancel a live run.
+            // The accepted pause has not reached a durable boundary yet. Cancelling that request must preserve
+            // the provider's truthful current phase; there is no replacement run to start.
             state.control.clear_pause();
+            state.pause_requested = false;
+            let current_state = state.state;
+            state
+                .pending
+                .push_back((task_event_kind::RESUMED, u64::from(current_state)));
             return ScStatus::Ok;
         }
-        state.control.resume();
-        // The host chose to resume without first consuming the paused run's tail. Do not replay stale PAUSED
-        // notifications after the replacement run has started; one RESUMED marker describes the transition.
-        state.pending.retain(|(kind, value)| {
-            *kind != task_event_kind::PAUSED
-                && !(*kind == task_event_kind::PHASE_CHANGED
-                    && *value == u64::from(task_state::PAUSED))
-        });
-        state
-            .pending
-            .push_back((task_event_kind::RESUMED, u64::from(task_state::DOWNLOADING)));
-        state.state = task_state::DOWNLOADING;
         let engine_entry = match lock(engines(), "engine") {
             Ok(registry) => registry.get(&owner).cloned(),
             Err(status) => return status,
@@ -541,10 +623,27 @@ pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
             return ScStatus::Closed;
         };
         let request = state.request.clone();
+        state.control.resume();
         let started = match start_provider_run(&engine_entry, request) {
             Ok(value) => value,
-            Err(status) => return status,
+            Err(status) => {
+                // Startup is bookkeeping but may still fail. Restore the settled pause rather than publishing a
+                // run that does not exist.
+                state.control.pause();
+                return status;
+            }
         };
+        // Commit the visible transition only after the replacement task exists. Applying the typed event keeps
+        // revision and state coherent even when the earlier phase event was lost to bounded-bus overflow.
+        state.pending.retain(|(kind, value)| {
+            *kind != task_event_kind::PAUSED
+                && !(*kind == task_event_kind::PHASE_CHANGED
+                    && *value == u64::from(task_state::PAUSED))
+        });
+        if let Some(mapped) = state.apply(TaskEvent::Resumed) {
+            state.enqueue(mapped);
+        }
+        state.pause_requested = false;
         state.task = Some(started);
         state.error = None;
         state.error_ordinal = task_failure::NONE;
@@ -565,10 +664,22 @@ fn status_for_error(error: &ContentError) -> ScStatus {
     }
 }
 
+/// Copies only the status bytes the caller declared, preserving the pre-ADR-0038 prefix contract.
+unsafe fn write_status(out: *mut ScTaskStatus, declared: u32, value: &ScTaskStatus) {
+    let length = usize::try_from(declared.min(STATUS_SIZE)).expect("status size fits usize");
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(value).cast::<u8>(),
+            out.cast::<u8>(),
+            length,
+        )
+    };
+}
+
 /// Reads one task's status, draining the events it has published so far.
 ///
 /// # Safety
-/// `out` must point to a writable `sc_task_status` of at least its declared size.
+/// `out` must point to a writable `sc_task_status` prefix of at least its declared size.
 #[no_mangle]
 pub unsafe extern "C" fn sc_task_get_status(task: u64, out: *mut ScTaskStatus) -> ScStatus {
     catch_abi(|| {
@@ -577,7 +688,7 @@ pub unsafe extern "C" fn sc_task_get_status(task: u64, out: *mut ScTaskStatus) -
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
-        if declared < STATUS_SIZE {
+        if declared < MIN_STATUS_SIZE {
             set_error("task status struct size is below the supported minimum");
             return ScStatus::InvalidStructSize;
         }
@@ -595,16 +706,12 @@ pub unsafe extern "C" fn sc_task_get_status(task: u64, out: *mut ScTaskStatus) -
             } else {
                 task_state::QUEUED
             };
-            unsafe {
-                std::ptr::write(
-                    out,
-                    ScTaskStatus {
-                        struct_size: declared,
-                        state: status,
-                        ..ScTaskStatus::default()
-                    },
-                )
+            let value = ScTaskStatus {
+                struct_size: declared,
+                state: status,
+                ..ScTaskStatus::default()
             };
+            unsafe { write_status(out, declared, &value) };
             return ScStatus::Ok;
         };
         let mut state = match state.lock() {
@@ -627,8 +734,12 @@ pub unsafe extern "C" fn sc_task_get_status(task: u64, out: *mut ScTaskStatus) -
             duplicate_bytes: progress.duplicate_bytes,
             total_decoded_bytes: progress.total_decoded_bytes.unwrap_or(0),
             error_ordinal: state.error_ordinal,
+            revision: state.revision,
+            network_bytes_per_second: state.network_bytes_per_second,
+            first_content_received: u32::from(state.first_content_received),
+            reserved: 0,
         };
-        unsafe { std::ptr::write(out, value) };
+        unsafe { write_status(out, declared, &value) };
         ScStatus::Ok
     })
 }
@@ -862,9 +973,16 @@ mod tests {
                 let _ = events.publish(TaskEvent::ChunkProgress {
                     chunk_id: ChunkId::from_bytes([1; 20]),
                     progress: TaskProgress {
+                        network_bytes: 768,
+                        decoded_bytes: 1_100,
+                        written_bytes: 1_050,
                         committed_bytes: 1024,
+                        total_decoded_bytes: Some(1024),
                         ..TaskProgress::default()
                     },
+                });
+                let _ = events.publish(TaskEvent::ThroughputUpdated {
+                    network_bytes_per_second: 4_096,
                 });
                 Ok(DownloadResult {
                     committed_bytes: 1024,
@@ -1024,7 +1142,7 @@ mod tests {
 
         // A finished task refuses both controls rather than pretending to act.
         assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::InvalidArgument);
-        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::InvalidArgument);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
     }
@@ -1280,11 +1398,58 @@ mod tests {
         );
         assert_eq!(status.state, task_state::COMPLETED);
         assert_eq!(status.committed_bytes, 1024);
+        assert_eq!(
+            status.decoded_bytes, 1024,
+            "known totals bound decoded progress"
+        );
+        assert_eq!(
+            status.written_bytes, 1024,
+            "known totals bound written progress"
+        );
         assert_eq!(status.error_ordinal, task_failure::NONE);
+        assert!(status.revision > 0);
+        assert_eq!(status.network_bytes_per_second, 4_096);
+        assert_eq!(status.first_content_received, 1);
+        let revision = status.revision;
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            status.revision, revision,
+            "unchanged reads preserve revision"
+        );
+
+        // A caller compiled against the original 72-byte prefix remains binary compatible and receives only
+        // that prefix even though this library knows the appended minor-30 fields.
+        let mut old = ScTaskStatusPrefix {
+            struct_size: MIN_STATUS_SIZE,
+            ..ScTaskStatusPrefix::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, std::ptr::from_mut(&mut old).cast()) },
+            ScStatus::Ok
+        );
+        assert_eq!(old.state, task_state::COMPLETED);
+        assert_eq!(old.committed_bytes, 1024);
 
         assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn resume_without_a_pending_pause_is_refused() {
+        let engine = engine_with(true);
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::InvalidArgument);
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 

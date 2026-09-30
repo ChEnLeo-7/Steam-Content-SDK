@@ -4437,3 +4437,9 @@ Verification: `./scripts/check.sh` exit 0, **785 passed / 0 failed**. Tests:
 `a_redirect_on_every_candidate_stays_retryable` (both candidates are still tried in one pass),
 `the_reported_failure_is_the_transient_one_not_the_last_candidate`. Not a public-ABI change: no FFI or binding
 references these types, so no ADR.
+
+**§CD5an - the first next-generation download-engine slice (2026-09-29).** ADR 0038 adds coherent task snapshots and accepted-vs-settled controls; ABI minor 30 appends revision, live network rate, and first-content visibility while preserving the 72-byte status prefix. ADR 0039 adds one process-wide governor: three concurrent cohort jobs, twelve fetches globally, six per job, a 64 MiB normal encoded+decoded estimate, and exclusive oversized admission under existing stage limits. Both concurrent and serial fetch paths pay global fetch/byte permits; the async provider admits only three blocking pipeline runs so queued jobs do not consume blocking-pool threads.
+
+Preparation now uses a cancellation-safe, producer-bounded single-flight cache for Workshop identity and authorized content targets. Login, restore, anonymous-login, and logout invalidate session-scoped Workshop and target caches. Pause while waiting for admission remains resumable; resume without a pending pause is refused; a replacement run becomes visible only after startup succeeds; typed pause/resume events are authoritative after event overflow. Live throughput waits for a 250 ms sample while first-content visibility reacts immediately.
+
+Verification: `./scripts/check.sh` exit 0; `./scripts/check-c.sh` passed ABI layout/symbol/shared+static/version/C-name checks; `./scripts/check-bindings.sh` passed C/C++, .NET, and Node clean consumers. Local Android AAR execution remained unavailable because Gradle 8.12.1 is absent; Windows worker/AAR evidence is the next step.

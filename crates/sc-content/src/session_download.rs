@@ -158,6 +158,8 @@ pub struct SessionDownloadProvider {
     trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
     active: Arc<Mutex<ActiveDownloads>>,
+    /// Bounds blocking pipeline runs; queued tasks await asynchronously and consume no blocking-pool thread.
+    execution_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +209,9 @@ impl SessionDownloadProvider {
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
             active: Arc::new(Mutex::new(ActiveDownloads::default())),
+            execution_slots: Arc::new(tokio::sync::Semaphore::new(
+                sc_download::MAX_PROCESS_ACTIVE_TASKS,
+            )),
         }
     }
 
@@ -250,6 +255,43 @@ impl SessionDownloadProvider {
 
 fn publish(events: &EventBus<TaskEvent>, event: TaskEvent) {
     let _ = events.publish(event);
+}
+
+/// Derives useful live network throughput from consecutive cumulative progress snapshots.
+///
+/// Positive deltas accumulate for at least 250 ms, bounding publication to four samples per second and avoiding
+/// an absurd startup rate from a nanosecond-scale first callback. First-content visibility is reported separately.
+struct ThroughputSampler {
+    sampled_at: std::time::Instant,
+    sampled_network_bytes: u64,
+}
+
+impl ThroughputSampler {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn new() -> Self {
+        Self {
+            sampled_at: std::time::Instant::now(),
+            sampled_network_bytes: 0,
+        }
+    }
+
+    fn sample(&mut self, progress: TaskProgress) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.sampled_at);
+        let delta = progress
+            .network_bytes
+            .saturating_sub(self.sampled_network_bytes);
+        if delta == 0 || elapsed < Self::INTERVAL {
+            return None;
+        }
+        let rate = u128::from(delta)
+            .checked_mul(1_000_000_000)?
+            .checked_div(elapsed.as_nanos().max(1))?;
+        self.sampled_at = now;
+        self.sampled_network_bytes = progress.network_bytes;
+        Some(u64::try_from(rate).unwrap_or(u64::MAX).max(1))
+    }
 }
 
 impl DownloadProvider for SessionDownloadProvider {
@@ -339,11 +381,49 @@ impl DownloadProvider for SessionDownloadProvider {
             // the cancellation bridge below.
             let control = request.control.clone().unwrap_or_default();
             let watcher_control = control.clone();
+            let watcher_cancellation = cancellation.clone();
             let watcher = tokio::spawn(async move {
-                cancellation.cancelled().await;
+                watcher_cancellation.cancelled().await;
                 watcher_control.cancel();
             });
 
+            // Admission happens on the async side so queued downloads do not consume Tokio blocking threads.
+            let execution_slot = loop {
+                if cancellation.is_cancelled() || control.is_cancelled() {
+                    watcher.abort();
+                    return Ok(DownloadResult {
+                        committed_bytes: 0,
+                        outcome: DownloadOutcome::Cancelled,
+                    });
+                }
+                if control.is_paused() {
+                    watcher.abort();
+                    publish(
+                        &events,
+                        TaskEvent::PhaseChanged {
+                            state: TaskState::Paused,
+                        },
+                    );
+                    publish(&events, TaskEvent::Paused);
+                    return Ok(DownloadResult {
+                        committed_bytes: 0,
+                        outcome: DownloadOutcome::Paused,
+                    });
+                }
+                match Arc::clone(&self.execution_slots).try_acquire_owned() {
+                    Ok(slot) => break slot,
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        watcher.abort();
+                        return Err(SdkError::new(
+                            ErrorCode::InternalError,
+                            "the download execution queue is closed",
+                        ));
+                    }
+                }
+            };
             publish(
                 &events,
                 TaskEvent::PhaseChanged {
@@ -361,11 +441,21 @@ impl DownloadProvider for SessionDownloadProvider {
                 // the future owned this guard, another run could open the same journal and staging files while
                 // that detached writer was still mutating them.
                 let _lease = lease;
+                let _execution_slot = execution_slot;
+                let mut throughput = ThroughputSampler::new();
                 let mut progress = |chunk_id: ChunkId, progress: TaskProgress| {
                     publish(
                         &progress_events,
                         TaskEvent::ChunkProgress { chunk_id, progress },
                     );
+                    if let Some(network_bytes_per_second) = throughput.sample(progress) {
+                        publish(
+                            &progress_events,
+                            TaskEvent::ThroughputUpdated {
+                                network_bytes_per_second,
+                            },
+                        );
+                    }
                 };
                 download_depot(depot_request, &source, &control, None, Some(&mut progress))
             })
@@ -592,6 +682,27 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_throughput_waits_for_a_bounded_interval_then_reports_before_completion() {
+        let mut sampler = ThroughputSampler::new();
+        assert_eq!(
+            sampler.sample(TaskProgress {
+                network_bytes: 1_024,
+                ..TaskProgress::default()
+            }),
+            None,
+            "the first callback must not divide by a startup-scale duration"
+        );
+        sampler.sampled_at -= ThroughputSampler::INTERVAL;
+        let rate = sampler
+            .sample(TaskProgress {
+                network_bytes: 4_096,
+                ..TaskProgress::default()
+            })
+            .expect("a second in-flight progress sample after the interval has a rate");
+        assert!(rate > 0);
+    }
 
     /// Two Workshop items of one application are the same app and depot with different manifests, so a journal
     /// keyed by app and depot alone is one journal for two different downloads. The path has to carry the

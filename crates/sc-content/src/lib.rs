@@ -23,6 +23,7 @@ mod resolution_cache;
 mod session_bootstrap;
 mod session_download;
 mod session_stream;
+mod single_flight;
 mod wire;
 mod workshop_session;
 
@@ -38,7 +39,8 @@ pub use sc_session::{
     SessionError, SessionEvent, SteamGuardChoice,
 };
 pub use sc_types::{
-    AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, WorkshopId,
+    AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, TaskProgress, TaskState,
+    WorkshopId,
 };
 pub use sc_workshop::{
     AccountId, AuthorQuery, Authorization, AuthorizationRequirement,
@@ -757,10 +759,82 @@ pub trait DownloadProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<DownloadResult, SdkError>>;
 }
 
+/// One coherent view of a download task.
+///
+/// `revision` is monotonic for this task and changes only when a snapshot-visible value changes. Progress events
+/// may be coalesced, so consumers that render current state should prefer this snapshot over reconstructing it
+/// from every event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadTaskSnapshot {
+    pub revision: u64,
+    pub state: TaskState,
+    pub progress: TaskProgress,
+    pub network_bytes_per_second: u64,
+    pub first_content_received: bool,
+}
+
+impl Default for DownloadTaskSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            state: TaskState::Queued,
+            progress: TaskProgress::default(),
+            network_bytes_per_second: 0,
+            first_content_received: false,
+        }
+    }
+}
+
+impl DownloadTaskSnapshot {
+    fn apply(&mut self, event: TaskEvent) {
+        let before = *self;
+        match event {
+            TaskEvent::PhaseChanged { state } => self.state = state,
+            TaskEvent::AuthenticationRequired => self.state = TaskState::Authenticating,
+            TaskEvent::ChunkProgress { progress, .. } => {
+                self.progress = bounded_task_progress(progress);
+                self.first_content_received |= progress.network_bytes > 0;
+            }
+            TaskEvent::ThroughputUpdated {
+                network_bytes_per_second,
+            } => self.network_bytes_per_second = network_bytes_per_second,
+            TaskEvent::CheckpointCommitted { committed_bytes } => {
+                let total = self.progress.total_decoded_bytes;
+                self.progress.committed_bytes = total
+                    .filter(|total| *total != 0)
+                    .map_or(committed_bytes, |total| committed_bytes.min(total));
+            }
+            TaskEvent::Completed => self.state = TaskState::Completed,
+            TaskEvent::Failed { .. } => self.state = TaskState::Failed,
+            TaskEvent::Cancelled => self.state = TaskState::Cancelled,
+            TaskEvent::Paused => self.state = TaskState::Paused,
+            TaskEvent::Resumed => self.state = TaskState::Downloading,
+            TaskEvent::TaskCreated { .. }
+            | TaskEvent::ManifestResolved { .. }
+            | TaskEvent::RetryScheduled { .. }
+            | TaskEvent::CheckpointRecovered { .. } => {}
+        }
+        if *self != before {
+            self.revision = before.revision.saturating_add(1);
+        }
+    }
+}
+
+fn bounded_task_progress(mut progress: TaskProgress) -> TaskProgress {
+    if let Some(total) = progress.total_decoded_bytes.filter(|total| *total != 0) {
+        progress.decoded_bytes = progress.decoded_bytes.min(total);
+        progress.written_bytes = progress.written_bytes.min(total);
+        progress.committed_bytes = progress.committed_bytes.min(total);
+    }
+    progress
+}
+
 /// A task returned by [`DownloadManager::start`].
 pub struct DownloadTask {
     handle: TaskHandle,
     events: EventReceiver<TaskEvent>,
+    snapshot_events: EventReceiver<TaskEvent>,
+    snapshot: DownloadTaskSnapshot,
     completion: Option<JoinHandle<Result<DownloadResult, ContentError>>>,
 }
 
@@ -777,6 +851,22 @@ impl DownloadTask {
             Err(EventBusError::Closed) => Ok(None),
             Err(error) => Err(map_event_error(error)),
         }
+    }
+
+    /// Reads one coherent current snapshot.
+    ///
+    /// This drains the task's private snapshot subscription without consuming events from [`Self::next_event`].
+    /// Advisory event overflow is tolerated: the newest retained progress still becomes visible, while lifecycle
+    /// events are sized to fit the manager's bounded publication contract.
+    pub fn snapshot(&mut self) -> Result<DownloadTaskSnapshot, ContentError> {
+        loop {
+            match self.snapshot_events.try_recv() {
+                Ok(event) => self.snapshot.apply(event),
+                Err(EventBusError::Overflow { .. }) => continue,
+                Err(EventBusError::Empty | EventBusError::Closed) => break,
+            }
+        }
+        Ok(self.snapshot)
     }
 
     /// Returns the runtime handle that owns this task's cancellation and lifetime.
@@ -876,6 +966,7 @@ impl DownloadManager {
         let handle = self.engine.create_task().map_err(ContentError::Sdk)?;
         let events = EventBus::new(self.event_capacity).map_err(ContentError::Sdk)?;
         let receiver = events.subscribe();
+        let snapshot_events = events.subscribe();
         let task_id = handle.id();
         let cancellation = handle.cancellation_token();
         let _ = events.publish(TaskEvent::TaskCreated { task_id });
@@ -932,6 +1023,8 @@ impl DownloadManager {
         Ok(DownloadTask {
             handle,
             events: receiver,
+            snapshot_events,
+            snapshot: DownloadTaskSnapshot::default(),
             completion: Some(completion),
         })
     }
@@ -2077,6 +2170,13 @@ pub struct ContentEngine {
     stream_provider: Option<Arc<dyn StreamProvider>>,
     session_provider: Option<Arc<dyn SessionProvider>>,
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
+    workshop_resolutions: Arc<
+        single_flight::BoundedSingleFlight<
+            (WorkshopId, Option<AppId>),
+            ContentId,
+            ContentResolutionError,
+        >,
+    >,
     player_provider: Option<Arc<dyn PlayerProvider>>,
     session_capabilities: Option<SessionCapabilityReport>,
     workshop_capabilities: Option<WorkshopCapabilityReport>,
@@ -2154,6 +2254,10 @@ impl ContentEngine {
             stream_provider: options.stream_provider,
             session_provider: options.session_provider,
             workshop_provider,
+            workshop_resolutions: Arc::new(single_flight::BoundedSingleFlight::new(
+                RESOLUTION_CACHE_WINDOW,
+                MAX_CACHED_RESOLUTIONS,
+            )),
             player_provider,
             session_capabilities,
             workshop_capabilities,
@@ -2278,6 +2382,14 @@ impl ContentEngine {
         }
     }
 
+    /// Clears session-scoped prepared identities after logout or account replacement.
+    ///
+    /// This retains no credential itself; it prevents a new session from reusing identities derived under the
+    /// previous account generation.
+    pub fn invalidate_session_preparation(&self) {
+        self.workshop_resolutions.clear();
+    }
+
     /// Returns the Workshop facade.
     pub fn workshop(&self) -> WorkshopClient {
         WorkshopClient {
@@ -2327,6 +2439,21 @@ impl ContentEngine {
     /// names it here, and the chain then asks the scoped question; the App the item's own details state stays
     /// the authority, and `app_id` is the fallback for an answer that states none.
     pub async fn resolve_workshop_content_in_app(
+        &self,
+        item: WorkshopId,
+        app_id: Option<sc_types::AppId>,
+    ) -> Result<ContentId, ContentResolutionError> {
+        self.workshop_resolutions
+            .get_or_try_init((item, app_id), || async move {
+                self.resolve_workshop_content_in_app_uncached(item, app_id)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .map(|content| *content)
+    }
+
+    async fn resolve_workshop_content_in_app_uncached(
         &self,
         item: WorkshopId,
         app_id: Option<sc_types::AppId>,
@@ -2465,6 +2592,53 @@ mod tests {
                 }
                 Ok(DownloadResult {
                     committed_bytes: 12,
+                    outcome: DownloadOutcome::Completed,
+                })
+            })
+        }
+    }
+
+    struct SnapshotDownloadProvider;
+
+    impl DownloadProvider for SnapshotDownloadProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                events
+                    .publish(TaskEvent::PhaseChanged {
+                        state: sc_types::TaskState::Resolving,
+                    })
+                    .unwrap();
+                events
+                    .publish(TaskEvent::PhaseChanged {
+                        state: sc_types::TaskState::Downloading,
+                    })
+                    .unwrap();
+                events
+                    .publish(TaskEvent::ChunkProgress {
+                        chunk_id: sc_types::ChunkId::from_bytes([7; 20]),
+                        progress: TaskProgress {
+                            network_bytes: 80,
+                            decoded_bytes: 120,
+                            written_bytes: 110,
+                            committed_bytes: 105,
+                            total_decoded_bytes: Some(100),
+                            ..TaskProgress::default()
+                        },
+                    })
+                    .unwrap();
+                events
+                    .publish(TaskEvent::ThroughputUpdated {
+                        network_bytes_per_second: 640,
+                    })
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(DownloadResult {
+                    committed_bytes: 100,
                     outcome: DownloadOutcome::Completed,
                 })
             })
@@ -2812,6 +2986,8 @@ mod tests {
     struct WorkshopFactsSessionProvider {
         state: SessionState,
         facts: WorkshopDepotFacts,
+        calls: AtomicUsize,
+        gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     }
 
     impl SessionProvider for WorkshopFactsSessionProvider {
@@ -2848,6 +3024,11 @@ mod tests {
             _branch: &'a str,
         ) -> BoxFuture<'a, Result<WorkshopDepotFacts, SessionError>> {
             Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.gate {
+                    gate.0.notify_one();
+                    gate.1.notified().await;
+                }
                 if self.state != SessionState::Authenticated {
                     return Err(SessionError::NotConnected { state: self.state });
                 }
@@ -4434,6 +4615,8 @@ mod tests {
         Arc::new(WorkshopFactsSessionProvider {
             state: SessionState::Authenticated,
             facts,
+            calls: AtomicUsize::new(0),
+            gate: None,
         })
     }
 
@@ -4461,6 +4644,54 @@ mod tests {
                     ManifestId::new(3_687_007_859_740_550_172),
                 )
             );
+        });
+    }
+
+    #[test]
+    fn concurrent_workshop_resolutions_share_one_product_info_read() {
+        runtime().block_on(async {
+            let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+            let session = Arc::new(WorkshopFactsSessionProvider {
+                state: SessionState::Authenticated,
+                facts: WorkshopDepotFacts {
+                    depot_id: Some(DepotId::new(431_961)),
+                    manifest_id: Some(ManifestId::new(7)),
+                },
+                calls: AtomicUsize::new(0),
+                gate: Some(Arc::clone(&gate)),
+            });
+            let engine = Arc::new(engine_for_workshop_resolution(
+                workshop_value(AppId::new(431_960)),
+                Arc::clone(&session) as Arc<dyn SessionProvider>,
+            ));
+            let first = {
+                let engine = Arc::clone(&engine);
+                tokio::spawn(
+                    async move { engine.resolve_workshop_content(WorkshopId::new(10)).await },
+                )
+            };
+            gate.0.notified().await;
+            let second = {
+                let engine = Arc::clone(&engine);
+                tokio::spawn(
+                    async move { engine.resolve_workshop_content(WorkshopId::new(10)).await },
+                )
+            };
+            tokio::task::yield_now().await;
+            assert_eq!(session.calls.load(Ordering::SeqCst), 1);
+            gate.1.notify_one();
+            assert_eq!(
+                first.await.unwrap().unwrap(),
+                second.await.unwrap().unwrap()
+            );
+            assert_eq!(session.calls.load(Ordering::SeqCst), 1);
+
+            // The same successful identity remains available for the immediate download preparation call.
+            engine
+                .resolve_workshop_content(WorkshopId::new(10))
+                .await
+                .unwrap();
+            assert_eq!(session.calls.load(Ordering::SeqCst), 1);
         });
     }
 
@@ -4572,6 +4803,8 @@ mod tests {
                         depot_id: Some(DepotId::new(431_960)),
                         manifest_id: Some(ManifestId::new(7)),
                     },
+                    calls: AtomicUsize::new(0),
+                    gate: None,
                 }),
             );
             assert_eq!(
@@ -5051,6 +5284,42 @@ mod tests {
                     ..
                 })
             ));
+        });
+    }
+
+    #[test]
+    fn download_task_snapshot_is_coherent_monotonic_and_bounded() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_download_provider(Arc::new(SnapshotDownloadProvider)),
+            )
+            .unwrap();
+            engine.start().unwrap();
+            let mut task = engine.downloads().start(request()).await.unwrap();
+
+            let initial = task.snapshot().unwrap();
+            assert_eq!(initial.revision, 0);
+            assert_eq!(initial.state, sc_types::TaskState::Queued);
+            assert!(!initial.first_content_received);
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let visible = task.snapshot().unwrap();
+            assert!(visible.revision > initial.revision);
+            assert_eq!(visible.state, sc_types::TaskState::Downloading);
+            assert_eq!(visible.progress.network_bytes, 80);
+            assert_eq!(visible.progress.decoded_bytes, 100);
+            assert_eq!(visible.progress.written_bytes, 100);
+            assert_eq!(visible.progress.committed_bytes, 100);
+            assert_eq!(visible.network_bytes_per_second, 640);
+            assert!(visible.first_content_received);
+            assert_eq!(task.snapshot().unwrap().revision, visible.revision);
+
+            while task.next_event().await.unwrap().is_some() {}
+            let completed = task.snapshot().unwrap();
+            assert_eq!(completed.state, sc_types::TaskState::Completed);
+            assert!(completed.revision > visible.revision);
+            assert!(completed.first_content_received);
         });
     }
 

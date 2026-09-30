@@ -357,7 +357,7 @@ _Static_assert(offsetof(sc_download_request, destination) == 32,
 _Static_assert(offsetof(sc_download_request, destination_length) == 40,
                "sc_download_request.destination_length offset changed");
 
-_Static_assert(sizeof(sc_task_status) == 72, "sc_task_status layout changed");
+_Static_assert(sizeof(sc_task_status) == 96, "sc_task_status layout changed");
 _Static_assert(offsetof(sc_task_status, state) == 4, "sc_task_status.state offset changed");
 _Static_assert(offsetof(sc_task_status, network_bytes) == 8,
                "sc_task_status.network_bytes offset changed");
@@ -367,5 +367,11 @@ _Static_assert(offsetof(sc_task_status, total_decoded_bytes) == 56,
                "sc_task_status.total_decoded_bytes offset changed");
 _Static_assert(offsetof(sc_task_status, error_ordinal) == 64,
                "sc_task_status.error_ordinal offset changed");
+_Static_assert(offsetof(sc_task_status, revision) == 72,
+               "sc_task_status.revision must append after the original prefix");
+_Static_assert(offsetof(sc_task_status, network_bytes_per_second) == 80,
+               "sc_task_status.network_bytes_per_second offset changed");
+_Static_assert(offsetof(sc_task_status, first_content_received) == 88,
+               "sc_task_status.first_content_received offset changed");
 
 int main(void) { return 0; }

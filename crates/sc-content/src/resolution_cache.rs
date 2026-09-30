@@ -10,9 +10,10 @@
 //! Nothing here is durable and nothing leaves the process: entries are bounded, are dropped once the window
 //! passes, and live exactly as long as the resolver the engine holds.
 
+use crate::single_flight::BoundedSingleFlight;
 use crate::{ContentId, ContentResolutionError, ContentResolver, ContentTarget};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// How many identities one resolver keeps the material for.
 ///
@@ -26,12 +27,6 @@ pub const MAX_CACHED_RESOLUTIONS: usize = 4;
 /// window only has to cover the calls that make up one operation, so it is deliberately short.
 pub const RESOLUTION_CACHE_WINDOW: Duration = Duration::from_secs(300);
 
-struct Entry {
-    content: ContentId,
-    resolved_at: Instant,
-    target: Arc<ContentTarget>,
-}
-
 /// A resolver that answers a repeat of one identity from the material it already resolved.
 ///
 /// The first call for an identity goes to the inner resolver; later calls within
@@ -39,9 +34,7 @@ struct Entry {
 /// is dropped when [`MAX_CACHED_RESOLUTIONS`] is reached, and an entry past the window is never served.
 pub struct CachedResolver {
     inner: Arc<dyn ContentResolver>,
-    window: Duration,
-    capacity: usize,
-    entries: Mutex<Vec<Entry>>,
+    entries: BoundedSingleFlight<ContentId, ContentTarget, ContentResolutionError>,
 }
 
 impl CachedResolver {
@@ -57,18 +50,13 @@ impl CachedResolver {
     pub fn with_limits(inner: Arc<dyn ContentResolver>, window: Duration, capacity: usize) -> Self {
         Self {
             inner,
-            window,
-            capacity,
-            entries: Mutex::new(Vec::new()),
+            entries: BoundedSingleFlight::new(window, capacity),
         }
     }
 
     /// How many identities the resolver is currently holding.
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or(0)
+        self.entries.len()
     }
 
     /// Whether the resolver is holding nothing.
@@ -76,35 +64,14 @@ impl CachedResolver {
         self.len() == 0
     }
 
-    fn reuse(&self, content: ContentId) -> Option<Arc<ContentTarget>> {
-        let now = Instant::now();
-        let mut entries = self.entries.lock().ok()?;
-        // A stale entry is dropped here rather than served, and dropping it also bounds the table when a host
-        // resolves many identities over a long run.
-        entries.retain(|entry| now.duration_since(entry.resolved_at) < self.window);
-        entries
-            .iter()
-            .find(|entry| entry.content == content)
-            .map(|entry| Arc::clone(&entry.target))
+    /// Drops one identity's prepared target so its next request reauthorizes it.
+    pub fn invalidate(&self, content: ContentId) {
+        self.entries.invalidate(content);
     }
 
-    fn remember(&self, content: ContentId, target: &Arc<ContentTarget>) {
-        let Ok(mut entries) = self.entries.lock() else {
-            return;
-        };
-        entries.retain(|entry| entry.content != content);
-        if self.capacity == 0 {
-            return;
-        }
-        while entries.len() >= self.capacity {
-            // The oldest entry goes: the table is a window over the last few operations, not a store.
-            entries.remove(0);
-        }
-        entries.push(Entry {
-            content,
-            resolved_at: Instant::now(),
-            target: Arc::clone(target),
-        });
+    /// Drops every prepared target, for example when the owning account session changes.
+    pub fn clear(&self) {
+        self.entries.clear();
     }
 }
 
@@ -114,14 +81,13 @@ impl ContentResolver for CachedResolver {
         content: ContentId,
         trust_roots_pem: &'a [u8],
     ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
-        if let Some(target) = self.reuse(content) {
-            return Box::pin(async move { Ok(target) });
-        }
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let target = inner.resolve(content, trust_roots_pem).await?;
-            self.remember(content, &target);
-            Ok(target)
+            self.entries
+                .get_or_try_init(content, || async move {
+                    inner.resolve(content, trust_roots_pem).await
+                })
+                .await
         })
     }
 }
@@ -223,6 +189,135 @@ mod tests {
         }
         assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
         assert_eq!(resolver.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_identity_share_one_producer() {
+        struct SlowResolver {
+            calls: AtomicUsize,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl ContentResolver for SlowResolver {
+            fn resolve<'a>(
+                &'a self,
+                content: ContentId,
+                _trust_roots_pem: &'a [u8],
+            ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(Arc::new(target(
+                        u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+                    )))
+                })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let inner = Arc::new(SlowResolver {
+                calls: AtomicUsize::new(0),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let resolver = Arc::new(CachedResolver::new(
+                Arc::clone(&inner) as Arc<dyn ContentResolver>
+            ));
+            let first = {
+                let resolver = Arc::clone(&resolver);
+                tokio::spawn(async move { resolver.resolve(identity(431_961), b"roots").await })
+            };
+            inner.started.notified().await;
+            let second = {
+                let resolver = Arc::clone(&resolver);
+                tokio::spawn(async move { resolver.resolve(identity(431_961), b"roots").await })
+            };
+            tokio::task::yield_now().await;
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+            inner.release.notify_one();
+            let first = first.await.expect("first task").expect("first resolves");
+            let second = second.await.expect("second task").expect("second resolves");
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn an_aborted_producer_does_not_leave_waiters_stuck() {
+        struct AbortableResolver {
+            calls: AtomicUsize,
+            started: tokio::sync::Notify,
+        }
+
+        impl ContentResolver for AbortableResolver {
+            fn resolve<'a>(
+                &'a self,
+                content: ContentId,
+                _trust_roots_pem: &'a [u8],
+            ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>
+            {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        self.started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Arc::new(target(
+                        u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+                    )))
+                })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let inner = Arc::new(AbortableResolver {
+                calls: AtomicUsize::new(0),
+                started: tokio::sync::Notify::new(),
+            });
+            let resolver = Arc::new(CachedResolver::new(
+                Arc::clone(&inner) as Arc<dyn ContentResolver>
+            ));
+            let first = {
+                let resolver = Arc::clone(&resolver);
+                tokio::spawn(async move { resolver.resolve(identity(431_961), b"roots").await })
+            };
+            inner.started.notified().await;
+            let waiter = {
+                let resolver = Arc::clone(&resolver);
+                tokio::spawn(async move { resolver.resolve(identity(431_961), b"roots").await })
+            };
+            first.abort();
+            let resolved = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("waiter is re-elected instead of hanging")
+                .expect("waiter task")
+                .expect("retry resolves");
+            assert_eq!(u64::from(resolved.identity().depot_id), 431_961);
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn invalidation_forces_the_next_request_to_produce_again() {
+        let inner = Arc::new(CountingResolver::new());
+        let resolver = CachedResolver::new(Arc::clone(&inner) as Arc<dyn ContentResolver>);
+        block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves");
+        resolver.invalidate(identity(431_961));
+        block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves again");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

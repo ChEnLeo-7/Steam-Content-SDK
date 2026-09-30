@@ -266,3 +266,13 @@ download arm and the stream arm share one answer per identity: entries are bound
 (`MAX_CACHED_RESOLUTIONS`), are dropped once `RESOLUTION_CACHE_WINDOW` passes, are never persisted, and are
 never logged (the target's own `Debug` is redacted). A refused resolution is not remembered, so a failure is
 never replayed as an answer, and a caller that wants every call to reach the service asks for a zero window.
+
+## Clarification 2026-09-25: preparation is single-flight
+
+The same bounded in-memory window now also coalesces concurrent preparation. `CachedResolver` elects one
+producer per `ContentId`, so simultaneous manifest-list, stream, and download preparation share one authorized
+`ContentTarget`; `ContentEngine` applies the same rule to `(WorkshopId, optional AppId)`, so an immediate or
+concurrent resolve does not repeat the Workshop details and ProductInfo chain. Only successful answers enter
+the short cache. Current waiters observe the same failure, but a later call retries; cancelling the elected
+producer wakes a waiter to retry instead of leaving a stuck flight. Explicit invalidation is available on
+`CachedResolver`, expiry and capacity remain the limits above, and no result is persisted or added to the ABI.

@@ -919,6 +919,7 @@ pub unsafe extern "C" fn sc_session_begin_anonymous_logon(session: u64) -> ScSta
             Ok(value) => value,
             Err(status) => return status,
         };
+        crate::clear_engine_resolution_cache(entry.owner);
         let target = Arc::clone(&entry);
         spawn(entry, async move {
             target.session.login(LoginRequest::Anonymous).await
@@ -973,6 +974,7 @@ pub unsafe extern "C" fn sc_session_begin_account_logon(
         if let Err(status) = provider.place(SecretText::new(secret)) {
             return status;
         }
+        crate::clear_engine_resolution_cache(entry.owner);
         let target = Arc::clone(&entry);
         spawn(entry, async move {
             target
@@ -1059,6 +1061,7 @@ pub unsafe extern "C" fn sc_session_restore(
             set_error("restore token must not be empty");
             return ScStatus::InvalidArgument;
         }
+        crate::clear_engine_resolution_cache(entry.owner);
         let target = Arc::clone(&entry);
         spawn(entry, async move {
             target
@@ -1239,6 +1242,7 @@ pub unsafe extern "C" fn sc_session_logout(session: u64) -> ScStatus {
             Ok(value) => value,
             Err(status) => return status,
         };
+        crate::clear_engine_resolution_cache(entry.owner);
         let target = Arc::clone(&entry);
         spawn(entry, async move { target.session.logout().await });
         ScStatus::Ok

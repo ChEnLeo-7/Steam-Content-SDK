@@ -1204,24 +1204,40 @@ class SteamDownloadTask internal constructor(@Volatile private var nativeHandle:
         val duplicateBytes: Long,
         val totalDecodedBytes: Long,
         val errorOrdinal: Long,
-    )
+        /** Monotonic for this task; unchanged status reads preserve the same value. */
+        val revision: Long,
+        /** Latest interval-derived network rate; zero until enough elapsed transfer time is observed. */
+        val networkBytesPerSecond: Long,
+        /** True after positive network-byte progress is first observed; monotonic for the task lifetime. */
+        val firstContentReceived: Boolean,
+    ) {
+        internal companion object {
+            fun fromNative(raw: LongArray): Status {
+                require(raw.size >= 12) { "native task status is missing ABI minor 30 fields" }
+                return Status(
+                    state = raw[0].toInt(),
+                    networkBytes = raw[1],
+                    decodedBytes = raw[2],
+                    writtenBytes = raw[3],
+                    committedBytes = raw[4],
+                    cacheBytes = raw[5],
+                    duplicateBytes = raw[6],
+                    totalDecodedBytes = raw[7],
+                    errorOrdinal = raw[8],
+                    revision = raw[9],
+                    networkBytesPerSecond = raw[10],
+                    firstContentReceived = raw[11] != 0L,
+                )
+            }
+        }
+    }
 
     data class Event(val kind: Int, val value: Long)
 
     /** Reads one status snapshot, draining the events published so far. */
     fun status(): Status {
         val raw = NativeBindings.taskGetStatus(requireOpen())
-        return Status(
-            state = raw[0].toInt(),
-            networkBytes = raw[1],
-            decodedBytes = raw[2],
-            writtenBytes = raw[3],
-            committedBytes = raw[4],
-            cacheBytes = raw[5],
-            duplicateBytes = raw[6],
-            totalDecodedBytes = raw[7],
-            errorOrdinal = raw[8],
-        )
+        return Status.fromNative(raw)
     }
 
     /** Polls the oldest unpolled task event; null means the queue was empty. */
@@ -1238,6 +1254,12 @@ class SteamDownloadTask internal constructor(@Volatile private var nativeHandle:
     fun lastError(): String? =
         NativeBindings.taskLastError(requireOpen())?.toString(Charsets.UTF_8)
 
+    /**
+     * Requests cooperative cancellation and returns once native code accepts it.
+     *
+     * Acceptance is not settlement; observe a later [Status.revision] whose state is [TaskState.CANCELLED], or
+     * poll [TaskEventKind.CANCELLED]. Repeating the request is harmless.
+     */
     fun cancel() {
         NativeBindings.taskCancel(requireOpen())
     }
@@ -1245,14 +1267,19 @@ class SteamDownloadTask internal constructor(@Volatile private var nativeHandle:
     /**
      * Asks the download to stop at its next durable chunk boundary.
      *
-     * The call returns immediately; the task reports [TaskState.PAUSED] once the boundary is reached, and the
-     * durable journal is what [resume] continues from.
+     * The call returns when native code accepts the request, not when it settles; the task reports a later
+     * [Status.revision] with [TaskState.PAUSED] once the boundary is reached, and the durable journal is what
+     * [resume] continues from.
      */
     fun pause() {
         NativeBindings.taskPause(requireOpen())
     }
 
-    /** Clears a pause and, when the run already stopped, starts a new run over the same request. */
+    /**
+     * Accepts clearing a pending pause or restarting a settled paused run over the same durable request.
+     * Settlement is visible through a later [Status.revision] or [TaskEventKind.RESUMED]; terminal tasks refuse
+     * this control instead of pretending to act.
+     */
     fun resume() {
         NativeBindings.taskResume(requireOpen())
     }

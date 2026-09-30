@@ -4,6 +4,7 @@
 //! protocol, authentication, and CDN policy remain outside this crate.  Each decoded chunk is
 //! written at its manifest offset, synchronized, and then recorded in a Manifest-bound journal.
 
+mod governor;
 mod registry;
 mod scheduler;
 
@@ -12,6 +13,7 @@ pub use registry::{
 };
 pub use scheduler::{DownloadSchedule, SchedulePolicy, MAX_CHUNK_CONCURRENCY};
 
+use governor::{FetchPermit, TaskPermit};
 use sc_depot::{decode_chunk_auto, DecodeLimits, DepotError};
 use sc_storage::{
     CheckpointIdentity, CheckpointJournal, CheckpointRecord, RandomAccessSink, RandomAccessSource,
@@ -27,77 +29,20 @@ use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Instant;
 
 pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
 
-/// Process-wide ceiling for chunk-fetch workers across all concurrently running tasks.
-///
-/// One task may still request the published maximum of 48, but several such tasks share this budget instead of
-/// each creating another 48 threads, TLS connections, and encoded payload buffers.
-pub const MAX_PROCESS_CHUNK_CONCURRENCY: usize = 48;
+/// Process-wide ceiling for chunk fetches across all concurrently running tasks.
+pub const MAX_PROCESS_CHUNK_CONCURRENCY: usize = governor::MAX_ACTIVE_FETCHES;
 
-#[derive(Default)]
-struct ProcessWorkerBudget {
-    in_use: Mutex<usize>,
-    available: Condvar,
-}
+/// Process-wide ceiling for concurrently admitted download tasks.
+pub const MAX_PROCESS_ACTIVE_TASKS: usize = governor::MAX_ACTIVE_TASKS;
 
-fn process_worker_budget() -> &'static ProcessWorkerBudget {
-    static BUDGET: OnceLock<ProcessWorkerBudget> = OnceLock::new();
-    BUDGET.get_or_init(ProcessWorkerBudget::default)
-}
-
-struct ProcessWorkerPermit;
-
-impl ProcessWorkerPermit {
-    fn acquire(control: &TaskControl) -> Option<Self> {
-        let budget = process_worker_budget();
-        let mut in_use = budget
-            .in_use
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *in_use >= MAX_PROCESS_CHUNK_CONCURRENCY {
-            if control.is_cancelled() || control.is_paused() {
-                return None;
-            }
-            let (next, _) = budget
-                .available
-                .wait_timeout(in_use, std::time::Duration::from_millis(20))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            in_use = next;
-        }
-        *in_use += 1;
-        Some(Self)
-    }
-
-    fn try_acquire() -> Option<Self> {
-        let budget = process_worker_budget();
-        let mut in_use = budget
-            .in_use
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *in_use >= MAX_PROCESS_CHUNK_CONCURRENCY {
-            return None;
-        }
-        *in_use += 1;
-        Some(Self)
-    }
-}
-
-impl Drop for ProcessWorkerPermit {
-    fn drop(&mut self) {
-        let budget = process_worker_budget();
-        let mut in_use = budget
-            .in_use
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *in_use = in_use.saturating_sub(1);
-        budget.available.notify_one();
-    }
-}
+/// Process-wide ceiling for the sum of encoded and decoded chunk estimates held in flight.
+pub const MAX_PROCESS_IN_FLIGHT_ESTIMATED_BYTES: u64 = governor::MAX_IN_FLIGHT_ESTIMATED_BYTES;
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -692,7 +637,13 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     ) -> Result<DownloadResult, DownloadError> {
         let order = request.plan.order().to_vec();
-        let mut provider = DirectProvider { source };
+        let mut provider = match DirectProvider::new(source, control) {
+            Ok(provider) => provider,
+            Err(DownloadError::Paused) => {
+                return control_result_before_admission(request, DownloadOutcome::Paused);
+            }
+            Err(error) => return Err(error),
+        };
         self.run_with_provider(request, control, &order, &mut provider, progress)
     }
 
@@ -710,7 +661,13 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
     ) -> Result<DownloadResult, DownloadError> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
-        let mut provider = DirectProvider { source };
+        let mut provider = match DirectProvider::new(source, control) {
+            Ok(provider) => provider,
+            Err(DownloadError::Paused) => {
+                return control_result_before_admission(request, DownloadOutcome::Paused);
+            }
+            Err(error) => return Err(error),
+        };
         self.run_with_provider(request, control, &order, &mut provider, None)
     }
 
@@ -744,6 +701,13 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
         let budget = usize::try_from(schedule.max_in_flight()).unwrap_or(usize::MAX);
+        let task_permit = match TaskPermit::acquire(control) {
+            Ok(permit) => permit,
+            Err(DownloadError::Paused) => {
+                return control_result_before_admission(request, DownloadOutcome::Paused);
+            }
+            Err(error) => return Err(error),
+        };
         // The workers have to outlive the loop that feeds them, so they are scoped to this call rather than
         // detached: the provider stops and joins them as it is dropped, and nothing is still fetching once the
         // result is returned.
@@ -756,6 +720,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 control,
                 request.plan.manifest(),
                 budget,
+                &task_permit,
             );
             self.run_with_provider(request, control, &order, &mut provider, progress)
         })
@@ -1390,14 +1355,39 @@ trait PayloadProvider {
 /// Fetches each chunk exactly when the loop asks for it.
 struct DirectProvider<'a, C> {
     source: &'a mut C,
+    control: &'a TaskControl,
+    task_permit: TaskPermit,
+}
+
+impl<'a, C> DirectProvider<'a, C> {
+    fn new(source: &'a mut C, control: &'a TaskControl) -> Result<Self, DownloadError> {
+        Ok(Self {
+            source,
+            control,
+            task_permit: TaskPermit::register()?,
+        })
+    }
 }
 
 impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
+    fn plan_pending(&mut self, _pending: &[ChunkKey]) {
+        self.task_permit.ready();
+    }
+
     fn fetch(
         &mut self,
         _key: ChunkKey,
         chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
+        let _permit = self
+            .task_permit
+            .acquire_fetch(
+                chunk.compressed_size,
+                chunk.uncompressed_size,
+                self.control,
+                true,
+            )?
+            .ok_or(DownloadError::Cancelled)?;
         self.source.fetch_with_telemetry(chunk)
     }
 }
@@ -1407,9 +1397,19 @@ impl<C: ChunkSource> PayloadProvider for DirectProvider<'_, C> {
 /// One queue and one result map are shared by every worker: the queue decides *when* a chunk is fetched (in
 /// plan order), the map decides only *which* result the loop may consume next. Keeping those apart is what
 /// lets a chunk that finished early wait in the map instead of blocking the ones behind it.
+struct FetchWork {
+    key: ChunkKey,
+    permit: FetchPermit,
+}
+
+struct GovernedFetch {
+    result: Result<ChunkFetch, DownloadError>,
+    permit: Option<FetchPermit>,
+}
+
 struct FetchWorkers {
-    queue: Mutex<VecDeque<ChunkKey>>,
-    results: Mutex<BTreeMap<ChunkKey, Result<ChunkFetch, DownloadError>>>,
+    queue: Mutex<VecDeque<FetchWork>>,
+    results: Mutex<BTreeMap<ChunkKey, GovernedFetch>>,
     signal: Condvar,
     stopping: AtomicBool,
     live: AtomicUsize,
@@ -1427,10 +1427,10 @@ impl FetchWorkers {
     }
 
     /// Adds one key to the fetched-in-plan-order queue. The caller has already counted it in the window.
-    fn push(&self, key: ChunkKey) {
+    fn push(&self, work: FetchWork) {
         match self.queue.lock() {
-            Ok(mut queue) => queue.push_back(key),
-            Err(poisoned) => poisoned.into_inner().push_back(key),
+            Ok(mut queue) => queue.push_back(work),
+            Err(poisoned) => poisoned.into_inner().push_back(work),
         }
         self.signal.notify_all();
     }
@@ -1441,7 +1441,7 @@ impl FetchWorkers {
     /// resident for the whole run. The queue is drained before the stop flag is read, so work that was already
     /// dispatched still completes; a lock poisoned by a panicking sibling is recovered from, because the queue
     /// itself is still consistent and losing the run over a diagnostic is worse than carrying on.
-    fn next_key(&self) -> Option<ChunkKey> {
+    fn next_work(&self) -> Option<FetchWork> {
         let mut queue = match self.queue.lock() {
             Ok(queue) => queue,
             Err(poisoned) => poisoned.into_inner(),
@@ -1461,7 +1461,7 @@ impl FetchWorkers {
     }
 
     /// Publishes one fetched chunk for the consuming loop.
-    fn publish(&self, key: ChunkKey, result: Result<ChunkFetch, DownloadError>) {
+    fn publish(&self, key: ChunkKey, result: GovernedFetch) {
         match self.results.lock() {
             Ok(mut results) => {
                 results.insert(key, result);
@@ -1517,9 +1517,11 @@ struct WaveProvider<'scope, 'env, C: SharedChunkSource> {
     control: &'env TaskControl,
     manifest: &'env DepotManifest,
     budget: usize,
+    task_permit: &'env TaskPermit,
     pending: Vec<ChunkKey>,
     dispatched: usize,
     outstanding: BTreeSet<ChunkKey>,
+    held_permit: Option<FetchPermit>,
     handles: Vec<ScopedJoinHandle<'scope, ()>>,
 }
 
@@ -1531,6 +1533,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
         control: &'env TaskControl,
         manifest: &'env DepotManifest,
         budget: usize,
+        task_permit: &'env TaskPermit,
     ) -> Self {
         Self {
             scope,
@@ -1538,10 +1541,12 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
             source,
             control,
             manifest,
-            budget: budget.max(1),
+            budget: budget.clamp(1, governor::MAX_FETCHES_PER_TASK),
+            task_permit,
             pending: Vec::new(),
             dispatched: 0,
             outstanding: BTreeSet::new(),
+            held_permit: None,
             handles: Vec::new(),
         }
     }
@@ -1562,16 +1567,16 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     /// drain the shared queue and run a whole window by itself whenever the source answers quickly, which is
     /// exactly the serial behavior the window exists to avoid; a key per thread up to the budget keeps the
     /// window spread across workers without ever creating more threads than the budget allows.
-    fn spawn_worker(&mut self, first: ChunkKey, permit: ProcessWorkerPermit) {
+    fn spawn_worker(&mut self, first: FetchWork) {
         let workers = self.workers;
         let source = self.source;
         let manifest = self.manifest;
         self.workers.live.fetch_add(1, Ordering::AcqRel);
         self.handles.push(self.scope.spawn(move || {
-            let _permit = permit;
             let _exit = WorkerExit { workers };
             let mut handed = Some(first);
-            while let Some(key) = handed.take().or_else(|| workers.next_key()) {
+            while let Some(work) = handed.take().or_else(|| workers.next_work()) {
+                let FetchWork { key, permit } = work;
                 // Lookup and fetch both run inside the guard: a panic has to become *this* chunk's error
                 // result, because the loop is waiting on that key and no other worker will produce it.
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1587,7 +1592,13 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                     }
                 }))
                 .unwrap_or_else(|_| Err(DownloadError::Source("chunk worker panicked".to_owned())));
-                workers.publish(key, outcome);
+                workers.publish(
+                    key,
+                    GovernedFetch {
+                        result: outcome,
+                        permit: Some(permit),
+                    },
+                );
             }
         }));
     }
@@ -1599,30 +1610,52 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
                 break;
             }
             let key = self.pending[self.dispatched];
-            // A dedicated thread until the pool is at the budget, the shared queue after that: the pool is
-            // per run, not per window, so this creates at most `budget` threads however many windows run. The
-            // process permit is obtained before this key becomes outstanding, so cancellation while waiting for
-            // aggregate capacity cannot strand a key that no worker owns.
-            if self.handles.len() < self.budget {
-                // The first worker may wait because a task needs one executor to make progress. Additional
-                // workers are opportunistic: blocking while a task already owns permits can deadlock two tasks
-                // that each hold half the process budget and wait for the other half.
-                let permit = if self.handles.is_empty() {
-                    ProcessWorkerPermit::acquire(self.control)
-                } else {
-                    ProcessWorkerPermit::try_acquire()
-                };
-                if let Some(permit) = permit {
-                    self.spawn_worker(key, permit);
-                } else if self.handles.is_empty() {
-                    break;
-                } else {
-                    // This task already has an executor. Feed it instead of waiting for enough process permits
-                    // to fill the whole task-local pool; resident workers consume this bounded queue.
-                    self.workers.push(key);
+            let chunk = match self.chunk(key) {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    self.workers
+                        .results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(
+                            key,
+                            GovernedFetch {
+                                result: Err(error),
+                                permit: None,
+                            },
+                        );
+                    self.dispatched += 1;
+                    self.outstanding.insert(key);
+                    continue;
                 }
+            };
+            let wait = self.outstanding.is_empty();
+            let permit = match self.task_permit.acquire_fetch(
+                chunk.compressed_size,
+                chunk.uncompressed_size,
+                self.control,
+                wait,
+            ) {
+                Ok(Some(permit)) => permit,
+                Ok(None) | Err(DownloadError::Cancelled) => break,
+                Err(error) => {
+                    self.workers.publish(
+                        key,
+                        GovernedFetch {
+                            result: Err(error),
+                            permit: None,
+                        },
+                    );
+                    self.dispatched += 1;
+                    self.outstanding.insert(key);
+                    continue;
+                }
+            };
+            let work = FetchWork { key, permit };
+            if self.handles.len() < self.budget {
+                self.spawn_worker(work);
             } else {
-                self.workers.push(key);
+                self.workers.push(work);
             }
             self.dispatched += 1;
             self.outstanding.insert(key);
@@ -1642,8 +1675,9 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
             Err(poisoned) => poisoned.into_inner(),
         };
         loop {
-            if let Some(result) = results.remove(&key) {
-                return Some(result);
+            if let Some(mut result) = results.remove(&key) {
+                self.held_permit = result.permit.take();
+                return Some(result.result);
             }
             if self.workers.live.load(Ordering::Acquire) == 0 {
                 // No worker can produce it any more, so the caller falls back to fetching it directly rather
@@ -1660,10 +1694,17 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     /// Fetches one key alone, for work that was not prefetched.
     fn fetch_single(&mut self, key: ChunkKey) -> Result<ChunkFetch, DownloadError> {
         // A worker can disappear after a key was dispatched (for example after a panic). Its synchronous
-        // fallback is still a chunk fetch and therefore must use the same process budget; otherwise every run
-        // whose worker failed could bypass the aggregate ceiling. A stopped control does no replacement fetch.
-        let _permit = ProcessWorkerPermit::acquire(self.control).ok_or(DownloadError::Cancelled)?;
+        // fallback is still governed, so it cannot bypass aggregate fetch or byte capacity.
         let chunk = self.chunk(key)?;
+        let _permit = self
+            .task_permit
+            .acquire_fetch(
+                chunk.compressed_size,
+                chunk.uncompressed_size,
+                self.control,
+                true,
+            )?
+            .ok_or(DownloadError::Cancelled)?;
         self.source.fetch_with_telemetry(chunk)
     }
 }
@@ -1682,6 +1723,7 @@ impl<C: SharedChunkSource> Drop for WaveProvider<'_, '_, C> {
 
 impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
     fn plan_pending(&mut self, pending: &[ChunkKey]) {
+        self.task_permit.ready();
         self.pending = pending.to_vec();
         self.dispatched = 0;
         self.outstanding.clear();
@@ -1692,6 +1734,8 @@ impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
         key: ChunkKey,
         _chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
+        // The prior payload has left the provider and completed decode/write before the loop asks again.
+        self.held_permit = None;
         if let Some(result) = self.take(key) {
             return result;
         }
@@ -1888,6 +1932,25 @@ fn phase(task: &mut DownloadTask, state: TaskState) {
     task.events.push(TaskEvent::PhaseChanged { state });
 }
 
+fn control_result_before_admission(
+    request: &DownloadRequest,
+    outcome: DownloadOutcome,
+) -> Result<DownloadResult, DownloadError> {
+    let task_number = NEXT_TASK_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| DownloadError::ArithmeticOverflow)?;
+    let task_id = TaskId::new(task_number);
+    let task = DownloadTask {
+        id: task_id,
+        state: TaskState::Queued,
+        progress: TaskProgress::new(Some(request.plan.total_bytes())),
+        events: vec![TaskEvent::TaskCreated { task_id }],
+    };
+    Ok(finish_control(task, DownloadTelemetry::default(), outcome))
+}
+
 fn finish_control(
     mut task: DownloadTask,
     telemetry: DownloadTelemetry,
@@ -1936,6 +1999,8 @@ pub enum DownloadError {
     /// this variant is what carries that observation up from a source without being retried (a retry would
     /// ignore the caller's decision) and without being reported as a transport failure.
     Cancelled,
+    /// Admission stopped because the caller requested a resumable pause before transfer began.
+    Paused,
     /// A chunk source refused the request in a way another pass cannot change.
     ///
     /// The source itself is responsible for failover (a CDN fetch walks every candidate before it returns), so a
@@ -2002,6 +2067,7 @@ impl fmt::Display for DownloadError {
             Self::Decode(error) => error.fmt(formatter),
             Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
             Self::Cancelled => formatter.write_str("operation was cancelled"),
+            Self::Paused => formatter.write_str("operation paused before transfer admission"),
             Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
             Self::SourcePermanent(reason) => {
                 write!(formatter, "chunk source refused the request: {reason}")
@@ -2081,7 +2147,7 @@ impl DownloadError {
             // already refused is advice it can only follow forever.
             Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
             Self::SourcePermanent(_) => ErrorCode::CdnRefused,
-            Self::Cancelled => ErrorCode::Cancelled,
+            Self::Cancelled | Self::Paused => ErrorCode::Cancelled,
         }
     }
 
@@ -2105,6 +2171,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT: AtomicUsize = AtomicUsize::new(0);
+    // These tests deliberately stop several transfers inside the process-wide governor. Running two such
+    // fixtures together can make each wait for capacity held by the other, which tests the harness rather than
+    // the governor. Ordinary download tests remain parallel; only the blocking governor fixtures are serialized.
+    static BLOCKING_GOVERNOR_TEST: Mutex<()> = Mutex::new(());
+
+    fn blocking_governor_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        BLOCKING_GOVERNOR_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn root() -> PathBuf {
         let suffix = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
@@ -2573,8 +2649,384 @@ mod tests {
         source
     }
 
+    struct FairGateSource {
+        payloads: BTreeMap<ChunkId, Vec<u8>>,
+        // current, peak, first-task starts, second-task starts, released
+        state: Mutex<(usize, usize, usize, usize, bool)>,
+        changed: Condvar,
+    }
+
+    impl FairGateSource {
+        fn wait_for(&self, condition: impl Fn((usize, usize, usize, usize, bool)) -> bool) {
+            let mut state = self.state.lock().unwrap();
+            for _ in 0..100 {
+                if condition(*state) {
+                    return;
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, std::time::Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+            panic!("timed out waiting for transfer state: {:?}", *state);
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().4 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl SharedChunkSource for FairGateSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            let second = chunk.id.as_bytes()[0] >= 100;
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            state.1 = state.1.max(state.0);
+            if second {
+                state.3 += 1;
+            } else {
+                state.2 += 1;
+            }
+            self.changed.notify_all();
+            while !state.4 {
+                state = self.changed.wait(state).unwrap();
+            }
+            state.0 -= 1;
+            self.changed.notify_all();
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    fn many_chunk_request(root: &Path, base: u8) -> (DownloadRequest, BTreeMap<ChunkId, Vec<u8>>) {
+        let mut chunks = Vec::new();
+        let mut payloads = BTreeMap::new();
+        for index in 0..8_u8 {
+            let data = vec![base.wrapping_add(index); 4];
+            let chunk = chunk(base.wrapping_add(index), u64::from(index) * 4, &data);
+            payloads.insert(chunk.id, data);
+            chunks.push(chunk);
+        }
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(u64::from(base)),
+            vec![ManifestFile {
+                path: RelativePath::new("many.bin").unwrap(),
+                size: 32,
+                flags: 0,
+                chunks,
+            }],
+        );
+        (request(root, manifest), payloads)
+    }
+
+    #[test]
+    fn simultaneous_plans_share_hard_fetch_bounds_and_new_tasks_are_not_starved() {
+        let _serial = blocking_governor_test_guard();
+        let first_root = root();
+        let second_root = root();
+        let (first_request, mut payloads) = many_chunk_request(&first_root, 10);
+        let (second_request, second_payloads) = many_chunk_request(&second_root, 100);
+        payloads.extend(second_payloads);
+        let source = Arc::new(FairGateSource {
+            payloads,
+            state: Mutex::new((0, 0, 0, 0, false)),
+            changed: Condvar::new(),
+        });
+        let first_control = TaskControl::default();
+        let second_control = TaskControl::default();
+        let policy = SchedulePolicy {
+            max_in_flight: MAX_CHUNK_CONCURRENCY,
+            interleave: true,
+        };
+        let first_schedule = first_request.plan.schedule(policy).unwrap();
+        let second_schedule = second_request.plan.schedule(policy).unwrap();
+
+        let first_storage_root = first_root.clone();
+        let second_storage_root = second_root.clone();
+        std::thread::scope(|scope| {
+            let first_source = Arc::clone(&source);
+            let first = scope.spawn(move || {
+                DownloadEngine::new(
+                    FileStorage::new(&first_storage_root).unwrap(),
+                    DownloadConfig::default(),
+                )
+                .run_concurrent(
+                    &first_request,
+                    first_source.as_ref(),
+                    &first_control,
+                    &first_schedule,
+                )
+            });
+            source.wait_for(|state| state.2 == governor::MAX_FETCHES_PER_TASK);
+            let second_source = Arc::clone(&source);
+            let second = scope.spawn(move || {
+                DownloadEngine::new(
+                    FileStorage::new(&second_storage_root).unwrap(),
+                    DownloadConfig::default(),
+                )
+                .run_concurrent(
+                    &second_request,
+                    second_source.as_ref(),
+                    &second_control,
+                    &second_schedule,
+                )
+            });
+            source.wait_for(|state| state.3 >= 1);
+            let observed = *source.state.lock().unwrap();
+            assert!(observed.1 <= MAX_PROCESS_CHUNK_CONCURRENCY);
+            assert_eq!(observed.2, governor::MAX_FETCHES_PER_TASK);
+            assert!(
+                observed.3 >= 1,
+                "the second task never obtained its startup slot"
+            );
+            source.release();
+            assert_eq!(
+                first.join().unwrap().unwrap().outcome,
+                DownloadOutcome::Completed
+            );
+            assert_eq!(
+                second.join().unwrap().unwrap().outcome,
+                DownloadOutcome::Completed
+            );
+        });
+        let _ = fs::remove_dir_all(first_root);
+        let _ = fs::remove_dir_all(second_root);
+    }
+
+    fn declared_size_request(
+        root: &Path,
+        base: u8,
+        chunk_count: u8,
+        compressed: u64,
+        decoded: u64,
+    ) -> (DownloadRequest, BTreeMap<ChunkId, Vec<u8>>) {
+        let mut chunks = Vec::new();
+        let mut payloads = BTreeMap::new();
+        for index in 0..chunk_count {
+            let id = base.wrapping_add(index);
+            chunks.push(ManifestChunk {
+                id: ChunkId::from_bytes([id; 20]),
+                offset: u64::from(index) * decoded,
+                compressed_size: compressed,
+                uncompressed_size: decoded,
+                checksum: 0,
+                compression: ChunkCompression::Stored,
+            });
+            payloads.insert(ChunkId::from_bytes([id; 20]), vec![id]);
+        }
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(u64::from(base)),
+            vec![ManifestFile {
+                path: RelativePath::new("sized.bin").unwrap(),
+                size: u64::from(chunk_count) * decoded,
+                flags: 0,
+                chunks,
+            }],
+        );
+        (request(root, manifest), payloads)
+    }
+
+    #[test]
+    fn estimated_byte_high_water_is_hard_and_oversized_chunks_are_exclusive() {
+        let _serial = blocking_governor_test_guard();
+        let normal_root = root();
+        let six_mib = 6 * 1024 * 1024;
+        let (normal_request, payloads) =
+            declared_size_request(&normal_root, 120, 8, six_mib, six_mib);
+        let normal_source = Arc::new(FairGateSource {
+            payloads,
+            state: Mutex::new((0, 0, 0, 0, false)),
+            changed: Condvar::new(),
+        });
+        let normal_control = TaskControl::default();
+        let normal_schedule = normal_request
+            .plan
+            .schedule(SchedulePolicy {
+                max_in_flight: MAX_CHUNK_CONCURRENCY,
+                interleave: true,
+            })
+            .unwrap();
+        let normal_storage_root = normal_root.clone();
+        std::thread::scope(|scope| {
+            let source = Arc::clone(&normal_source);
+            let run = scope.spawn(move || {
+                DownloadEngine::new(
+                    FileStorage::new(&normal_storage_root).unwrap(),
+                    DownloadConfig::default(),
+                )
+                .run_concurrent(
+                    &normal_request,
+                    source.as_ref(),
+                    &normal_control,
+                    &normal_schedule,
+                )
+            });
+            normal_source.wait_for(|state| state.0 == 5);
+            let (_, _, fetches, bytes) = governor::snapshot();
+            assert_eq!(fetches, 5);
+            assert_eq!(bytes, 60 * 1024 * 1024);
+            assert!(bytes <= MAX_PROCESS_IN_FLIGHT_ESTIMATED_BYTES);
+            normal_source.release();
+            assert!(run.join().unwrap().is_err());
+        });
+        let _ = fs::remove_dir_all(normal_root);
+
+        let roots = [root(), root()];
+        let forty_mib = 40 * 1024 * 1024;
+        let (first_request, mut payloads) =
+            declared_size_request(&roots[0], 160, 1, forty_mib, forty_mib);
+        let (second_request, second_payloads) =
+            declared_size_request(&roots[1], 180, 1, forty_mib, forty_mib);
+        payloads.extend(second_payloads);
+        let source = Arc::new(FairGateSource {
+            payloads,
+            state: Mutex::new((0, 0, 0, 0, false)),
+            changed: Condvar::new(),
+        });
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (index, request) in [first_request, second_request].into_iter().enumerate() {
+                let source = Arc::clone(&source);
+                let root = roots[index].clone();
+                handles.push(scope.spawn(move || {
+                    let schedule = request.plan.schedule(SchedulePolicy::default()).unwrap();
+                    DownloadEngine::new(FileStorage::new(root).unwrap(), DownloadConfig::default())
+                        .run_concurrent(
+                            &request,
+                            source.as_ref(),
+                            &TaskControl::default(),
+                            &schedule,
+                        )
+                }));
+            }
+            source.wait_for(|state| state.0 == 1);
+            let (_, _, fetches, bytes) = governor::snapshot();
+            assert_eq!(fetches, 1);
+            assert_eq!(bytes, 80 * 1024 * 1024);
+            source.release();
+            for handle in handles {
+                assert!(handle.join().unwrap().is_err());
+            }
+            assert_eq!(source.state.lock().unwrap().1, 1);
+        });
+        for root in roots {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn pause_while_waiting_for_task_admission_stays_resumable() {
+        let _serial = blocking_governor_test_guard();
+        let active_control = TaskControl::default();
+        let permits: Vec<_> = (0..MAX_PROCESS_ACTIVE_TASKS)
+            .map(|_| TaskPermit::acquire(&active_control).unwrap())
+            .collect();
+        let paused = TaskControl::default();
+        paused.pause();
+        assert!(matches!(
+            TaskPermit::acquire(&paused),
+            Err(DownloadError::Paused)
+        ));
+        drop(permits);
+        paused.resume();
+        assert!(TaskPermit::acquire(&paused).is_ok());
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_task_admission_does_not_leak_the_slot() {
+        let _serial = blocking_governor_test_guard();
+        let mut requests = Vec::new();
+        let mut roots = Vec::new();
+        let mut payloads = BTreeMap::new();
+        for base in [20_u8, 40, 60, 80] {
+            let root = root();
+            let data = vec![base; 4];
+            let manifest = DepotManifest::new(
+                AppId::new(1),
+                DepotId::new(2),
+                ManifestId::new(u64::from(base)),
+                vec![ManifestFile {
+                    path: RelativePath::new("one.bin").unwrap(),
+                    size: 4,
+                    flags: 0,
+                    chunks: vec![chunk(base, 0, &data)],
+                }],
+            );
+            payloads.insert(ChunkId::from_bytes([base; 20]), data);
+            requests.push(request(&root, manifest));
+            roots.push(root);
+        }
+        let source = Arc::new(FairGateSource {
+            payloads,
+            state: Mutex::new((0, 0, 0, 0, false)),
+            changed: Condvar::new(),
+        });
+        let controls: Vec<_> = (0..4).map(|_| TaskControl::default()).collect();
+        let schedules: Vec<_> = requests
+            .iter()
+            .map(|request| request.plan.schedule(SchedulePolicy::default()).unwrap())
+            .collect();
+
+        std::thread::scope(|scope| {
+            let mut active = Vec::new();
+            for index in 0..3 {
+                let source = Arc::clone(&source);
+                let root = roots[index].clone();
+                let request = requests[index].clone();
+                let control = controls[index].clone();
+                let schedule = schedules[index].clone();
+                active.push(scope.spawn(move || {
+                    DownloadEngine::new(FileStorage::new(root).unwrap(), DownloadConfig::default())
+                        .run_concurrent(&request, source.as_ref(), &control, &schedule)
+                }));
+            }
+            source.wait_for(|state| state.0 == MAX_PROCESS_ACTIVE_TASKS);
+            let source4 = Arc::clone(&source);
+            let root4 = roots[3].clone();
+            let request4 = requests[3].clone();
+            let control4 = controls[3].clone();
+            let schedule4 = schedules[3].clone();
+            let waiting = scope.spawn(move || {
+                DownloadEngine::new(FileStorage::new(root4).unwrap(), DownloadConfig::default())
+                    .run_concurrent(&request4, source4.as_ref(), &control4, &schedule4)
+            });
+            for _ in 0..10_000 {
+                if governor::snapshot().1 == 1 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(governor::snapshot().1, 1);
+            controls[3].cancel();
+            assert!(matches!(
+                waiting.join().unwrap(),
+                Err(DownloadError::Cancelled)
+            ));
+            assert_eq!(governor::snapshot().1, 0);
+            source.release();
+            for handle in active {
+                assert_eq!(
+                    handle.join().unwrap().unwrap().outcome,
+                    DownloadOutcome::Completed
+                );
+            }
+        });
+        for root in roots {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn concurrent_execution_prefetches_within_budget_and_publishes_identical_bytes() {
+        let _serial = blocking_governor_test_guard();
         let serial_root = root();
         let (manifest, mut serial_source) = fixture();
         let serial_request = request(&serial_root, manifest.clone());
@@ -2717,6 +3169,7 @@ mod tests {
     /// up. Serving the requested key on its own is what removes that.
     #[test]
     fn a_chunk_behind_the_requested_one_does_not_gate_it() {
+        let _serial = blocking_governor_test_guard();
         let (manifest, _) = fixture();
         let order: Vec<ChunkKey> = (0..manifest.files[0].chunks.len() as u32)
             .map(|chunk_index| ChunkKey {
@@ -2736,8 +3189,17 @@ mod tests {
         let source = GatedSharedSource::new(inner, gate_id);
         let control = TaskControl::default();
         let workers = FetchWorkers::new();
+        let task_permit = TaskPermit::acquire(&control).unwrap();
         std::thread::scope(|scope| {
-            let mut provider = WaveProvider::new(scope, &workers, &source, &control, &manifest, 2);
+            let mut provider = WaveProvider::new(
+                scope,
+                &workers,
+                &source,
+                &control,
+                &manifest,
+                2,
+                &task_permit,
+            );
             provider.plan_pending(&order);
             let first = provider
                 .fetch(order[0], &manifest.files[0].chunks[0])
@@ -2769,6 +3231,7 @@ mod tests {
 
     #[test]
     fn concurrent_execution_still_honours_cancellation() {
+        let _serial = blocking_governor_test_guard();
         let root = root();
         let (manifest, _) = fixture();
         let download = request(&root, manifest);
