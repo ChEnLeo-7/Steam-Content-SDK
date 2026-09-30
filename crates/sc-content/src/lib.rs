@@ -125,9 +125,10 @@ pub use session_stream::{
 };
 
 pub use session_download::{
-    compose_session_content_plane, CdnContentSourceFactory, ComposedSessionContentPlane,
-    ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout, DownloadLayout,
-    SessionContentPlane, SessionDownloadProvider,
+    build_session_content_engine, compose_session_content_plane, BuiltSessionContentEngine,
+    CdnContentSourceFactory, ComposedSessionContentPlane, ContentChunkSourceFactory, ContentResolver,
+    DepotDirectoryLayout, DownloadLayout, SessionContentEngineConfig, SessionContentPlane,
+    SessionDataPlaneConfig, SessionDownloadProvider, SessionEngineMode,
 };
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,

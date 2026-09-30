@@ -16,14 +16,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sc_download::{DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource};
-use sc_runtime::{CancellationToken, EventBus};
+use sc_runtime::{CancellationToken, EngineOptions, EventBus};
 use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState};
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
-    BoxFuture, CachedResolver, ContentEngineOptions, ContentError, ContentId, ContentRangeStream,
-    ContentResolutionError, ContentStreamCancellation, ContentTarget, DownloadProvider, DownloadRequest,
-    DownloadResult, ManifestFileSummary, RangeStreamConfig,
+    AccountPasswordProvider, AccountSessionConfig, BoxFuture, CachedResolver, ContentEngine,
+    ContentEngineOptions, ContentError, ContentId, ContentRangeStream, ContentResolutionError,
+    ContentStreamCancellation, ContentTarget, DownloadProvider, DownloadRequest, DownloadResult,
+    ManifestFileSummary, RangeStreamConfig, SessionBootstrap,
 };
 
 /// Operational resolution as an object-safe seam.
@@ -217,6 +218,136 @@ impl ComposedSessionContentPlane {
             self.plane,
         )
     }
+}
+
+/// Which session family one composed engine installs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionEngineMode {
+    /// Session can browse public content but holds no account credential.
+    Anonymous,
+    /// Session can restore/login an account and authorize protected content.
+    Account,
+}
+
+/// Host-owned filesystem/network inputs for the Rust content plane.
+#[derive(Clone, Debug)]
+pub struct SessionDataPlaneConfig {
+    /// Root for durable content, staging, and journals. Empty disables the plane.
+    pub storage_root: String,
+    /// Trust roots used by manifest and CDN requests.
+    pub trust_roots_pem: Vec<u8>,
+    /// Optional host-selected CDN proxy.
+    pub cdn_proxy: Option<(String, u16)>,
+}
+
+/// Complete construction request for one session-backed content engine.
+pub struct SessionContentEngineConfig {
+    /// Capacity of the engine and session event queues.
+    pub event_capacity: usize,
+    /// Optional session bootstrap; absent creates a provider-free engine.
+    pub session: Option<(SessionEngineMode, SessionBootstrap)>,
+    /// One-shot host credential port used by account login.
+    pub account_password_provider: Arc<dyn AccountPasswordProvider>,
+    /// Stable host device identity used by account sessions.
+    pub machine_id: Option<Vec<u8>>,
+    /// Optional durable content plane.
+    pub data_plane: Option<SessionDataPlaneConfig>,
+}
+
+/// Constructed engine and the opaque operational plane retained by bindings.
+pub struct BuiltSessionContentEngine {
+    /// Fully constructed high-level engine.
+    pub engine: ContentEngine,
+    /// Opaque range/manifest plane when durable content was configured.
+    pub plane: Option<Arc<SessionContentPlane>>,
+    /// Whether the built session can resolve authorized content.
+    pub has_resolution_plane: bool,
+}
+
+/// Builds the complete session/provider/data-plane graph inside the sole Rust composition root.
+pub async fn build_session_content_engine(
+    config: SessionContentEngineConfig,
+) -> Result<BuiltSessionContentEngine, ContentError> {
+    let mut options = ContentEngineOptions {
+        runtime: EngineOptions {
+            event_capacity: config.event_capacity,
+        },
+        account_password_provider: Some(config.account_password_provider),
+        ..ContentEngineOptions::default()
+    };
+    if let Some((host, port)) = config
+        .data_plane
+        .as_ref()
+        .and_then(|plane| plane.cdn_proxy.clone())
+    {
+        options = options.with_cdn_proxy(host, port);
+    }
+    let Some((mode, bootstrap)) = config.session else {
+        if config
+            .data_plane
+            .as_ref()
+            .is_some_and(|plane| !plane.storage_root.is_empty())
+        {
+            return Err(ContentError::Sdk(SdkError::new(
+                ErrorCode::AuthenticationRequired,
+                "a download storage root needs an account session",
+            )));
+        }
+        return Ok(BuiltSessionContentEngine {
+            engine: ContentEngine::new(options)?,
+            plane: None,
+            has_resolution_plane: false,
+        });
+    };
+    let protocol_version = bootstrap.protocol_version;
+    options = match mode {
+        SessionEngineMode::Account => {
+            options
+                .with_account_session_from_bootstrap(
+                    bootstrap,
+                    AccountSessionConfig {
+                        protocol_version,
+                        event_capacity: config.event_capacity,
+                        machine_id: config.machine_id,
+                        cell_id: None,
+                        heartbeat_policy: None,
+                    },
+                )
+                .await?
+        }
+        SessionEngineMode::Anonymous => {
+            options.with_anonymous_session_from_bootstrap(bootstrap).await?
+        }
+    }
+    .with_session_workshop_provider()
+    .with_session_player_provider();
+
+    let has_resolution_plane = options.content_resolver.is_some();
+    let plane = match config.data_plane {
+        Some(data_plane) if !data_plane.storage_root.is_empty() => {
+            let resolver = options.content_resolver.clone().ok_or_else(|| {
+                ContentError::Sdk(SdkError::new(
+                    ErrorCode::InvalidInput,
+                    "this session cannot authorize content",
+                ))
+            })?;
+            let composed = compose_session_content_plane(
+                resolver,
+                data_plane.storage_root,
+                data_plane.trust_roots_pem,
+                data_plane.cdn_proxy,
+            );
+            let installed = composed.install_into(options);
+            options = installed.0;
+            Some(installed.1)
+        }
+        Some(_) | None => None,
+    };
+    Ok(BuiltSessionContentEngine {
+        engine: ContentEngine::new(options)?,
+        plane,
+        has_resolution_plane,
+    })
 }
 
 /// Composes the download and range arms over one cached authenticated resolver.
@@ -1686,6 +1817,45 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn engine_builder_rejects_a_data_plane_without_a_session() {
+        let password: Arc<dyn AccountPasswordProvider> = Arc::new(
+            crate::InMemoryAccountPasswordProvider::new(sc_session::SecretText::new(
+                "unused".to_owned(),
+            )),
+        );
+        let built = build_session_content_engine(SessionContentEngineConfig {
+            event_capacity: 8,
+            session: None,
+            account_password_provider: Arc::clone(&password),
+            machine_id: None,
+            data_plane: None,
+        })
+        .await
+        .expect("a provider-free engine is valid");
+        assert!(!built.has_resolution_plane);
+        assert!(built.plane.is_none());
+
+        let error = build_session_content_engine(SessionContentEngineConfig {
+            event_capacity: 8,
+            session: None,
+            account_password_provider: password,
+            machine_id: None,
+            data_plane: Some(SessionDataPlaneConfig {
+                storage_root: root().to_string_lossy().into_owned(),
+                trust_roots_pem: Vec::new(),
+                cdn_proxy: None,
+            }),
+        })
+        .await
+        .err()
+        .expect("a data plane needs a session");
+        let ContentError::Sdk(error) = error else {
+            panic!("the refusal must be typed");
+        };
+        assert_eq!(error.code, ErrorCode::AuthenticationRequired);
     }
 
     #[tokio::test]

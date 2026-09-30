@@ -47,9 +47,7 @@ pub use session::{
     ScSessionState,
 };
 
-use sc_content::{
-    AccountSessionConfig, ContentEngine, ContentEngineOptions, SessionBootstrap, SessionTransport,
-};
+use sc_content::{ContentEngine, ContentEngineOptions, SessionBootstrap, SessionTransport};
 use sc_depot::{chunk_checksum, decode_chunk_auto, DecodeLimits};
 use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
@@ -508,112 +506,42 @@ struct DataPlaneWiring {
     trust_roots_pem: Vec<u8>,
 }
 
-fn engine_options_with_session(
+fn build_engine_with_session(
     event_capacity: u32,
     session_mode: u32,
     bootstrap: Option<SessionBootstrap>,
     password_slot: &Arc<session::SlotPasswordProvider>,
     data_plane: Option<DataPlaneWiring>,
     machine_id: Option<Vec<u8>>,
-) -> Result<
-    (
-        ContentEngineOptions,
-        Option<Arc<sc_content::SessionContentPlane>>,
-    ),
-    ScStatus,
-> {
-    let options = ContentEngineOptions {
-        runtime: EngineOptions {
-            event_capacity: usize::try_from(event_capacity).unwrap_or(64),
-        },
-        account_password_provider: Some(
-            Arc::clone(password_slot) as Arc<dyn sc_content::AccountPasswordProvider>
-        ),
-        ..ContentEngineOptions::default()
-    };
-    let Some(bootstrap) = bootstrap else {
-        // A host that asks for a data plane without a session that can authorize content would otherwise get an
-        // engine that silently lacks one.
-        if data_plane.is_some_and(|wiring| !wiring.storage_root.is_empty()) {
-            set_error("a download storage root needs an account session");
-            return Err(ScStatus::Unsupported);
-        }
-        return Ok((options, None));
+) -> Result<sc_content::BuiltSessionContentEngine, ScStatus> {
+    let capacity = usize::try_from(event_capacity).unwrap_or(64);
+    let config = sc_content::SessionContentEngineConfig {
+        event_capacity: capacity,
+        session: bootstrap.map(|bootstrap| {
+            let mode = if matches!(session_mode, sc_session_mode::ACCOUNT) {
+                sc_content::SessionEngineMode::Account
+            } else {
+                sc_content::SessionEngineMode::Anonymous
+            };
+            (mode, bootstrap)
+        }),
+        account_password_provider: Arc::clone(password_slot)
+            as Arc<dyn sc_content::AccountPasswordProvider>,
+        machine_id,
+        data_plane: data_plane.map(|wiring| sc_content::SessionDataPlaneConfig {
+            storage_root: wiring.storage_root,
+            trust_roots_pem: wiring.trust_roots_pem,
+            cdn_proxy: wiring.cdn_proxy,
+        }),
     };
     let runtime = session::runtime()?;
-    // The bootstrap runs on the library's own runtime and the caller waits on a channel rather than blocking
-    // that runtime, so engine creation is also safe from inside a host's own async context.
+    // The async composition root runs on the library runtime; this synchronous ABI waits only on its channel.
     let (sender, receiver) = std::sync::mpsc::channel();
-    let account_mode = matches!(session_mode, sc_session_mode::ACCOUNT);
-    let capacity = usize::try_from(event_capacity).unwrap_or(64);
-    // The account provider validates the protocol version, so it takes the bootstrap's own rather than zero.
-    let protocol_version = bootstrap.protocol_version;
-    // The proxy is recorded on the engine options before the session is built, so the resolver that performs
-    // the operational manifest fetch honors it and not only the chunk source composed over that resolver.
-    let options = match data_plane
-        .as_ref()
-        .and_then(|wiring| wiring.cdn_proxy.clone())
-    {
-        Some((host, port)) => options.with_cdn_proxy(host, port),
-        None => options,
-    };
     runtime.spawn(async move {
-        let built = if account_mode {
-            options
-                .with_account_session_from_bootstrap(
-                    bootstrap,
-                    AccountSessionConfig {
-                        protocol_version,
-                        event_capacity: capacity,
-                        machine_id: machine_id.clone(),
-                        cell_id: None,
-                        heartbeat_policy: None,
-                    },
-                )
-                .await
-        } else {
-            options
-                .with_anonymous_session_from_bootstrap(bootstrap)
-                .await
-        };
-        // A bootstrapped session can serve the Workshop control plane and the player family, so the engine is
-        // built with those providers attached; the ABI still reports each family through its own call, never
-        // implicitly. The player family is one capability bit (`capability::PLAYER`), set only when this plane
-        // is installed, so a host that finds it clear reports unsupported instead of reading an empty persona.
-        let _ = sender.send(built.map(|options| {
-            options
-                .with_session_workshop_provider()
-                .with_session_player_provider()
-        }));
+        let _ = sender.send(sc_content::build_session_content_engine(config).await);
     });
     match receiver.recv() {
-        Ok(Ok(options)) => match data_plane {
-            // The session that was just built is the resolver, so the data plane is composed over the very
-            // provider the engine holds; a host never keeps a second reference to reach it.
-            Some(wiring) if !wiring.storage_root.is_empty() => {
-                let Some(resolver) = options.content_resolver.clone() else {
-                    set_error("this session cannot authorize content");
-                    return Err(ScStatus::Unsupported);
-                };
-                // One identity is resolved once per operation. A host resolves a Workshop item, lists that
-                // identity's manifest files, and then opens a range stream over one of them, and every one of
-                // those calls would otherwise ask the service for its own Manifest Request Code - which it
-                // issues sparingly, and which a device reading stopped a playback on. The cache is shared by
-                // the download arm and the stream arm because both resolve the same identity.
-                let composed = sc_content::compose_session_content_plane(
-                    resolver,
-                    wiring.storage_root,
-                    wiring.trust_roots_pem,
-                    wiring.cdn_proxy,
-                );
-                let (options, plane) = composed.install_into(options);
-                Ok((options, Some(plane)))
-            }
-            Some(_) => Ok((options, None)),
-            None => Ok((options, None)),
-        },
-        // A host input problem (missing or unusable trust roots) is an argument error; a discovery or channel
-        // failure is internal. Both carry only the SDK's own redacted reason text.
+        Ok(Ok(built)) => Ok(built),
         Ok(Err(error)) => {
             set_error(error.to_string());
             match &error {
@@ -621,6 +549,11 @@ fn engine_options_with_session(
                     if inner.code == sc_types::ErrorCode::InvalidInput =>
                 {
                     Err(ScStatus::InvalidArgument)
+                }
+                sc_content::ContentError::Sdk(inner)
+                    if inner.code == sc_types::ErrorCode::AuthenticationRequired =>
+                {
+                    Err(ScStatus::Unsupported)
                 }
                 _ => Err(ScStatus::Internal),
             }
@@ -955,7 +888,7 @@ fn create_engine(
     out_engine: *mut u64,
 ) -> ScStatus {
     let password_slot = Arc::new(session::SlotPasswordProvider::new());
-    let (options, stream_plane) = match engine_options_with_session(
+    let built = match build_engine_with_session(
         event_capacity,
         session_mode,
         bootstrap,
@@ -966,16 +899,9 @@ fn create_engine(
         Ok(value) => value,
         Err(status) => return status,
     };
-    // The resolver is the session-backed content plane. It is consumed to compose the download provider and
-    // the stream plane, so its presence is recorded here before the options move into the engine.
-    let resolution_plane = options.content_resolver.is_some();
-    let engine = match ContentEngine::new(options) {
-        Ok(value) => value,
-        Err(error) => {
-            set_error(error.to_string());
-            return ScStatus::Internal;
-        }
-    };
+    let engine = built.engine;
+    let resolution_plane = built.has_resolution_plane;
+    let stream_plane = built.plane;
     let token = match next_handle() {
         Ok(value) => value,
         Err(status) => return status,
