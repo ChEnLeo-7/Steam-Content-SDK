@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use sc_content::{list_manifest_files, ManifestFileSummary};
+use sc_content::ManifestFileSummary;
 
 use crate::{catch_abi, engines, invalid_handle, lock, next_handle, set_error, ScStatus};
 
@@ -140,12 +140,7 @@ pub unsafe extern "C" fn sc_manifest_files_open(
         // Resolving is network work, so it runs on the library runtime and the caller waits on a channel.
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            let listed = list_manifest_files(
-                plane.resolver(),
-                content,
-                plane.trust_roots_pem(),
-            )
-            .await;
+            let listed = plane.list_manifest_files(content).await;
             let _ = sender.send(listed);
         });
         let listed = match receiver.recv() {

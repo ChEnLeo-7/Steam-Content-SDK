@@ -12,6 +12,8 @@ use sc_download::{ChunkFetch, DownloadError, SharedChunkSource};
 use sc_stream::{RangeStream, RangeStreamConfig};
 use sc_types::{ErrorCode, SdkError};
 use sc_types::{ManifestChunk, RelativePath};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::{
     chunk_reader::SourceChunkReader, ContentChunkSourceFactory, ContentError, ContentId,
@@ -46,6 +48,67 @@ impl SharedChunkSource for SharedOpenedSource {
 
 /// A bounded read-through range stream over one manifest file of one authorized depot.
 pub type ContentRangeStream = RangeStream<SourceChunkReader<SharedOpenedSource>>;
+
+/// Cloneable cancellation control checked before every range-stream fetch and retry.
+#[derive(Clone, Debug, Default)]
+pub struct ContentStreamCancellation {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ContentStreamCancellation {
+    /// Requests that this stream stop before its next source fetch.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Whether cancellation has already been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+struct CancellableSourceFactory<'a> {
+    inner: &'a dyn ContentChunkSourceFactory,
+    cancellation: ContentStreamCancellation,
+}
+
+impl ContentChunkSourceFactory for CancellableSourceFactory<'_> {
+    fn open(
+        &self,
+        target: &crate::ContentTarget,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        Ok(Box::new(CancellableSource {
+            inner: self.inner.open(target)?,
+            cancellation: self.cancellation.clone(),
+        }))
+    }
+}
+
+struct CancellableSource {
+    inner: Box<dyn SharedChunkSource + Send + Sync>,
+    cancellation: ContentStreamCancellation,
+}
+
+impl SharedChunkSource for CancellableSource {
+    fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        self.check_cancelled()?;
+        self.inner.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.check_cancelled()?;
+        self.inner.fetch_with_telemetry(chunk)
+    }
+}
+
+impl CancellableSource {
+    fn check_cancelled(&self) -> Result<(), DownloadError> {
+        if self.cancellation.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        Ok(())
+    }
+}
 
 /// Why a range stream could not be opened.
 ///
@@ -84,6 +147,33 @@ impl ContentStreamError {
             Self::Source => ErrorCode::CdnUnavailable,
         }
     }
+}
+
+/// Opens a range stream whose source checks [ContentStreamCancellation] before every fetch and retry.
+pub async fn open_cancellable_content_range_stream(
+    resolver: &dyn ContentResolver,
+    sources: &dyn ContentChunkSourceFactory,
+    content: ContentId,
+    file_path: &str,
+    trust_roots_pem: &[u8],
+    config: RangeStreamConfig,
+    retry_limit: u32,
+    cancellation: ContentStreamCancellation,
+) -> Result<ContentRangeStream, ContentError> {
+    let sources = CancellableSourceFactory {
+        inner: sources,
+        cancellation,
+    };
+    open_content_range_stream(
+        resolver,
+        &sources,
+        content,
+        file_path,
+        trust_roots_pem,
+        config,
+        retry_limit,
+    )
+    .await
 }
 
 /// Resolves one content target, opens its chunk source, and returns a range stream over one file.
@@ -163,6 +253,7 @@ mod tests {
         ManifestId, RelativePath,
     };
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
 
     fn payload(id: u8, text: &[u8]) -> (ManifestChunk, Vec<u8>) {
@@ -367,6 +458,29 @@ mod tests {
         .err()
         .expect("an unsafe path must not open a stream");
         assert!(unsafe_path.to_string().contains("safe relative"));
+    }
+
+    #[test]
+    fn cancellation_stops_the_source_before_another_fetch() {
+        struct CountingSource(Arc<AtomicUsize>);
+        impl SharedChunkSource for CountingSource {
+            fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(Vec::new())
+            }
+        }
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let cancellation = ContentStreamCancellation::default();
+        let source = CancellableSource {
+            inner: Box::new(CountingSource(Arc::clone(&fetches))),
+            cancellation: cancellation.clone(),
+        };
+        let chunk = payload(4, b"").0;
+
+        assert!(source.fetch(&chunk).is_ok());
+        cancellation.cancel();
+        assert!(matches!(source.fetch(&chunk), Err(DownloadError::Cancelled)));
+        assert_eq!(fetches.load(AtomicOrdering::Relaxed), 1);
     }
 
     /// A refused resolution keeps the failing stage's own family, so a DNS or TLS failure is not reported as an

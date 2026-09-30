@@ -120,7 +120,9 @@ pub use player::{
     MAX_PLAYER_ACCOUNT_IDS,
 };
 
-pub use session_stream::{open_content_range_stream, ContentRangeStream, SharedOpenedSource};
+pub use session_stream::{
+    open_content_range_stream, ContentRangeStream, ContentStreamCancellation, SharedOpenedSource,
+};
 
 pub use session_download::{
     compose_session_content_plane, CdnContentSourceFactory, ComposedSessionContentPlane,

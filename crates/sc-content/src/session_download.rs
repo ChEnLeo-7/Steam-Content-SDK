@@ -21,8 +21,9 @@ use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState}
 
 use crate::composition::{download_depot, DepotDownloadRequest};
 use crate::{
-    BoxFuture, CachedResolver, ContentEngineOptions, ContentId, ContentResolutionError, ContentTarget,
-    DownloadProvider, DownloadRequest, DownloadResult,
+    BoxFuture, CachedResolver, ContentEngineOptions, ContentError, ContentId, ContentRangeStream,
+    ContentResolutionError, ContentStreamCancellation, ContentTarget, DownloadProvider, DownloadRequest,
+    DownloadResult, ManifestFileSummary, RangeStreamConfig,
 };
 
 /// Operational resolution as an object-safe seam.
@@ -167,19 +168,35 @@ impl SessionContentPlane {
         self.resolver_cache.clear();
     }
 
-    /// Resolver shared with the download provider.
-    pub fn resolver(&self) -> &dyn ContentResolver {
-        self.resolver.as_ref()
+    /// Resolves and lists one manifest through this plane's shared authenticated cache.
+    pub async fn list_manifest_files(
+        &self,
+        content: ContentId,
+    ) -> Result<Vec<ManifestFileSummary>, ContentError> {
+        crate::list_manifest_files(self.resolver.as_ref(), content, self.trust_roots_pem.as_slice())
+            .await
     }
 
-    /// Decoding source factory used by range streams.
-    pub fn stream_sources(&self) -> Arc<dyn ContentChunkSourceFactory> {
-        Arc::clone(&self.stream_sources)
-    }
-
-    /// Trust bundle used to validate the manifest resolved for a stream.
-    pub fn trust_roots_pem(&self) -> &[u8] {
-        self.trust_roots_pem.as_slice()
+    /// Opens one cancellable range stream without exposing resolver, source, or trust composition.
+    pub async fn open_range_stream(
+        &self,
+        content: ContentId,
+        file_path: &str,
+        config: RangeStreamConfig,
+        retry_limit: u32,
+        cancellation: ContentStreamCancellation,
+    ) -> Result<ContentRangeStream, ContentError> {
+        crate::session_stream::open_cancellable_content_range_stream(
+            self.resolver.as_ref(),
+            self.stream_sources.as_ref(),
+            content,
+            file_path,
+            self.trust_roots_pem.as_slice(),
+            config,
+            retry_limit,
+            cancellation,
+        )
+        .await
     }
 }
 
