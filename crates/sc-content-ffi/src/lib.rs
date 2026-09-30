@@ -47,7 +47,7 @@ pub use session::{
     ScSessionState,
 };
 
-use sc_content::{ContentEngine, ContentEngineOptions, SessionBootstrap, SessionTransport};
+use sc_content::{ContentEngine, SessionBootstrap, SessionTransport};
 use sc_depot::{chunk_checksum, decode_chunk_auto, DecodeLimits};
 use sc_runtime::{EngineOptions, EngineState, EventBusError, EventReceiver, RuntimeEvent};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk};
@@ -2889,7 +2889,7 @@ mod tests {
     /// provider says so instead of answering with an empty report.
     #[test]
     fn workshop_capabilities_are_reported_or_refused() {
-        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -2924,7 +2924,7 @@ mod tests {
     /// exactly the two operations this release implements.
     #[test]
     fn workshop_mutations_are_validated_and_advertised() {
-        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -2975,7 +2975,7 @@ mod tests {
     /// that has no `RANGE_STREAM` capability learns that instead of receiving an unusable handle.
     #[test]
     fn a_stream_request_is_validated_and_gated_on_the_data_plane() {
-        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -3069,7 +3069,7 @@ mod tests {
 
     #[test]
     fn a_cdn_proxy_and_storage_root_are_validated_before_any_network_work() {
-        let engine = ContentEngine::new(ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
