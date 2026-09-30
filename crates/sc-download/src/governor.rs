@@ -32,6 +32,7 @@ struct State {
 struct TaskState {
     ready: bool,
     started: bool,
+    charged_bytes: u64,
     fetches: usize,
     cohort_member: bool,
 }
@@ -159,23 +160,40 @@ impl TaskPermit {
             let startup_waiting = state.tasks.iter().any(|(id, task)| {
                 *id != self.id && task.cohort_member && task.ready && !task.started
             });
+            let own_charged = state
+                .tasks
+                .get(&self.id)
+                .map_or(0, |task| task.charged_bytes);
+            let lower_served_peer_active = state.tasks.iter().any(|(id, task)| {
+                *id != self.id
+                    && task.ready
+                    && task.started
+                    && task.fetches > 0
+                    && task.charged_bytes < own_charged
+            });
             let bytes_after = state.in_flight_bytes.checked_add(bytes);
             let memory_available = if oversized {
                 state.active_fetches == 0 && state.in_flight_bytes == 0
             } else {
                 bytes_after.is_some_and(|total| total <= MAX_IN_FLIGHT_ESTIMATED_BYTES)
             };
+            let last_fetch_slot = state.active_fetches + 1 >= MAX_ACTIVE_FETCHES;
             let available = own_fetches < MAX_FETCHES_PER_TASK
                 && state.active_fetches < MAX_ACTIVE_FETCHES
                 && memory_available
-                && (!own_started || !startup_waiting);
+                && (!own_started || !startup_waiting)
+                && (!last_fetch_slot || !lower_served_peer_active);
             if available {
+                let charged_after = own_charged
+                    .checked_add(bytes)
+                    .ok_or(DownloadError::ArithmeticOverflow)?;
                 let task = state
                     .tasks
                     .get_mut(&self.id)
                     .ok_or(DownloadError::Cancelled)?;
                 task.fetches += 1;
                 task.started = true;
+                task.charged_bytes = charged_after;
                 state.active_fetches += 1;
                 state.in_flight_bytes = bytes_after.expect("availability checked byte total");
                 #[cfg(test)]
