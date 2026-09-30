@@ -10,7 +10,7 @@ mod scheduler;
 pub use registry::{
     DownloadTaskRecord, TaskRegistry, TaskRegistryError, TaskRegistryLimits, TaskRegistryLoad,
 };
-pub use scheduler::{DownloadSchedule, SchedulePolicy};
+pub use scheduler::{DownloadSchedule, SchedulePolicy, MAX_CHUNK_CONCURRENCY};
 
 use sc_depot::{decode_chunk_auto, DecodeLimits, DepotError};
 use sc_storage::{
@@ -1655,7 +1655,9 @@ fn verify_file_source(
         return Ok(false);
     }
     let mut hasher = Sha1::new();
-    for chunk in &file.chunks {
+    let mut chunks: Vec<&ManifestChunk> = file.chunks.iter().collect();
+    chunks.sort_by_key(|chunk| chunk.offset);
+    for chunk in chunks {
         ensure_budget(
             "decode",
             chunk.uncompressed_size,
@@ -1693,7 +1695,9 @@ fn verify_file_sink<S: RandomAccessSink>(
         });
     }
     let mut hasher = Sha1::new();
-    for chunk in &file.chunks {
+    let mut chunks: Vec<&ManifestChunk> = file.chunks.iter().collect();
+    chunks.sort_by_key(|chunk| chunk.offset);
+    for chunk in chunks {
         ensure_budget(
             "decode",
             chunk.uncompressed_size,
@@ -2093,6 +2097,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_hash_uses_logical_offsets_when_chunks_are_listed_out_of_order() {
+        let root = root();
+        let first = b"alpha";
+        let second = b"bravo!";
+        let manifest = DepotManifest::new(
+            AppId::new(1),
+            DepotId::new(2),
+            ManifestId::new(3),
+            vec![ManifestFile {
+                path: RelativePath::new("one.txt").unwrap(),
+                size: 11,
+                flags: 0,
+                chunks: vec![chunk(2, 5, second), chunk(1, 0, first)],
+            }],
+        );
+        let plan = DownloadPlan::new(manifest).unwrap();
+        let expected: [u8; 20] = Sha1::digest(b"alphabravo!").into();
+        let request = DownloadRequest::new(plan, "output", root.join("checkpoint.journal"))
+            .unwrap()
+            .with_file_sha1("one.txt", expected)
+            .unwrap();
+        let mut source = InMemoryChunkSource::new();
+        source.insert(ChunkId::from_bytes([1; 20]), first);
+        source.insert(ChunkId::from_bytes([2; 20]), second);
+        let engine =
+            DownloadEngine::new(FileStorage::new(&root).unwrap(), DownloadConfig::default());
+
+        engine
+            .run(&request, &mut source, &TaskControl::default())
+            .expect("the file hash is over file order, not manifest listing order");
+        assert_eq!(
+            fs::read(root.join("output/one.txt")).unwrap(),
+            b"alphabravo!"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

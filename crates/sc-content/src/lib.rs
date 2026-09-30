@@ -94,7 +94,7 @@ pub use resolution_cache::{CachedResolver, MAX_CACHED_RESOLUTIONS, RESOLUTION_CA
 /// The download engine's own vocabulary, re-exported so an application composes through this crate alone.
 pub use sc_download::{
     ChunkFetch, ChunkSource, DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource,
-    TaskControl,
+    TaskControl, MAX_CHUNK_CONCURRENCY,
 };
 pub use sc_protocol::CmClientCounters;
 /// The CM route vocabulary a host supplies when it owns the path to Steam.

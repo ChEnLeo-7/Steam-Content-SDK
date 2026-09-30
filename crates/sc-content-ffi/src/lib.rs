@@ -781,7 +781,7 @@ const DEFAULT_STREAM_RETRY_LIMIT: u32 = 3;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<EngineEntry>>>> = OnceLock::new();
-static TASKS: OnceLock<Mutex<HashMap<u64, TaskEntry>>> = OnceLock::new();
+static TASKS: OnceLock<Mutex<HashMap<u64, Arc<TaskEntry>>>> = OnceLock::new();
 static STREAMS: OnceLock<Mutex<HashMap<u64, Arc<StreamEntry>>>> = OnceLock::new();
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -791,7 +791,7 @@ pub(crate) fn engines() -> &'static Mutex<HashMap<u64, Arc<EngineEntry>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn tasks() -> &'static Mutex<HashMap<u64, TaskEntry>> {
+pub(crate) fn tasks() -> &'static Mutex<HashMap<u64, Arc<TaskEntry>>> {
     TASKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1395,11 +1395,11 @@ pub unsafe extern "C" fn sc_task_create(engine: u64, out_task: *mut u64) -> ScSt
             Ok(mut registry) => {
                 registry.insert(
                     token,
-                    TaskEntry {
+                    Arc::new(TaskEntry {
                         owner: engine,
                         handle: task,
                         download: None,
-                    },
+                    }),
                 );
                 unsafe { *out_task = token };
                 ScStatus::Ok

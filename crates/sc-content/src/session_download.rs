@@ -11,8 +11,9 @@
 //! - [`ContentChunkSourceFactory`] supplies the bytes (the real implementation is the CDN);
 //! - [`DownloadLayout`] decides where a depot's files and journal live (the host owns its directories).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sc_download::{DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource};
 use sc_runtime::{CancellationToken, EventBus};
@@ -124,9 +125,10 @@ impl DownloadLayout for DepotDirectoryLayout {
 
     fn destination(&self, content: ContentId) -> String {
         format!(
-            "{}-{}",
+            "{}-{}-{}",
             u64::from(content.app_id),
-            u64::from(content.depot_id)
+            u64::from(content.depot_id),
+            u64::from(content.manifest_id)
         )
     }
 
@@ -155,6 +157,39 @@ pub struct SessionDownloadProvider {
     layout: Arc<dyn DownloadLayout>,
     trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
+    active: Arc<Mutex<ActiveDownloads>>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveDownloads {
+    checkpoints: HashSet<PathBuf>,
+    destinations: HashSet<String>,
+}
+
+/// Durable paths one provider run owns exclusively.
+///
+/// A second task for the same content and destination would otherwise open the same journal and staging files
+/// concurrently. The lease is process-local because handles are process-local; storage implementations that are
+/// shared across processes still need their own file-locking policy.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DownloadLeaseKey {
+    checkpoint_path: PathBuf,
+    destination: String,
+}
+
+#[derive(Debug)]
+struct DownloadLease {
+    active: Arc<Mutex<ActiveDownloads>>,
+    key: DownloadLeaseKey,
+}
+
+impl Drop for DownloadLease {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.checkpoints.remove(&self.key.checkpoint_path);
+            active.destinations.remove(&self.key.destination);
+        }
+    }
 }
 
 impl SessionDownloadProvider {
@@ -171,6 +206,7 @@ impl SessionDownloadProvider {
             layout,
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
+            active: Arc::new(Mutex::new(ActiveDownloads::default())),
         }
     }
 
@@ -178,6 +214,37 @@ impl SessionDownloadProvider {
     pub fn with_config(mut self, config: DownloadConfig) -> Self {
         self.config = config;
         self
+    }
+
+    fn acquire(
+        &self,
+        destination: String,
+        checkpoint_path: PathBuf,
+    ) -> Result<DownloadLease, SdkError> {
+        let key = DownloadLeaseKey {
+            checkpoint_path,
+            destination,
+        };
+        let mut active = self.active.lock().map_err(|_| {
+            SdkError::new(
+                ErrorCode::InternalError,
+                "the active download table is unavailable",
+            )
+        })?;
+        if active.checkpoints.contains(&key.checkpoint_path)
+            || active.destinations.contains(&key.destination)
+        {
+            return Err(SdkError::new(
+                ErrorCode::LimitExceeded,
+                "this durable download target is already active",
+            ));
+        }
+        active.checkpoints.insert(key.checkpoint_path.clone());
+        active.destinations.insert(key.destination.clone());
+        Ok(DownloadLease {
+            active: Arc::clone(&self.active),
+            key,
+        })
     }
 }
 
@@ -233,13 +300,6 @@ impl DownloadProvider for SessionDownloadProvider {
             let manifest_id = target.identity().manifest_id;
             publish(&events, TaskEvent::ManifestResolved { manifest_id });
 
-            let source = match self.sources.open(&target) {
-                Ok(source) => source,
-                Err(error) => {
-                    return Err(error);
-                }
-            };
-
             let content = target.identity();
             let manifest = target.manifest().clone();
             // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
@@ -260,11 +320,14 @@ impl DownloadProvider for SessionDownloadProvider {
                 }
                 None => self.layout.destination(content),
             };
+            let checkpoint_path = self.layout.checkpoint_path(content);
+            let _lease = self.acquire(destination.clone(), checkpoint_path.clone())?;
+            let source = self.sources.open(&target)?;
             let depot_request = DepotDownloadRequest::new(
                 manifest,
                 self.layout.storage_root(content),
                 destination,
-                self.layout.checkpoint_path(content),
+                checkpoint_path,
             )
             .with_config(self.config)
             .with_decode_key(depot_key)
@@ -303,6 +366,10 @@ impl DownloadProvider for SessionDownloadProvider {
             })
             .await;
             watcher.abort();
+            // The synchronous pipeline owns every journal/staging mutation. Once it has returned, a resume may
+            // safely acquire the same durable target; release before publishing PAUSED so that event is also the
+            // host's signal that starting the replacement run cannot race the old lease.
+            drop(_lease);
 
             match run {
                 Ok(Ok(result)) if result.paused() => {
@@ -547,12 +614,50 @@ mod tests {
             layout.checkpoint_path(second),
             "two items of one depot must not share a journal"
         );
+        assert_ne!(
+            layout.destination(first),
+            layout.destination(second),
+            "two items of one depot must not publish into one mixed tree"
+        );
         assert_eq!(
             layout.checkpoint_path(first),
             layout.checkpoint_path(first),
             "the same content must keep its own journal so a resume can find it"
         );
     }
+    #[test]
+    fn an_active_download_lease_rejects_the_same_durable_target_until_release() {
+        let pieces = vec![payload(1, b"one")];
+        let root = root();
+        let provider = SessionDownloadProvider::new(
+            Arc::new(FixedResolver {
+                target: target(&pieces),
+            }),
+            Arc::new(FixedFactory {
+                payloads: HashMap::new(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            Vec::new(),
+        );
+        let checkpoint = root.join("checkpoints/7-8-9.journal");
+        let first = provider
+            .acquire("7-8-9".to_owned(), checkpoint.clone())
+            .expect("first run owns the durable target");
+        let second = provider
+            .acquire("another-tree".to_owned(), checkpoint.clone())
+            .expect_err("one journal must not be shared even when destinations differ");
+        assert_eq!(second.code, ErrorCode::LimitExceeded);
+        let third = provider
+            .acquire("7-8-9".to_owned(), root.join("other.journal"))
+            .expect_err("one destination must not mix two active manifests");
+        assert_eq!(third.code, ErrorCode::LimitExceeded);
+        drop(first);
+        provider
+            .acquire("7-8-9".to_owned(), checkpoint)
+            .expect("the lease is released when the run ends");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// One trust bundle, two arms: the download factory hands out encoded payloads and the streaming one
     /// decoded, which is the single difference between them.
     #[test]
@@ -574,8 +679,7 @@ mod tests {
         ManifestId, RelativePath,
     };
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -901,7 +1005,7 @@ mod tests {
             "each report names the chunk that just committed"
         );
 
-        let published = root.join("7-8").join("one.txt");
+        let published = root.join("7-8-9").join("one.txt");
         let written = std::fs::read(&published).expect("published file");
         assert_eq!(written, expected);
         let _ = std::fs::remove_dir_all(&root);
@@ -1033,7 +1137,7 @@ mod tests {
         let written = std::fs::read(&published).expect("published file");
         assert_eq!(written, expected);
         assert!(
-            !root.join("7-8").exists(),
+            !root.join("7-8-9").exists(),
             "the layout directory must not be used when the host names one"
         );
 
@@ -1242,9 +1346,9 @@ mod tests {
         let layout = DepotDirectoryLayout::new("/tmp/wallhub");
         let content = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
         assert_eq!(layout.storage_root(content), PathBuf::from("/tmp/wallhub"));
-        assert_eq!(layout.destination(content), "7-8");
-        // The journal carries the manifest, unlike the destination: one depot directory can hold several
-        // manifests (every Workshop item of an application is one depot), but a journal belongs to exactly one.
+        assert_eq!(layout.destination(content), "7-8-9");
+        // Both durable artifacts carry the manifest: every Workshop item of an application can share one depot,
+        // so omitting it makes distinct items overwrite and leave files in one mixed output tree.
         assert_eq!(
             layout.checkpoint_path(content),
             PathBuf::from("/tmp/wallhub/7-8-9.journal")

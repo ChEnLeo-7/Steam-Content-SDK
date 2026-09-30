@@ -9,6 +9,12 @@
 use crate::{ChunkKey, DownloadError, DownloadPlan};
 use std::collections::BTreeSet;
 
+/// Greatest number of chunk fetches one download may keep in flight.
+///
+/// Each in-flight fetch owns a worker and may own a TLS connection and an encoded payload. Keeping this bound
+/// in the core protects every caller, including hosts that bypass the C ABI.
+pub const MAX_CHUNK_CONCURRENCY: u32 = 48;
+
 /// Bounds and fairness for one download schedule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchedulePolicy {
@@ -33,6 +39,13 @@ impl SchedulePolicy {
             return Err(DownloadError::PlanInvalid(
                 "schedule in-flight budget must be non-zero",
             ));
+        }
+        if self.max_in_flight > MAX_CHUNK_CONCURRENCY {
+            return Err(DownloadError::BudgetExceeded {
+                stage: "concurrency",
+                requested: u64::from(self.max_in_flight),
+                limit: u64::from(MAX_CHUNK_CONCURRENCY),
+            });
         }
         Ok(self)
     }
@@ -258,7 +271,7 @@ mod tests {
     #[test]
     fn the_in_flight_budget_bounds_the_first_wave_without_changing_the_order() {
         let plan = plan_with_chunk_counts(&[3, 3]);
-        for budget in [1_u32, 2, 4, 64] {
+        for budget in [1_u32, 2, 4, MAX_CHUNK_CONCURRENCY] {
             let schedule = plan
                 .schedule(SchedulePolicy {
                     max_in_flight: budget,
@@ -282,6 +295,18 @@ mod tests {
                 interleave: true
             }),
             Err(DownloadError::PlanInvalid(_))
+        ));
+        assert!(matches!(
+            plan.schedule(SchedulePolicy {
+                max_in_flight: MAX_CHUNK_CONCURRENCY + 1,
+                interleave: true
+            }),
+            Err(DownloadError::BudgetExceeded {
+                stage: "concurrency",
+                requested,
+                limit,
+            }) if requested == u64::from(MAX_CHUNK_CONCURRENCY + 1)
+                && limit == u64::from(MAX_CHUNK_CONCURRENCY)
         ));
     }
 

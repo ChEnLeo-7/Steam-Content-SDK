@@ -5,9 +5,9 @@
 //! state, and the terminal outcome are the only things a host sees: no Depot Key, no CDN token, no path outside
 //! the host's own layout ever crosses this boundary.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use sc_content::{ContentError, ContentId, DownloadRequest, DownloadTask};
+use sc_content::{ContentError, ContentId, DownloadRequest, DownloadTask, MAX_CHUNK_CONCURRENCY};
 use sc_types::{ErrorCode, TaskEvent, TaskProgress, TaskState};
 
 use crate::{catch_abi, engines, invalid_handle, lock, next_handle, set_error, tasks, ScStatus};
@@ -347,6 +347,10 @@ pub unsafe extern "C" fn sc_download_start(
         {
             return ScStatus::Closed;
         }
+        if prefix.chunk_concurrency > MAX_CHUNK_CONCURRENCY {
+            set_error("download chunk concurrency exceeds the supported maximum");
+            return ScStatus::InvalidArgument;
+        }
         let content = ContentId::new(
             sc_types::AppId::new(prefix.app_id),
             sc_types::DepotId::new(prefix.depot_id),
@@ -377,11 +381,11 @@ pub unsafe extern "C" fn sc_download_start(
             Ok(mut registry) => {
                 registry.insert(
                     token,
-                    crate::TaskEntry {
+                    Arc::new(crate::TaskEntry {
                         owner: engine,
                         handle,
                         download: Some(state),
-                    },
+                    }),
                 );
                 unsafe { *out_task = token };
                 ScStatus::Ok
@@ -485,6 +489,9 @@ pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
                 return ScStatus::Internal;
             }
         };
+        // A provider finishes independently of host polling. Consume its final events here so resume observes
+        // PAUSED even when the host did not call status or poll between the pause request and this call.
+        state.drain();
         if state.state != task_state::PAUSED {
             // Either the pause had not reached a boundary yet, so clearing it is the whole resume, or the task
             // already ended on its own and there is nothing to restart.
@@ -496,6 +503,17 @@ pub unsafe extern "C" fn sc_task_resume(task: u64) -> ScStatus {
             return ScStatus::Ok;
         }
         state.control.resume();
+        // The host chose to resume without first consuming the paused run's tail. Do not replay stale PAUSED
+        // notifications after the replacement run has started; one RESUMED marker describes the transition.
+        state.pending.retain(|(kind, value)| {
+            *kind != task_event_kind::PAUSED
+                && !(*kind == task_event_kind::PHASE_CHANGED
+                    && *value == u64::from(task_state::PAUSED))
+        });
+        state
+            .pending
+            .push_back((task_event_kind::RESUMED, u64::from(task_state::DOWNLOADING)));
+        state.state = task_state::DOWNLOADING;
         let engine_entry = match lock(engines(), "engine") {
             Ok(registry) => registry.get(&owner).cloned(),
             Err(status) => return status,
@@ -612,11 +630,11 @@ pub unsafe extern "C" fn sc_task_poll_event(
             set_error("task event output is null");
             return ScStatus::InvalidArgument;
         }
-        let registry = match lock(tasks(), "task") {
-            Ok(value) => value,
+        let entry = match lock(tasks(), "task") {
+            Ok(registry) => registry.get(&task).cloned(),
             Err(status) => return status,
         };
-        let Some(entry) = registry.get(&task) else {
+        let Some(entry) = entry else {
             return invalid_handle("task");
         };
         let Some(state) = entry.download.as_ref() else {
@@ -631,8 +649,31 @@ pub unsafe extern "C" fn sc_task_poll_event(
         };
         state.drain();
         if state.pending.is_empty() && timeout_ms > 0 {
-            // The task publishes from another thread; a short bounded wait keeps the host's poll cadence its own.
+            // Nothing global or task-local stays locked while the caller's bounded wait elapses. Holding either
+            // lock here serialized cancel/status/pause for unrelated tasks behind one empty poll.
+            drop(state);
             std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+            let still_registered = match lock(tasks(), "task") {
+                Ok(registry) => registry
+                    .get(&task)
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry)),
+                Err(status) => return status,
+            };
+            if !still_registered {
+                return invalid_handle("task");
+            }
+            state = match entry
+                .download
+                .as_ref()
+                .expect("download state exists")
+                .lock()
+            {
+                Ok(value) => value,
+                Err(_) => {
+                    set_error("task state is poisoned");
+                    return ScStatus::Internal;
+                }
+            };
             state.drain();
         }
         let Some((kind, value)) = state.pending.pop_front() else {
@@ -907,6 +948,61 @@ mod tests {
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
     }
 
+    /// Resume observes the provider's paused outcome even when the host did not poll it first.
+    #[test]
+    fn a_paused_task_can_resume_without_an_intermediate_poll() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = engine_with_pausable_provider(Arc::clone(&runs));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::Ok);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runs.load(std::sync::atomic::Ordering::Acquire) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give the provider time to publish PAUSED and end. Reading status/events here would hide the bug by
+        // draining those events before resume does it itself.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(unsafe { sc_task_resume(task) }, ScStatus::Ok);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        let mut saw_resumed = false;
+        while Instant::now() < deadline {
+            let mut event = crate::ScEvent::default();
+            if unsafe { sc_task_poll_event(task, &mut event, 20) } != ScStatus::Ok {
+                continue;
+            }
+            assert_ne!(
+                event.kind,
+                task_event_kind::PAUSED,
+                "the old run's paused event must not follow a successful resume"
+            );
+            if event.kind == task_event_kind::RESUMED {
+                saw_resumed = true;
+            }
+            if event.kind == task_event_kind::COMPLETED {
+                completed = true;
+                break;
+            }
+        }
+        assert!(
+            completed,
+            "the resumed run must complete without a pre-resume poll"
+        );
+        assert!(
+            saw_resumed,
+            "the transition must publish one resumed marker"
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
     /// A cancel must reach the run a resume started, which is a new runtime task behind the same token.
     ///
     /// `sc_task_cancel` cancelled the handle captured when the token was created, so after a pause and a resume
@@ -1098,6 +1194,43 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_timed_poll_does_not_block_other_task_controls() {
+        let engine = engine_with(true);
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert!(wait_for_task_event(task, task_event_kind::COMPLETED));
+
+        let poll = std::thread::spawn(move || {
+            let mut event = crate::ScEvent::default();
+            unsafe { sc_task_poll_event(task, &mut event, 300) }
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "one empty poll must not hold the global task registry"
+        );
+        assert_eq!(poll.join().unwrap(), ScStatus::NoEvent);
+
+        let released_poll = std::thread::spawn(move || {
+            let mut event = crate::ScEvent::default();
+            unsafe { sc_task_poll_event(task, &mut event, 120) }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(
+            released_poll.join().unwrap(),
+            ScStatus::InvalidHandle,
+            "a poll must not return an event after release invalidates its token"
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
     fn a_download_stays_unsupported_without_a_provider_and_rejects_bad_requests() {
         let engine = engine_with(false);
         let mut task = 0_u64;
@@ -1107,6 +1240,14 @@ mod tests {
             "an engine without a data plane must not hand out a download task"
         );
         assert_eq!(task, 0);
+
+        let mut excessive = request();
+        excessive.chunk_concurrency = MAX_CHUNK_CONCURRENCY + 1;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &excessive, &mut task) },
+            ScStatus::InvalidArgument,
+            "the ABI must reject a value that would create an unbounded worker set"
+        );
 
         // A struct below the minimum, and an identity without an app or depot, are caller errors.
         let mut small = request();
