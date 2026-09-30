@@ -17,11 +17,10 @@ the dependency order the goal fixed:
 | Host route | a host-supplied CM proxy with an optional authorization, used by the directory fetch and the CM channel | ADR 0027 |
 | Device identity | the host supplies a stable seed and the engine derives the `machine_id` Steam's logons carry | ADR 0010, ADR 0031 |
 
-ABI minor is 22 (`sc_workshop_resolve` and `sc_session_refresh_token` took it to 14, the manifest file list to
-15, and the host-supplied device seed to 16; the session account identity of ADR 0034 took it to 17, the
-Workshop family completion of ADR 0033 to 18, and the player family of ADR 0032 to 19; the VOTED personal list
-took it to 20, a page row's `FILE_SIZE` to 21, and the App-scoped details entry point with the personal
-request's App word to 22). Verified by earlier runs: the repository's own checks (15 pass, 2 with an
+ABI minor is 30. Minor 22 completed the App-scoped Workshop details request; later additive revisions carry
+session-engine composition, download control/events, manifest listing and depot range streaming. The authoritative
+number is `SC_ABI_MINOR` in `sc-content-ffi`; symbol/layout conformance must be rerun for every packaged preview.
+Verified by earlier runs: the repository's own checks (15 pass, 2 with an
 environment skip, 0 fail), 54 FFI tests, C layout/symbol/runtime conformance, and the isolated AAR device
 harness on real hardware - which reported, for example,
 `SC_ANDROID_WORKSHOP_CAPABILITIES provider=0x23 abi=0x60 known=0x7f`, the three masks being independent

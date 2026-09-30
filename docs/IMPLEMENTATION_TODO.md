@@ -840,14 +840,13 @@ Status: `[~]`
   journal (deleted task, replaced manifest, corrupted journal) is removed as an orphan. Published
   destination files are never touched, and the typed `ReconciliationReport` reports retained and
   discarded state.
-- [x] Implement durable task persistence so a restart can enumerate resumable tasks. `TaskRegistry` is
-  a bounded, versioned, checksummed index of `DownloadTaskRecord`s keyed by manifest plus destination.
-  `DownloadEngine::run_registered` writes the record before chunk work and removes it on completion, so
-  paused, cancelled, and failed work stays discoverable across a restart. Writes rewrite the whole file
-  through a temporary file and an atomic rename; a torn tail is discarded and a damaged entry is
-  skipped and counted rather than failing unrelated work, because the journal remains the durability
-  authority. `prune_missing_journals` drops records whose journal is gone. Resuming still requires the
-  caller's own plan, since the SDK deliberately does not persist Steam manifests.
+- [~] Keep the experimental `TaskRegistry` honest until a single durable-intent authority is selected.
+  The bounded, versioned and checksummed registry plus `DownloadEngine::run_registered` are covered as a
+  low-level experiment, but canonical `sc-content` session downloads intentionally do not call that path:
+  Android Room owns Job Intent/Receipt while the Rust journal owns Chunk durability. Therefore restart
+  enumeration is not a completed production capability of the Rust composition root. Do not route live
+  downloads through both stores or claim completion until an ADR replaces one authority and adds end-to-end
+  recovery evidence.
 - [x] Implement complete/partial multi-file publication policy. Each file publication is individually
   atomic; the file set is not one transaction, and a mid-commit failure is reported as a typed
   `PartialCommit` with published/total counts so the partial state is visible rather than implied.

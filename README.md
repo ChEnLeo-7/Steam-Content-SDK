@@ -968,9 +968,10 @@ GitHub Releases    C/C++ SDK and CLI archives
 
 当前本地开发采用类似 SteamKit 的务实 schema 路线：精确锁定
 `SteamTracking/Protobufs` 的 CM/login/content-manifest 最小输入闭包，独立维护 Rust generator，
-并通过测试更新 generated Rust。现已具备调用方提供候选列表的有界异步连接故障转移，但这不
-等于已实现 Steam CM 地址发现或协议探测。正式发布法律审查仍未完成，但不阻塞本地开发；真实
-Steam CM/PICS/Depot Key/Manifest Code/Content Directory/CDN Token provider 仍未实现。
+并通过测试更新 generated Rust。账户 Session、PICS、Depot Key、Manifest、Content Directory、
+CDN 授权与下载/Range 数据面已由 `sc-content` 的 canonical session composition 组合；调用方仍需
+提供受信根、存储根与可选代理。正式发布法律审查、最新源码的完整跨平台构建以及真实账户设备
+验证仍未关闭，因此这些能力不能被解释为已发布平台支持。
 
 ### v0.5：WallHub 内容核心闭环
 

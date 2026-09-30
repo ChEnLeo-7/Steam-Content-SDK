@@ -390,14 +390,23 @@ pub struct SessionDownloadProvider {
     trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
     active: Arc<Mutex<ActiveDownloads>>,
-    /// Bounds blocking pipeline runs; queued tasks await asynchronously and consume no blocking-pool thread.
-    execution_slots: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Default)]
 struct ActiveDownloads {
     checkpoints: HashSet<PathBuf>,
     destinations: HashSet<String>,
+}
+
+/// The one process-wide async admission queue. It keeps queued tasks out of Tokio's blocking pool; the deeper
+/// download governor remains responsible for fetch and memory leases once an admitted writer starts.
+fn process_execution_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            sc_download::MAX_PROCESS_ACTIVE_TASKS,
+        ))
+    })
 }
 
 /// Durable paths one provider run owns exclusively.
@@ -441,9 +450,6 @@ impl SessionDownloadProvider {
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
             active: Arc::new(Mutex::new(ActiveDownloads::default())),
-            execution_slots: Arc::new(tokio::sync::Semaphore::new(
-                sc_download::MAX_PROCESS_ACTIVE_TASKS,
-            )),
         }
     }
 
@@ -642,7 +648,7 @@ impl DownloadProvider for SessionDownloadProvider {
                         outcome: DownloadOutcome::Paused,
                     });
                 }
-                match Arc::clone(&self.execution_slots).try_acquire_owned() {
+                match Arc::clone(process_execution_slots()).try_acquire_owned() {
                     Ok(slot) => break slot,
                     Err(tokio::sync::TryAcquireError::NoPermits) => {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
