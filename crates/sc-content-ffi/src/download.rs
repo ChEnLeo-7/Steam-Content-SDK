@@ -474,6 +474,18 @@ pub unsafe extern "C" fn sc_download_start(
             Err(status) => return status,
         };
         let handle = task.task_handle();
+        let _gate = match engine_entry.gate.lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                control.cancel();
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if engine_entry.closed.load(std::sync::atomic::Ordering::Acquire) {
+            control.cancel();
+            return ScStatus::Closed;
+        }
         let state = Mutex::new(DownloadState::new(content_request, task, control));
         match lock(tasks(), "task") {
             Ok(mut registry) => {

@@ -1801,7 +1801,9 @@ pub unsafe extern "C" fn sc_stream_release(stream: u64) -> ScStatus {
     catch_abi(|| match lock(streams(), "stream") {
         Ok(mut registry) => match registry.remove(&stream) {
             Some(entry) => {
-                if let Ok(mut state) = entry.state.lock() {
+                entry.cancelled.cancel();
+                entry.closed.store(true, Ordering::Release);
+                if let Ok(mut state) = entry.state.try_lock() {
                     state.closed = true;
                     state.cancelled = true;
                 }
@@ -2908,7 +2910,8 @@ mod tests {
     /// provider says so instead of answering with an empty report.
     #[test]
     fn workshop_capabilities_are_reported_or_refused() {
-        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -2943,7 +2946,8 @@ mod tests {
     /// exactly the two operations this release implements.
     #[test]
     fn workshop_mutations_are_validated_and_advertised() {
-        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -2994,7 +2998,8 @@ mod tests {
     /// that has no `RANGE_STREAM` capability learns that instead of receiving an unusable handle.
     #[test]
     fn a_stream_request_is_validated_and_gated_on_the_data_plane() {
-        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
@@ -3061,23 +3066,30 @@ mod tests {
 
     #[test]
     fn releasing_an_engine_removes_its_owned_streams() {
-        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
         let owner =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");
         let stream = next_handle().expect("stream token");
-        streams().lock().expect("stream registry").insert(
-            stream,
-            Arc::new(StreamEntry {
-                owner: Some(owner),
-                state: Mutex::new(StreamState {
-                    body: StreamBody::Preview { bytes: vec![1] },
-                    closed: false,
-                    cancelled: false,
-                }),
-                cancelled: sc_content::ContentStreamCancellation::default(),
-                closed: Arc::new(AtomicBool::new(false)),
-            }),
+        assert!(
+            streams()
+                .lock()
+                .expect("stream registry")
+                .insert(
+                    stream,
+                    Arc::new(StreamEntry {
+                        owner: Some(owner),
+                        state: Mutex::new(StreamState {
+                            body: StreamBody::Preview { bytes: vec![1] },
+                            closed: false,
+                            cancelled: false,
+                        }),
+                        cancelled: sc_content::ContentStreamCancellation::default(),
+                        closed: Arc::new(AtomicBool::new(false)),
+                    }),
+                )
+                .is_none()
         );
 
         assert_eq!(unsafe { sc_engine_release(owner) }, ScStatus::Ok);
@@ -3113,7 +3125,8 @@ mod tests {
 
     #[test]
     fn a_cdn_proxy_and_storage_root_are_validated_before_any_network_work() {
-        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default()).expect("engine");
+        let engine = ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
         let token =
             register_engine_for_test(engine, Arc::new(session::SlotPasswordProvider::new()))
                 .expect("registered");

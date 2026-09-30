@@ -507,6 +507,16 @@ pub unsafe extern "C" fn sc_session_create(engine: u64, out_session: *mut u64) -
             Ok(value) => value,
             Err(status) => return status,
         };
+        let _gate = match engine_entry.gate.lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if engine_entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
         let session_entry = Arc::new(SessionEntry {
             owner: engine,
             session,
