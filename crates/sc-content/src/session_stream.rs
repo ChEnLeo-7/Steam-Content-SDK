@@ -480,7 +480,10 @@ mod tests {
 
         assert!(source.fetch(&chunk).is_ok());
         cancellation.cancel();
-        assert!(matches!(source.fetch(&chunk), Err(DownloadError::Cancelled)));
+        assert!(matches!(
+            source.fetch(&chunk),
+            Err(DownloadError::Cancelled)
+        ));
         assert_eq!(fetches.load(AtomicOrdering::Relaxed), 1);
     }
 

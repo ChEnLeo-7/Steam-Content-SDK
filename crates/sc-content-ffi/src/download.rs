@@ -482,7 +482,10 @@ pub unsafe extern "C" fn sc_download_start(
                 return ScStatus::Internal;
             }
         };
-        if engine_entry.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if engine_entry
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             control.cancel();
             return ScStatus::Closed;
         }

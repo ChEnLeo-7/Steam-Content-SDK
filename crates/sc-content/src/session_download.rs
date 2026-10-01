@@ -174,8 +174,12 @@ impl SessionContentPlane {
         &self,
         content: ContentId,
     ) -> Result<Vec<ManifestFileSummary>, ContentError> {
-        crate::list_manifest_files(self.resolver.as_ref(), content, self.trust_roots_pem.as_slice())
-            .await
+        crate::list_manifest_files(
+            self.resolver.as_ref(),
+            content,
+            self.trust_roots_pem.as_slice(),
+        )
+        .await
     }
 
     /// Opens one cancellable range stream without exposing resolver, source, or trust composition.
@@ -316,7 +320,9 @@ pub async fn build_session_content_engine(
                 .await?
         }
         SessionEngineMode::Anonymous => {
-            options.with_anonymous_session_from_bootstrap(bootstrap).await?
+            options
+                .with_anonymous_session_from_bootstrap(bootstrap)
+                .await?
         }
     }
     .with_session_workshop_provider()
@@ -1843,11 +1849,10 @@ mod tests {
 
     #[tokio::test]
     async fn engine_builder_rejects_a_data_plane_without_a_session() {
-        let password: Arc<dyn AccountPasswordProvider> = Arc::new(
-            crate::InMemoryAccountPasswordProvider::new(sc_session::SecretText::new(
-                "unused".to_owned(),
-            )),
-        );
+        let password: Arc<dyn AccountPasswordProvider> =
+            Arc::new(crate::InMemoryAccountPasswordProvider::new(
+                sc_session::SecretText::new("unused".to_owned()),
+            ));
         let built = build_session_content_engine(SessionContentEngineConfig {
             event_capacity: 8,
             session: None,
@@ -1891,12 +1896,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
         let root = root();
-        let composed = compose_session_content_plane(
-            resolver,
-            root.clone(),
-            vec![1, 2, 3],
-            None,
-        );
+        let composed = compose_session_content_plane(resolver, root.clone(), vec![1, 2, 3], None);
 
         let (_options, plane) = composed.install_into(ContentEngineOptions::default());
         plane
