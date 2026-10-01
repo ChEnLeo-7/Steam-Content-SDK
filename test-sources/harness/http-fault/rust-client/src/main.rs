@@ -458,6 +458,7 @@ fn request_with_range(
             max_chunk_bytes: 1024,
         },
         range,
+        cancellation: None,
     }
 }
 

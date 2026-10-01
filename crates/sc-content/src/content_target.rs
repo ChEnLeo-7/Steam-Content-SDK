@@ -10,6 +10,7 @@
 //! client needs leave only through the crate-internal [`ContentTarget::into_parts`], so a host can only ever
 //! hold the target as a whole.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use sc_cdn::{CandidateAuthorization, CdnCandidate};
@@ -167,6 +168,7 @@ impl std::error::Error for ContentResolutionError {}
 pub struct ContentTarget {
     identity: ContentId,
     manifest: DepotManifest,
+    expected_file_sha1: BTreeMap<sc_types::RelativePath, [u8; 20]>,
     depot_key: [u8; 32],
     /// The code Steam issued for this exact manifest identity, which a CDN client's own validation needs
     /// even when it is only ever asked for chunks.
@@ -184,14 +186,39 @@ impl ContentTarget {
         candidates: Vec<CdnCandidate>,
         authorizations: Vec<CandidateAuthorization>,
     ) -> Self {
+        Self::new_with_file_sha1(
+            identity,
+            manifest,
+            BTreeMap::new(),
+            depot_key,
+            manifest_request_code,
+            candidates,
+            authorizations,
+        )
+    }
+
+    pub(crate) fn new_with_file_sha1(
+        identity: ContentId,
+        manifest: DepotManifest,
+        expected_file_sha1: BTreeMap<sc_types::RelativePath, [u8; 20]>,
+        depot_key: [u8; 32],
+        manifest_request_code: u64,
+        candidates: Vec<CdnCandidate>,
+        authorizations: Vec<CandidateAuthorization>,
+    ) -> Self {
         Self {
             identity,
             manifest,
+            expected_file_sha1,
             depot_key,
             manifest_request_code,
             candidates,
             authorizations,
         }
+    }
+
+    pub(crate) fn expected_file_sha1(&self) -> &BTreeMap<sc_types::RelativePath, [u8; 20]> {
+        &self.expected_file_sha1
     }
 
     /// The depot identity this target authorizes.

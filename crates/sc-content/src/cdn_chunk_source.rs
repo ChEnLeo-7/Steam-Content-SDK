@@ -2,7 +2,7 @@
 //! download engine that decodes what it fetches.
 
 use sc_cdn::{AuthorizationRefresher, CdnClient, CdnTelemetry, HttpClient, TrustProvider};
-use sc_download::{ChunkSource, DownloadError, SharedChunkSource};
+use sc_download::{ChunkFetch, ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::ManifestChunk;
 use std::sync::{Condvar, Mutex};
 
@@ -155,6 +155,12 @@ where
     /// The client goes back before the caller sees the result, which is what keeps a slow or failed chunk from
     /// holding a client while its error is being formatted or propagated.
     pub fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+        self.fetch_with_telemetry(chunk).map(|fetch| fetch.payload)
+    }
+
+    /// Fetches one chunk and converts the CDN client's per-operation attempt/failover counters into the
+    /// download engine's retry and duplicate-byte vocabulary.
+    pub fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
         let mut client = self.checkout()?;
         let candidates = client.access().candidates.len();
         let outcome = client
@@ -163,8 +169,20 @@ where
         // Draining the client's counters as it returns is what stops a reused client's cumulative totals from
         // being counted again on every later fetch.
         let telemetry = client.take_telemetry();
+        let retry_count = telemetry
+            .attempts
+            .saturating_sub(1)
+            .max(telemetry.failovers);
+        let received_bytes = telemetry.received_bytes;
         self.checkin(client, telemetry);
-        outcome
+        outcome.map(|payload| {
+            let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            ChunkFetch {
+                payload,
+                retry_count,
+                duplicate_bytes: received_bytes.saturating_sub(payload_bytes),
+            }
+        })
     }
 }
 
@@ -230,6 +248,10 @@ where
 {
     fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
         self.pool.fetch(chunk)
+    }
+
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.pool.fetch_with_telemetry(chunk)
     }
 }
 
@@ -328,8 +350,13 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        let payload = self.pool.fetch(chunk)?;
-        decode_payload(&payload, chunk, &self.depot_key)
+        self.fetch_with_telemetry(chunk).map(|fetch| fetch.payload)
+    }
+
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        let fetched = self.pool.fetch_with_telemetry(chunk)?;
+        let payload = decode_payload(&fetched.payload, chunk, &self.depot_key)?;
+        Ok(ChunkFetch { payload, ..fetched })
     }
 }
 

@@ -2597,6 +2597,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             Ok(value) => value,
             Err(error) => return Err(manifest_decode_failure(error.into())),
         };
+        let expected_file_sha1 = validated
+            .files()
+            .iter()
+            .filter_map(|file| {
+                file.sha_content()
+                    .copied()
+                    .map(|hash| (file.filename().clone(), hash))
+            })
+            .collect();
         let manifest = manifest_from_validated(&validated);
         // The data plane ran without the session locks, so the session could have changed under it. A session
         // that is no longer authenticated fails the resolution here instead of handing back a target
@@ -2609,9 +2618,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 manifest: None,
             });
         }
-        Ok(crate::ContentTarget::new(
+        Ok(crate::ContentTarget::new_with_file_sha1(
             crate::content_target::content_identity(app_id, depot_id, manifest_id),
             manifest,
+            expected_file_sha1,
             depot_key,
             request_code,
             candidates,

@@ -146,6 +146,7 @@ impl HttpClient for TlsHttpClient {
     type Body = InMemoryByteSource;
 
     fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
+        check_cancelled(request)?;
         let target = ParsedUrl::parse(&request.url)?;
         // Only an explicitly configured endpoint is used. Discovery is the host's job: an opaque profile is
         // resolved before a request reaches this client, and this client never reads the environment.
@@ -343,59 +344,121 @@ fn connect_connection(
     through_proxy: bool,
     address_override: Option<IpAddr>,
 ) -> Result<Connection, HttpError> {
-    let mut stream = connect_tcp(
+    check_cancelled(request)?;
+    let addresses = resolved_addresses(
         connect_host,
         connect_port,
-        connect_deadline,
         max_address_candidates,
         request.prefer_ipv4,
         address_override,
-        // The policy is about a *directory* name resolving into the local network, never about the operator's
-        // own proxy: a proxy is an endpoint the host configured deliberately and is often on the LAN or on
-        // loopback, so applying the policy to it refuses the one address the host knows works. It did: a
-        // gateway proxy at 192.168.2.1 was filtered as a non-public answer, the request failed as
-        // `DnsFailure`, and the device showed it as `transport failed: InvalidResponse` with no byte
-        // transferred. `address_override` is exempt for the same reason - it is the host's own input.
         request.must_be_public && !through_proxy,
     )?;
-    // The establishment read and write timeouts are set before the tunnel is written and the handshake is
-    // driven, so both are bounded by that same budget rather than by the socket's own default of no timeout.
-    let socket = stream.try_clone().map_err(|_| HttpError::Other)?;
-    set_write_timeout(&socket, establish_deadline)?;
-    set_read_timeout(
-        &socket,
-        establish_deadline,
-        total_deadline,
-        HttpError::ConnectTimeout,
-    )?;
-    // A TLS target behind a proxy needs a tunnel before any TLS record is written.
-    if through_proxy && target.tls {
-        open_proxy_tunnel(&stream, target, request, establish_deadline, total_deadline)?;
-    }
-    let transport = if target.tls {
-        let server_name = ServerName::try_from(target.host.clone())
-            .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
-        let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
-            .map_err(|error| HttpError::TlsFailure(classify_tls_error(&error)))?;
-        // Drive the handshake on the plain socket first, so a certificate, name, or protocol
-        // failure is placed at the TLS layer instead of surfacing later as a generic I/O error
-        // that a redacted reading cannot tell apart from a socket failure.
-        while connection.is_handshaking() {
-            connection
-                .complete_io(&mut stream)
-                .map_err(|error| HttpError::TlsFailure(classify_tls_io_error(&error)))?;
+    let establishment_deadline = connect_deadline.max(establish_deadline).min(total_deadline);
+    let mut last_error = HttpError::ConnectFailure;
+    for (index, address) in addresses.iter().copied().enumerate() {
+        check_cancelled(request)?;
+        let Some(remaining_budget) = remaining(establishment_deadline) else {
+            return Err(HttpError::ConnectTimeout);
+        };
+        // Give every remaining address a share of the one absolute establishment budget. A timed-out
+        // address therefore cannot consume the whole request and hide a working address behind it.
+        let remaining_candidates = addresses.len().saturating_sub(index).max(1);
+        let candidate_budget = remaining_budget
+            .checked_div(u32::try_from(remaining_candidates).unwrap_or(u32::MAX))
+            .unwrap_or(remaining_budget);
+        let candidate_deadline = Instant::now()
+            .checked_add(candidate_budget)
+            .unwrap_or(establishment_deadline)
+            .min(establishment_deadline);
+        let mut stream = match TcpStream::connect_timeout(&address, candidate_budget) {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                last_error = HttpError::ConnectTimeout;
+                continue;
+            }
+            Err(_) => {
+                last_error = HttpError::ConnectFailure;
+                continue;
+            }
+        };
+        if stream.set_nodelay(true).is_err() {
+            last_error = HttpError::Other;
+            continue;
         }
-        Transport::Tls(Box::new(StreamOwned::new(connection, stream)))
+        let socket = match stream.try_clone() {
+            Ok(socket) => socket,
+            Err(_) => {
+                last_error = HttpError::Other;
+                continue;
+            }
+        };
+        if let Err(error) = set_write_timeout(&socket, candidate_deadline) {
+            last_error = error;
+            continue;
+        }
+        if let Err(error) = set_read_timeout(
+            &socket,
+            candidate_deadline,
+            establishment_deadline,
+            HttpError::ConnectTimeout,
+        ) {
+            last_error = error;
+            continue;
+        }
+        if through_proxy && target.tls {
+            if let Err(error) = open_proxy_tunnel(
+                &stream,
+                target,
+                request,
+                candidate_deadline,
+                establishment_deadline,
+            ) {
+                if error == HttpError::Cancelled {
+                    return Err(error);
+                }
+                last_error = error;
+                continue;
+            }
+        }
+        let transport = if target.tls {
+            let server_name = ServerName::try_from(target.host.clone())
+                .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
+            let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
+                .map_err(|error| HttpError::TlsFailure(classify_tls_error(&error)))?;
+            let handshake: Result<(), HttpError> = (|| {
+                while connection.is_handshaking() {
+                    check_cancelled(request)?;
+                    if remaining(candidate_deadline).is_none() {
+                        return Err(HttpError::ConnectTimeout);
+                    }
+                    connection
+                        .complete_io(&mut stream)
+                        .map_err(|error| HttpError::TlsFailure(classify_tls_io_error(&error)))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = handshake {
+                if error == HttpError::Cancelled {
+                    return Err(error);
+                }
+                last_error = error;
+                continue;
+            }
+            Transport::Tls(Box::new(StreamOwned::new(connection, stream)))
+        } else {
+            Transport::Plain(stream)
+        };
+        return Ok(Connection {
+            key,
+            socket,
+            transport,
+        });
+    }
+    if remaining(establishment_deadline).is_none() {
+        Err(HttpError::ConnectTimeout)
     } else {
-        // A node that advertises plain HTTP only is reached without TLS. The candidate scheme and the
-        // receipt's plain_http_candidates both make that explicit rather than implicit.
-        Transport::Plain(stream)
-    };
-    Ok(Connection {
-        key,
-        socket,
-        transport,
-    })
+        Err(last_error)
+    }
 }
 
 /// Classifies a rustls handshake error into the reason a redacted reading needs.
@@ -483,10 +546,12 @@ fn exchange<S: Read + Write>(
 ) -> Result<(HttpResponse<InMemoryByteSource>, bool), HttpError> {
     // The write timeout is re-applied per request, so a reused connection is bounded by the deadline of
     // the request being sent rather than the one that originally opened the socket.
+    check_cancelled(request)?;
     set_write_timeout(socket, total_deadline)?;
     stream
         .write_all(wire_request.as_bytes())
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    check_cancelled(request)?;
     stream
         .flush()
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
@@ -496,6 +561,7 @@ fn exchange<S: Read + Write>(
         headers_deadline,
         total_deadline,
         max_wire_header_bytes,
+        request,
     )?;
     let parsed = parse_head(&head, request.body_limits.max_headers)?;
     let body = read_body(
@@ -640,12 +706,14 @@ fn open_proxy_tunnel(
         .flush()
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
     let mut reader = stream;
+    check_cancelled(request)?;
     let (head, _) = read_headers(
         &mut reader,
         stream,
         headers_deadline,
         total_deadline,
         u64::from(request.body_limits.max_header_value_bytes),
+        request,
     )?;
     let parsed = parse_head(&head, request.body_limits.max_headers)?;
     if !(200..300).contains(&parsed.status) {
@@ -698,18 +766,16 @@ fn build_request(
     Ok(output)
 }
 
-fn connect_tcp(
+fn resolved_addresses(
     host: &str,
     port: u16,
-    deadline: Instant,
     max_candidates: u32,
     prefer_ipv4: bool,
     address_override: Option<IpAddr>,
     must_be_public: bool,
-) -> Result<TcpStream, HttpError> {
-    // A diagnostic can pin one address, which is how the caller walks a name's addresses one at a time. A pin
-    // is the host's own input, so the address policy never applies to it.
-    let mut addresses: Vec<_> = match address_override {
+) -> Result<Vec<SocketAddr>, HttpError> {
+    // A diagnostic pin is the host's own input, so the public-address policy never applies to it.
+    let mut addresses = match address_override {
         Some(address) => vec![SocketAddr::new(address, port)],
         None => {
             let resolved: Vec<SocketAddr> = (host, port)
@@ -717,19 +783,11 @@ fn connect_tcp(
                 .map_err(|_| HttpError::DnsFailure)?
                 .collect();
             if must_be_public {
-                // A directory record is a public name, so an answer inside loopback, a private range, a
-                // link-local range, the unspecified address, or the multicast space is refused instead of
-                // connected to: a name that resolves into the local network must not reach it. Refusing every
-                // answer fails the request, which is the fail-closed answer the policy exists for.
                 let allowed: Vec<SocketAddr> = resolved
                     .into_iter()
                     .filter(|address| is_public_address(address.ip()))
                     .collect();
                 if allowed.is_empty() {
-                    // The name resolved and every answer is one the policy refuses, which is the fail-closed
-                    // answer the policy exists for. It is its own failure rather than `DnsFailure`, because
-                    // that word said the name did not resolve and made a policy refusal indistinguishable
-                    // from one in a redacted device reading.
                     return Err(HttpError::AddressPolicyRefused);
                 }
                 allowed
@@ -739,29 +797,53 @@ fn connect_tcp(
         }
     };
     if prefer_ipv4 {
-        // A name can resolve to both families, and an edge that refuses the request would otherwise decide
-        // its fate before the other family is ever tried.
         addresses.sort_by_key(|address| !address.is_ipv4());
     }
-    for (index, address) in addresses.into_iter().enumerate() {
-        if u32::try_from(index).map_err(|_| HttpError::Other)? >= max_candidates {
-            break;
-        }
-        let Some(timeout) = remaining(deadline) else {
+    addresses.truncate(usize::try_from(max_candidates).map_err(|_| HttpError::Other)?);
+    if addresses.is_empty() {
+        return Err(HttpError::ConnectFailure);
+    }
+    Ok(addresses)
+}
+
+fn connect_tcp(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    max_candidates: u32,
+    prefer_ipv4: bool,
+    address_override: Option<IpAddr>,
+    must_be_public: bool,
+) -> Result<TcpStream, HttpError> {
+    let addresses = resolved_addresses(
+        host,
+        port,
+        max_candidates,
+        prefer_ipv4,
+        address_override,
+        must_be_public,
+    )?;
+    let mut last_error = HttpError::ConnectFailure;
+    for (index, address) in addresses.iter().enumerate() {
+        let Some(budget) = remaining(deadline) else {
             return Err(HttpError::ConnectTimeout);
         };
-        match TcpStream::connect_timeout(&address, timeout) {
+        let candidates_left = addresses.len().saturating_sub(index).max(1);
+        let timeout = budget
+            .checked_div(u32::try_from(candidates_left).unwrap_or(u32::MAX))
+            .unwrap_or(budget);
+        match TcpStream::connect_timeout(address, timeout) {
             Ok(stream) => {
                 stream.set_nodelay(true).map_err(|_| HttpError::Other)?;
                 return Ok(stream);
             }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                return Err(HttpError::ConnectTimeout)
+                last_error = HttpError::ConnectTimeout;
             }
-            Err(_) => continue,
+            Err(_) => last_error = HttpError::ConnectFailure,
         }
     }
-    Err(HttpError::ConnectFailure)
+    Err(last_error)
 }
 
 /// Returns whether an address is one a public CDN record can legitimately resolve to.
@@ -792,6 +874,18 @@ fn is_public_address(address: IpAddr) -> bool {
                 // fc00::/7
                 || (segments[0] & 0xfe00) == 0xfc00)
         }
+    }
+}
+
+fn check_cancelled(request: &HttpRequest) -> Result<(), HttpError> {
+    if request
+        .cancellation
+        .as_ref()
+        .is_some_and(super::HttpCancellation::is_cancelled)
+    {
+        Err(HttpError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -850,10 +944,12 @@ fn read_headers(
     headers_deadline: Instant,
     total_deadline: Instant,
     limit: u64,
+    request: &HttpRequest,
 ) -> Result<(Vec<u8>, Vec<u8>), HttpError> {
     let mut received = Vec::new();
     let mut buffer = vec![0_u8; 1024];
     loop {
+        check_cancelled(request)?;
         set_read_timeout(
             socket,
             headers_deadline,
@@ -1025,6 +1121,7 @@ fn read_body(
     while declared_length
         .is_none_or(|length| u64::try_from(body.len()).unwrap_or(u64::MAX) < length)
     {
+        check_cancelled(request)?;
         let phase_deadline = if body.is_empty() {
             first_byte_deadline
         } else {
@@ -1101,6 +1198,7 @@ fn read_chunked_body(
         }
     }
     loop {
+        check_cancelled(request)?;
         let phase_deadline = if received == 0 {
             deadline(started, request.deadlines.first_byte)?.min(total_deadline)
         } else {
@@ -1403,6 +1501,7 @@ mod tests {
                 max_chunk_bytes: 128,
             },
             range,
+            cancellation: None,
         }
     }
 

@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
 
@@ -55,6 +55,48 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 /// that survives these attempts still ends the run as retryable, and the next run resumes from the durable
 /// prefix rather than from nothing.
 const TRANSIENT_FETCH_ATTEMPTS: u32 = 3;
+const TRANSIENT_BACKOFF_BASE_MS: u64 = 100;
+const TRANSIENT_BACKOFF_MAX_MS: u64 = 1_000;
+const TRANSIENT_BACKOFF_POLL_MS: u64 = 25;
+
+fn transient_backoff_ms(chunk: &ManifestChunk, attempt: u32) -> u64 {
+    let exponent = attempt.saturating_sub(2).min(3);
+    let base = TRANSIENT_BACKOFF_BASE_MS
+        .saturating_mul(1_u64 << exponent)
+        .min(TRANSIENT_BACKOFF_MAX_MS);
+    // Stable per-chunk jitter avoids synchronizing concurrent workers without requiring shared RNG state.
+    let jitter_ceiling = (base / 4).max(1);
+    let seed = chunk
+        .id
+        .as_bytes()
+        .iter()
+        .fold(u64::from(attempt), |value, byte| {
+            value.rotate_left(5) ^ u64::from(*byte)
+        });
+    base.saturating_add(seed % jitter_ceiling)
+        .min(TRANSIENT_BACKOFF_MAX_MS)
+}
+
+fn wait_for_retry(control: &TaskControl, delay_ms: u64) -> Result<(), DownloadError> {
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+    loop {
+        if control.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        if control.is_paused() {
+            return Err(DownloadError::Paused);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(TRANSIENT_BACKOFF_POLL_MS)),
+        );
+    }
+}
 
 /// A location within a manifest file.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -940,11 +982,26 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                         // a cancellation is returned as it is: repeating it would only waste the link.
                         attempt += 1;
                         telemetry.retry_count = checked_add(telemetry.retry_count, 1)?;
-                        if control.is_cancelled() {
-                            return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
-                        }
-                        if control.is_paused() {
-                            return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+                        let delay_ms = transient_backoff_ms(chunk, attempt);
+                        task.events
+                            .push(TaskEvent::RetryScheduled { attempt, delay_ms });
+                        match wait_for_retry(control, delay_ms) {
+                            Ok(()) => {}
+                            Err(DownloadError::Cancelled) => {
+                                return Ok(finish_control(
+                                    task,
+                                    telemetry,
+                                    DownloadOutcome::Cancelled,
+                                ));
+                            }
+                            Err(DownloadError::Paused) => {
+                                return Ok(finish_control(
+                                    task,
+                                    telemetry,
+                                    DownloadOutcome::Paused,
+                                ));
+                            }
+                            Err(error) => return Err(error),
                         }
                     }
                     Err(DownloadError::Cancelled) if control.is_paused() => {

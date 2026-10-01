@@ -17,6 +17,7 @@ use sc_runtime::EventBus;
 use sc_storage::FileStorage;
 use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
 use sc_types::{ChunkId, DepotManifest, ManifestChunk, ManifestFile, TaskProgress};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Everything one composed depot download needs, with no live provider inside it.
@@ -52,6 +53,8 @@ pub struct DepotDownloadRequest {
     /// key is separate from the chunk source on purpose - a source hands back what the CDN served, and the
     /// engine owns decrypting and decompressing it.
     pub decode_key: Option<[u8; 32]>,
+    /// Manifest-declared SHA-1 values, keyed by manifest-relative file path.
+    pub expected_file_sha1: BTreeMap<sc_types::RelativePath, [u8; 20]>,
 }
 
 impl DepotDownloadRequest {
@@ -72,6 +75,7 @@ impl DepotDownloadRequest {
             // run: a host opts in by naming a budget.
             chunk_concurrency: 0,
             decode_key: None,
+            expected_file_sha1: BTreeMap::new(),
         }
     }
 
@@ -90,6 +94,15 @@ impl DepotDownloadRequest {
     /// Sets the depot key the run decrypts fetched chunks with.
     pub const fn with_decode_key(mut self, key: [u8; 32]) -> Self {
         self.decode_key = Some(key);
+        self
+    }
+
+    /// Preserves manifest-declared file hashes for cached and final-file verification.
+    pub fn with_expected_file_sha1(
+        mut self,
+        expected: BTreeMap<sc_types::RelativePath, [u8; 20]>,
+    ) -> Self {
+        self.expected_file_sha1 = expected;
         self
     }
 }
@@ -135,11 +148,14 @@ pub fn download_depot<S: SharedChunkSource>(
 ) -> Result<DownloadResult, DownloadError> {
     let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
     let plan = DownloadPlan::new(request.manifest)?;
-    let download = match request.decode_key {
+    let mut download = match request.decode_key {
         Some(key) => DownloadRequest::new(plan, request.destination, request.checkpoint_path)?
             .with_decode_key(key),
         None => DownloadRequest::new(plan, request.destination, request.checkpoint_path)?,
     };
+    for (path, hash) in request.expected_file_sha1 {
+        download = download.with_file_sha1(path.as_str(), hash)?;
+    }
     let engine = DownloadEngine::new(storage, request.config);
     let result = if request.chunk_concurrency == 0 {
         // Zero asks for no prefetching at all, so the engine keeps its own serial order.

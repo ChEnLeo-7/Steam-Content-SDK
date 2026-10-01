@@ -19,6 +19,8 @@ pub use sc_transport::{RetryFailure, TimeoutPolicy};
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// An owned secret whose formatting implementations never expose its value.
 #[derive(Clone, Eq, PartialEq)]
@@ -658,6 +660,40 @@ pub trait TrustProvider {
     fn profile_id(&self) -> &str;
 }
 
+/// A clonable, cooperative cancellation signal for one or more HTTP requests.
+///
+/// Cancellation never weakens TLS verification or reuses a partly established connection. The concrete
+/// client observes the signal between bounded socket operations during establishment and response I/O.
+#[derive(Clone, Debug, Default)]
+pub struct HttpCancellation {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HttpCancellation {
+    /// Creates a signal in the active state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Calling this more than once is harmless.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for HttpCancellation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+impl Eq for HttpCancellation {}
+
 /// A complete request passed to the host HTTP implementation.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HttpRequest {
@@ -691,6 +727,8 @@ pub struct HttpRequest {
     pub body_limits: BodyLimits,
     /// Optional inclusive byte range for a chunk request.
     pub range: Option<ByteRange>,
+    /// Optional cooperative cancellation signal checked throughout transport establishment and I/O.
+    pub cancellation: Option<HttpCancellation>,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -704,6 +742,13 @@ impl fmt::Debug for HttpRequest {
             .field("deadlines", &self.deadlines)
             .field("body_limits", &self.body_limits)
             .field("range", &self.range)
+            .field(
+                "cancelled",
+                &self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(HttpCancellation::is_cancelled),
+            )
             .finish()
     }
 }
@@ -1054,11 +1099,12 @@ impl<H, T, A> CdnClient<H, T, A> {
         T: TrustProvider,
         A: AuthorizationRefresher,
     {
-        let mut refreshed = false;
+        // Authorization is candidate-bound, so each candidate owns one refresh allowance.
+        let mut refreshed = vec![false; self.candidates.len()];
         let mut attempted = vec![false; self.candidates.len()];
         let mut last_failure = None;
         loop {
-            let Some(index) = self.select_candidate(&attempted) else {
+            let Some(index) = self.select_candidate(&attempted, resource) else {
                 return Err(last_failure.unwrap_or(CdnError::NoCandidateAvailable));
             };
             attempted[index] = true;
@@ -1074,8 +1120,8 @@ impl<H, T, A> CdnClient<H, T, A> {
                         Some(self.candidates[index].candidate.id.clone());
                     return Ok(bytes);
                 }
-                Err(CdnError::Unauthorized { status, .. }) if !refreshed => {
-                    refreshed = true;
+                Err(CdnError::Unauthorized { status, .. }) if !refreshed[index] => {
+                    refreshed[index] = true;
                     self.telemetry.authorization_refreshes =
                         checked_add(self.telemetry.authorization_refreshes, 1)?;
                     let candidate_id = self.candidates[index].candidate.id.clone();
@@ -1157,22 +1203,34 @@ impl<H, T, A> CdnClient<H, T, A> {
             self.plaintext_excluded.insert(failed_host.clone());
         }
         for (other, state) in self.candidates.iter().enumerate() {
-            if !attempted[other] && state.candidate.host == failed_host {
+            if !attempted[other]
+                && state.candidate.scheme == CandidateScheme::Http
+                && state.candidate.host == failed_host
+            {
                 attempted[other] = true;
             }
         }
         Ok(())
     }
 
-    fn select_candidate(&self, attempted: &[bool]) -> Option<usize> {
+    fn select_candidate(&self, attempted: &[bool], resource: CdnRequest) -> Option<usize> {
         (0..self.candidates.len())
             .filter(|index| !attempted[*index])
             .filter(|index| {
                 let state = &self.candidates[*index];
-                // An authority that failed over HTTPS is only ever asked over HTTPS again, and if it has no
-                // HTTPS candidate left there is nothing left to ask: the fetch fails rather than downgrade.
-                !(state.candidate.scheme == CandidateScheme::Http
-                    && self.plaintext_excluded.contains(&state.candidate.host))
+                if state.candidate.scheme != CandidateScheme::Http {
+                    return true;
+                }
+                // Never put a manifest request code or candidate authorization onto plaintext transport.
+                // Public, tokenless chunk candidates remain representable for injected transports.
+                let authorized = self
+                    .access
+                    .authorization_for(&state.candidate.id)
+                    .and_then(CandidateAuthorization::authorization)
+                    .is_some();
+                !self.plaintext_excluded.contains(&state.candidate.host)
+                    && !matches!(resource, CdnRequest::Manifest)
+                    && !authorized
             })
             .min_by_key(|index| {
                 let state = &self.candidates[*index];
@@ -1253,6 +1311,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                 )?),
                 _ => None,
             },
+            cancellation: None,
         };
         let mut request = request;
         match self.config.auth_placement {
@@ -1316,7 +1375,10 @@ impl<H, T, A> CdnClient<H, T, A> {
             });
         }
         if let Some(range) = request.range {
-            if status != 206 || !valid_content_range(response.headers(), range) {
+            // Some CDN nodes ignore a whole-object range and return the complete chunk as 200. It is safe
+            // only because collection below still requires the exact expected chunk size. A 206 remains
+            // strict: its Content-Range must describe precisely the requested interval.
+            if status != 200 && (status != 206 || !valid_content_range(response.headers(), range)) {
                 return Err(CdnError::InvalidRangeResponse {
                     candidate: self.candidates[index].candidate.id.clone(),
                 });
@@ -1711,11 +1773,7 @@ impl CdnError {
                 clears(*failure)
                     || matches!(
                         stage,
-                        TransportStage::Dns
-                            | TransportStage::Tls
-                            | TransportStage::TlsTrust
-                            | TransportStage::TlsAlert
-                            | TransportStage::Other
+                        TransportStage::Dns | TransportStage::Tls | TransportStage::Other
                     )
             }
             // A redirect is not the service's answer about the content: the node is telling this client to
@@ -2414,8 +2472,6 @@ mod tests {
         for stage in [
             TransportStage::Dns,
             TransportStage::Tls,
-            TransportStage::TlsTrust,
-            TransportStage::TlsAlert,
             TransportStage::Other,
         ] {
             let error = CdnError::Transport {

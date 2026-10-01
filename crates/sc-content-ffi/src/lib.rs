@@ -652,6 +652,8 @@ struct StreamState {
 struct StreamEntry {
     owner: Option<u64>,
     state: Mutex<StreamState>,
+    /// Process-wide cache admission held only while this stream is open.
+    cache_permit: Mutex<Option<StreamCachePermit>>,
     /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
     ///
     /// The same core cancellation control is retained by the stream's chunk source, which is the only way a
@@ -685,8 +687,42 @@ pub struct ScStreamRequest {
 
 /// Default read-through cache for a host that does not size one.
 const DEFAULT_STREAM_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard ceiling for one stream cache, including explicit host requests.
+const MAX_STREAM_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Process-wide ceiling reserved by all open depot stream caches.
+const MAX_PROCESS_STREAM_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 /// Default per-chunk transport retry ceiling for a host that does not set one.
 const DEFAULT_STREAM_RETRY_LIMIT: u32 = 3;
+
+static RESERVED_STREAM_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct StreamCachePermit(u64);
+
+impl StreamCachePermit {
+    fn acquire(bytes: u64) -> Result<Self, ScStatus> {
+        if bytes > MAX_STREAM_CACHE_BYTES {
+            set_error("stream cache capacity exceeds the per-stream ceiling");
+            return Err(ScStatus::InvalidArgument);
+        }
+        RESERVED_STREAM_CACHE_BYTES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+                reserved
+                    .checked_add(bytes)
+                    .filter(|total| *total <= MAX_PROCESS_STREAM_CACHE_BYTES)
+            })
+            .map_err(|_| {
+                set_error("process-wide stream cache capacity is exhausted");
+                ScStatus::Internal
+            })?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for StreamCachePermit {
+    fn drop(&mut self) {
+        RESERVED_STREAM_CACHE_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<EngineEntry>>>> = OnceLock::new();
@@ -821,6 +857,8 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
             if stream.owner == Some(owner) {
                 stream.cancelled.cancel();
                 stream.closed.store(true, Ordering::Release);
+                // The permit stays owned by the entry until the last in-flight Arc is dropped; releasing
+                // admission while a read still retains the cache would undercount process memory.
                 false
             } else {
                 true
@@ -1533,6 +1571,7 @@ pub unsafe extern "C" fn sc_stream_preview_create(
                 closed: false,
                 cancelled: false,
             }),
+            cache_permit: Mutex::new(None),
             cancelled: sc_content::ContentStreamCancellation::default(),
             closed: Arc::new(AtomicBool::new(false)),
         });
@@ -1729,12 +1768,17 @@ pub unsafe extern "C" fn sc_stream_open(
             sc_types::DepotId::new(values.depot_id),
             sc_types::ManifestId::new(values.manifest_id),
         );
+        let cache_capacity_bytes = if values.cache_capacity_bytes == 0 {
+            DEFAULT_STREAM_CACHE_BYTES
+        } else {
+            values.cache_capacity_bytes
+        };
+        let cache_permit = match StreamCachePermit::acquire(cache_capacity_bytes) {
+            Ok(permit) => permit,
+            Err(status) => return status,
+        };
         let config = sc_content::RangeStreamConfig {
-            cache_capacity_bytes: if values.cache_capacity_bytes == 0 {
-                DEFAULT_STREAM_CACHE_BYTES
-            } else {
-                values.cache_capacity_bytes
-            },
+            cache_capacity_bytes,
         };
         // This stream's own cancellation flag, created before the open because the source that observes it is
         // built during the open: a cancel during a stalled read has to reach a fetch that is already running.
@@ -1789,6 +1833,7 @@ pub unsafe extern "C" fn sc_stream_open(
                 closed: false,
                 cancelled: false,
             }),
+            cache_permit: Mutex::new(Some(cache_permit)),
             cancelled: cancellation,
             closed: Arc::new(AtomicBool::new(false)),
         });
@@ -1815,6 +1860,7 @@ fn stream_mark(stream: u64, close: bool) -> ScStatus {
     entry.cancelled.cancel();
     if close {
         entry.closed.store(true, Ordering::Release);
+        // Keep admission until release removes the registry owner and all in-flight readers drop their Arcs.
     }
     if let Ok(mut state) = entry.state.try_lock() {
         if close {
@@ -1854,6 +1900,7 @@ pub unsafe extern "C" fn sc_stream_release(stream: u64) -> ScStatus {
             Some(entry) => {
                 entry.cancelled.cancel();
                 entry.closed.store(true, Ordering::Release);
+                // Permit release follows the entry's last Arc so concurrent reads remain fully accounted.
                 if let Ok(mut state) = entry.state.try_lock() {
                     state.closed = true;
                     state.cancelled = true;
@@ -3135,6 +3182,7 @@ mod tests {
                         closed: false,
                         cancelled: false,
                     }),
+                    cache_permit: Mutex::new(None),
                     cancelled: sc_content::ContentStreamCancellation::default(),
                     closed: Arc::new(AtomicBool::new(false)),
                 }),

@@ -590,6 +590,7 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let content = target.identity();
             let manifest = target.manifest().clone();
+            let expected_file_sha1 = target.expected_file_sha1().clone();
             // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
             // source is handed the encoded payload and nothing else.
             let depot_key = target.parts_ref().2;
@@ -619,6 +620,7 @@ impl DownloadProvider for SessionDownloadProvider {
             )
             .with_config(self.config)
             .with_decode_key(depot_key)
+            .with_expected_file_sha1(expected_file_sha1)
             .with_chunk_concurrency(request.chunk_concurrency);
             drop(target);
 
