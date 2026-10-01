@@ -31,9 +31,10 @@ High-rate progress remains coalesced; phase and terminal events remain lossless 
 
 Initial defaults are conservative SDK safety ceilings rather than product tuning promises:
 
-- process-wide active fetches are bounded;
-- per-task active fetches are bounded below the process ceiling;
-- estimated encoded plus decoded payload bytes are bounded process-wide;
+- up to eight provider-backed project pipelines may be admitted concurrently; an arriving ninth pipeline waits in the FIFO admission queue until one of those eight leaves;
+- process-wide active fetches remain bounded at twelve across all admitted and registered tasks;
+- per-task active fetches remain bounded at six, below the process ceiling;
+- estimated encoded plus decoded payload bytes remain bounded process-wide at 64 MiB;
 - a legal oversized chunk may run exclusively only when the coordinator has no other payload allocation, and remains subject to existing stage hard limits;
 - queued plans and descriptors do not reserve payload buffers.
 
@@ -47,7 +48,7 @@ A later slice may add durable command receipts and a single Android DownloadHost
 
 ## Consequences
 
-- Several downloads share bounded network and memory capacity.
+- Up to eight provider-backed downloads may execute their project pipelines concurrently while sharing bounded network and memory capacity; admission does not reserve fetch slots or payload bytes.
 - Requested per-task concurrency may not be fully allocated under contention.
 - Fairness may slightly reduce one task's peak throughput while peers are runnable.
 - A central coordinator becomes critical code and requires deterministic concurrency, cancellation, and high-water tests.

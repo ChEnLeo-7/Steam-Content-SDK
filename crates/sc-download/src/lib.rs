@@ -3048,6 +3048,41 @@ mod tests {
     }
 
     #[test]
+    fn eight_tasks_are_admitted_while_the_ninth_waits() {
+        let _serial = blocking_governor_test_guard();
+        assert_eq!(MAX_PROCESS_ACTIVE_TASKS, 8);
+        let active_control = TaskControl::default();
+        let mut permits: Vec<_> = (0..8)
+            .map(|_| TaskPermit::acquire(&active_control).unwrap())
+            .collect();
+        assert_eq!(
+            governor::snapshot().0,
+            8,
+            "the eighth task must be admitted"
+        );
+
+        std::thread::scope(|scope| {
+            let waiting_control = TaskControl::default();
+            let ninth = scope.spawn(|| TaskPermit::acquire(&waiting_control).unwrap());
+            for _ in 0..10_000 {
+                if governor::snapshot().1 == 1 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                governor::snapshot(),
+                (8, 1, 0, 0),
+                "the ninth task must wait without consuming fetch or byte capacity"
+            );
+            drop(permits.pop());
+            permits.push(ninth.join().unwrap());
+            assert_eq!(governor::snapshot().0, 8);
+            assert_eq!(governor::snapshot().1, 0);
+        });
+    }
+
+    #[test]
     fn pause_while_waiting_for_task_admission_stays_resumable() {
         let _serial = blocking_governor_test_guard();
         let active_control = TaskControl::default();
@@ -3071,7 +3106,9 @@ mod tests {
         let mut requests = Vec::new();
         let mut roots = Vec::new();
         let mut payloads = BTreeMap::new();
-        for base in [20_u8, 40, 60, 80] {
+        let task_count = MAX_PROCESS_ACTIVE_TASKS + 1;
+        for index in 0..task_count {
+            let base = u8::try_from((index + 1) * 20).unwrap();
             let root = root();
             let data = vec![base; 4];
             let manifest = DepotManifest::new(
@@ -3094,7 +3131,7 @@ mod tests {
             state: Mutex::new((0, 0, 0, 0, false)),
             changed: Condvar::new(),
         });
-        let controls: Vec<_> = (0..4).map(|_| TaskControl::default()).collect();
+        let controls: Vec<_> = (0..task_count).map(|_| TaskControl::default()).collect();
         let schedules: Vec<_> = requests
             .iter()
             .map(|request| request.plan.schedule(SchedulePolicy::default()).unwrap())
@@ -3102,7 +3139,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let mut active = Vec::new();
-            for index in 0..3 {
+            for index in 0..MAX_PROCESS_ACTIVE_TASKS {
                 let source = Arc::clone(&source);
                 let root = roots[index].clone();
                 let request = requests[index].clone();
@@ -3114,14 +3151,23 @@ mod tests {
                 }));
             }
             source.wait_for(|state| state.0 == MAX_PROCESS_ACTIVE_TASKS);
-            let source4 = Arc::clone(&source);
-            let root4 = roots[3].clone();
-            let request4 = requests[3].clone();
-            let control4 = controls[3].clone();
-            let schedule4 = schedules[3].clone();
+            let waiting_index = MAX_PROCESS_ACTIVE_TASKS;
+            let waiting_source = Arc::clone(&source);
+            let waiting_root = roots[waiting_index].clone();
+            let waiting_request = requests[waiting_index].clone();
+            let waiting_control = controls[waiting_index].clone();
+            let waiting_schedule = schedules[waiting_index].clone();
             let waiting = scope.spawn(move || {
-                DownloadEngine::new(FileStorage::new(root4).unwrap(), DownloadConfig::default())
-                    .run_concurrent(&request4, source4.as_ref(), &control4, &schedule4)
+                DownloadEngine::new(
+                    FileStorage::new(waiting_root).unwrap(),
+                    DownloadConfig::default(),
+                )
+                .run_concurrent(
+                    &waiting_request,
+                    waiting_source.as_ref(),
+                    &waiting_control,
+                    &waiting_schedule,
+                )
             });
             for _ in 0..10_000 {
                 if governor::snapshot().1 == 1 {
@@ -3130,7 +3176,7 @@ mod tests {
                 std::thread::yield_now();
             }
             assert_eq!(governor::snapshot().1, 1);
-            controls[3].cancel();
+            controls[waiting_index].cancel();
             assert!(matches!(
                 waiting.join().unwrap(),
                 Err(DownloadError::Cancelled)

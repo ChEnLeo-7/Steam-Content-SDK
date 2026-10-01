@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-pub(crate) const MAX_ACTIVE_TASKS: usize = 3;
+pub(crate) const MAX_ACTIVE_TASKS: usize = 8;
 pub(crate) const MAX_ACTIVE_FETCHES: usize = 12;
 pub(crate) const MAX_FETCHES_PER_TASK: usize = 6;
 pub(crate) const MAX_IN_FLIGHT_ESTIMATED_BYTES: u64 = 64 * 1024 * 1024;
