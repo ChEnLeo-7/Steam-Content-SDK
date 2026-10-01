@@ -16,7 +16,7 @@ pub use pem::{pem_certificates, PemError};
 use sc_download::{ChunkSource, DownloadError};
 use sc_transport::{BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass};
 pub use sc_transport::{RetryFailure, TimeoutPolicy};
-use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId};
+use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId, RetryDisposition};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1708,6 +1708,15 @@ pub enum CdnError {
 }
 
 impl CdnError {
+    /// Returns the typed retry contract for callers above candidate failover.
+    pub const fn retry_disposition(&self) -> RetryDisposition {
+        match self {
+            Self::Cancelled { .. } => RetryDisposition::Cancelled,
+            error if error.is_transient() => RetryDisposition::Retry,
+            _ => RetryDisposition::Permanent,
+        }
+    }
+
     fn retry_class(&self) -> Option<RetryClass> {
         match self {
             // A transport failure belongs to one candidate, so it always fails over to the next one.
@@ -1900,7 +1909,16 @@ where
 {
     fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
         self.fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(|error| DownloadError::Source(error.to_string()))
+            .map_err(download_error_from_cdn)
+    }
+}
+
+fn download_error_from_cdn(error: CdnError) -> DownloadError {
+    let summary = error.to_string();
+    match error.retry_disposition() {
+        RetryDisposition::Retry => DownloadError::Source(summary),
+        RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
+        RetryDisposition::Cancelled => DownloadError::Cancelled,
     }
 }
 
@@ -2854,9 +2872,9 @@ mod tests {
     }
 
     #[test]
-    fn a_non_partial_range_answer_on_one_candidate_does_not_stop_failover() {
-        // A 200 answer to a ranged chunk is `InvalidRangeResponse`, a `Permanent` class. It belongs to the
-        // candidate that answered, so a later candidate's matching 206 is still reached. Synthetic values.
+    fn an_exact_whole_chunk_answer_satisfies_a_range_request() {
+        // A CDN may ignore a whole-object range and answer 200. Exact length validation makes that answer
+        // equivalent to the requested chunk, so no candidate failover is needed. Synthetic values.
         let http = FakeClient::new([
             Ok((200, Some(3), vec![b"new".to_vec()])),
             Ok((206, Some(3), vec![b"raw".to_vec()])),
@@ -2878,11 +2896,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             client.fetch_chunk(ChunkId::from_bytes([9; 20]), 3).unwrap(),
-            b"raw"
+            b"new"
         );
-        assert_eq!(client.http.requests.len(), 2);
-        assert!(client.http.requests[1].url.contains("two.example"));
-        assert_eq!(client.telemetry.failovers, 1);
+        assert_eq!(client.http.requests.len(), 1);
+        assert!(client.http.requests[0].url.contains("one.example"));
+        assert_eq!(client.telemetry.failovers, 0);
     }
 
     #[test]
@@ -3202,7 +3220,8 @@ mod tests {
         )
         .unwrap();
         let error = ChunkSource::fetch(&mut client, &chunk).unwrap_err();
-        assert!(matches!(error, DownloadError::Source(_)));
+        assert!(matches!(error, DownloadError::SourcePermanent(_)));
+        assert_eq!(error.retry_disposition(), RetryDisposition::Permanent);
         assert!(!error.to_string().contains("initial-token"));
     }
 

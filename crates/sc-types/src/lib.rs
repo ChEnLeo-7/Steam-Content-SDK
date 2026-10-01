@@ -318,6 +318,17 @@ pub struct TaskId(u64);
 
 numeric_id_impl!(TaskId);
 
+/// Whether repeating a failed fetch can change its outcome.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RetryDisposition {
+    /// A bounded retry may clear the failure.
+    Retry,
+    /// Repeating the same operation cannot change the observed answer.
+    Permanent,
+    /// The caller requested cancellation; it must never be retried.
+    Cancelled,
+}
+
 /// Stable error families exposed to callers.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ErrorCode {

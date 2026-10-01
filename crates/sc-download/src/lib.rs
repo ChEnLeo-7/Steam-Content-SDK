@@ -20,8 +20,8 @@ use sc_storage::{
     StagingCleanupPolicy, StagingCleanupReport, StagingPreflight, StorageError, StorageProvider,
 };
 use sc_types::{
-    ChunkId, DepotManifest, ErrorCode, ManifestChunk, ManifestFile, RelativePath, SdkError,
-    TaskEvent, TaskId, TaskProgress, TaskState,
+    ChunkId, DepotManifest, ErrorCode, ManifestChunk, ManifestFile, RelativePath, RetryDisposition,
+    SdkError, TaskEvent, TaskId, TaskProgress, TaskState,
 };
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -975,7 +975,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                     Ok(fetched) => break fetched,
                     Err(error)
                         if attempt < TRANSIENT_FETCH_ATTEMPTS
-                            && matches!(error, DownloadError::Source(_)) =>
+                            && error.retry_disposition() == RetryDisposition::Retry =>
                     {
                         // A transient failure is the one class a fresh pass can change, and the retry is
                         // counted where a host reads retry traffic. A permanent failure, a decode failure, or
@@ -2075,6 +2075,12 @@ pub enum DownloadError {
     /// attempt. Splitting this out of [`Self::Source`] is what lets a retry decision tell the two apart without
     /// parsing the reason string.
     SourcePermanent(String),
+    /// Every CDN candidate rejected or exhausted its authorization.
+    ///
+    /// This remains distinct from other permanent source refusals so the async content owner can invalidate
+    /// its prepared target and re-resolve authorization exactly once without parsing diagnostic text or asking
+    /// a synchronous CDN callback to drive the async account session.
+    AuthorizationExhausted,
     MissingChunk(ChunkId),
     PlanInvalid(&'static str),
     ArithmeticOverflow,
@@ -2138,6 +2144,9 @@ impl fmt::Display for DownloadError {
             Self::SourcePermanent(reason) => {
                 write!(formatter, "chunk source refused the request: {reason}")
             }
+            Self::AuthorizationExhausted => {
+                formatter.write_str("chunk source authorization was exhausted")
+            }
             Self::PlanInvalid(reason) => write!(formatter, "invalid download plan: {reason}"),
             Self::ArithmeticOverflow => formatter.write_str("download arithmetic overflowed"),
             Self::ClockNotMonotonic => formatter.write_str("download clock is not monotonic"),
@@ -2191,6 +2200,17 @@ impl From<DepotError> for DownloadError {
 }
 
 impl DownloadError {
+    /// Returns the typed retry contract consumed by the engine.
+    ///
+    /// Source text remains diagnostic-only; retry policy never parses or matches it.
+    pub const fn retry_disposition(&self) -> RetryDisposition {
+        match self {
+            Self::Source(_) | Self::MissingChunk(_) => RetryDisposition::Retry,
+            Self::Cancelled | Self::Paused => RetryDisposition::Cancelled,
+            _ => RetryDisposition::Permanent,
+        }
+    }
+
     /// Maps the failure to the stable shared error family.
     pub fn code(&self) -> ErrorCode {
         match self {
@@ -2212,7 +2232,7 @@ impl DownloadError {
             // repeats gets its own family, because telling a host to retry in a second what the service has
             // already refused is advice it can only follow forever.
             Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
-            Self::SourcePermanent(_) => ErrorCode::CdnRefused,
+            Self::SourcePermanent(_) | Self::AuthorizationExhausted => ErrorCode::CdnRefused,
             Self::Cancelled | Self::Paused => ErrorCode::Cancelled,
         }
     }
@@ -2529,6 +2549,16 @@ mod tests {
         // A cancelled read is the host's own decision, so it must not be reported as a transport or content
         // failure: the family is what a host uses to tell "I stopped this" from "the network did".
         assert_eq!(DownloadError::Cancelled.code(), ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn exhausted_authorization_is_typed_without_exposing_material() {
+        let error = DownloadError::AuthorizationExhausted;
+        assert_eq!(error.code(), ErrorCode::CdnRefused);
+        assert_eq!(
+            error.to_string(),
+            "chunk source authorization was exhausted"
+        );
     }
 
     #[test]
@@ -3120,7 +3150,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let waiting_control = TaskControl::default();
-            let ninth = scope.spawn(|| TaskPermit::acquire(&waiting_control).unwrap());
+            let ninth = scope.spawn(move || TaskPermit::acquire(&waiting_control).unwrap());
             for _ in 0..10_000 {
                 if governor::snapshot().1 == 1 {
                     break;

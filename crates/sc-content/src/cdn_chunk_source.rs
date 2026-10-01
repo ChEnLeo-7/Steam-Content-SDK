@@ -3,20 +3,8 @@
 
 use sc_cdn::{AuthorizationRefresher, CdnClient, CdnTelemetry, HttpClient, TrustProvider};
 use sc_download::{ChunkFetch, ChunkSource, DownloadError, SharedChunkSource};
-use sc_types::ManifestChunk;
+use sc_types::{ManifestChunk, RetryDisposition};
 use std::sync::{Condvar, Mutex};
-
-/// How many CDN clients one shared source keeps alive at once.
-///
-/// This is a ceiling on *live* clients, not on concurrent fetches: a fetch that finds the budget spent waits for
-/// a client to come back rather than opening another. Clients are built only when a fetch cannot reuse an idle
-/// one, so the pool never opens more sockets than the host's own window has chunks in flight - the ceiling only
-/// decides at which point a host's request stops being honoured.
-///
-/// It is therefore set to the top of the range the Android host offers for "chunks per download" (12-48, see
-/// `safeChunkConcurrency` in the application): a smaller ceiling silently turned every setting above it into the
-/// same number, which is a promise the application's own copy could not keep.
-pub const MAX_LIVE_CLIENTS: usize = 48;
 
 /// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet, and hands
 /// it the client's ordinal so a builder can vary what that client starts with - the candidate order, above all,
@@ -37,7 +25,7 @@ struct PoolState<C> {
 /// One client behind one mutex made the engine's `chunk_concurrency` a no-op: every worker thread queued on the
 /// same lock, so an item moved one chunk at a time however many threads the host had started, and a single
 /// stalled TLS read stopped all of them. A pool keeps the per-client state that must not be duplicated - the
-/// candidate order learned from failovers, the plaintext exclusions - while letting up to [`MAX_LIVE_CLIENTS`]
+/// candidate order learned from failovers, the plaintext exclusions - while letting up to its injected budget
 /// fetches overlap, and an idle client is reused instead of rebuilt.
 ///
 /// Each client's telemetry is folded into the pool's total as the client comes back, so the counters still
@@ -56,13 +44,6 @@ impl<C> CdnClientPool<C> {
     /// Taking a built client rather than only a builder is what keeps a bad trust bundle or an unusable client
     /// configuration a failure at open time, where the caller can still report it, instead of a surprise on the
     /// first chunk.
-    pub fn new(
-        first: C,
-        builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
-    ) -> Self {
-        Self::with_budget(first, builder, MAX_LIVE_CLIENTS)
-    }
-
     /// Starts a pool with an explicit ceiling. A ceiling of zero is raised to one, because a pool that can never
     /// hand out a client would deadlock every fetch instead of failing one.
     pub fn with_budget(
@@ -190,6 +171,23 @@ fn pool_error(message: &str) -> DownloadError {
     DownloadError::SourcePermanent(message.to_owned())
 }
 
+/// The one internal payload seam shared by encoded download sources and decoded stream sources.
+/// Transport, pooling, and telemetry stay identical; only this post-fetch transformation varies.
+fn fetch_transformed<H, T, A>(
+    pool: &CdnClientPool<CdnClient<H, T, A>>,
+    chunk: &ManifestChunk,
+    transform: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DownloadError>,
+) -> Result<ChunkFetch, DownloadError>
+where
+    H: HttpClient,
+    T: TrustProvider,
+    A: AuthorizationRefresher,
+{
+    let fetched = pool.fetch_with_telemetry(chunk)?;
+    let payload = transform(fetched.payload)?;
+    Ok(ChunkFetch { payload, ..fetched })
+}
+
 /// Fetches chunks through CDN clients and hands the **encoded** payloads a download engine decodes.
 ///
 /// The download engine owns decoding - its `ChunkSource` contract is "a source of encoded payloads", and it
@@ -204,10 +202,12 @@ pub struct EncodedCdnSource<H, T, A> {
 
 impl<H, T, A> EncodedCdnSource<H, T, A> {
     /// Wraps a built client and the builder that replaces it when the pool needs another.
+    ///
+    /// The default follows the download governor's process-wide fetch window rather than maintaining an
+    /// unrelated transport constant. Session factories use [`Self::with_budget`] to inject the narrower
+    /// per-task window.
     pub fn new(first: CdnClient<H, T, A>, builder: CdnClientBuilder<H, T, A>) -> Self {
-        Self {
-            pool: CdnClientPool::new(first, builder),
-        }
+        Self::with_budget(first, builder, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
     }
 
     /// Wraps a built client with an explicit ceiling on live clients.
@@ -251,7 +251,7 @@ where
     }
 
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        self.pool.fetch_with_telemetry(chunk)
+        fetch_transformed(&self.pool, chunk, Ok)
     }
 }
 
@@ -264,10 +264,13 @@ where
 /// failure costing four full passes over the candidate set.
 fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
     let summary = describe_source_failure(&error, candidates);
-    if error.is_transient() {
-        DownloadError::Source(summary)
-    } else {
-        DownloadError::SourcePermanent(summary)
+    match error {
+        sc_cdn::CdnError::Unauthorized { .. } => DownloadError::AuthorizationExhausted,
+        error => match error.retry_disposition() {
+            RetryDisposition::Retry => DownloadError::Source(summary),
+            RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
+            RetryDisposition::Cancelled => DownloadError::Cancelled,
+        },
     }
 }
 
@@ -305,10 +308,12 @@ impl<H, T, A> DecodingCdnSource<H, T, A> {
         depot_key: [u8; 32],
         builder: CdnClientBuilder<H, T, A>,
     ) -> Self {
-        Self {
-            pool: CdnClientPool::new(first, builder),
+        Self::with_budget(
+            first,
             depot_key,
-        }
+            builder,
+            sc_download::MAX_PROCESS_CHUNK_CONCURRENCY,
+        )
     }
 
     /// Wraps a built client with an explicit ceiling on live clients.
@@ -354,9 +359,9 @@ where
     }
 
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        let fetched = self.pool.fetch_with_telemetry(chunk)?;
-        let payload = decode_payload(&fetched.payload, chunk, &self.depot_key)?;
-        Ok(ChunkFetch { payload, ..fetched })
+        fetch_transformed(&self.pool, chunk, |payload| {
+            decode_payload(&payload, chunk, &self.depot_key)
+        })
     }
 }
 
@@ -458,6 +463,18 @@ mod tests {
         let text = describe_source_failure(&unplaced, 1);
         assert!(text.contains("candidates=1"), "{text}");
         assert!(!text.contains("transport_dns"), "{text}");
+    }
+
+    #[test]
+    fn a_cancelled_cdn_fetch_keeps_the_cancelled_family() {
+        let error = source_failure(
+            sc_cdn::CdnError::Cancelled {
+                candidate: "cdn-0-https".to_owned(),
+            },
+            1,
+        );
+        assert!(matches!(error, DownloadError::Cancelled));
+        assert_eq!(error.retry_disposition(), RetryDisposition::Cancelled);
     }
 
     /// A payload that does not decode is a content failure, not a transport one: the family the FFI carries is

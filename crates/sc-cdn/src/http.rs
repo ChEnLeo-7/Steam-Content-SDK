@@ -406,13 +406,9 @@ fn connect_connection(
             continue;
         }
         if through_proxy && target.tls {
-            if let Err(error) = open_proxy_tunnel(
-                &stream,
-                target,
-                request,
-                candidate_deadline,
-                establishment_deadline,
-            ) {
+            if let Err(error) =
+                open_proxy_tunnel(&stream, target, request, candidate_deadline, total_deadline)
+            {
                 if error == HttpError::Cancelled {
                     return Err(error);
                 }
@@ -454,11 +450,9 @@ fn connect_connection(
             transport,
         });
     }
-    if remaining(establishment_deadline).is_none() {
-        Err(HttpError::ConnectTimeout)
-    } else {
-        Err(last_error)
-    }
+    // Preserve the layer that consumed the establishment budget. Collapsing a proxy-head or TLS
+    // timeout into ConnectTimeout hides the failing stage and makes retry diagnostics misleading.
+    Err(last_error)
 }
 
 /// Classifies a rustls handshake error into the reason a redacted reading needs.
@@ -806,6 +800,7 @@ fn resolved_addresses(
     Ok(addresses)
 }
 
+#[cfg(test)]
 fn connect_tcp(
     host: &str,
     port: u16,

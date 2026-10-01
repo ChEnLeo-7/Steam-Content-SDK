@@ -178,6 +178,7 @@ pub struct ContentTarget {
 }
 
 impl ContentTarget {
+    #[cfg(test)]
     pub(crate) fn new(
         identity: ContentId,
         manifest: DepotManifest,

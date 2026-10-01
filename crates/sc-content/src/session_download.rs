@@ -94,6 +94,18 @@ pub trait ContentChunkSourceFactory: Send + Sync {
         &self,
         target: &ContentTarget,
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError>;
+
+    /// Opens a source bounded by the execution window that will consume it.
+    ///
+    /// Existing factories remain source-compatible through the default; pooled transports override this so
+    /// their live-client budget cannot exceed either the per-task window or the process-wide fetch governor.
+    fn open_with_budget(
+        &self,
+        target: &ContentTarget,
+        _fetch_window: usize,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open(target)
+    }
 }
 
 /// Decides where one depot's files and journal live.
@@ -611,7 +623,15 @@ impl DownloadProvider for SessionDownloadProvider {
             };
             let checkpoint_path = self.layout.checkpoint_path(content);
             let lease = self.acquire(destination.clone(), checkpoint_path.clone())?;
-            let source = self.sources.open(&target)?;
+            let requested_window = usize::try_from(request.chunk_concurrency).unwrap_or(usize::MAX);
+            let effective_fetch_window = if requested_window == 0 {
+                1
+            } else {
+                requested_window.min(sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
+            };
+            let source = self
+                .sources
+                .open_with_budget(&target, effective_fetch_window)?;
             let depot_request = DepotDownloadRequest::new(
                 manifest,
                 self.layout.storage_root(content),
@@ -854,6 +874,15 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         &self,
         target: &ContentTarget,
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open_with_budget(target, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
+    }
+
+    fn open_with_budget(
+        &self,
+        target: &ContentTarget,
+        fetch_window: usize,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        let pool_budget = fetch_window.clamp(1, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY);
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
         let trust_roots = self.trust_roots_pem.clone();
@@ -934,11 +963,17 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         // decodes what it fetches, and a streaming reader needs the decoded bytes because the manifest's
         // checksum covers them.
         if self.decoding {
-            return Ok(Box::new(crate::cdn_chunk_source::DecodingCdnSource::new(
-                client, depot_key, builder,
-            )));
+            return Ok(Box::new(
+                crate::cdn_chunk_source::DecodingCdnSource::with_budget(
+                    client,
+                    depot_key,
+                    builder,
+                    pool_budget,
+                ),
+            ));
         }
-        let source = crate::cdn_chunk_source::EncodedCdnSource::new(client, builder);
+        let source =
+            crate::cdn_chunk_source::EncodedCdnSource::with_budget(client, builder, pool_budget);
         Ok(Box::new(source))
     }
 }

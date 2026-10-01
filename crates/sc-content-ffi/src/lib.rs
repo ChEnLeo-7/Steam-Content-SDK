@@ -653,7 +653,7 @@ struct StreamEntry {
     owner: Option<u64>,
     state: Mutex<StreamState>,
     /// Process-wide cache admission held only while this stream is open.
-    cache_permit: Mutex<Option<StreamCachePermit>>,
+    _cache_permit: Mutex<Option<StreamCachePermit>>,
     /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
     ///
     /// The same core cancellation control is retained by the stream's chunk source, which is the only way a
@@ -1571,7 +1571,7 @@ pub unsafe extern "C" fn sc_stream_preview_create(
                 closed: false,
                 cancelled: false,
             }),
-            cache_permit: Mutex::new(None),
+            _cache_permit: Mutex::new(None),
             cancelled: sc_content::ContentStreamCancellation::default(),
             closed: Arc::new(AtomicBool::new(false)),
         });
@@ -1833,7 +1833,7 @@ pub unsafe extern "C" fn sc_stream_open(
                 closed: false,
                 cancelled: false,
             }),
-            cache_permit: Mutex::new(Some(cache_permit)),
+            _cache_permit: Mutex::new(Some(cache_permit)),
             cancelled: cancellation,
             closed: Arc::new(AtomicBool::new(false)),
         });
@@ -3182,7 +3182,7 @@ mod tests {
                         closed: false,
                         cancelled: false,
                     }),
-                    cache_permit: Mutex::new(None),
+                    _cache_permit: Mutex::new(None),
                     cancelled: sc_content::ContentStreamCancellation::default(),
                     closed: Arc::new(AtomicBool::new(false)),
                 }),
