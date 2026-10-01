@@ -81,6 +81,10 @@ impl CachedResolver {
 }
 
 impl ContentResolver for CachedResolver {
+    fn invalidate(&self, content: ContentId) {
+        CachedResolver::invalidate(self, content);
+    }
+
     fn resolve<'a>(
         &'a self,
         content: ContentId,

@@ -42,6 +42,12 @@ pub trait ContentResolver: Send + Sync {
         content: ContentId,
         trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>;
+
+    /// Forgets prepared authorization for one identity after the data plane proves it unusable.
+    ///
+    /// Resolvers without a cache need no action. A caching adapter overrides this so the host's bounded
+    /// task retry reaches the asynchronous session instead of replaying an exhausted target.
+    fn invalidate(&self, _content: ContentId) {}
 }
 
 /// The App, depot, and manifest identity a content request asks the session to authorize.
@@ -782,6 +788,16 @@ impl DownloadProvider for SessionDownloadProvider {
                     publish(&events, TaskEvent::PhaseChanged { state });
                     Ok(result)
                 }
+                Ok(Err(sc_download::DownloadError::AuthorizationExhausted)) => {
+                    // The synchronous CDN client cannot safely drive the asynchronous account session. Retire
+                    // the prepared target here instead: the host's bounded task retry resumes from the durable
+                    // checkpoint and the next resolve obtains fresh candidate-bound authorization.
+                    self.resolver.invalidate(content);
+                    Err(SdkError::new(
+                        ErrorCode::CdnUnavailable,
+                        "CDN authorization was exhausted; prepared content access was invalidated",
+                    ))
+                }
                 Ok(Err(error)) => {
                     // The pipeline already classified the failure - a storage, source, or decode family -
                     // so its own `sdk_error` is what travels to the manager, which publishes the terminal event.
@@ -1218,6 +1234,26 @@ mod tests {
         }
     }
 
+    struct InvalidatingResolver {
+        target: Arc<ContentTarget>,
+        invalidations: Arc<AtomicUsize>,
+    }
+
+    impl ContentResolver for InvalidatingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+            let target = Arc::clone(&self.target);
+            Box::pin(async move { Ok(target) })
+        }
+
+        fn invalidate(&self, _content: ContentId) {
+            self.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     struct PerContentResolver {
         targets: HashMap<ContentId, Arc<ContentTarget>>,
     }
@@ -1265,6 +1301,7 @@ mod tests {
     enum Failing {
         Corrupted,
         Source,
+        Authorization,
     }
 
     impl Failing {
@@ -1275,6 +1312,7 @@ mod tests {
                     actual: 2,
                 }),
                 Self::Source => DownloadError::MissingChunk(ChunkId::from_bytes([9; 20])),
+                Self::Authorization => DownloadError::AuthorizationExhausted,
             }
         }
     }
@@ -1883,6 +1921,43 @@ mod tests {
                 "the pipeline classification must survive the provider: {failure}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn exhausted_authorization_invalidates_the_prepared_target_for_host_retry() {
+        let root = root();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let identity = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let provider = SessionDownloadProvider::new(
+            Arc::new(InvalidatingResolver {
+                target: Arc::new(target(&[payload(1, b"one chunk")])),
+                invalidations: Arc::clone(&invalidations),
+            }),
+            Arc::new(FailingFactory {
+                error: Failing::Authorization,
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+
+        let failure = provider
+            .start(
+                DownloadRequest::new(identity),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                EventBus::new(32).expect("bus"),
+            )
+            .await
+            .expect_err("exhausted authorization must ask the host to retry");
+
+        assert_eq!(failure.code, ErrorCode::CdnUnavailable);
+        assert!(failure.retry.is_automatic());
+        assert_eq!(invalidations.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
