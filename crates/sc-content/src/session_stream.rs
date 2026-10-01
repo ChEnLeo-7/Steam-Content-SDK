@@ -150,6 +150,12 @@ impl ContentStreamError {
     }
 }
 
+/// Retry and cancellation policy for one session-backed range stream.
+pub struct ContentStreamControl {
+    pub retry_limit: u32,
+    pub cancellation: ContentStreamCancellation,
+}
+
 /// Opens a range stream whose source checks [ContentStreamCancellation] before every fetch and retry.
 pub async fn open_cancellable_content_range_stream(
     resolver: &dyn ContentResolver,
@@ -158,9 +164,12 @@ pub async fn open_cancellable_content_range_stream(
     file_path: &str,
     trust_roots_pem: &[u8],
     config: RangeStreamConfig,
-    retry_limit: u32,
-    cancellation: ContentStreamCancellation,
+    control: ContentStreamControl,
 ) -> Result<ContentRangeStream, ContentError> {
+    let ContentStreamControl {
+        retry_limit,
+        cancellation,
+    } = control;
     let sources = CancellableSourceFactory {
         inner: sources,
         cancellation,

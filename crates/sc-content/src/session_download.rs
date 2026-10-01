@@ -198,8 +198,10 @@ impl SessionContentPlane {
             file_path,
             self.trust_roots_pem.as_slice(),
             config,
-            retry_limit,
-            cancellation,
+            crate::session_stream::ContentStreamControl {
+                retry_limit,
+                cancellation,
+            },
         )
         .await
     }
