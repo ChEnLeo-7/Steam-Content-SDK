@@ -112,6 +112,16 @@ pub trait ContentChunkSourceFactory: Send + Sync {
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
         self.open(target)
     }
+
+    /// Opens a source whose active transport observes the run's cancellation signal.
+    fn open_with_transport(
+        &self,
+        target: &ContentTarget,
+        fetch_window: usize,
+        _cancellation: sc_cdn::HttpCancellation,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open_with_budget(target, fetch_window)
+    }
 }
 
 /// Decides where one depot's files and journal live.
@@ -635,9 +645,15 @@ impl DownloadProvider for SessionDownloadProvider {
             } else {
                 requested_window.min(sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
             };
-            let source = self
-                .sources
-                .open_with_budget(&target, effective_fetch_window)?;
+            // A host-held control lets the same task be paused and resumed; the transport signal also stops
+            // in-flight socket/TLS/body work instead of waiting for all network deadlines.
+            let control = request.control.clone().unwrap_or_default();
+            let transport_cancellation = sc_cdn::HttpCancellation::new();
+            let source = self.sources.open_with_transport(
+                &target,
+                effective_fetch_window,
+                transport_cancellation.clone(),
+            )?;
             let depot_request = DepotDownloadRequest::new(
                 manifest,
                 self.layout.storage_root(content),
@@ -651,14 +667,25 @@ impl DownloadProvider for SessionDownloadProvider {
             drop(target);
 
             let source = crate::session_stream::SharedOpenedSource::new(source);
-            // A host-held control lets the same task be paused and resumed; without one the provider still owns
-            // the cancellation bridge below.
-            let control = request.control.clone().unwrap_or_default();
             let watcher_control = control.clone();
             let watcher_cancellation = cancellation.clone();
+            let watcher_transport = transport_cancellation.clone();
             let watcher = tokio::spawn(async move {
-                watcher_cancellation.cancelled().await;
-                watcher_control.cancel();
+                loop {
+                    tokio::select! {
+                        _ = watcher_cancellation.cancelled() => {
+                            watcher_transport.cancel();
+                            watcher_control.cancel();
+                            break;
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                            if watcher_control.is_cancelled() || watcher_control.is_paused() {
+                                watcher_transport.cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
             });
 
             // Admission happens on the async side so queued downloads do not consume Tokio blocking threads.
@@ -898,6 +925,15 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         target: &ContentTarget,
         fetch_window: usize,
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open_with_transport(target, fetch_window, sc_cdn::HttpCancellation::new())
+    }
+
+    fn open_with_transport(
+        &self,
+        target: &ContentTarget,
+        fetch_window: usize,
+        cancellation: sc_cdn::HttpCancellation,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
         let pool_budget = fetch_window.clamp(1, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY);
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
@@ -928,6 +964,7 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             auth_placement: sc_cdn::AuthPlacement::Query,
             omit_connection_close: true,
             prefer_ipv4: true,
+            cancellation: Some(cancellation),
             ..sc_cdn::CdnConfig::default()
         };
         let client = sc_cdn::CdnClient::new(

@@ -13,7 +13,7 @@
 use crate::single_flight::BoundedSingleFlight;
 use crate::{ContentId, ContentResolutionError, ContentResolver, ContentTarget};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// How many identities one resolver keeps the material for.
@@ -36,7 +36,8 @@ pub const RESOLUTION_CACHE_WINDOW: Duration = Duration::from_secs(300);
 pub struct CachedResolver {
     inner: Arc<dyn ContentResolver>,
     entries: BoundedSingleFlight<ContentId, ContentTarget, ContentResolutionError>,
-    generation: AtomicU64,
+    key_epochs: Mutex<Vec<(ContentId, Weak<AtomicU64>)>>,
+    clear_epoch: AtomicU64,
 }
 
 impl CachedResolver {
@@ -53,7 +54,8 @@ impl CachedResolver {
         Self {
             inner,
             entries: BoundedSingleFlight::new(window, capacity),
-            generation: AtomicU64::new(0),
+            key_epochs: Mutex::new(Vec::new()),
+            clear_epoch: AtomicU64::new(0),
         }
     }
 
@@ -67,15 +69,35 @@ impl CachedResolver {
         self.len() == 0
     }
 
+    fn key_epoch(&self, content: ContentId) -> Arc<AtomicU64> {
+        let mut epochs = self
+            .key_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        epochs.retain(|(_, epoch)| epoch.strong_count() > 0);
+        if let Some((_, epoch)) = epochs.iter().find(|(key, _)| *key == content) {
+            if let Some(epoch) = epoch.upgrade() {
+                return epoch;
+            }
+        }
+        let epoch = Arc::new(AtomicU64::new(0));
+        epochs.push((content, Arc::downgrade(&epoch)));
+        epoch
+    }
+
     /// Drops one identity's prepared target so its next request reauthorizes it.
     pub fn invalidate(&self, content: ContentId) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.key_epoch(content).fetch_add(1, Ordering::AcqRel);
         self.entries.invalidate(content);
     }
 
     /// Drops every prepared target and fences in-flight producers from an earlier account generation.
     pub fn clear(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.key_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.entries.clear();
     }
 }
@@ -91,7 +113,9 @@ impl ContentResolver for CachedResolver {
         trust_roots_pem: &'a [u8],
     ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
         let inner = Arc::clone(&self.inner);
-        let generation = self.generation.load(Ordering::Acquire);
+        let key_epoch = self.key_epoch(content);
+        let key_generation = key_epoch.load(Ordering::Acquire);
+        let clear_generation = self.clear_epoch.load(Ordering::Acquire);
         Box::pin(async move {
             let target = self
                 .entries
@@ -99,7 +123,9 @@ impl ContentResolver for CachedResolver {
                     inner.resolve(content, trust_roots_pem).await
                 })
                 .await?;
-            if self.generation.load(Ordering::Acquire) != generation {
+            if self.clear_epoch.load(Ordering::Acquire) != clear_generation
+                || key_epoch.load(Ordering::Acquire) != key_generation
+            {
                 return Err(ContentResolutionError {
                     stage: crate::ContentResolutionStage::SessionUnavailable,
                     result: None,
@@ -337,6 +363,19 @@ mod tests {
         block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves");
         resolver.invalidate(identity(431_961));
         block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves again");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn invalidating_one_identity_does_not_evict_or_fence_another() {
+        let inner = Arc::new(CountingResolver::new());
+        let resolver = CachedResolver::new(Arc::clone(&inner) as Arc<dyn ContentResolver>);
+        block_on(resolver.resolve(identity(1), b"roots")).expect("first resolves");
+        block_on(resolver.resolve(identity(2), b"roots")).expect("second resolves");
+
+        resolver.invalidate(identity(1));
+
+        block_on(resolver.resolve(identity(2), b"roots")).expect("unrelated identity stays valid");
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 

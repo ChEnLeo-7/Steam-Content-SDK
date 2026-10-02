@@ -944,6 +944,8 @@ pub struct CdnConfig {
     pub prefer_ipv4: bool,
     /// Diagnostic only: pins the request to one address. Shipped defaults leave this unset.
     pub address_override: Option<IpAddr>,
+    /// Optional run-scoped cooperative cancellation shared by operational requests.
+    pub cancellation: Option<HttpCancellation>,
 }
 
 impl Default for CdnConfig {
@@ -968,6 +970,7 @@ impl Default for CdnConfig {
             user_agent_override: None,
             prefer_ipv4: false,
             address_override: None,
+            cancellation: None,
         }
     }
 }
@@ -1311,7 +1314,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                 )?),
                 _ => None,
             },
-            cancellation: None,
+            cancellation: self.config.cancellation.clone(),
         };
         let mut request = request;
         match self.config.auth_placement {
@@ -2077,6 +2080,7 @@ mod tests {
             user_agent_override: None,
             prefer_ipv4: false,
             address_override: None,
+            cancellation: None,
         }
     }
 

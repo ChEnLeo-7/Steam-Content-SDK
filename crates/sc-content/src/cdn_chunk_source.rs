@@ -4,6 +4,7 @@
 use sc_cdn::{AuthorizationRefresher, CdnClient, CdnTelemetry, HttpClient, TrustProvider};
 use sc_download::{ChunkFetch, ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::{ManifestChunk, RetryDisposition};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet, and hands
@@ -35,6 +36,7 @@ pub struct CdnClientPool<C> {
     state: Mutex<PoolState<C>>,
     ready: Condvar,
     telemetry: Mutex<CdnTelemetry>,
+    authorization_exhausted: AtomicBool,
     budget: usize,
 }
 
@@ -59,6 +61,7 @@ impl<C> CdnClientPool<C> {
             }),
             ready: Condvar::new(),
             telemetry: Mutex::new(CdnTelemetry::default()),
+            authorization_exhausted: AtomicBool::new(false),
             budget: budget.max(1),
         }
     }
@@ -79,11 +82,17 @@ impl<C> CdnClientPool<C> {
     /// sockets. It is bounded by the pool's own budget, so it cannot outlast the fetch that will release a
     /// client by more than one client's own timeouts.
     fn checkout(&self) -> Result<C, DownloadError> {
+        if self.authorization_exhausted.load(Ordering::Acquire) {
+            return Err(DownloadError::AuthorizationExhausted);
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| pool_error("chunk source pool lock is poisoned"))?;
         loop {
+            if self.authorization_exhausted.load(Ordering::Acquire) {
+                return Err(DownloadError::AuthorizationExhausted);
+            }
             if let Some(client) = state.idle.pop() {
                 return Ok(client);
             }
@@ -155,6 +164,10 @@ where
             .saturating_sub(1)
             .max(telemetry.failovers);
         let received_bytes = telemetry.received_bytes;
+        if matches!(&outcome, Err(DownloadError::AuthorizationExhausted)) {
+            self.authorization_exhausted.store(true, Ordering::Release);
+            self.ready.notify_all();
+        }
         self.checkin(client, telemetry);
         outcome.map(|payload| {
             let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);

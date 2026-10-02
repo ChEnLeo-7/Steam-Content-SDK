@@ -2426,6 +2426,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // is fetched and decoded. Holding it across that phase is what left the connection idle until the peer
         // closed it, as the diagnostics probe below records for the same reason.
         let mut authorized = Vec::new();
+        let mut first_candidate_auth_failure = None;
         for index in indices {
             let server = &servers[index];
             let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
@@ -2440,16 +2441,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             {
                 Ok(value) => value,
                 Err(error) => {
+                    let candidate_specific = is_candidate_cdn_auth_failure(&error);
+                    let mapped =
+                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                    if candidate_specific {
+                        first_candidate_auth_failure.get_or_insert(mapped.result);
+                        continue;
+                    }
                     return Err(Failure {
                         stage: Stage::ContentServers,
-                        result: map_content_probe_error(
-                            AccountContentProbeStage::PicsAccessToken,
-                            error,
-                        )
-                        .result,
+                        result: mapped.result,
                         cdn: None,
                         manifest: None,
-                    })
+                    });
                 }
             };
             let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
@@ -2494,7 +2498,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 filter_fallback.or_else(|| servers.is_empty().then_some("no_eligible_candidate"));
             return Err(Failure {
                 stage: Stage::ContentServers,
-                result: None,
+                result: first_candidate_auth_failure.flatten(),
                 cdn: kind.map(|kind| CdnFailure {
                     kind,
                     http_status: None,
@@ -3860,7 +3864,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    if attempt >= max_attempts || !is_transport_auth_failure(&error) {
+                    if attempt >= max_attempts || !is_retryable_token_logon_failure(&error) {
                         return Err(error);
                     }
                     // The bookkeeping failure is not the attempt's outcome: the retry is still the right
@@ -4151,11 +4155,30 @@ fn authentication_failure(
     }
 }
 
-/// Returns whether an authentication failure is an interrupted connection rather than a refused credential.
-fn is_transport_auth_failure(error: &SessionError) -> bool {
+/// Returns whether a token logon should move to another CM candidate.
+///
+/// Transport interruption and Steam's explicit `TryAnotherCM` result are candidate failures. Other remote
+/// results are credential answers and remain terminal so a refused token is never retried as if it were a bad
+/// route.
+fn is_retryable_token_logon_failure(error: &SessionError) -> bool {
     matches!(
         error,
         SessionError::AuthenticationFailure { cause, .. } if cause.is_transport()
+    ) || matches!(
+        error,
+        SessionError::AuthenticationFailure {
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(48),
+            ..
+        }
+    )
+}
+
+/// A CDN authorization answer tied to one requested host must not discard later directory candidates.
+fn is_candidate_cdn_auth_failure(error: &AsyncCmClientError) -> bool {
+    matches!(
+        error,
+        AsyncCmClientError::ServiceMethodFailed { .. } | AsyncCmClientError::InvalidCdnAuthToken
     )
 }
 
@@ -6748,6 +6771,36 @@ mod tests {
             without_identity.persistence,
             Some(SessionPersistence::Persistent as i32)
         );
+    }
+
+    #[test]
+    fn only_candidate_scoped_cdn_authorization_failures_skip_to_the_next_server() {
+        assert!(is_candidate_cdn_auth_failure(
+            &AsyncCmClientError::InvalidCdnAuthToken,
+        ));
+        assert!(is_candidate_cdn_auth_failure(
+            &AsyncCmClientError::ServiceMethodFailed { result: Some(5) },
+        ));
+        assert!(!is_candidate_cdn_auth_failure(
+            &AsyncCmClientError::ClientLoggedOff { result: Some(6) },
+        ));
+    }
+
+    #[test]
+    fn try_another_cm_is_retryable_but_a_refused_token_is_terminal() {
+        let retryable = SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(48),
+        };
+        let refused = SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(5),
+        };
+
+        assert!(is_retryable_token_logon_failure(&retryable));
+        assert!(!is_retryable_token_logon_failure(&refused));
     }
 
     #[test]
