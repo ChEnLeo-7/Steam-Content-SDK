@@ -800,8 +800,14 @@ impl DownloadTaskSnapshot {
             TaskEvent::PhaseChanged { state } => self.state = state,
             TaskEvent::AuthenticationRequired => self.state = TaskState::Authenticating,
             TaskEvent::ChunkProgress { progress, .. } => {
+                let live_network_bytes = self.progress.network_bytes;
                 self.progress = bounded_task_progress(progress);
-                self.first_content_received |= progress.network_bytes > 0;
+                self.progress.network_bytes = self.progress.network_bytes.max(live_network_bytes);
+                self.first_content_received |= self.progress.network_bytes > 0;
+            }
+            TaskEvent::NetworkProgress { network_bytes } => {
+                self.progress.network_bytes = self.progress.network_bytes.max(network_bytes);
+                self.first_content_received |= network_bytes > 0;
             }
             TaskEvent::ThroughputUpdated {
                 network_bytes_per_second,
@@ -2630,6 +2636,9 @@ mod tests {
                     })
                     .unwrap();
                 events
+                    .publish(TaskEvent::NetworkProgress { network_bytes: 96 })
+                    .unwrap();
+                events
                     .publish(TaskEvent::ChunkProgress {
                         chunk_id: sc_types::ChunkId::from_bytes([7; 20]),
                         progress: TaskProgress {
@@ -2989,11 +2998,6 @@ mod tests {
         }
     }
 
-    /// A session whose only operational read is the Workshop product-info seam.
-    ///
-    /// It exists so the engine-level resolution can be driven to success and to each failure without a live
-    /// session, and it keeps the guard the real provider keeps: a session that is not authenticated answers
-    /// with the state it is in rather than reaching the product info.
     struct WorkshopFactsSessionProvider {
         state: SessionState,
         facts: WorkshopDepotFacts,
@@ -5318,7 +5322,7 @@ mod tests {
             let visible = task.snapshot().unwrap();
             assert!(visible.revision > initial.revision);
             assert_eq!(visible.state, sc_types::TaskState::Downloading);
-            assert_eq!(visible.progress.network_bytes, 80);
+            assert_eq!(visible.progress.network_bytes, 96);
             assert_eq!(visible.progress.decoded_bytes, 100);
             assert_eq!(visible.progress.written_bytes, 100);
             assert_eq!(visible.progress.committed_bytes, 100);

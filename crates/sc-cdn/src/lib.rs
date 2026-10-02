@@ -19,7 +19,7 @@ pub use sc_transport::{RetryFailure, TimeoutPolicy};
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId, RetryDisposition};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// An owned secret whose formatting implementations never expose its value.
@@ -667,6 +667,7 @@ pub trait TrustProvider {
 #[derive(Clone, Debug, Default)]
 pub struct HttpCancellation {
     cancelled: Arc<AtomicBool>,
+    received_bytes: Arc<AtomicU64>,
 }
 
 impl HttpCancellation {
@@ -683,6 +684,25 @@ impl HttpCancellation {
     /// Returns whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns response body bytes received by requests sharing this run signal.
+    ///
+    /// Bytes remain cumulative across retries, including duplicate bytes from failed attempts.
+    pub fn received_bytes(&self) -> u64 {
+        self.received_bytes.load(Ordering::Acquire)
+    }
+
+    /// Records one nonempty response body read for this run.
+    ///
+    /// Concrete HTTP clients call this at their body-I/O boundary. Repeated attempts intentionally accumulate.
+    pub fn record_received_bytes(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let _ = self
+            .received_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_add(bytes))
+            });
     }
 }
 

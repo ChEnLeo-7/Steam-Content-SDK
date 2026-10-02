@@ -214,12 +214,19 @@ impl DownloadState {
             }
             TaskEvent::ManifestResolved { .. } => Some((task_event_kind::MANIFEST_RESOLVED, 0)),
             TaskEvent::ChunkProgress { progress, .. } => {
+                let live_network_bytes = self.progress.network_bytes;
                 self.progress = bounded_progress(progress);
-                self.first_content_received |= progress.network_bytes > 0;
+                self.progress.network_bytes = self.progress.network_bytes.max(live_network_bytes);
+                self.first_content_received |= self.progress.network_bytes > 0;
                 Some((
                     task_event_kind::CHUNK_PROGRESS,
                     self.progress.committed_bytes,
                 ))
+            }
+            TaskEvent::NetworkProgress { network_bytes } => {
+                self.progress.network_bytes = self.progress.network_bytes.max(network_bytes);
+                self.first_content_received |= network_bytes > 0;
+                None
             }
             TaskEvent::ThroughputUpdated {
                 network_bytes_per_second,
@@ -985,6 +992,7 @@ mod tests {
                 let _ = events.publish(TaskEvent::PhaseChanged {
                     state: TaskState::Downloading,
                 });
+                let _ = events.publish(TaskEvent::NetworkProgress { network_bytes: 900 });
                 let _ = events.publish(TaskEvent::ChunkProgress {
                     chunk_id: ChunkId::from_bytes([1; 20]),
                     progress: TaskProgress {
@@ -1423,6 +1431,7 @@ mod tests {
         );
         assert_eq!(status.error_ordinal, task_failure::NONE);
         assert!(status.revision > 0);
+        assert_eq!(status.network_bytes, 900);
         assert_eq!(status.network_bytes_per_second, 4_096);
         assert_eq!(status.first_content_received, 1);
         let revision = status.revision;

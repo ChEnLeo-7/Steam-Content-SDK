@@ -33,6 +33,21 @@ use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Idle deadline for the idempotent Workshop details read.
+///
+/// This is deliberately narrower than the generic Unified Service deadline: Workshop resolution can reconnect
+/// and replay this read once, so waiting a full minute on a stale link would only starve session maintenance.
+const PUBLISHED_FILE_GET_DETAILS_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Returns the narrower of the host's generic service bound and the Workshop details stale-link bound.
+const fn published_file_get_details_timeout(configured: Duration) -> Duration {
+    if configured.as_millis() < PUBLISHED_FILE_GET_DETAILS_TIMEOUT.as_millis() {
+        configured
+    } else {
+        PUBLISHED_FILE_GET_DETAILS_TIMEOUT
+    }
+}
+
 /// Whether a caller permits a request to be re-issued after a connection loss.
 ///
 /// The protocol layer never decides this per message number: only the caller knows whether an
@@ -1508,6 +1523,26 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         body: &[u8],
         request_emsg: EMsg,
     ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
+        self.service_method_standard_with_timeout(
+            method_name,
+            body,
+            request_emsg,
+            self.config.service_method_timeout,
+        )
+        .await
+    }
+
+    /// Sends one standard Unified Service request under an operation-specific idle deadline.
+    ///
+    /// Most methods use the configured service deadline. Calls that are safe to replay may choose a shorter
+    /// bound so a stale session is detected before it can starve host-scheduled maintenance.
+    async fn service_method_standard_with_timeout(
+        &mut self,
+        method_name: &str,
+        body: &[u8],
+        request_emsg: EMsg,
+        service_method_timeout: Duration,
+    ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
         if method_name.is_empty()
             || method_name.len() > 256
             || method_name.chars().any(char::is_control)
@@ -1558,7 +1593,8 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             .await?;
         publish(true, 0, &[], false);
         loop {
-            if last_progress.elapsed() >= self.config.service_method_timeout {
+            let elapsed = last_progress.elapsed();
+            if elapsed >= service_method_timeout {
                 publish(true, seen_messages, &emsg_samples, true);
                 return Err(AsyncCmClientError::ServiceMethodTimeout {
                     waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1566,7 +1602,19 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     emsg_samples,
                 });
             }
-            for received in self.receive_typed().await? {
+            let remaining = service_method_timeout.saturating_sub(elapsed);
+            let received = match tokio::time::timeout(remaining, self.receive_typed()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    publish(true, seen_messages, &emsg_samples, true);
+                    return Err(AsyncCmClientError::ServiceMethodTimeout {
+                        waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        messages: seen_messages,
+                        emsg_samples,
+                    });
+                }
+            };
+            for received in received {
                 seen_messages = seen_messages.saturating_add(1);
                 if emsg_samples.len() < 8 {
                     emsg_samples.push(received.typed.emsg.value());
@@ -2037,10 +2085,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self
-            .service_method_standard(
+            .service_method_standard_with_timeout(
                 "PublishedFile.GetDetails#1",
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                published_file_get_details_timeout(self.config.service_method_timeout),
             )
             .await?;
         Ok(ProtoPublishedFileGetDetailsResponse::decode(
@@ -5069,6 +5118,18 @@ mod tests {
         assert_eq!(response.timestamp, Some(1234));
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn workshop_details_uses_its_narrow_stale_link_deadline() {
+        assert_eq!(
+            published_file_get_details_timeout(Duration::from_secs(60)),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            published_file_get_details_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
     }
 
     #[tokio::test]

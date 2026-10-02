@@ -208,6 +208,7 @@ impl TaskPermit {
                     permit: FetchPermit {
                         task_id: self.id,
                         bytes,
+                        active: true,
                     },
                 }));
             }
@@ -245,21 +246,46 @@ pub(crate) struct EncodedLease {
 }
 
 impl EncodedLease {
-    /// Moves the same linear capacity into decode/verify/write ownership without releasing it.
+    /// Releases the network slot while retaining the payload-byte charge for decode/verify/write.
     pub(crate) fn into_decoded(self) -> DecodedLease {
         DecodedLease {
-            _permit: self.permit,
+            _permit: self.permit.into_bytes(),
         }
     }
 }
 
 /// Capacity owned by a chunk after its encoded payload leaves the network stage.
 pub(crate) struct DecodedLease {
-    _permit: FetchPermit,
+    _permit: BytePermit,
 }
 
 struct FetchPermit {
     task_id: u64,
+    bytes: u64,
+    active: bool,
+}
+
+impl FetchPermit {
+    fn into_bytes(mut self) -> BytePermit {
+        let governor = governor();
+        let mut state = governor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = state.tasks.get_mut(&self.task_id) {
+            task.fetches = task.fetches.saturating_sub(1);
+        }
+        state.active_fetches = state.active_fetches.saturating_sub(1);
+        let bytes = self.bytes;
+        self.active = false;
+        self.bytes = 0;
+        drop(state);
+        governor.changed.notify_all();
+        BytePermit { bytes }
+    }
+}
+
+struct BytePermit {
     bytes: u64,
 }
 
@@ -283,6 +309,9 @@ pub(crate) fn snapshot() -> (usize, usize, usize, u64) {
 
 impl Drop for FetchPermit {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let governor = governor();
         let mut state = governor
             .state
@@ -292,6 +321,18 @@ impl Drop for FetchPermit {
             task.fetches = task.fetches.saturating_sub(1);
         }
         state.active_fetches = state.active_fetches.saturating_sub(1);
+        state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
+        governor.changed.notify_all();
+    }
+}
+
+impl Drop for BytePermit {
+    fn drop(&mut self) {
+        let governor = governor();
+        let mut state = governor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
         governor.changed.notify_all();
     }

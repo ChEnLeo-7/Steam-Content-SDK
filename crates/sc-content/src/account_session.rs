@@ -4280,9 +4280,21 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         published_file_ids: &'a [u64],
     ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, SessionError>> {
         Box::pin(async move {
-            self.read_published_file_details(app_id, published_file_ids)
+            match self
+                .read_published_file_details(app_id, published_file_ids)
                 .await
-                .map_err(|error| session_error_for(error.cause))
+            {
+                Ok(details) => Ok(details),
+                Err(error) if is_recoverable_published_file_read(error.cause) => {
+                    // GetDetails is idempotent. The session that observed the dead generation owns the one
+                    // reconnect and replay, so unrelated Workshop/session providers can never be crossed.
+                    self.reconnect().await?;
+                    self.read_published_file_details(app_id, published_file_ids)
+                        .await
+                        .map_err(|error| session_error_for(error.cause))
+                }
+                Err(error) => Err(session_error_for(error.cause)),
+            }
         })
     }
 
@@ -5004,6 +5016,9 @@ fn map_content_probe_error(
         | AsyncCmClientError::ClientLoggedOff { result } => {
             (AccountContentProbeCause::RemoteResult, result)
         }
+        AsyncCmClientError::ServiceMethodTimeout { .. } | AsyncCmClientError::HeartbeatTimedOut => {
+            (AccountContentProbeCause::ReadTimeout, None)
+        }
         AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof) => {
             (AccountContentProbeCause::RemoteClosed, None)
         }
@@ -5416,6 +5431,16 @@ impl CdnRequestTarget {
             sc_cdn::CandidateAuthorization::new(label, Some(secret), Some(expiry)).ok()?;
         Some((candidate, authorization))
     }
+}
+
+fn is_recoverable_published_file_read(cause: AccountContentProbeCause) -> bool {
+    matches!(
+        cause,
+        AccountContentProbeCause::RemoteClosed
+            | AccountContentProbeCause::ReadTimeout
+            | AccountContentProbeCause::TransportIo
+            | AccountContentProbeCause::TransportOther
+    )
 }
 
 /// The session-level error that stands for one probe cause.
@@ -7009,6 +7034,30 @@ mod tests {
             )),
         );
         assert_eq!(timeout.cause, AccountContentProbeCause::ReadTimeout);
+
+        // A unified-service deadline is a session/network timeout too. It must remain retryable at the
+        // Workshop seam rather than falling through to an unenumerated local refusal.
+        let service_timeout = map_content_probe_error(
+            AccountContentProbeStage::PublishedFileDetails,
+            AsyncCmClientError::ServiceMethodTimeout {
+                waited_ms: 30_000,
+                messages: 1,
+                emsg_samples: vec![1_234],
+            },
+        );
+        assert_eq!(service_timeout.cause, AccountContentProbeCause::ReadTimeout);
+        assert!(is_recoverable_published_file_read(service_timeout.cause));
+        let workshop = crate::workshop_session::workshop_error(service_timeout);
+        assert_eq!(
+            workshop.code,
+            sc_workshop::WorkshopErrorCode::TemporarilyUnavailable
+        );
+        assert!(workshop.retry.is_automatic());
+        assert!(!is_recoverable_published_file_read(
+            AccountContentProbeCause::Protocol
+        ));
+        assert!(!workshop.summary.contains("30_000"));
+        assert!(!workshop.summary.contains("1234"));
     }
 
     #[test]

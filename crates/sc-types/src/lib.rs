@@ -578,6 +578,10 @@ pub enum TaskEvent {
         chunk_id: ChunkId,
         progress: TaskProgress,
     },
+    /// Live HTTP response-body progress. It never advances durable or decoded progress.
+    NetworkProgress {
+        network_bytes: u64,
+    },
     ThroughputUpdated {
         network_bytes_per_second: u64,
     },

@@ -618,6 +618,11 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let content = target.identity();
             let manifest = target.manifest().clone();
+            let total_decoded_bytes = manifest
+                .files
+                .iter()
+                .filter(|file| !file.is_directory())
+                .try_fold(0_u64, |total, file| total.checked_add(file.size));
             let expected_file_sha1 = target.expected_file_sha1().clone();
             // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
             // source is handed the encoded payload and nothing else.
@@ -670,7 +675,10 @@ impl DownloadProvider for SessionDownloadProvider {
             let watcher_control = control.clone();
             let watcher_cancellation = cancellation.clone();
             let watcher_transport = transport_cancellation.clone();
+            let watcher_events = events.clone();
             let watcher = tokio::spawn(async move {
+                let mut throughput = ThroughputSampler::new();
+                let mut last_received = 0_u64;
                 loop {
                     tokio::select! {
                         _ = watcher_cancellation.cancelled() => {
@@ -682,6 +690,29 @@ impl DownloadProvider for SessionDownloadProvider {
                             if watcher_control.is_cancelled() || watcher_control.is_paused() {
                                 watcher_transport.cancel();
                                 break;
+                            }
+                            let received = watcher_transport.received_bytes();
+                            if received <= last_received {
+                                continue;
+                            }
+                            let first_content = last_received == 0;
+                            last_received = received;
+                            let mut progress = TaskProgress::new(total_decoded_bytes);
+                            progress.network_bytes = received;
+                            let rate = throughput.sample(progress);
+                            if first_content || rate.is_some() {
+                                publish(
+                                    &watcher_events,
+                                    TaskEvent::NetworkProgress { network_bytes: received },
+                                );
+                            }
+                            if let Some(network_bytes_per_second) = rate {
+                                publish(
+                                    &watcher_events,
+                                    TaskEvent::ThroughputUpdated {
+                                        network_bytes_per_second,
+                                    },
+                                );
                             }
                         }
                     }
@@ -752,6 +783,7 @@ impl DownloadProvider for SessionDownloadProvider {
             // provider's own bus, and every progress event is published from this thread while the run is
             // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
             let progress_events = events.clone();
+            let committed_transport = transport_cancellation.clone();
             let run = tokio::task::spawn_blocking(move || {
                 // The lease lives with the synchronous writer, not with the async join future. Dropping or
                 // aborting a `DownloadTask` detaches `spawn_blocking` work rather than stopping its thread; if
@@ -759,24 +791,27 @@ impl DownloadProvider for SessionDownloadProvider {
                 // that detached writer was still mutating them.
                 let _lease = lease;
                 let _execution_slot = execution_slot;
-                let mut throughput = ThroughputSampler::new();
-                let mut progress = |chunk_id: ChunkId, progress: TaskProgress| {
+                let mut progress = |chunk_id: ChunkId, mut progress: TaskProgress| {
+                    progress.network_bytes = progress
+                        .network_bytes
+                        .max(committed_transport.received_bytes());
                     publish(
                         &progress_events,
                         TaskEvent::ChunkProgress { chunk_id, progress },
                     );
-                    if let Some(network_bytes_per_second) = throughput.sample(progress) {
-                        publish(
-                            &progress_events,
-                            TaskEvent::ThroughputUpdated {
-                                network_bytes_per_second,
-                            },
-                        );
-                    }
                 };
                 download_depot(depot_request, &source, &control, None, Some(&mut progress))
             })
             .await;
+            let final_network_bytes = transport_cancellation.received_bytes();
+            if final_network_bytes > 0 {
+                publish(
+                    &events,
+                    TaskEvent::NetworkProgress {
+                        network_bytes: final_network_bytes,
+                    },
+                );
+            }
             watcher.abort();
 
             match run {
@@ -1432,6 +1467,35 @@ mod tests {
         }
     }
 
+    struct PartialBodyFactory {
+        payloads: HashMap<ChunkId, Vec<u8>>,
+        entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ContentChunkSourceFactory for PartialBodyFactory {
+        fn open(
+            &self,
+            _target: &ContentTarget,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+            unreachable!("the provider opens this fixture with its run transport")
+        }
+
+        fn open_with_transport(
+            &self,
+            _target: &ContentTarget,
+            _fetch_window: usize,
+            transport: sc_cdn::HttpCancellation,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+            transport.record_received_bytes(2);
+            Ok(Box::new(BlockingSource {
+                payloads: self.payloads.clone(),
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+            }))
+        }
+    }
+
     impl ContentChunkSourceFactory for FixedFactory {
         fn open(
             &self,
@@ -1516,6 +1580,73 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn partial_transport_body_progress_is_visible_before_fetch_completion() {
+        let pieces = vec![payload(1, b"abcdef")];
+        let payloads = pieces
+            .iter()
+            .map(|(chunk, data)| (chunk.id, data.clone()))
+            .collect();
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let root = root();
+        let provider = Arc::new(SessionDownloadProvider::new(
+            Arc::new(FixedResolver {
+                target: target(&pieces),
+            }),
+            Arc::new(PartialBodyFactory {
+                payloads,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            Vec::new(),
+        ));
+        let bus = EventBus::new(32).expect("bus");
+        let mut receiver = bus.subscribe();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let cancellation = engine
+            .create_task()
+            .expect("task handle")
+            .cancellation_token();
+        let run = tokio::spawn({
+            let bus = bus.clone();
+            async move {
+                provider
+                    .start(
+                        DownloadRequest::new(ContentId::new(
+                            AppId::new(7),
+                            DepotId::new(8),
+                            ManifestId::new(9),
+                        )),
+                        cancellation,
+                        bus,
+                    )
+                    .await
+            }
+        });
+
+        let visible = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let TaskEvent::NetworkProgress { network_bytes } = receiver.recv().await.unwrap()
+                {
+                    break network_bytes;
+                }
+            }
+        })
+        .await
+        .expect("partial network progress");
+        assert_eq!(visible, 2);
+        assert!(!run.is_finished(), "the source fetch is still blocked");
+
+        let (released, wake) = &*release;
+        *released.lock().expect("release lock") = true;
+        wake.notify_all();
+        run.await.expect("provider task").expect("download");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

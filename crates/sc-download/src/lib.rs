@@ -317,7 +317,7 @@ pub struct ChunkFetch {
 
 /// A chunk source that may be read concurrently from several workers.
 ///
-/// The synchronous engine can prefetch a bounded wave of chunks through this boundary while the
+/// The synchronous engine can prefetch a bounded sliding window of chunks through this boundary while the
 /// commit path stays serial. Implementations must be safe to call from multiple threads at once; a
 /// source that is genuinely exclusive can be adapted with [`MutexChunkSource`], which serializes it
 /// and therefore gains no throughput from concurrency.
@@ -755,7 +755,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         // result is returned.
         let workers = FetchWorkers::new();
         std::thread::scope(|scope| {
-            let mut provider = WaveProvider::new(
+            let mut provider = SlidingWindowProvider::new(
                 scope,
                 &workers,
                 source,
@@ -1564,17 +1564,14 @@ impl Drop for WorkerExit<'_> {
 
 /// Prefetches a bounded window of pending chunks on resident fetch workers and serves them in plan order.
 ///
-/// The window is what bounds memory, exactly as the wave version bounded it: at most `budget` fetched but
-/// unconsumed chunks are held, so the ceiling stays the budget times the chunk size. What changed is where the
-/// waiting happens. A wave spawned `budget` threads and joined every one of them before the loop could consume
-/// the first result, so the slowest chunk in the wave delayed every chunk behind it - even though the loop was
-/// going to consume them in plan order - and a worker that had already finished sat idle until its wave ended.
-/// Here the workers live for the whole run, the loop waits only for the chunk it asked for, fetching continues
-/// ahead in plan order while it commits, and no chunk waits on a sibling it does not depend on.
+/// The window bounds memory: at most `budget` fetched but unconsumed chunks are held, so the ceiling stays the
+/// budget times the chunk size. Workers live for the whole run, the loop waits only for the chunk it asked for,
+/// every consumed key immediately opens a position for the next pending eligible key, and fetching continues
+/// ahead in plan order while the consumer decodes and commits serially.
 ///
 /// A worker that is already fetching is never interrupted: cancellation stops new work from being dispatched and
 /// stops workers from taking anything further, which keeps commit semantics unchanged.
-struct WaveProvider<'scope, 'env, C: SharedChunkSource> {
+struct SlidingWindowProvider<'scope, 'env, C: SharedChunkSource> {
     scope: &'scope Scope<'scope, 'env>,
     workers: &'env FetchWorkers,
     source: &'env C,
@@ -1589,7 +1586,7 @@ struct WaveProvider<'scope, 'env, C: SharedChunkSource> {
     handles: Vec<ScopedJoinHandle<'scope, ()>>,
 }
 
-impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
+impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> {
     fn new(
         scope: &'scope Scope<'scope, 'env>,
         workers: &'env FetchWorkers,
@@ -1670,7 +1667,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     /// Fills the window from the pending list in plan order, adding workers only to cover the window.
     fn dispatch(&mut self) {
         while self.outstanding.len() < self.budget && self.dispatched < self.pending.len() {
-            if self.control.is_cancelled() {
+            if self.control.is_cancelled() || self.control.is_paused() {
                 break;
             }
             let key = self.pending[self.dispatched];
@@ -1729,7 +1726,7 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
     /// Waits for one dispatched key's result, leaving every other chunk in flight alone.
     ///
     /// The keys are dispatched in plan order and consumed in plan order, so waiting for the key the loop asked
-    /// for never waits for a chunk behind it, which is the whole difference from a wave barrier.
+    /// for never waits for a chunk behind it.
     fn take(&mut self, key: ChunkKey) -> Option<Result<ChunkFetch, DownloadError>> {
         if !self.outstanding.remove(&key) {
             return None;
@@ -1777,17 +1774,24 @@ impl<'scope, 'env, C: SharedChunkSource> WaveProvider<'scope, 'env, C> {
 
 /// Joining every worker as the provider is dropped is what keeps a fetch from outliving the loop that asked for
 /// it: the window is cleared, the workers are told to stop taking new keys, and the ones already fetching are
-/// waited for, exactly as the wave version waited for its in-flight threads.
-impl<C: SharedChunkSource> Drop for WaveProvider<'_, '_, C> {
+/// waited for before the run returns.
+impl<C: SharedChunkSource> Drop for SlidingWindowProvider<'_, '_, C> {
     fn drop(&mut self) {
         self.workers.stop();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
+        // Results the ordered consumer never reached still own their encoded leases. Release them before the
+        // borrowed task permit unregisters and checks that this task has no governed fetches left.
+        self.workers
+            .results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 
-impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
+impl<C: SharedChunkSource> PayloadProvider for SlidingWindowProvider<'_, '_, C> {
     fn plan_pending(&mut self, pending: &[ChunkKey]) {
         self.task_permit.ready();
         self.pending = pending.to_vec();
@@ -1802,20 +1806,21 @@ impl<C: SharedChunkSource> PayloadProvider for WaveProvider<'_, '_, C> {
     ) -> Result<ChunkFetch, DownloadError> {
         // The prior payload has left the provider and completed decode/write before the loop asks again.
         self.held_lease = None;
-        if let Some(result) = self.take(key) {
-            return result;
-        }
-        // The loop consumes pending keys in order, so an uncached key starts the next window.
-        if self.pending.get(self.dispatched) == Some(&key) {
-            self.dispatch();
-            if let Some(result) = self.take(key) {
-                return result;
-            }
+        // The prior payload has left the provider, so its fetch/byte lease is now free. Refill immediately,
+        // before waiting for the next ordered key, so a slow key cannot drain the active window behind it.
+        self.dispatch();
+        let result = if let Some(result) = self.take(key) {
+            result
+        } else {
             if self.control.is_cancelled() || self.control.is_paused() {
                 return Err(DownloadError::Cancelled);
             }
-        }
-        self.fetch_single(key)
+            self.fetch_single(key)
+        };
+        // `take` opened a logical window position. Use any capacity still available after accepting this
+        // payload to queue the next pending eligible key while decode/write/commit proceeds serially.
+        self.dispatch();
+        result
     }
 }
 
@@ -3403,7 +3408,7 @@ mod tests {
             if chunk.id == self.gate_id {
                 let mut open = self.gate.lock().unwrap();
                 while !*open {
-                    // A wave implementation would serve the chunk in front of this one only after this one
+                    // A barrier implementation would serve the chunk in front of this one only after this one
                     // finished, so the wait is bounded: a regression must fail the test rather than hang it.
                     let (guard, timeout) = self
                         .signal
@@ -3420,11 +3425,109 @@ mod tests {
         }
     }
 
+    struct RefillGateSource {
+        payloads: BTreeMap<ChunkId, Vec<u8>>,
+        blocked_id: ChunkId,
+        refill_id: ChunkId,
+        state: Mutex<(bool, bool)>, // refill started, blocked key released
+        changed: Condvar,
+        timed_out: AtomicBool,
+    }
+
+    impl RefillGateSource {
+        fn wait_for_refill_before_release(&self) -> bool {
+            let state = self.state.lock().unwrap();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, std::time::Duration::from_secs(1), |state| !state.0)
+                .unwrap();
+            state.0 && !self.timed_out.load(Ordering::Acquire)
+        }
+    }
+
+    impl SharedChunkSource for RefillGateSource {
+        fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            if chunk.id == self.refill_id {
+                let mut state = self.state.lock().unwrap();
+                state.0 = true;
+                state.1 = true;
+                self.changed.notify_all();
+            } else if chunk.id == self.blocked_id {
+                let mut state = self.state.lock().unwrap();
+                while !state.1 {
+                    let (next, timeout) = self
+                        .changed
+                        .wait_timeout(state, std::time::Duration::from_secs(2))
+                        .unwrap();
+                    state = next;
+                    if timeout.timed_out() {
+                        self.timed_out.store(true, Ordering::Release);
+                        state.1 = true;
+                    }
+                }
+            }
+            self.payloads
+                .get(&chunk.id)
+                .cloned()
+                .ok_or(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
+    #[test]
+    fn consuming_a_fetched_key_refills_the_bounded_window() {
+        let _serial = blocking_governor_test_guard();
+        let root = root();
+        let (request, payloads) = many_chunk_request(&root, 10);
+        let manifest = request.plan.manifest();
+        let order = request.plan.order().to_vec();
+        assert!(
+            order.len() > governor::MAX_FETCHES_PER_TASK,
+            "this test needs a key beyond the initial fetch window"
+        );
+        let blocked_id = manifest.files[0].chunks[1].id;
+        let refill_id = manifest.files[0].chunks[governor::MAX_FETCHES_PER_TASK].id;
+        let source = RefillGateSource {
+            payloads,
+            blocked_id,
+            refill_id,
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+            timed_out: AtomicBool::new(false),
+        };
+        let control = TaskControl::default();
+        let workers = FetchWorkers::new();
+        let task_permit = TaskPermit::acquire(&control).unwrap();
+
+        std::thread::scope(|scope| {
+            let mut provider = SlidingWindowProvider::new(
+                scope,
+                &workers,
+                &source,
+                &control,
+                manifest,
+                governor::MAX_FETCHES_PER_TASK,
+                &task_permit,
+            );
+            provider.plan_pending(&order);
+            provider
+                .fetch(order[0], &manifest.files[0].chunks[0])
+                .expect("the first fetched key must be consumed");
+            assert!(
+                source.wait_for_refill_before_release(),
+                "the network slot was not refilled while the first payload remained held for decode"
+            );
+            provider
+                .fetch(order[1], &manifest.files[0].chunks[1])
+                .expect("the blocked key must finish after the refill starts");
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// The loop must not wait for a chunk behind the one it asked for.
     ///
-    /// The wave version spawned a whole wave and joined every thread before it served the first result, so one
-    /// slow chunk delayed every chunk dispatched in front of it and left the network idle while the loop caught
-    /// up. Serving the requested key on its own is what removes that.
+    /// A barrier implementation joined every worker before it served the first result, so one slow chunk delayed
+    /// every chunk dispatched in front of it and left the network idle while the loop caught up. Serving the
+    /// requested key on its own is what removes that.
     #[test]
     fn a_chunk_behind_the_requested_one_does_not_gate_it() {
         let _serial = blocking_governor_test_guard();
@@ -3449,7 +3552,7 @@ mod tests {
         let workers = FetchWorkers::new();
         let task_permit = TaskPermit::acquire(&control).unwrap();
         std::thread::scope(|scope| {
-            let mut provider = WaveProvider::new(
+            let mut provider = SlidingWindowProvider::new(
                 scope,
                 &workers,
                 &source,

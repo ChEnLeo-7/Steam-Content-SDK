@@ -1100,6 +1100,11 @@ fn read_body(
     }
     let first_byte_deadline = deadline(started, request.deadlines.first_byte)?.min(total_deadline);
     let mut body = initial;
+    if !body.is_empty() {
+        if let Some(progress) = request.cancellation.as_ref() {
+            progress.record_received_bytes(body.len());
+        }
+    }
     let mut buffer = vec![0_u8; usize::try_from(read_buffer_bytes).map_err(|_| HttpError::Other)?];
     let limit = request.body_limits.max_body_bytes;
     if let Some(declared) = declared_length {
@@ -1151,6 +1156,9 @@ fn read_body(
             break;
         }
         body.extend_from_slice(&buffer[..count]);
+        if let Some(progress) = request.cancellation.as_ref() {
+            progress.record_received_bytes(count);
+        }
         if u64::try_from(body.len()).map_err(|_| HttpError::Other)? > limit {
             return Err(HttpError::Other);
         }
@@ -1188,7 +1196,12 @@ fn read_chunked_body(
         if received > wire_limit {
             return Err(HttpError::Other);
         }
-        if decoder.feed(&initial, max_body_bytes)? {
+        let before = decoder.output.len();
+        let complete = decoder.feed(&initial, max_body_bytes)?;
+        if let Some(progress) = request.cancellation.as_ref() {
+            progress.record_received_bytes(decoder.output.len().saturating_sub(before));
+        }
+        if complete {
             return split_body(decoder.into_output(), request.body_limits.max_chunk_bytes);
         }
     }
@@ -1230,7 +1243,12 @@ fn read_chunked_body(
         if received > wire_limit {
             return Err(HttpError::Other);
         }
-        if decoder.feed(&buffer[..count], max_body_bytes)? {
+        let before = decoder.output.len();
+        let complete = decoder.feed(&buffer[..count], max_body_bytes)?;
+        if let Some(progress) = request.cancellation.as_ref() {
+            progress.record_received_bytes(decoder.output.len().saturating_sub(before));
+        }
+        if complete {
             return split_body(decoder.into_output(), request.body_limits.max_chunk_bytes);
         }
     }
@@ -1571,6 +1589,66 @@ mod tests {
         assert!(request
             .windows(b"Range: bytes=0-2".len())
             .any(|window| window == b"Range: bytes=0-2"));
+    }
+
+    #[test]
+    fn tls_http_client_exposes_body_bytes_before_the_response_finishes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (partial_sender, partial_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = StreamOwned::new(
+                rustls::ServerConnection::new(server_config()).unwrap(),
+                stream,
+            );
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nab")
+                .unwrap();
+            stream.flush().unwrap();
+            partial_sender.send(()).unwrap();
+            release_receiver.recv().unwrap();
+            stream.write_all(b"cdef").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let cancellation = super::super::HttpCancellation::new();
+        let observed = cancellation.clone();
+        let client = thread::spawn(move || {
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+                .unwrap();
+            let mut client =
+                TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+            let mut http_request = request(format!(":{port}/chunk"), None);
+            http_request.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            http_request.cancellation = Some(cancellation);
+            client.get(&http_request).unwrap()
+        });
+
+        partial_receiver.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while observed.received_bytes() < 2 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(observed.received_bytes(), 2);
+        assert!(
+            !client.is_finished(),
+            "the whole response must still be blocked"
+        );
+        release_sender.send(()).unwrap();
+        let response = client.join().unwrap();
+        assert_eq!(observed.received_bytes(), 6);
+        drop(response);
+        server.join().unwrap();
     }
 
     #[test]
