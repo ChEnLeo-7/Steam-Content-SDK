@@ -945,6 +945,28 @@ impl CdnContentSourceFactory {
     pub const fn decodes_payloads(&self) -> bool {
         self.decoding
     }
+
+    fn client_config(&self, cancellation: sc_cdn::HttpCancellation) -> sc_cdn::CdnConfig {
+        let mut timeouts = sc_cdn::TimeoutPolicy::default();
+        if !self.decoding {
+            timeouts.no_progress = std::time::Duration::from_secs(8);
+        }
+        sc_cdn::CdnConfig {
+            timeouts,
+            proxy: match &self.proxy {
+                Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                    host: host.clone(),
+                    port: *port,
+                },
+                None => sc_cdn::ProxyPolicy::Direct,
+            },
+            auth_placement: sc_cdn::AuthPlacement::Query,
+            omit_connection_close: true,
+            prefer_ipv4: true,
+            cancellation: Some(cancellation),
+            ..sc_cdn::CdnConfig::default()
+        }
+    }
 }
 
 impl ContentChunkSourceFactory for CdnContentSourceFactory {
@@ -973,7 +995,6 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
         let trust_roots = self.trust_roots_pem.clone();
-        let proxy = self.proxy.clone();
         let http = sc_cdn::TlsHttpClient::from_pem_bundle(
             trust_roots.as_slice(),
             sc_cdn::TlsHttpClientConfig::default(),
@@ -988,20 +1009,7 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             candidates: candidates.to_vec(),
             candidate_authorizations: authorizations.to_vec(),
         };
-        let config = sc_cdn::CdnConfig {
-            proxy: match &proxy {
-                Some((host, port)) => sc_cdn::ProxyPolicy::Http {
-                    host: host.clone(),
-                    port: *port,
-                },
-                None => sc_cdn::ProxyPolicy::Direct,
-            },
-            auth_placement: sc_cdn::AuthPlacement::Query,
-            omit_connection_close: true,
-            prefer_ipv4: true,
-            cancellation: Some(cancellation),
-            ..sc_cdn::CdnConfig::default()
-        };
+        let config = self.client_config(cancellation);
         let client = sc_cdn::CdnClient::new(
             http,
             crate::account_session::OperatorTrustProfile,
@@ -1170,6 +1178,30 @@ mod tests {
         assert_eq!(
             download.with_proxy("127.0.0.1", 8_080).proxy(),
             stream.with_proxy("127.0.0.1", 8_080).proxy()
+        );
+    }
+
+    #[test]
+    fn operational_chunk_downloads_override_only_the_no_progress_timeout() {
+        let download = CdnContentSourceFactory::from_pem(vec![1_u8, 2]);
+        let stream = CdnContentSourceFactory::decoding_from_pem(vec![1_u8, 2]);
+        let default_timeouts = sc_cdn::TimeoutPolicy::default();
+        let expected_download_timeouts = sc_cdn::TimeoutPolicy {
+            no_progress: std::time::Duration::from_secs(8),
+            ..default_timeouts
+        };
+
+        assert_eq!(
+            download
+                .client_config(sc_cdn::HttpCancellation::new())
+                .timeouts,
+            expected_download_timeouts
+        );
+        assert_eq!(
+            stream
+                .client_config(sc_cdn::HttpCancellation::new())
+                .timeouts,
+            default_timeouts
         );
     }
 

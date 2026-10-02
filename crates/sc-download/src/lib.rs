@@ -48,12 +48,10 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How many attempts one chunk gets while its source reports a *transient* failure.
 ///
-/// A dropped socket, a timeout, or a DNS or TLS hiccup is what [`DownloadError::Source`] means, and by the time
-/// the engine sees it the CDN client has already walked every candidate it has. Retrying here is what keeps one
-/// bad connection from failing a whole run and pushing the recovery onto the person watching it; the bound is
-/// what keeps a genuinely dead link from looping, and what leaves the host's own retry meaningful: a failure
-/// that survives these attempts still ends the run as retryable, and the next run resumes from the durable
-/// prefix rather than from nothing.
+/// A generic source may report a dropped socket, timeout, or similar failure as [`DownloadError::Source`]
+/// before doing any failover of its own. Retrying here keeps one bad connection from failing a whole run. A CDN
+/// source that already walked its complete candidate set instead returns [`DownloadError::CandidateSetExhausted`]
+/// so the host, rather than this inner loop, owns the next full pass.
 const TRANSIENT_FETCH_ATTEMPTS: u32 = 3;
 const TRANSIENT_BACKOFF_BASE_MS: u64 = 100;
 const TRANSIENT_BACKOFF_MAX_MS: u64 = 1_000;
@@ -2064,6 +2062,11 @@ pub enum DownloadError {
     Storage(StorageError),
     Decode(DepotError),
     Source(String),
+    /// A CDN source already walked its complete candidate set and ended on a transient failure.
+    ///
+    /// The engine must not repeat that same set within this run, but the stable host-facing family remains
+    /// retryable so a later run can try against changed network conditions.
+    CandidateSetExhausted(String),
     /// The operation was cancelled: the caller asked to stop and a read stopped before its next step.
     ///
     /// A synchronous read cannot be interrupted inside one request, so cancellation is observed between steps;
@@ -2143,6 +2146,9 @@ impl fmt::Display for DownloadError {
             ),
             Self::Decode(error) => error.fmt(formatter),
             Self::Source(summary) => write!(formatter, "chunk source failed: {summary}"),
+            Self::CandidateSetExhausted(summary) => {
+                write!(formatter, "CDN candidate set exhausted: {summary}")
+            }
             Self::Cancelled => formatter.write_str("operation was cancelled"),
             Self::Paused => formatter.write_str("operation paused before transfer admission"),
             Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
@@ -2236,7 +2242,9 @@ impl DownloadError {
             // A source failure that can clear keeps the network family and its retry advice; a refusal that
             // repeats gets its own family, because telling a host to retry in a second what the service has
             // already refused is advice it can only follow forever.
-            Self::Source(_) | Self::MissingChunk(_) => ErrorCode::CdnUnavailable,
+            Self::Source(_) | Self::CandidateSetExhausted(_) | Self::MissingChunk(_) => {
+                ErrorCode::CdnUnavailable
+            }
             Self::SourcePermanent(_) | Self::AuthorizationExhausted => ErrorCode::CdnRefused,
             Self::Cancelled | Self::Paused => ErrorCode::Cancelled,
         }
@@ -3947,6 +3955,24 @@ mod tests {
         }
     }
 
+    /// Reports that one complete CDN candidate walk ended transiently.
+    struct ExhaustedCandidateSetSource {
+        failure_id: ChunkId,
+        fetches: u64,
+    }
+
+    impl ChunkSource for ExhaustedCandidateSetSource {
+        fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+            if chunk.id == self.failure_id {
+                self.fetches = self.fetches.saturating_add(1);
+                return Err(DownloadError::CandidateSetExhausted(
+                    "synthetic candidate set exhausted".to_owned(),
+                ));
+            }
+            Err(DownloadError::MissingChunk(chunk.id))
+        }
+    }
+
     /// Fails one chunk permanently, which must never be retried.
     struct CdnPermanentFailureSource {
         source: InMemoryChunkSource,
@@ -4464,6 +4490,31 @@ mod tests {
         assert_eq!(result.outcome, DownloadOutcome::Completed);
         assert_eq!(result.telemetry.retry_count, 1);
         assert!(!request.checkpoint_path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A CDN source has already walked every candidate, so the engine must not repeat that whole set. The
+    /// failure stays retryable to the host, which can start a fresh run later.
+    #[test]
+    fn an_exhausted_cdn_candidate_set_is_walked_once_per_run() {
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, _source) = fixture();
+        let request = request(&root, manifest);
+        let mut source = ExhaustedCandidateSetSource {
+            failure_id: ChunkId::from_bytes([1; 20]),
+            fetches: 0,
+        };
+        let engine = DownloadEngine::new(storage, DownloadConfig::default());
+
+        let error = engine
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap_err();
+
+        assert_eq!(source.fetches, 1, "the candidate set is walked only once");
+        assert_eq!(error.retry_disposition(), RetryDisposition::Permanent);
+        assert_eq!(error.code(), ErrorCode::CdnUnavailable);
+        assert!(error.sdk_error().is_retryable());
         let _ = fs::remove_dir_all(root);
     }
 

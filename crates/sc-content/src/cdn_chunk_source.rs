@@ -280,7 +280,7 @@ fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
     match error {
         sc_cdn::CdnError::Unauthorized { .. } => DownloadError::AuthorizationExhausted,
         error => match error.retry_disposition() {
-            RetryDisposition::Retry => DownloadError::Source(summary),
+            RetryDisposition::Retry => DownloadError::CandidateSetExhausted(summary),
             RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
             RetryDisposition::Cancelled => DownloadError::Cancelled,
         },
@@ -476,6 +476,23 @@ mod tests {
         let text = describe_source_failure(&unplaced, 1);
         assert!(text.contains("candidates=1"), "{text}");
         assert!(!text.contains("transport_dns"), "{text}");
+    }
+
+    #[test]
+    fn a_final_transient_cdn_failure_marks_the_candidate_set_exhausted() {
+        let error = source_failure(
+            sc_cdn::CdnError::Transport {
+                candidate: "cdn-2-https".to_owned(),
+                failure: sc_cdn::RetryFailure::ConnectionReset,
+                stage: sc_cdn::TransportStage::Connect,
+            },
+            3,
+        );
+
+        assert!(matches!(error, DownloadError::CandidateSetExhausted(_)));
+        assert_eq!(error.retry_disposition(), RetryDisposition::Permanent);
+        assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
+        assert!(error.sdk_error().is_retryable());
     }
 
     #[test]
