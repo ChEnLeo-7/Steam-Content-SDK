@@ -40,6 +40,20 @@ pub trait WorkshopProvider: Send + Sync {
         self.details(item_id)
     }
 
+    /// Reads only the details needed to resolve an item's content identity.
+    ///
+    /// Providers without a cheaper resolution read retain their existing behavior by default.
+    fn resolution_details<'a>(
+        &'a self,
+        item_id: WorkshopId,
+        app_id: Option<AppId>,
+    ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+        match app_id {
+            Some(app_id) => self.details_in_app(item_id, app_id),
+            None => self.details(item_id),
+        }
+    }
+
     fn search<'a>(
         &'a self,
         query: WorkshopQuery,
@@ -94,7 +108,16 @@ impl WorkshopClient {
     }
 
     pub async fn details(&self, item_id: WorkshopId) -> WorkshopResult<Sourced<WorkshopDetail>> {
-        self.details_with(item_id, None).await
+        self.details_with(item_id, None, false).await
+    }
+
+    /// Reads details for content identity resolution while retaining the normal details validation.
+    pub fn resolution_details(
+        &self,
+        item_id: WorkshopId,
+        app_id: Option<AppId>,
+    ) -> BoxFuture<'_, WorkshopResult<Sourced<WorkshopDetail>>> {
+        Box::pin(self.details_with(item_id, app_id, true))
     }
 
     /// Reads one item's details scoped to [app_id].
@@ -106,21 +129,26 @@ impl WorkshopClient {
         item_id: WorkshopId,
         app_id: AppId,
     ) -> WorkshopResult<Sourced<WorkshopDetail>> {
-        self.details_with(item_id, Some(app_id)).await
+        self.details_with(item_id, Some(app_id), false).await
     }
 
     async fn details_with(
         &self,
         item_id: WorkshopId,
         app_id: Option<AppId>,
+        resolution: bool,
     ) -> WorkshopResult<Sourced<WorkshopDetail>> {
         let capabilities = self.require(WorkshopCapability::Details)?;
         validate_item(item_id)?;
         let authorization = AuthorizationContext::anonymous();
         validate_preflight(&capabilities, WorkshopCapability::Details, authorization)?;
-        let result = match app_id {
-            Some(app_id) => self.provider.details_in_app(item_id, app_id).await?,
-            None => self.provider.details(item_id).await?,
+        let result = if resolution {
+            self.provider.resolution_details(item_id, app_id).await?
+        } else {
+            match app_id {
+                Some(app_id) => self.provider.details_in_app(item_id, app_id).await?,
+                None => self.provider.details(item_id).await?,
+            }
         };
         if result.value.summary.id != item_id {
             return Err(contract("provider returned details for a different item"));

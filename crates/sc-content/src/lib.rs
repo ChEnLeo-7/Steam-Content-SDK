@@ -2484,11 +2484,20 @@ impl ContentEngine {
         self.lifecycle
             .ensure_open()
             .map_err(|_| failure(ContentResolutionStage::Closed))?;
-        let detail = match app_id {
-            Some(app_id) => self.workshop().details_in_app(item, app_id).await,
-            None => self.workshop().details(item).await,
-        }
-        .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
+        let detail = self
+            .workshop_provider
+            .as_ref()
+            .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
+            .and_then(|provider| {
+                self.workshop_capabilities
+                    .as_ref()
+                    .filter(|capabilities| capabilities.supports(WorkshopCapability::Details))
+                    .map(|_| sc_workshop::WorkshopClient::new(Arc::clone(provider)))
+                    .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
+            })?
+            .resolution_details(item, app_id)
+            .await
+            .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
         let app_id = match detail.value.summary.app_id {
             Field::Value { value, .. } => value,
             // The item stated no App, so the one the caller named is what the depot lookup has to work with.
@@ -2803,6 +2812,8 @@ mod tests {
         app_id: Field<AppId>,
         /// The manifest identity the item's own details report, when a test wants the item to state one.
         content_manifest: Field<ManifestId>,
+        details_calls: AtomicUsize,
+        resolution_calls: AtomicUsize,
     }
 
     impl SyntheticWorkshopProvider {
@@ -2814,6 +2825,8 @@ mod tests {
                 content_manifest: Field::Unknown {
                     source: DataSource::Synthetic,
                 },
+                details_calls: AtomicUsize::new(0),
+                resolution_calls: AtomicUsize::new(0),
             }
         }
 
@@ -2826,6 +2839,8 @@ mod tests {
             Self {
                 app_id,
                 content_manifest,
+                details_calls: AtomicUsize::new(0),
+                resolution_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -2849,6 +2864,7 @@ mod tests {
             &'a self,
             item_id: WorkshopId,
         ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            self.details_calls.fetch_add(1, Ordering::SeqCst);
             let app_id = self.app_id.clone();
             Box::pin(async move {
                 let mut summary = workshop_summary(item_id);
@@ -2867,6 +2883,15 @@ mod tests {
                     children: workshop_value(Vec::new()),
                 }))
             })
+        }
+
+        fn resolution_details<'a>(
+            &'a self,
+            item_id: WorkshopId,
+            _app_id: Option<AppId>,
+        ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+            self.resolution_calls.fetch_add(1, Ordering::SeqCst);
+            self.details(item_id)
         }
 
         fn search<'a>(
@@ -4659,6 +4684,32 @@ mod tests {
                     ManifestId::new(3_687_007_859_740_550_172),
                 )
             );
+        });
+    }
+
+    #[test]
+    fn content_resolution_uses_the_provider_resolution_details_seam_once() {
+        runtime().block_on(async {
+            let workshop = Arc::new(SyntheticWorkshopProvider::new(workshop_value(AppId::new(
+                431_960,
+            ))));
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(authenticated_workshop_facts(WorkshopDepotFacts {
+                        depot_id: Some(DepotId::new(431_961)),
+                        manifest_id: Some(ManifestId::new(7)),
+                    }))
+                    .with_workshop_provider(workshop.clone()),
+            )
+            .unwrap();
+
+            engine
+                .resolve_workshop_content(WorkshopId::new(1_513_497_429))
+                .await
+                .unwrap();
+
+            assert_eq!(workshop.resolution_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workshop.details_calls.load(Ordering::SeqCst), 1);
         });
     }
 

@@ -29,9 +29,10 @@ use sc_session::{
     AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
     ConnectionState, SecretText, ServiceCapability, SessionError, SessionEvent,
 };
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Host-owned password source. The account name is a login intent, while the password is obtained
@@ -352,6 +353,62 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// route as the chunk and stream fetches, so a network that blocks the CDN edges directly reaches the
     /// manifest through the host's own bridge instead of failing on a direct connection.
     cdn_proxy: Option<(String, u16)>,
+    /// Small memory-only startup material cache, fenced whenever the authenticated generation changes.
+    startup_cache: std::sync::Mutex<StartupCache>,
+}
+
+const WORKSHOP_FACTS_TTL: Duration = Duration::from_secs(300);
+const CONTENT_DIRECTORY_TTL: Duration = Duration::from_secs(30);
+const CDN_TOKEN_EXPIRY_MARGIN_SECS: u64 = 30;
+const STARTUP_CACHE_MAX_ENTRIES: usize = 32;
+
+#[derive(Default)]
+struct StartupCache {
+    authenticated: bool,
+    workshop_facts: HashMap<(u32, String), TimedValue<crate::WorkshopDepotFacts>>,
+    content_servers: Option<TimedValue<Vec<sc_protocol::ProtoContentServerInfo>>>,
+    depot_keys: HashMap<(u32, u32), [u8; 32]>,
+    cdn_tokens: HashMap<(u32, u32, String), ExpiringToken>,
+}
+
+struct TimedValue<T> {
+    value: T,
+    stored_at: Instant,
+}
+
+struct ExpiringToken {
+    token: ProtoSecretString,
+    expires_at_epoch_seconds: u64,
+}
+
+impl ExpiringToken {
+    fn is_usable_at(&self, now_epoch_seconds: u64) -> bool {
+        now_epoch_seconds.saturating_add(CDN_TOKEN_EXPIRY_MARGIN_SECS)
+            < self.expires_at_epoch_seconds
+    }
+}
+
+impl StartupCache {
+    fn session_transition(&mut self, state: ConnectionState) {
+        let authenticated = state == ConnectionState::Authenticated;
+        if self.authenticated != authenticated {
+            self.clear();
+            self.authenticated = authenticated;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.workshop_facts.clear();
+        self.content_servers = None;
+        self.depot_keys.clear();
+        self.cdn_tokens.clear();
+    }
+
+    fn prune_to_bound<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+        if map.len() >= STARTUP_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+    }
 }
 
 /// Which call holds the session's operation lock, and since when.
@@ -506,6 +563,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             operation_holder: Arc::new(std::sync::Mutex::new(None)),
             content_filter_fallback: std::sync::Mutex::new(None),
             cdn_proxy: None,
+            startup_cache: std::sync::Mutex::new(StartupCache::default()),
         })
     }
 
@@ -532,6 +590,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        self.startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .session_transition(state);
         let _ = self.events.publish(SessionEvent::StateChanged(state));
     }
 
@@ -2383,35 +2445,74 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 })
             }
         };
-        let servers = match client.get_content_servers(0, 8).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(Failure {
-                    stage: Stage::ContentServers,
-                    result: map_content_probe_error(
-                        AccountContentProbeStage::PicsAccessToken,
-                        error,
-                    )
-                    .result,
-                    cdn: None,
-                    manifest: None,
-                })
-            }
+        let cached_servers = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .content_servers
+            .as_ref()
+            .filter(|entry| entry.stored_at.elapsed() < CONTENT_DIRECTORY_TTL)
+            .map(|entry| entry.value.clone());
+        let servers = match cached_servers {
+            Some(value) => value,
+            None => match client.get_content_servers(0, 8).await {
+                Ok(value) => {
+                    self.startup_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .content_servers = Some(TimedValue {
+                        value: value.clone(),
+                        stored_at: Instant::now(),
+                    });
+                    value
+                }
+                Err(error) => {
+                    return Err(Failure {
+                        stage: Stage::ContentServers,
+                        result: map_content_probe_error(
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        )
+                        .result,
+                        cdn: None,
+                        manifest: None,
+                    })
+                }
+            },
         };
-        let depot_key = match client.get_depot_decryption_key(app_id, depot_id).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(Failure {
-                    stage: Stage::DepotKey,
-                    result: map_content_probe_error(
-                        AccountContentProbeStage::PicsAccessToken,
-                        error,
-                    )
-                    .result,
-                    cdn: None,
-                    manifest: None,
-                })
-            }
+        let key_cache_key = (app_id, depot_id);
+        let cached_key = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .depot_keys
+            .get(&key_cache_key)
+            .copied();
+        let depot_key = match cached_key {
+            Some(value) => value,
+            None => match client.get_depot_decryption_key(app_id, depot_id).await {
+                Ok(value) => {
+                    let mut cache = self
+                        .startup_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    StartupCache::prune_to_bound(&mut cache.depot_keys);
+                    cache.depot_keys.insert(key_cache_key, value);
+                    value
+                }
+                Err(error) => {
+                    return Err(Failure {
+                        stage: Stage::DepotKey,
+                        result: map_content_probe_error(
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        )
+                        .result,
+                        cdn: None,
+                        manifest: None,
+                    })
+                }
+            },
         };
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
@@ -2427,42 +2528,66 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // closed it, as the diagnostics probe below records for the same reason.
         let mut authorized = Vec::new();
         let mut first_candidate_auth_failure = None;
-        for index in indices {
-            let server = &servers[index];
-            let Some(host) = server.host.clone().filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            // The request authority is the record's vhost when it states a usable one; the token is still
-            // requested for the record's own host.
-            let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
-            let (token, expiry) = match client
-                .get_cdn_auth_token(app_id, depot_id, &target.token_host)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    let candidate_specific = is_candidate_cdn_auth_failure(&error);
-                    let mapped =
-                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
-                    if candidate_specific {
-                        first_candidate_auth_failure.get_or_insert(mapped.result);
-                        continue;
+        for (token_host, records) in content_server_authorization_plan(&servers, indices) {
+            let token_cache_key = (app_id, depot_id, token_host.clone());
+            let now_epoch_seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(u64::MAX);
+            let cached_token = self
+                .startup_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .cdn_tokens
+                .get(&token_cache_key)
+                .filter(|entry| entry.is_usable_at(now_epoch_seconds))
+                .map(|entry| (entry.token.clone(), entry.expires_at_epoch_seconds as u32));
+            let (token, expiry) = match cached_token {
+                Some(value) => value,
+                None => match client
+                    .get_cdn_auth_token(app_id, depot_id, &token_host)
+                    .await
+                {
+                    Ok(value) => {
+                        let mut cache = self
+                            .startup_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        StartupCache::prune_to_bound(&mut cache.cdn_tokens);
+                        cache.cdn_tokens.insert(
+                            token_cache_key,
+                            ExpiringToken {
+                                token: value.0.clone(),
+                                expires_at_epoch_seconds: u64::from(value.1),
+                            },
+                        );
+                        value
                     }
-                    return Err(Failure {
-                        stage: Stage::ContentServers,
-                        result: mapped.result,
-                        cdn: None,
-                        manifest: None,
-                    });
-                }
+                    Err(error) => {
+                        let candidate_specific = is_candidate_cdn_auth_failure(&error);
+                        let mapped = map_content_probe_error(
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        );
+                        if candidate_specific {
+                            first_candidate_auth_failure.get_or_insert(mapped.result);
+                            continue;
+                        }
+                        return Err(Failure {
+                            stage: Stage::ContentServers,
+                            result: mapped.result,
+                            cdn: None,
+                            manifest: None,
+                        });
+                    }
+                },
             };
             let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
                 continue;
             };
-            // The scheme rule is the shared directory-record rule, so this path and the schema-free handoff in
-            // `sc-services` cannot disagree about what a record is asked over.
-            let schemes = content_server_record(server).schemes().to_vec();
-            authorized.push((index, target, secret, expiry, schemes));
+            for (index, target, schemes) in records {
+                authorized.push((index, target, secret.clone(), expiry, schemes));
+            }
         }
         // Both guards go before the data plane, not just the client lock: a host-scheduled heartbeat takes the
         // operation guard as well (`maintain_heartbeat`), so releasing one alone would still leave the session
@@ -3259,6 +3384,18 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 state: self.state(),
             });
         }
+        let cache_key = (app_id, branch.to_owned());
+        if let Some(facts) = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .workshop_facts
+            .get(&cache_key)
+            .filter(|entry| entry.stored_at.elapsed() < WORKSHOP_FACTS_TTL)
+            .map(|entry| entry.value)
+        {
+            return Ok(facts);
+        }
         let _operation = self.begin_operation("read_workshop_depot_facts").await;
         let mut client = self.client.lock().await;
         let tokens = client
@@ -3296,9 +3433,24 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .unwrap_or_default();
         // A document this reader rejects cannot answer the read at all, which is the same typed failure as a
         // provider that carries no product-info read: the capability, not the caller's input, is missing.
-        crate::workshop_depot_facts(buffer, branch).map_err(|_| SessionError::UnsupportedSchema {
-            capability: ServiceCapability("workshop_depot_facts".to_owned()),
-        })
+        let facts = crate::workshop_depot_facts(buffer, branch).map_err(|_| {
+            SessionError::UnsupportedSchema {
+                capability: ServiceCapability("workshop_depot_facts".to_owned()),
+            }
+        })?;
+        let mut cache = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        StartupCache::prune_to_bound(&mut cache.workshop_facts);
+        cache.workshop_facts.insert(
+            cache_key,
+            TimedValue {
+                value: facts,
+                stored_at: Instant::now(),
+            },
+        );
+        Ok(facts)
     }
 
     /// Resolves the account's license packages to the depot identities those packages declare.
@@ -5380,6 +5532,37 @@ fn eligible_content_server_indices(
     sc_cdn::eligible_content_server_indices(&records, app_id)
 }
 
+type ContentServerAuthorizationRecord = (usize, CdnRequestTarget, Vec<sc_cdn::CandidateScheme>);
+type ContentServerAuthorizationPlan = Vec<(String, Vec<ContentServerAuthorizationRecord>)>;
+
+/// Groups eligible records by the host Steam authorizes, preserving first-host and record order.
+///
+/// The group is scoped to one resolution. It deliberately retains one target per record because records with
+/// the same token host may still name different request authorities or scheme rules.
+fn content_server_authorization_plan(
+    servers: &[sc_protocol::ProtoContentServerInfo],
+    indices: Vec<usize>,
+) -> ContentServerAuthorizationPlan {
+    let mut groups = ContentServerAuthorizationPlan::new();
+    for index in indices {
+        let server = &servers[index];
+        let Some(host) = server.host.as_deref().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let target = CdnRequestTarget::for_record(host, server.vhost.as_deref());
+        let schemes = content_server_record(server).schemes().to_vec();
+        if let Some((_, records)) = groups
+            .iter_mut()
+            .find(|(token_host, _)| token_host == &target.token_host)
+        {
+            records.push((index, target, schemes));
+        } else {
+            groups.push((target.token_host.clone(), vec![(index, target, schemes)]));
+        }
+    }
+    groups
+}
+
 /// The two names one ContentServerDirectory record contributes to a CDN request.
 ///
 /// Valve's records carry a `host` and sometimes a `vhost`. The CDN routes on the `vhost`, so a record that
@@ -5959,6 +6142,64 @@ mod tests {
         .expect("provider")
     }
 
+    #[test]
+    fn startup_material_is_reused_only_within_one_authenticated_generation() {
+        let mut cache = StartupCache::default();
+        cache.session_transition(ConnectionState::Authenticated);
+        cache.workshop_facts.insert(
+            (10, "public".to_owned()),
+            TimedValue {
+                value: crate::WorkshopDepotFacts::default(),
+                stored_at: Instant::now(),
+            },
+        );
+        cache.content_servers = Some(TimedValue {
+            value: Vec::new(),
+            stored_at: Instant::now(),
+        });
+        cache.depot_keys.insert((10, 20), [7; 32]);
+        cache.cdn_tokens.insert(
+            (10, 20, "cdn.test".to_owned()),
+            ExpiringToken {
+                token: ProtoSecretString::new("memory-only-token"),
+                expires_at_epoch_seconds: u64::MAX,
+            },
+        );
+
+        cache.session_transition(ConnectionState::Authenticated);
+        assert_eq!(cache.workshop_facts.len(), 1);
+        assert!(cache.content_servers.is_some());
+        assert_eq!(cache.depot_keys.len(), 1);
+        assert_eq!(cache.cdn_tokens.len(), 1);
+
+        cache.session_transition(ConnectionState::Disconnected);
+        assert!(cache.workshop_facts.is_empty());
+        assert!(cache.content_servers.is_none());
+        assert!(cache.depot_keys.is_empty());
+        assert!(cache.cdn_tokens.is_empty());
+    }
+
+    #[test]
+    fn startup_cache_is_bounded() {
+        let mut entries = HashMap::new();
+        for value in 0..STARTUP_CACHE_MAX_ENTRIES {
+            entries.insert(value, value);
+        }
+        StartupCache::prune_to_bound(&mut entries);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn cdn_tokens_expire_with_a_safety_margin() {
+        let token = ExpiringToken {
+            token: ProtoSecretString::new("memory-only-token"),
+            expires_at_epoch_seconds: 100,
+        };
+        assert!(token.is_usable_at(69));
+        assert!(!token.is_usable_at(70));
+        assert!(!token.is_usable_at(100));
+    }
+
     /// The operational resolution's manifest fetch runs with the host's proxy policy, and a host that declared
     /// none keeps the direct connection rather than the CDN client's system-proxy default.
     #[test]
@@ -6250,6 +6491,38 @@ mod tests {
         let (indices, fallback) = eligible_content_server_indices(&[], 7);
         assert!(indices.is_empty());
         assert_eq!(fallback, None);
+    }
+
+    #[test]
+    fn records_sharing_a_token_host_share_one_authorization_without_losing_candidates() {
+        let servers = vec![
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("shared.example".to_owned()),
+                vhost: Some("first.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("shared.example".to_owned()),
+                vhost: Some("second.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+        ];
+
+        let plan = content_server_authorization_plan(&servers, vec![0, 1]);
+
+        assert_eq!(plan.len(), 1, "one token request per distinct token host");
+        assert_eq!(plan[0].0, "shared.example");
+        assert_eq!(
+            plan[0].1.len(),
+            2,
+            "both directory records remain available"
+        );
+        assert_eq!(plan[0].1[0].0, 0);
+        assert_eq!(plan[0].1[0].1.authority, "first.example");
+        assert_eq!(plan[0].1[1].0, 1);
+        assert_eq!(plan[0].1[1].1.authority, "second.example");
     }
 
     #[test]

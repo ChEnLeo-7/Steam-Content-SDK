@@ -738,6 +738,7 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
     provider: &'a SessionWorkshopProvider<S>,
     item_id: WorkshopId,
     app_id: Option<u32>,
+    enrich_interactions: bool,
 ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
     Box::pin(async move {
         let items = provider
@@ -757,6 +758,9 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
             })?;
         ensure_success(item)?;
         let mut detail = detail_from_published_file(item);
+        if !enrich_interactions {
+            return Ok(detail);
+        }
         // The item's details state how many accounts subscribe to it, never whether *this* account does, so the
         // two rows that answer the caller's own state are read here: the subscription list for one, and the
         // item's app relationships - of which one value is the favourite - for the other. Each is the same call
@@ -819,7 +823,7 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
         &'a self,
         item_id: WorkshopId,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
-        details_request(self, item_id, None)
+        details_request(self, item_id, None, true)
     }
 
     /// Reads one item's details with the App named in the request.
@@ -834,7 +838,24 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
         app_id: sc_types::AppId,
     ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
         match u32::try_from(app_id.get()) {
-            Ok(app_id) => details_request(self, item_id, Some(app_id)),
+            Ok(app_id) => details_request(self, item_id, Some(app_id), true),
+            Err(_) => Box::pin(async move {
+                Err(WorkshopError::new(
+                    WorkshopErrorCode::InvalidInput,
+                    "the App id is beyond the range this protocol carries",
+                    RetryAdvice::Never,
+                ))
+            }),
+        }
+    }
+
+    fn resolution_details<'a>(
+        &'a self,
+        item_id: WorkshopId,
+        app_id: Option<sc_types::AppId>,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>> {
+        match app_id.map(|app_id| u32::try_from(app_id.get())).transpose() {
+            Ok(app_id) => details_request(self, item_id, app_id, false),
             Err(_) => Box::pin(async move {
                 Err(WorkshopError::new(
                     WorkshopErrorCode::InvalidInput,
@@ -1617,6 +1638,24 @@ mod tests {
             block_on(provider(SyntheticSource::new(vec![refused], 0)).details(WorkshopId::new(7)))
                 .expect_err("must be refused");
         assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn resolution_details_performs_only_the_published_file_details_read() {
+        let source = Arc::new(SyntheticSource::new(vec![item(7)], 0));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+
+        let detail = block_on(
+            provider.resolution_details(WorkshopId::new(7), Some(sc_types::AppId::new(431_960))),
+        )
+        .expect("resolution details");
+
+        assert_eq!(detail.value.summary.id, WorkshopId::new(7));
+        assert_eq!(
+            source.detail_app_ids.lock().expect("lock").clone(),
+            vec![Some(431_960)]
+        );
+        assert!(source.state_app_ids.lock().expect("lock").is_empty());
     }
 
     /// A details read answers *this account's* own state, which the item's counts cannot: the subscription
