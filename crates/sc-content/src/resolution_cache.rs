@@ -140,6 +140,10 @@ impl ContentResolver for CachedResolver {
         CachedResolver::invalidate(self, content);
     }
 
+    fn invalidate_startup_content(&self) {
+        self.inner.invalidate_startup_content();
+    }
+
     fn resolve<'a>(
         &'a self,
         content: ContentId,

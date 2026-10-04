@@ -365,6 +365,7 @@ const STARTUP_CACHE_MAX_ENTRIES: usize = 32;
 #[derive(Default)]
 struct StartupCache {
     authenticated: bool,
+    content_generation: u64,
     workshop_facts: HashMap<(u32, String), TimedValue<crate::WorkshopDepotFacts>>,
     content_servers: Option<TimedValue<Vec<sc_protocol::ProtoContentServerInfo>>>,
     depot_keys: HashMap<(u32, u32), [u8; 32]>,
@@ -2375,6 +2376,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// `manifest_id` is therefore used as it stands, and the product-info read happens only when the caller
     /// stated none, where its own result is the answer. Nothing else about the read changes: the Depot Key,
     /// the Manifest Request Code, the CDN candidates, and the decode all key off the same identity.
+    pub(crate) fn invalidate_startup_content(&self) {
+        let mut cache = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.content_generation = cache.content_generation.wrapping_add(1);
+        cache.content_servers = None;
+        cache.cdn_tokens.clear();
+    }
+
     pub async fn resolve_content_target_with_manifest(
         &self,
         app_id: u32,
@@ -2415,6 +2426,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 manifest: None,
             });
         }
+        let content_generation = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .content_generation;
         let mut client = self.client.lock().await;
         // The product-info read is the fallback, not the source: a caller that already holds the identity is
         // asked for nothing, and an item's own manifest is never displaced by the App's branch manifest.
@@ -2464,25 +2480,31 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         };
         observer(crate::session_download::preparation_stage::MANIFEST_REQUEST_CODE_READY);
-        let cached_servers = self
-            .startup_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .content_servers
-            .as_ref()
-            .filter(|entry| entry.stored_at.elapsed() < CONTENT_DIRECTORY_TTL)
-            .map(|entry| entry.value.clone());
+        let cached_servers = {
+            let cache = self
+                .startup_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cache.content_generation == content_generation)
+                .then(|| cache.content_servers.as_ref())
+                .flatten()
+                .filter(|entry| entry.stored_at.elapsed() < CONTENT_DIRECTORY_TTL)
+                .map(|entry| entry.value.clone())
+        };
         let servers = match cached_servers {
             Some(value) => value,
             None => match client.get_content_servers(0, 8).await {
                 Ok(value) => {
-                    self.startup_cache
+                    let mut cache = self
+                        .startup_cache
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .content_servers = Some(TimedValue {
-                        value: value.clone(),
-                        stored_at: Instant::now(),
-                    });
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if cache.content_generation == content_generation {
+                        cache.content_servers = Some(TimedValue {
+                            value: value.clone(),
+                            stored_at: Instant::now(),
+                        });
+                    }
                     value
                 }
                 Err(error) => {
@@ -2555,14 +2577,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
                 .unwrap_or(u64::MAX);
-            let cached_token = self
-                .startup_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .cdn_tokens
-                .get(&token_cache_key)
-                .filter(|entry| entry.is_usable_at(now_epoch_seconds))
-                .map(|entry| (entry.token.clone(), entry.expires_at_epoch_seconds as u32));
+            let cached_token = {
+                let cache = self
+                    .startup_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (cache.content_generation == content_generation)
+                    .then(|| cache.cdn_tokens.get(&token_cache_key))
+                    .flatten()
+                    .filter(|entry| entry.is_usable_at(now_epoch_seconds))
+                    .map(|entry| (entry.token.clone(), entry.expires_at_epoch_seconds as u32))
+            };
             let (token, expiry) = match cached_token {
                 Some(value) => value,
                 None => match client
@@ -2574,14 +2599,16 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             .startup_cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        StartupCache::prune_to_bound(&mut cache.cdn_tokens);
-                        cache.cdn_tokens.insert(
-                            token_cache_key,
-                            ExpiringToken {
-                                token: value.0.clone(),
-                                expires_at_epoch_seconds: u64::from(value.1),
-                            },
-                        );
+                        if cache.content_generation == content_generation {
+                            StartupCache::prune_to_bound(&mut cache.cdn_tokens);
+                            cache.cdn_tokens.insert(
+                                token_cache_key,
+                                ExpiringToken {
+                                    token: value.0.clone(),
+                                    expires_at_epoch_seconds: u64::from(value.1),
+                                },
+                            );
+                        }
                         value
                     }
                     Err(error) => {

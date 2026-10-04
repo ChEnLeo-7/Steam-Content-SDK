@@ -78,6 +78,9 @@ pub trait ContentResolver: Send + Sync {
     /// Resolvers without a cache need no action. A caching adapter overrides this so the host's bounded
     /// task retry reaches the asynchronous session instead of replaying an exhausted target.
     fn invalidate(&self, _content: ContentId) {}
+
+    /// Forgets reusable server-directory and CDN authorization material after data-plane exhaustion.
+    fn invalidate_startup_content(&self) {}
 }
 
 /// The App, depot, and manifest identity a content request asks the session to authorize.
@@ -106,6 +109,10 @@ where
         trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
         self.resolve_observed(content, trust_roots_pem, Arc::new(|_| {}))
+    }
+
+    fn invalidate_startup_content(&self) {
+        crate::AccountSessionProvider::invalidate_startup_content(self);
     }
 
     fn resolve_observed<'a>(
@@ -651,307 +658,339 @@ impl DownloadProvider for SessionDownloadProvider {
                 });
             }
 
-            let target = match self
-                .resolver
-                .resolve_observed(
-                    request.content,
-                    self.trust_roots_pem.as_slice(),
-                    timing_observer.clone(),
-                )
-                .await
-            {
-                Ok(target) => target,
-                Err(error) => {
-                    // The failing stage's own family, not one constant: a DNS/TLS failure must not tell the
-                    // host to re-authenticate, and the free-form message still names the stage.
-                    let failure = SdkError::new(error.error_code(), error.to_string());
-                    // The typed failure is returned as it is: the manager that wrapped this provider publishes
-                    // the one terminal event for it.
-                    return Err(failure);
-                }
-            };
-            let manifest_id = target.identity().manifest_id;
-            publish(&events, TaskEvent::ManifestResolved { manifest_id });
-
-            let content = target.identity();
-            let manifest = target.manifest().clone();
-            let total_decoded_bytes = manifest
-                .files
-                .iter()
-                .filter(|file| !file.is_directory())
-                .try_fold(0_u64, |total, file| total.checked_add(file.size));
-            let expected_file_sha1 = target.expected_file_sha1().clone();
-            // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
-            // source is handed the encoded payload and nothing else.
-            let depot_key = target.parts_ref().2;
-            // A host-chosen destination replaces the layout's own naming; an unsafe one is a caller error and is
-            // reported before any chunk is fetched.
+            let content = request.content;
             let destination = match request.destination.as_deref() {
                 Some(value) => {
                     if sc_types::RelativePath::new(value).is_err() {
-                        let failure = SdkError::new(
+                        return Err(SdkError::new(
                             ErrorCode::InvalidInput,
                             "the download destination is not a safe relative path",
-                        );
-                        return Err(failure);
+                        ));
                     }
                     value.to_owned()
                 }
                 None => self.layout.destination(content),
             };
             let checkpoint_path = self.layout.checkpoint_path(content);
-            let lease = self.acquire(destination.clone(), checkpoint_path.clone())?;
-            let requested_window = usize::try_from(request.chunk_concurrency).unwrap_or(usize::MAX);
-            let effective_fetch_window = if requested_window == 0 {
-                1
-            } else {
-                requested_window.min(sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
-            };
-            // A host-held control lets the same task be paused and resumed; the transport signal also stops
-            // in-flight socket/TLS/body work instead of waiting for all network deadlines.
-            let control = request.control.clone().unwrap_or_default();
-            let transport_cancellation = sc_cdn::HttpCancellation::new();
-            let source = self.sources.open_with_transport(
-                &target,
-                effective_fetch_window,
-                transport_cancellation.clone(),
-            )?;
-            let depot_request = DepotDownloadRequest::new(
-                manifest,
-                self.layout.storage_root(content),
-                destination,
-                checkpoint_path,
-            )
-            .with_config(self.config)
-            .with_decode_key(depot_key)
-            .with_expected_file_sha1(expected_file_sha1)
-            .with_chunk_concurrency(request.chunk_concurrency);
-            drop(target);
+            let lease = Arc::new(self.acquire(destination.clone(), checkpoint_path.clone())?);
+            let mut refreshed_content_access = false;
+            loop {
+                let target = match self
+                    .resolver
+                    .resolve_observed(
+                        request.content,
+                        self.trust_roots_pem.as_slice(),
+                        timing_observer.clone(),
+                    )
+                    .await
+                {
+                    Ok(target) => target,
+                    Err(error) => {
+                        // The failing stage's own family, not one constant: a DNS/TLS failure must not tell the
+                        // host to re-authenticate, and the free-form message still names the stage.
+                        let failure = SdkError::new(error.error_code(), error.to_string());
+                        // The typed failure is returned as it is: the manager that wrapped this provider publishes
+                        // the one terminal event for it.
+                        return Err(failure);
+                    }
+                };
+                let manifest_id = target.identity().manifest_id;
+                publish(&events, TaskEvent::ManifestResolved { manifest_id });
 
-            let source = crate::session_stream::SharedOpenedSource::new(source);
-            let watcher_control = control.clone();
-            let watcher_cancellation = cancellation.clone();
-            let watcher_transport = transport_cancellation.clone();
-            let watcher_events = events.clone();
-            let watcher = tokio::spawn(async move {
-                let mut throughput = ThroughputSampler::new();
-                let mut last_received = 0_u64;
-                loop {
-                    tokio::select! {
-                        _ = watcher_cancellation.cancelled() => {
-                            watcher_transport.cancel();
-                            watcher_control.cancel();
-                            break;
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
-                            if watcher_control.is_cancelled() || watcher_control.is_paused() {
+                let manifest = target.manifest().clone();
+                let total_decoded_bytes = manifest
+                    .files
+                    .iter()
+                    .filter(|file| !file.is_directory())
+                    .try_fold(0_u64, |total, file| total.checked_add(file.size));
+                let expected_file_sha1 = target.expected_file_sha1().clone();
+                // The engine decrypts each fetched chunk, so the granted depot key travels with the request; the
+                // source is handed the encoded payload and nothing else.
+                let depot_key = target.parts_ref().2;
+                let requested_window =
+                    usize::try_from(request.chunk_concurrency).unwrap_or(usize::MAX);
+                let effective_fetch_window = if requested_window == 0 {
+                    1
+                } else {
+                    requested_window.min(sc_download::MAX_PROCESS_CHUNK_CONCURRENCY)
+                };
+                // A host-held control lets the same task be paused and resumed; the transport signal also stops
+                // in-flight socket/TLS/body work instead of waiting for all network deadlines.
+                let control = request.control.clone().unwrap_or_default();
+                let transport_cancellation = sc_cdn::HttpCancellation::new();
+                let source = self.sources.open_with_transport(
+                    &target,
+                    effective_fetch_window,
+                    transport_cancellation.clone(),
+                )?;
+                let depot_request = DepotDownloadRequest::new(
+                    manifest,
+                    self.layout.storage_root(content),
+                    destination.clone(),
+                    checkpoint_path.clone(),
+                )
+                .with_config(self.config)
+                .with_decode_key(depot_key)
+                .with_expected_file_sha1(expected_file_sha1)
+                .with_chunk_concurrency(request.chunk_concurrency);
+                drop(target);
+
+                let source = crate::session_stream::SharedOpenedSource::new(source);
+                let watcher_control = control.clone();
+                let watcher_cancellation = cancellation.clone();
+                let watcher_transport = transport_cancellation.clone();
+                let watcher_events = events.clone();
+                let watcher = tokio::spawn(async move {
+                    let mut throughput = ThroughputSampler::new();
+                    let mut last_received = 0_u64;
+                    loop {
+                        tokio::select! {
+                            _ = watcher_cancellation.cancelled() => {
                                 watcher_transport.cancel();
+                                watcher_control.cancel();
                                 break;
                             }
-                            let received = watcher_transport.received_bytes();
-                            if received <= last_received {
-                                continue;
-                            }
-                            let first_content = last_received == 0;
-                            last_received = received;
-                            let mut progress = TaskProgress::new(total_decoded_bytes);
-                            progress.network_bytes = received;
-                            let rate = throughput.sample(progress);
-                            if first_content || rate.is_some() {
-                                publish(
-                                    &watcher_events,
-                                    TaskEvent::NetworkProgress { network_bytes: received },
-                                );
-                            }
-                            if let Some(network_bytes_per_second) = rate {
-                                publish(
-                                    &watcher_events,
-                                    TaskEvent::ThroughputUpdated {
-                                        network_bytes_per_second,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Admission happens on the async side so queued downloads do not consume Tokio blocking threads.
-            // One retained semaphore future preserves FIFO position; the timer only observes the synchronous
-            // pause latch and never re-enters the permit race.
-            let execution_slot = {
-                let permit = Arc::clone(process_execution_slots()).acquire_owned();
-                tokio::pin!(permit);
-                loop {
-                    tokio::select! {
-                        result = &mut permit => {
-                            match result {
-                                Ok(slot) => break slot,
-                                Err(_) => {
-                                    watcher.abort();
-                                    return Err(SdkError::new(
-                                        ErrorCode::InternalError,
-                                        "the download execution queue is closed",
-                                    ));
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                                if watcher_control.is_cancelled() || watcher_control.is_paused() {
+                                    watcher_transport.cancel();
+                                    break;
+                                }
+                                let received = watcher_transport.received_bytes();
+                                if received <= last_received {
+                                    continue;
+                                }
+                                let first_content = last_received == 0;
+                                last_received = received;
+                                let mut progress = TaskProgress::new(total_decoded_bytes);
+                                progress.network_bytes = received;
+                                let rate = throughput.sample(progress);
+                                if first_content || rate.is_some() {
+                                    publish(
+                                        &watcher_events,
+                                        TaskEvent::NetworkProgress { network_bytes: received },
+                                    );
+                                }
+                                if let Some(network_bytes_per_second) = rate {
+                                    publish(
+                                        &watcher_events,
+                                        TaskEvent::ThroughputUpdated {
+                                            network_bytes_per_second,
+                                        },
+                                    );
                                 }
                             }
                         }
-                        _ = cancellation.cancelled() => {
-                            watcher.abort();
-                            return Ok(DownloadResult {
-                                committed_bytes: 0,
-                                outcome: DownloadOutcome::Cancelled,
-                            });
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                            if control.is_cancelled() {
+                    }
+                });
+
+                // Admission happens on the async side so queued downloads do not consume Tokio blocking threads.
+                // One retained semaphore future preserves FIFO position; the timer only observes the synchronous
+                // pause latch and never re-enters the permit race.
+                let execution_slot = {
+                    let permit = Arc::clone(process_execution_slots()).acquire_owned();
+                    tokio::pin!(permit);
+                    loop {
+                        tokio::select! {
+                            result = &mut permit => {
+                                match result {
+                                    Ok(slot) => break slot,
+                                    Err(_) => {
+                                        watcher.abort();
+                                        return Err(SdkError::new(
+                                            ErrorCode::InternalError,
+                                            "the download execution queue is closed",
+                                        ));
+                                    }
+                                }
+                            }
+                            _ = cancellation.cancelled() => {
                                 watcher.abort();
                                 return Ok(DownloadResult {
                                     committed_bytes: 0,
                                     outcome: DownloadOutcome::Cancelled,
                                 });
                             }
-                            if control.is_paused() {
-                                watcher.abort();
-                                publish(
-                                    &events,
-                                    TaskEvent::PhaseChanged {
-                                        state: TaskState::Paused,
-                                    },
-                                );
-                                publish(&events, TaskEvent::Paused);
-                                return Ok(DownloadResult {
-                                    committed_bytes: 0,
-                                    outcome: DownloadOutcome::Paused,
-                                });
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                                if control.is_cancelled() {
+                                    watcher.abort();
+                                    return Ok(DownloadResult {
+                                        committed_bytes: 0,
+                                        outcome: DownloadOutcome::Cancelled,
+                                    });
+                                }
+                                if control.is_paused() {
+                                    watcher.abort();
+                                    publish(
+                                        &events,
+                                        TaskEvent::PhaseChanged {
+                                            state: TaskState::Paused,
+                                        },
+                                    );
+                                    publish(&events, TaskEvent::Paused);
+                                    return Ok(DownloadResult {
+                                        committed_bytes: 0,
+                                        outcome: DownloadOutcome::Paused,
+                                    });
+                                }
                             }
                         }
                     }
-                }
-            };
-            timing_observer(preparation_stage::EXECUTION_ADMITTED);
-            publish(
-                &events,
-                TaskEvent::PhaseChanged {
-                    state: TaskState::Downloading,
-                },
-            );
-            // The run reports each durably committed chunk here so the host's determinate bar advances during
-            // the transfer, not only when the terminal checkpoint lands. The event is published on the
-            // provider's own bus, and every progress event is published from this thread while the run is
-            // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
-            let progress_events = events.clone();
-            let committed_transport = transport_cancellation.clone();
-            let run = tokio::task::spawn_blocking(move || {
-                // The lease lives with the synchronous writer, not with the async join future. Dropping or
-                // aborting a `DownloadTask` detaches `spawn_blocking` work rather than stopping its thread; if
-                // the future owned this guard, another run could open the same journal and staging files while
-                // that detached writer was still mutating them.
-                let _lease = lease;
-                let _execution_slot = execution_slot;
-                let mut progress = |chunk_id: ChunkId, mut progress: TaskProgress| {
-                    progress.network_bytes = progress
-                        .network_bytes
-                        .max(committed_transport.received_bytes());
-                    publish(
-                        &progress_events,
-                        TaskEvent::ChunkProgress { chunk_id, progress },
-                    );
                 };
-                let milestone_timing = timing_observer.clone();
-                let mut milestones = move |milestone| {
-                    let stage = match milestone {
-                        DownloadMilestone::ResumeScanCompleted => {
-                            preparation_stage::RESUME_SCAN_COMPLETED
-                        }
-                        DownloadMilestone::FirstNetworkReceived => {
-                            preparation_stage::FIRST_NETWORK_RECEIVED
-                        }
-                        DownloadMilestone::FirstWriteCompleted => {
-                            preparation_stage::FIRST_WRITE_COMPLETED
-                        }
-                        DownloadMilestone::FirstCheckpointCompleted => {
-                            preparation_stage::FIRST_CHECKPOINT_COMPLETED
-                        }
-                    };
-                    milestone_timing(stage);
-                };
-                download_depot_observed(
-                    depot_request,
-                    &source,
-                    &control,
-                    None,
-                    Some(&mut progress),
-                    Some(&mut milestones),
-                )
-            })
-            .await;
-            let final_network_bytes = transport_cancellation.received_bytes();
-            if final_network_bytes > 0 {
+                timing_observer(preparation_stage::EXECUTION_ADMITTED);
                 publish(
                     &events,
-                    TaskEvent::NetworkProgress {
-                        network_bytes: final_network_bytes,
+                    TaskEvent::PhaseChanged {
+                        state: TaskState::Downloading,
                     },
                 );
-            }
-            watcher.abort();
-
-            match run {
-                Ok(Ok(result)) if result.paused() => {
-                    // The run stopped for the host, not because it finished: the phase is published before the
-                    // event so a polling host reads the paused state from its own status snapshot too.
-                    publish(
-                        &events,
-                        TaskEvent::CheckpointCommitted {
-                            committed_bytes: result.committed_bytes,
-                        },
-                    );
-                    publish(
-                        &events,
-                        TaskEvent::PhaseChanged {
-                            state: TaskState::Paused,
-                        },
-                    );
-                    publish(&events, TaskEvent::Paused);
-                    Ok(result)
-                }
-                Ok(Ok(result)) => {
-                    // A cancelled run also stopped at a durable boundary, so it reports the same checkpoint; the
-                    // phase is the run's own outcome and the terminal event belongs to the manager.
-                    publish(
-                        &events,
-                        TaskEvent::CheckpointCommitted {
-                            committed_bytes: result.committed_bytes,
-                        },
-                    );
-                    let state = match result.outcome {
-                        DownloadOutcome::Completed => TaskState::Completed,
-                        DownloadOutcome::Cancelled => TaskState::Cancelled,
-                        DownloadOutcome::Paused => TaskState::Paused,
+                // The run reports each durably committed chunk here so the host's determinate bar advances during
+                // the transfer, not only when the terminal checkpoint lands. The event is published on the
+                // provider's own bus, and every progress event is published from this thread while the run is
+                // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
+                let progress_events = events.clone();
+                let committed_transport = transport_cancellation.clone();
+                let run_control = control.clone();
+                let run_timing = timing_observer.clone();
+                let run_lease = Arc::clone(&lease);
+                let run = tokio::task::spawn_blocking(move || {
+                    // The lease lives with the synchronous writer, not with the async join future. Dropping or
+                    // aborting a `DownloadTask` detaches `spawn_blocking` work rather than stopping its thread; if
+                    // the future owned this guard, another run could open the same journal and staging files while
+                    // that detached writer was still mutating them.
+                    let _lease = run_lease;
+                    let _execution_slot = execution_slot;
+                    let mut progress = |chunk_id: ChunkId, mut progress: TaskProgress| {
+                        progress.network_bytes = progress
+                            .network_bytes
+                            .max(committed_transport.received_bytes());
+                        publish(
+                            &progress_events,
+                            TaskEvent::ChunkProgress { chunk_id, progress },
+                        );
                     };
-                    publish(&events, TaskEvent::PhaseChanged { state });
-                    Ok(result)
+                    let milestone_timing = run_timing;
+                    let mut milestones = move |milestone| {
+                        let stage = match milestone {
+                            DownloadMilestone::ResumeScanCompleted => {
+                                preparation_stage::RESUME_SCAN_COMPLETED
+                            }
+                            DownloadMilestone::FirstNetworkReceived => {
+                                preparation_stage::FIRST_NETWORK_RECEIVED
+                            }
+                            DownloadMilestone::FirstWriteCompleted => {
+                                preparation_stage::FIRST_WRITE_COMPLETED
+                            }
+                            DownloadMilestone::FirstCheckpointCompleted => {
+                                preparation_stage::FIRST_CHECKPOINT_COMPLETED
+                            }
+                        };
+                        milestone_timing(stage);
+                    };
+                    download_depot_observed(
+                        depot_request,
+                        &source,
+                        &run_control,
+                        None,
+                        Some(&mut progress),
+                        Some(&mut milestones),
+                    )
+                })
+                .await;
+                let final_network_bytes = transport_cancellation.received_bytes();
+                if final_network_bytes > 0 {
+                    publish(
+                        &events,
+                        TaskEvent::NetworkProgress {
+                            network_bytes: final_network_bytes,
+                        },
+                    );
                 }
-                Ok(Err(sc_download::DownloadError::AuthorizationExhausted)) => {
-                    // The synchronous CDN client cannot safely drive the asynchronous account session. Retire
-                    // the prepared target here instead: the host's bounded task retry resumes from the durable
-                    // checkpoint and the next resolve obtains fresh candidate-bound authorization.
-                    self.resolver.invalidate(content);
-                    Err(SdkError::new(
-                        ErrorCode::CdnUnavailable,
-                        "CDN authorization was exhausted; prepared content access was invalidated",
-                    ))
+                watcher.abort();
+
+                match run {
+                    Ok(Ok(result)) if result.paused() => {
+                        // The run stopped for the host, not because it finished: the phase is published before the
+                        // event so a polling host reads the paused state from its own status snapshot too.
+                        publish(
+                            &events,
+                            TaskEvent::CheckpointCommitted {
+                                committed_bytes: result.committed_bytes,
+                            },
+                        );
+                        publish(
+                            &events,
+                            TaskEvent::PhaseChanged {
+                                state: TaskState::Paused,
+                            },
+                        );
+                        publish(&events, TaskEvent::Paused);
+                        return Ok(result);
+                    }
+                    Ok(Ok(result)) => {
+                        // A cancelled run also stopped at a durable boundary, so it reports the same checkpoint; the
+                        // phase is the run's own outcome and the terminal event belongs to the manager.
+                        publish(
+                            &events,
+                            TaskEvent::CheckpointCommitted {
+                                committed_bytes: result.committed_bytes,
+                            },
+                        );
+                        let state = match result.outcome {
+                            DownloadOutcome::Completed => TaskState::Completed,
+                            DownloadOutcome::Cancelled => TaskState::Cancelled,
+                            DownloadOutcome::Paused => TaskState::Paused,
+                        };
+                        publish(&events, TaskEvent::PhaseChanged { state });
+                        return Ok(result);
+                    }
+                    Ok(Err(
+                        error @ (sc_download::DownloadError::AuthorizationExhausted
+                        | sc_download::DownloadError::CandidateSetExhausted(_)),
+                    )) if !refreshed_content_access => {
+                        refreshed_content_access = true;
+                        self.resolver.invalidate(content);
+                        self.resolver.invalidate_startup_content();
+                        timing_observer(preparation_stage::RESOLUTION_STARTED);
+                        publish(
+                            &events,
+                            TaskEvent::PhaseChanged {
+                                state: TaskState::Resolving,
+                            },
+                        );
+                        if cancellation.is_cancelled() || control.is_cancelled() {
+                            return Ok(DownloadResult {
+                                committed_bytes: 0,
+                                outcome: DownloadOutcome::Cancelled,
+                            });
+                        }
+                        if control.is_paused() {
+                            publish(
+                                &events,
+                                TaskEvent::PhaseChanged {
+                                    state: TaskState::Paused,
+                                },
+                            );
+                            publish(&events, TaskEvent::Paused);
+                            return Ok(DownloadResult {
+                                committed_bytes: 0,
+                                outcome: DownloadOutcome::Paused,
+                            });
+                        }
+                        let _ = error;
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        // The pipeline already classified the failure - a storage, source, or decode family -
+                        // so its own `sdk_error` is what travels to the manager, which publishes the terminal event.
+                        return Err(error.sdk_error());
+                    }
+                    Err(_) => {
+                        return Err(SdkError::new(
+                            ErrorCode::InternalError,
+                            "the download worker did not finish",
+                        ));
+                    }
                 }
-                Ok(Err(error)) => {
-                    // The pipeline already classified the failure - a storage, source, or decode family -
-                    // so its own `sdk_error` is what travels to the manager, which publishes the terminal event.
-                    Err(error.sdk_error())
-                }
-                Err(_) => Err(SdkError::new(
-                    ErrorCode::InternalError,
-                    "the download worker did not finish",
-                )),
             }
         })
     }
@@ -1489,6 +1528,7 @@ mod tests {
         Corrupted,
         Source,
         Authorization,
+        CandidateSet,
     }
 
     impl Failing {
@@ -1500,6 +1540,9 @@ mod tests {
                 }),
                 Self::Source => DownloadError::MissingChunk(ChunkId::from_bytes([9; 20])),
                 Self::Authorization => DownloadError::AuthorizationExhausted,
+                Self::CandidateSet => DownloadError::CandidateSetExhausted(
+                    "synthetic candidate exhaustion".to_owned(),
+                ),
             }
         }
     }
@@ -1520,6 +1563,29 @@ mod tests {
             _target: &ContentTarget,
         ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
             Ok(Box::new(FailingSource { error: self.error }))
+        }
+    }
+
+    struct RecoveringFactory {
+        opens: Arc<AtomicUsize>,
+        failures: usize,
+        error: Failing,
+        payloads: HashMap<ChunkId, Vec<u8>>,
+    }
+
+    impl ContentChunkSourceFactory for RecoveringFactory {
+        fn open(
+            &self,
+            _target: &ContentTarget,
+        ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+            let open = self.opens.fetch_add(1, Ordering::Relaxed);
+            if open < self.failures {
+                Ok(Box::new(FailingSource { error: self.error }))
+            } else {
+                Ok(Box::new(FixedSource {
+                    payloads: self.payloads.clone(),
+                }))
+            }
         }
     }
 
@@ -2208,7 +2274,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_authorization_invalidates_the_prepared_target_for_host_retry() {
+    async fn candidate_exhaustion_recovers_once_inside_the_same_public_task() {
+        let root = root();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let identity = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
+        let pieces = vec![payload(1, b"one chunk")];
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let provider = SessionDownloadProvider::new(
+            Arc::new(InvalidatingResolver {
+                target: Arc::new(target(&pieces)),
+                invalidations: Arc::clone(&invalidations),
+            }),
+            Arc::new(RecoveringFactory {
+                opens: Arc::clone(&opens),
+                failures: 1,
+                error: Failing::CandidateSet,
+                payloads: pieces
+                    .iter()
+                    .map(|(chunk, data)| (chunk.id, data.clone()))
+                    .collect(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+
+        let result = provider
+            .start(
+                DownloadRequest::new(identity),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                EventBus::new(64).expect("bus"),
+            )
+            .await
+            .expect("one refreshed target must recover the same task");
+
+        assert_eq!(result.outcome, DownloadOutcome::Completed);
+        assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            std::fs::read(root.join("7-8-9/one.txt")).unwrap(),
+            b"one chunk"
+        );
+        assert!(
+            !root.join("7-8-9.journal").exists(),
+            "a completed same-task recovery cleans its checkpoint"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_second_candidate_exhaustion_fails_without_a_third_open() {
+        let root = root();
+        let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
+        engine.start().expect("engine start");
+        let identity = ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9));
+        let pieces = vec![payload(1, b"one chunk")];
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let provider = SessionDownloadProvider::new(
+            Arc::new(InvalidatingResolver {
+                target: Arc::new(target(&pieces)),
+                invalidations: Arc::clone(&invalidations),
+            }),
+            Arc::new(RecoveringFactory {
+                opens: Arc::clone(&opens),
+                failures: 2,
+                error: Failing::CandidateSet,
+                payloads: HashMap::new(),
+            }),
+            Arc::new(DepotDirectoryLayout::new(&root)),
+            b"not-a-bundle".to_vec(),
+        );
+
+        let failure = provider
+            .start(
+                DownloadRequest::new(identity),
+                engine
+                    .create_task()
+                    .expect("task handle")
+                    .cancellation_token(),
+                EventBus::new(64).expect("bus"),
+            )
+            .await
+            .expect_err("the retry budget is exactly one refreshed target");
+
+        assert_eq!(failure.code, ErrorCode::CdnUnavailable);
+        assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn exhausted_authorization_refreshes_once_then_reports_refusal() {
         let root = root();
         let engine = sc_runtime::Engine::new(sc_runtime::EngineOptions::default()).expect("engine");
         engine.start().expect("engine start");
@@ -2236,10 +2397,10 @@ mod tests {
                 EventBus::new(32).expect("bus"),
             )
             .await
-            .expect_err("exhausted authorization must ask the host to retry");
+            .expect_err("a second authorization exhaustion must stop inside the SDK");
 
-        assert_eq!(failure.code, ErrorCode::CdnUnavailable);
-        assert!(failure.retry.is_automatic());
+        assert_eq!(failure.code, ErrorCode::CdnRefused);
+        assert!(!failure.retry.is_automatic());
         assert_eq!(invalidations.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
