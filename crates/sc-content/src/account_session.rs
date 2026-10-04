@@ -377,6 +377,20 @@ const CDN_TOKEN_EXPIRY_MARGIN_SECS: u64 = 30;
 /// remains in the candidate set without causing another authorization RPC.
 const EAGER_CDN_AUTHORIZATION_HOST_LIMIT: usize = 2;
 const STARTUP_CACHE_MAX_ENTRIES: usize = 32;
+/// Aggregate private Manifest cache budget; eviction never touches staging, journals, or published content.
+const MANIFEST_CACHE_TOTAL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const MANIFEST_CACHE_SCAN_MAX_ENTRIES: u32 = 1_000_000;
+
+fn enforce_manifest_cache_budget(cache: &sc_storage::ContentCache) -> bool {
+    cache
+        .evict_to_budget(
+            MANIFEST_CACHE_TOTAL_BUDGET_BYTES,
+            sc_storage::ContentCacheLimits {
+                max_entries: MANIFEST_CACHE_SCAN_MAX_ENTRIES,
+            },
+        )
+        .is_ok()
+}
 
 #[derive(Default)]
 struct StartupCache {
@@ -429,6 +443,15 @@ impl StartupCache {
 }
 
 /// Returns a fresh directory for direct reuse, or a stale one reserved for a failed live refresh.
+fn is_transient_content_directory_failure(cause: AccountContentProbeCause) -> bool {
+    matches!(
+        cause,
+        AccountContentProbeCause::RemoteClosed
+            | AccountContentProbeCause::ReadTimeout
+            | AccountContentProbeCause::TransportIo
+    )
+}
+
 fn content_directory_reading(
     cache: &StartupCache,
     content_generation: u64,
@@ -622,7 +645,11 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
 
     /// Installs the durable manifest cache constructed by the Rust composition root.
     pub(crate) fn with_manifest_cache(mut self, cache: sc_storage::ContentCache) -> Self {
-        self.manifest_cache = Some(cache);
+        // Refuse to attach a cache whose existing contents cannot be scanned and reduced to the product budget.
+        // Downloads remain correct without this optimization and, importantly, will not add more entries.
+        if enforce_manifest_cache_budget(&cache) {
+            self.manifest_cache = Some(cache);
+        }
         self
     }
 
@@ -2531,21 +2558,22 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                     value
                 }
-                Err(error) => match stale_servers {
-                    Some(value) => value,
-                    None => {
-                        return Err(Failure {
-                            stage: Stage::ContentServers,
-                            result: map_content_probe_error(
-                                AccountContentProbeStage::PicsAccessToken,
-                                error,
-                            )
-                            .result,
-                            cdn: None,
-                            manifest: None,
-                        })
+                Err(error) => {
+                    let mapped =
+                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                    let transient = is_transient_content_directory_failure(mapped.cause);
+                    match stale_servers.filter(|_| transient) {
+                        Some(value) => value,
+                        None => {
+                            return Err(Failure {
+                                stage: Stage::ContentServers,
+                                result: mapped.result,
+                                cdn: None,
+                                manifest: None,
+                            })
+                        }
                     }
-                },
+                }
             },
         };
         observer(crate::session_download::preparation_stage::CONTENT_SERVERS_READY);
@@ -2638,8 +2666,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // is fetched and decoded. Holding it across that phase is what left the connection idle until the peer
         // closed it, as the diagnostics probe below records for the same reason.
         let mut authorized = Vec::new();
+        let mut authorized_hosts = 0_usize;
         let mut first_candidate_auth_failure = None;
-        for (token_host, records) in eager_content_server_authorization_plan(&servers, indices) {
+        for (token_host, records) in content_server_authorization_plan(&servers, indices) {
             let token_cache_key = (app_id, depot_id, token_host.clone());
             let now_epoch_seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2701,8 +2730,32 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
                 continue;
             };
+            let mut host_authorized = Vec::new();
             for (index, target, schemes) in records {
-                authorized.push((index, target, secret.clone(), expiry, schemes));
+                for scheme in schemes {
+                    let label = match scheme {
+                        sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
+                        sc_cdn::CandidateScheme::Http => format!("cdn-{index}-http"),
+                    };
+                    let Some((candidate, authorization)) = target.candidate(
+                        &label,
+                        u32::try_from(index).unwrap_or(u32::MAX),
+                        scheme,
+                        secret.clone(),
+                        expiry,
+                    ) else {
+                        continue;
+                    };
+                    host_authorized.push((index, candidate, authorization));
+                }
+            }
+            if host_authorized.is_empty() {
+                continue;
+            }
+            authorized.extend(host_authorized);
+            authorized_hosts += 1;
+            if eager_authorization_complete(authorized_hosts) {
+                break;
             }
         }
         observer(crate::session_download::preparation_stage::CDN_TOKENS_READY);
@@ -2713,25 +2766,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         drop(operation);
         // Authorization is grouped by token host, but candidates retain the eligible directory order. Without
         // this restoration, interleaved records for one shared host would leapfrog the immediate backup host.
-        authorized.sort_by_key(|(index, _, _, _, _)| *index);
-        for (index, target, secret, expiry, schemes) in authorized {
-            for scheme in schemes {
-                let label = match scheme {
-                    sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
-                    sc_cdn::CandidateScheme::Http => format!("cdn-{index}-http"),
-                };
-                let Some((candidate, authorization)) = target.candidate(
-                    &label,
-                    u32::try_from(index).unwrap_or(u32::MAX),
-                    scheme,
-                    secret.clone(),
-                    expiry,
-                ) else {
-                    continue;
-                };
-                candidates.push(candidate);
-                authorizations.push(authorization);
-            }
+        authorized.sort_by_key(|(index, _, _)| *index);
+        for (_, candidate, authorization) in authorized {
+            candidates.push(candidate);
+            authorizations.push(authorization);
         }
         if candidates.is_empty() {
             // A directory that yielded no record at all is the genuine failure the resolution always reported,
@@ -2848,7 +2886,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             decode_manifest_bytes(app_id, depot_id, manifest_id, depot_key, &bytes)
                 .map_err(manifest_decode_failure)?;
         if let Some(cache) = &self.manifest_cache {
-            let _ = cache.store_manifest(manifest_cache_key, &bytes);
+            if cache.store_manifest(manifest_cache_key, &bytes).is_ok() {
+                let _ = enforce_manifest_cache_budget(cache);
+            }
         }
         observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
         // The data plane ran without the session locks, so the session could have changed under it. A session
@@ -5257,10 +5297,8 @@ fn decode_manifest_bytes(
     ),
     sc_depot::DownloadedManifestError,
 > {
-    let container = sc_depot::extract_manifest_container(
-        bytes,
-        sc_depot::ManifestContainerLimits::default(),
-    )?;
+    let container =
+        sc_depot::extract_manifest_container(bytes, sc_depot::ManifestContainerLimits::default())?;
     let validated = sc_depot::decode_content_manifest_envelope_with_key(
         sc_depot::ContentManifestIdentity {
             app_id: sc_types::AppId::new(u64::from(app_id)),
@@ -5741,18 +5779,13 @@ fn content_server_authorization_plan(
     groups
 }
 
-/// Bounds eager control-plane preparation to the preferred token host and its immediate backup.
+/// Whether enough distinct hosts have produced usable authorization for the initial target.
 ///
-/// Grouping happens before the bound is applied, so every eligible record sharing either selected host remains
-/// available as a candidate while later distinct hosts cost no authorization RPC and create no eager candidate.
-fn eager_content_server_authorization_plan(
-    servers: &[sc_protocol::ProtoContentServerInfo],
-    indices: Vec<usize>,
-) -> ContentServerAuthorizationPlan {
-    content_server_authorization_plan(servers, indices)
-        .into_iter()
-        .take(EAGER_CDN_AUTHORIZATION_HOST_LIMIT)
-        .collect()
+/// Refused or malformed token material does not consume this allowance: resolution continues through later
+/// directory groups until it has both a preferred host and an immediate authorized backup, or the directory
+/// is exhausted.
+fn eager_authorization_complete(authorized_hosts: usize) -> bool {
+    authorized_hosts >= EAGER_CDN_AUTHORIZATION_HOST_LIMIT
 }
 
 /// The two names one ContentServerDirectory record contributes to a CDN request.
@@ -6398,6 +6431,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_content_directory_only_masks_transient_transport_failures() {
+        for cause in [
+            AccountContentProbeCause::RemoteClosed,
+            AccountContentProbeCause::ReadTimeout,
+            AccountContentProbeCause::TransportIo,
+        ] {
+            assert!(is_transient_content_directory_failure(cause));
+        }
+        for cause in [
+            AccountContentProbeCause::RemoteResult,
+            AccountContentProbeCause::Protocol,
+            AccountContentProbeCause::Steam3Envelope,
+            AccountContentProbeCause::TransportOther,
+            AccountContentProbeCause::LocalSessionNotReady,
+        ] {
+            assert!(!is_transient_content_directory_failure(cause));
+        }
+    }
+
+    #[test]
     fn a_content_invalid_cached_manifest_is_removed_for_network_fallback() {
         let root = std::env::temp_dir().join(format!(
             "sc-content-manifest-cache-{}-{}",
@@ -6413,7 +6466,9 @@ mod tests {
             depot_id: sc_types::DepotId::new(2),
             manifest_id: sc_types::ManifestId::new(3),
         };
-        cache.store_manifest(key, b"not a manifest container").unwrap();
+        cache
+            .store_manifest(key, b"not a manifest container")
+            .unwrap();
 
         assert!(load_cached_manifest(&cache, key, 1, 2, 3, [7; 32]).is_none());
         assert_eq!(cache.load_manifest(key).unwrap(), None);
@@ -6735,6 +6790,13 @@ mod tests {
     }
 
     #[test]
+    fn rejected_token_hosts_do_not_consume_the_usable_host_budget() {
+        assert!(!eager_authorization_complete(0));
+        assert!(!eager_authorization_complete(1));
+        assert!(eager_authorization_complete(2));
+    }
+
+    #[test]
     fn eager_authorization_prepares_only_the_first_two_distinct_token_hosts() {
         let servers = ["first.example", "backup.example", "unused.example"]
             .into_iter()
@@ -6745,9 +6807,16 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1, 2]);
+        let plan = content_server_authorization_plan(&servers, vec![0, 1, 2])
+            .into_iter()
+            .take(EAGER_CDN_AUTHORIZATION_HOST_LIMIT)
+            .collect::<ContentServerAuthorizationPlan>();
 
-        assert_eq!(plan.len(), 2, "the plan drives exactly two authorization RPCs");
+        assert_eq!(
+            plan.len(),
+            2,
+            "the plan drives exactly two authorization RPCs"
+        );
         assert_eq!(plan[0].0, "first.example");
         assert_eq!(plan[1].0, "backup.example");
         assert_eq!(
@@ -6776,9 +6845,13 @@ mod tests {
             },
         ];
 
-        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1]);
+        let plan = content_server_authorization_plan(&servers, vec![0, 1]);
 
-        assert_eq!(plan.len(), 1, "one authorization RPC per distinct token host");
+        assert_eq!(
+            plan.len(),
+            1,
+            "one authorization RPC per distinct token host"
+        );
         assert_eq!(plan[0].0, "shared.example");
         assert_eq!(
             plan[0].1.len(),
@@ -6818,7 +6891,10 @@ mod tests {
             },
         ];
 
-        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1, 2, 3]);
+        let plan = content_server_authorization_plan(&servers, vec![0, 1, 2, 3])
+            .into_iter()
+            .take(EAGER_CDN_AUTHORIZATION_HOST_LIMIT)
+            .collect::<ContentServerAuthorizationPlan>();
         let mut prepared = plan
             .into_iter()
             .flat_map(|(_, records)| records)

@@ -590,8 +590,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject ins
    not. Both answer the same handle. */
 JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopDetailsInApp(JNIEnv* env, jobject instance, jlong engine,
-                                                             jlong item_id, jlong app_id,
-                                                         jlong content_manifest_id) {
+                                                             jlong item_id, jlong app_id) {
   (void)instance;
   if (engine <= 0 || item_id <= 0 || app_id <= 0 || (uint64_t)app_id > UINT32_MAX) {
     throw_argument(env, "a workshop details read needs a positive engine, item, and app");
@@ -613,7 +612,8 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetailsInApp(JNIEnv* env, jobjec
    a Kotlin caller reads a refusal as a thrown typed failure, so NULL is answered after the exception. */
 JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopResolve(JNIEnv* env, jobject instance, jlong engine,
-                                                        jlong item_id, jlong app_id) {
+                                                        jlong item_id, jlong app_id,
+                                                        jlong content_manifest_id) {
   (void)instance;
   if (engine <= 0 || item_id <= 0 || app_id < 0 || (uint64_t)app_id > UINT32_MAX ||
       (content_manifest_id != 0 && app_id == 0)) {

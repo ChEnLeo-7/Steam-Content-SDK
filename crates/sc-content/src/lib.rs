@@ -675,9 +675,7 @@ pub struct WorkshopContentIdentityHint {
 impl WorkshopContentIdentityHint {
     /// Validates a complete hint. Zero identities and App ids outside Steam's `u32` App space are refused.
     pub fn new(app_id: AppId, manifest_id: ManifestId) -> Option<Self> {
-        (app_id.get() != 0
-            && u32::try_from(app_id.get()).is_ok()
-            && manifest_id.get() != 0)
+        (app_id.get() != 0 && u32::try_from(app_id.get()).is_ok() && manifest_id.get() != 0)
             .then_some(Self {
                 app_id,
                 manifest_id,
@@ -2228,7 +2226,11 @@ pub struct ContentEngine {
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
     workshop_resolutions: Arc<
         single_flight::BoundedSingleFlight<
-            (WorkshopId, Option<AppId>, Option<WorkshopContentIdentityHint>),
+            (
+                WorkshopId,
+                Option<AppId>,
+                Option<WorkshopContentIdentityHint>,
+            ),
             ContentId,
             ContentResolutionError,
         >,
@@ -2499,7 +2501,8 @@ impl ContentEngine {
         item: WorkshopId,
         app_id: Option<sc_types::AppId>,
     ) -> Result<ContentId, ContentResolutionError> {
-        self.resolve_workshop_content_with_hint(item, app_id, None).await
+        self.resolve_workshop_content_with_hint(item, app_id, None)
+            .await
     }
 
     /// Resolves a Workshop item while accepting a complete identity hint from an earlier details read.
@@ -4750,7 +4753,9 @@ mod tests {
     #[test]
     fn a_valid_workshop_identity_hint_skips_details_and_uses_authenticated_depot_facts() {
         runtime().block_on(async {
-            let workshop = Arc::new(SyntheticWorkshopProvider::new(workshop_value(AppId::new(7))));
+            let workshop = Arc::new(SyntheticWorkshopProvider::new(workshop_value(AppId::new(
+                7,
+            ))));
             let session = authenticated_workshop_facts(WorkshopDepotFacts {
                 depot_id: Some(DepotId::new(431_961)),
                 // A branch manifest must not displace the item manifest in the validated hint.

@@ -294,12 +294,14 @@ pub unsafe extern "C" fn sc_workshop_resolve(
         // Read the stable prefix independently so a 16-byte caller is never read past its allocation. The
         // appended hint exists only when the caller's declared size reaches that field.
         let app_id = unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(4).cast::<u32>()) };
-        let item_id = unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(8).cast::<u64>()) };
-        let content_manifest_id = if declared >= std::mem::size_of::<ScWorkshopResolveRequest>() as u32 {
-            unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(16).cast::<u64>()) }
-        } else {
-            0
-        };
+        let item_id =
+            unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(8).cast::<u64>()) };
+        let content_manifest_id =
+            if declared >= std::mem::size_of::<ScWorkshopResolveRequest>() as u32 {
+                unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(16).cast::<u64>()) }
+            } else {
+                0
+            };
         if item_id == 0 {
             set_error("a workshop resolution needs a non-zero item");
             return ScStatus::InvalidArgument;
