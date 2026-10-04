@@ -312,6 +312,10 @@ pub struct ContentEngineOptions {
     /// Optional host-owned source for an account password. Passwords are requested only when an
     /// account login starts and remain inside the provider's bounded authentication operation.
     pub account_password_provider: Option<Arc<dyn AccountPasswordProvider>>,
+    /// Application-private root for durable, verified manifest response bytes.
+    ///
+    /// This is consumed while constructing the account provider; no authorization material is written there.
+    pub manifest_cache_root: Option<std::path::PathBuf>,
     /// Optional Workshop implementation supplied by the host application.
     pub workshop_provider: Option<Arc<dyn WorkshopProvider>>,
     /// Whether the Workshop facade should be built over the injected session instead of over a separately
@@ -350,6 +354,7 @@ impl fmt::Debug for ContentEngineOptions {
                 "account_password_provider",
                 &self.account_password_provider.is_some(),
             )
+            .field("manifest_cache_root", &self.manifest_cache_root.is_some())
             .field("workshop_provider", &self.workshop_provider.is_some())
             .field("player_provider", &self.player_provider.is_some())
             .field("provider_close_hook", &self.provider_close_hook.is_some())
@@ -509,6 +514,14 @@ impl ContentEngineOptions {
             Some((host, port)) => provider.with_cdn_proxy(host, port),
             None => provider,
         };
+        let provider = match self.manifest_cache_root.take() {
+            Some(root) => provider.with_manifest_cache(
+                sc_storage::ContentCache::new(root, 64 * 1024 * 1024).map_err(|error| {
+                    ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+                })?,
+            ),
+            None => provider,
+        };
         let provider = Arc::new(provider);
         self.session_provider = Some(Arc::clone(&provider) as Arc<dyn SessionProvider>);
         // The same provider answers the typed published-file reads, whose refusals name their own
@@ -645,6 +658,30 @@ impl ContentId {
             depot_id,
             manifest_id,
         }
+    }
+}
+
+/// A caller-supplied Workshop identity that has already been read from published-file details.
+///
+/// Both values must be present together. The hint contains catalog identities only: it carries no key, token,
+/// URL, credential, or other authorization material. A valid hint lets resolution skip a duplicate Workshop
+/// details request; the authenticated session still has to derive the Workshop depot from product info.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct WorkshopContentIdentityHint {
+    pub app_id: AppId,
+    pub manifest_id: ManifestId,
+}
+
+impl WorkshopContentIdentityHint {
+    /// Validates a complete hint. Zero identities and App ids outside Steam's `u32` App space are refused.
+    pub fn new(app_id: AppId, manifest_id: ManifestId) -> Option<Self> {
+        (app_id.get() != 0
+            && u32::try_from(app_id.get()).is_ok()
+            && manifest_id.get() != 0)
+            .then_some(Self {
+                app_id,
+                manifest_id,
+            })
     }
 }
 
@@ -2191,7 +2228,7 @@ pub struct ContentEngine {
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
     workshop_resolutions: Arc<
         single_flight::BoundedSingleFlight<
-            (WorkshopId, Option<AppId>),
+            (WorkshopId, Option<AppId>, Option<WorkshopContentIdentityHint>),
             ContentId,
             ContentResolutionError,
         >,
@@ -2462,9 +2499,24 @@ impl ContentEngine {
         item: WorkshopId,
         app_id: Option<sc_types::AppId>,
     ) -> Result<ContentId, ContentResolutionError> {
+        self.resolve_workshop_content_with_hint(item, app_id, None).await
+    }
+
+    /// Resolves a Workshop item while accepting a complete identity hint from an earlier details read.
+    ///
+    /// When [WorkshopContentIdentityHint] is present, the engine does not issue another Workshop details
+    /// request. It uses the hinted App solely to perform the authenticated `workshop_depot_facts` read and the
+    /// hinted manifest solely in the returned [ContentId]. A caller that cannot construct a valid, complete
+    /// hint must pass `None`, which preserves the details-based resolution path.
+    pub async fn resolve_workshop_content_with_hint(
+        &self,
+        item: WorkshopId,
+        app_id: Option<sc_types::AppId>,
+        hint: Option<WorkshopContentIdentityHint>,
+    ) -> Result<ContentId, ContentResolutionError> {
         self.workshop_resolutions
-            .get_or_try_init((item, app_id), || async move {
-                self.resolve_workshop_content_in_app_uncached(item, app_id)
+            .get_or_try_init((item, app_id, hint), || async move {
+                self.resolve_workshop_content_in_app_uncached(item, app_id, hint)
                     .await
                     .map(Arc::new)
             })
@@ -2476,6 +2528,7 @@ impl ContentEngine {
         &self,
         item: WorkshopId,
         app_id: Option<sc_types::AppId>,
+        hint: Option<WorkshopContentIdentityHint>,
     ) -> Result<ContentId, ContentResolutionError> {
         let failure = |stage| ContentResolutionError {
             stage,
@@ -2486,38 +2539,43 @@ impl ContentEngine {
         self.lifecycle
             .ensure_open()
             .map_err(|_| failure(ContentResolutionStage::Closed))?;
-        let detail = self
-            .workshop_provider
-            .as_ref()
-            .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
-            .and_then(|provider| {
-                self.workshop_capabilities
-                    .as_ref()
-                    .filter(|capabilities| capabilities.supports(WorkshopCapability::Details))
-                    .map(|_| sc_workshop::WorkshopClient::new(Arc::clone(provider)))
-                    .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
-            })?
-            .resolution_details(item, app_id)
-            .await
-            .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
-        let app_id = match detail.value.summary.app_id {
-            Field::Value { value, .. } => value,
-            // The item stated no App, so the one the caller named is what the depot lookup has to work with.
-            // Unknown, unsupported, and denied are otherwise the same answer here: this build has no App.
-            _ => match app_id {
-                Some(app_id) => app_id,
-                None => return Err(failure(ContentResolutionStage::WorkshopDetails)),
-            },
+        let (app_id, item_manifest) = if let Some(hint) = hint {
+            (hint.app_id, Some(hint.manifest_id))
+        } else {
+            let detail = self
+                .workshop_provider
+                .as_ref()
+                .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
+                .and_then(|provider| {
+                    self.workshop_capabilities
+                        .as_ref()
+                        .filter(|capabilities| capabilities.supports(WorkshopCapability::Details))
+                        .map(|_| sc_workshop::WorkshopClient::new(Arc::clone(provider)))
+                        .ok_or_else(|| failure(ContentResolutionStage::WorkshopDetails))
+                })?
+                .resolution_details(item, app_id)
+                .await
+                .map_err(|_| failure(ContentResolutionStage::WorkshopDetails))?;
+            let resolved_app = match detail.value.summary.app_id {
+                Field::Value { value, .. } => value,
+                // The item stated no App, so the one the caller named is what the depot lookup has to work with.
+                // Unknown, unsupported, and denied are otherwise the same answer here: this build has no App.
+                _ => match app_id {
+                    Some(app_id) => app_id,
+                    None => return Err(failure(ContentResolutionStage::WorkshopDetails)),
+                },
+            };
+            // The item's own content identity, when its details state one. A depot's product info carries a
+            // branch manifest for the App's own content, not for one item, so this is the value a published-file
+            // download actually fetches.
+            let item_manifest = match detail.value.content_manifest {
+                Field::Value { value, .. } => Some(value),
+                _ => None,
+            };
+            (resolved_app, item_manifest)
         };
         let Ok(app_raw) = u32::try_from(app_id.get()) else {
             return Err(failure(ContentResolutionStage::WorkshopDetails));
-        };
-        // The item's own content identity, when its details state one. A depot's product info carries a branch
-        // manifest for the App's own content, not for one item, so this is the value a published-file download
-        // actually fetches.
-        let item_manifest = match detail.value.content_manifest {
-            Field::Value { value, .. } => Some(value),
-            _ => None,
         };
         let session = self
             .session_provider
@@ -4687,6 +4745,65 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[test]
+    fn a_valid_workshop_identity_hint_skips_details_and_uses_authenticated_depot_facts() {
+        runtime().block_on(async {
+            let workshop = Arc::new(SyntheticWorkshopProvider::new(workshop_value(AppId::new(7))));
+            let session = authenticated_workshop_facts(WorkshopDepotFacts {
+                depot_id: Some(DepotId::new(431_961)),
+                // A branch manifest must not displace the item manifest in the validated hint.
+                manifest_id: Some(ManifestId::new(9)),
+            });
+            let engine = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(session.clone())
+                    .with_workshop_provider(workshop.clone()),
+            )
+            .unwrap();
+            let hint = WorkshopContentIdentityHint::new(
+                AppId::new(431_960),
+                ManifestId::new(18_000_000_000_000_000_001),
+            )
+            .unwrap();
+
+            let identity = engine
+                .resolve_workshop_content_with_hint(WorkshopId::new(9_242), None, Some(hint))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                identity,
+                ContentId::new(
+                    AppId::new(431_960),
+                    DepotId::new(431_961),
+                    ManifestId::new(18_000_000_000_000_000_001),
+                )
+            );
+            assert_eq!(workshop.resolution_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(workshop.details_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(session.calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn invalid_workshop_identity_hints_cannot_be_constructed() {
+        assert_eq!(
+            WorkshopContentIdentityHint::new(AppId::new(0), ManifestId::new(9)),
+            None
+        );
+        assert_eq!(
+            WorkshopContentIdentityHint::new(AppId::new(7), ManifestId::new(0)),
+            None
+        );
+        assert_eq!(
+            WorkshopContentIdentityHint::new(
+                AppId::new(u64::from(u32::MAX) + 1),
+                ManifestId::new(9),
+            ),
+            None
+        );
     }
 
     #[test]

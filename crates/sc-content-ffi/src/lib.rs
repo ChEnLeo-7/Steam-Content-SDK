@@ -72,8 +72,9 @@ const ABI_MAJOR: u16 = 0;
 // longer asked to type a code and an account holder who prefers a code can still ask for one (two new symbols;
 // ADR 0036), and 30 appends task snapshot revision, live network rate, and first-content visibility to
 // `sc_task_status` while preserving its original 72-byte prefix (ADR 0038). No earlier change in this list
-// altered a signature or ordinal (ADR 0024).
-const ABI_MINOR: u16 = 31;
+// altered a signature or ordinal (ADR 0024). 32 appends a published-file App/manifest identity hint to the
+// Workshop resolve request; the original 16-byte prefix remains accepted (ADR 0026).
+const ABI_MINOR: u16 = 32;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.

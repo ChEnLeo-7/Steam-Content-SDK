@@ -578,10 +578,17 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
      */
     @Synchronized
     @JvmOverloads
-    fun resolveWorkshop(itemId: Long, appId: Long = 0L): WorkshopResolveResponse {
+    fun resolveWorkshop(
+        itemId: Long,
+        appId: Long = 0L,
+        contentManifestId: Long = 0L,
+    ): WorkshopResolveResponse {
         require(itemId > 0) { "a workshop resolution needs a positive item" }
         require(appId >= 0L) { "a workshop resolution needs a non-negative app" }
-        val values = NativeBindings.workshopResolve(requireOpen(), itemId, appId)
+        require(contentManifestId == 0L || appId > 0L) {
+            "a workshop content manifest hint needs a positive app"
+        }
+        val values = NativeBindings.workshopResolve(requireOpen(), itemId, appId, contentManifestId)
         check(values.size == WORKSHOP_RESOLVE_SLOTS) { "the native workshop resolution answer is malformed" }
         return WorkshopResolveResponse(
             itemId = values[0],
@@ -1972,7 +1979,12 @@ internal object NativeBindings {
     )
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
     @JvmSynthetic external fun workshopDetailsInApp(engine: Long, itemId: Long, appId: Long): Long
-    @JvmSynthetic external fun workshopResolve(engine: Long, itemId: Long, appId: Long): LongArray
+    @JvmSynthetic external fun workshopResolve(
+        engine: Long,
+        itemId: Long,
+        appId: Long,
+        contentManifestId: Long,
+    ): LongArray
     @JvmSynthetic external fun workshopResultField(result: Long, fieldOrdinal: Int): LongArray
     @JvmSynthetic external fun workshopResultTextCopy(result: Long, fieldOrdinal: Int): ByteArray?
     @JvmSynthetic external fun workshopResultChildCount(result: Long): Int

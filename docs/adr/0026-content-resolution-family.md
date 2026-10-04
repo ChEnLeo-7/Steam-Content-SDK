@@ -276,3 +276,18 @@ concurrent resolve does not repeat the Workshop details and ProductInfo chain. O
 the short cache. Current waiters observe the same failure, but a later call retries; cancelling the elected
 producer wakes a waiter to retry instead of leaving a stuck flight. Explicit invalidation is available on
 `CachedResolver`, expiry and capacity remain the limits above, and no result is persisted or added to the ABI.
+
+## Clarification: validated Workshop identity hint fast path
+
+A host that already performed the public published-file details read may pass the complete App/manifest pair back
+to resolution. `WorkshopContentIdentityHint` accepts the pair only when the App is non-zero and representable as
+a Steam `u32` App id and the manifest is non-zero. A complete hint skips the second Workshop details request;
+the authenticated `workshop_depot_facts(app, "public")` read remains mandatory and is the only source of the
+depot. The returned `ContentId` combines that authenticated depot with the hinted App and item manifest. No key,
+token, URL, credential, cache policy, directory TTL, or CDN-token lifetime crosses or changes at this seam.
+
+The C request grows append-only from its accepted 16-byte prefix to 24 bytes with
+`content_manifest_id`. A zero tail keeps the original details path, including old callers whose `struct_size` is
+16. A non-zero manifest without a non-zero App is rejected as an incomplete hint; language adapters pass no hint
+when either source value is unusable. The ABI minor becomes 32. Conformance pins the original field offsets, the
+new tail offset, old-prefix acceptance, invalid-pair rejection, and the no-details fast path.

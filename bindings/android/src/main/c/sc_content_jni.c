@@ -590,7 +590,8 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject ins
    not. Both answer the same handle. */
 JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopDetailsInApp(JNIEnv* env, jobject instance, jlong engine,
-                                                             jlong item_id, jlong app_id) {
+                                                             jlong item_id, jlong app_id,
+                                                         jlong content_manifest_id) {
   (void)instance;
   if (engine <= 0 || item_id <= 0 || app_id <= 0 || (uint64_t)app_id > UINT32_MAX) {
     throw_argument(env, "a workshop details read needs a positive engine, item, and app");
@@ -614,7 +615,8 @@ JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopResolve(JNIEnv* env, jobject instance, jlong engine,
                                                         jlong item_id, jlong app_id) {
   (void)instance;
-  if (engine <= 0 || item_id <= 0 || app_id < 0 || (uint64_t)app_id > UINT32_MAX) {
+  if (engine <= 0 || item_id <= 0 || app_id < 0 || (uint64_t)app_id > UINT32_MAX ||
+      (content_manifest_id != 0 && app_id == 0)) {
     throw_argument(env, "a workshop resolution needs a positive engine and item");
     return NULL;
   }
@@ -622,6 +624,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopResolve(JNIEnv* env, jobject ins
   request.struct_size = (uint32_t)sizeof(request);
   request.app_id = (uint32_t)app_id;
   request.item_id = (uint64_t)item_id;
+  request.content_manifest_id = (uint64_t)content_manifest_id;
   sc_workshop_resolve_response response = {0};
   response.struct_size = (uint32_t)sizeof(response);
   sc_status status =

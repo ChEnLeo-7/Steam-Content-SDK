@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 31,
+  SC_ABI_MINOR = 32,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -732,17 +732,16 @@ typedef struct sc_workshop_comments_request {
   uint32_t reserved2;
 } sc_workshop_comments_request;
 
-/* Versioned request to resolve one Workshop item to a content identity. This is the first release of the
-   struct, so the whole size is required. `item_id` is the item the host already has and must be non-zero;
-   resolution reads the depot and manifest from the session's product-info read, so the request carries no
-   depot or branch of its own. `app_id` names the App the item belongs to, or zero to read it from the item's
-   own details: a Workshop item is addressed within an App and the service answers a details read within one,
-   so a read that names none can come back without the item at all. That field is the struct's spare word, so
-   the layout is unchanged and a caller that leaves it zero asks exactly the question it asked before. */
+/* Versioned request to resolve one Workshop item to a content identity. The original 16-byte prefix remains
+   accepted. `app_id` names the App the item belongs to, or zero to read it from the item's own details.
+   `content_manifest_id` is an appended hint from a previous published-file details read. When both are non-zero,
+   resolution skips a duplicate Workshop details request, derives only the depot through authenticated product
+   info, and returns the hinted App and manifest. A manifest without an App is invalid. */
 typedef struct sc_workshop_resolve_request {
   uint32_t struct_size;
   uint32_t app_id;
   uint64_t item_id;
+  uint64_t content_manifest_id;
 } sc_workshop_resolve_request;
 
 /* One Workshop item resolved to the identity a download accepts. `app_id`, `depot_id`, and `manifest_id` are

@@ -308,11 +308,13 @@ _Static_assert(SC_WORKSHOP_IDENTITY_APP == 1 && SC_WORKSHOP_IDENTITY_DEPOT == 2 
 /* The resolution operation is the eighth bit of the same append-only operation space. */
 _Static_assert(SC_WORKSHOP_RESOLVE == (1u << 7), "workshop resolve operation bit changed");
 
-_Static_assert(sizeof(sc_workshop_resolve_request) == 16, "sc_workshop_resolve_request layout changed");
+_Static_assert(sizeof(sc_workshop_resolve_request) == 24, "sc_workshop_resolve_request layout changed");
 _Static_assert(offsetof(sc_workshop_resolve_request, app_id) == 4,
                "sc_workshop_resolve_request.app_id offset changed");
 _Static_assert(offsetof(sc_workshop_resolve_request, item_id) == 8,
                "sc_workshop_resolve_request.item_id offset changed");
+_Static_assert(offsetof(sc_workshop_resolve_request, content_manifest_id) == 16,
+               "sc_workshop_resolve_request.content_manifest_id offset changed");
 
 _Static_assert(sizeof(sc_workshop_resolve_response) == 96,
                "sc_workshop_resolve_response layout changed");

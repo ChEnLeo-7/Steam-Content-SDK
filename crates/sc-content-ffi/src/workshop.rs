@@ -102,13 +102,12 @@ pub struct ScWorkshopCapabilityReport {
 
 /// A versioned request to resolve one Workshop item to a content identity.
 ///
-/// The first release of this struct, so the whole size is required: a caller either knows this family or does
-/// not call it. `item_id` is the Workshop item the host already has and must be non-zero; resolution reads the
-/// depot and manifest from the session's product-info read, so the request carries no depot or branch of its
-/// own. `app_id` names the App the item belongs to, or zero to read it from the item's own details: a Workshop
-/// item is addressed within an App and the service answers a details read within one, so a read that names none
-/// can come back without the item at all. That field is the struct's spare word, so the layout is unchanged and
-/// a caller that leaves it zero asks exactly the question it asked before.
+/// The original 16-byte prefix remains accepted. `item_id` is the Workshop item the host already has and must
+/// be non-zero. `app_id` names the App the item belongs to, or zero to read it from the item's own details.
+/// `content_manifest_id` is an appended identity hint from an earlier published-file details read. When both it
+/// and `app_id` are non-zero and valid, resolution skips a duplicate Workshop details request, derives only the
+/// depot through the authenticated product-info seam, and returns the hinted App and manifest. A zero manifest
+/// keeps the original details-based path; a manifest without an App is rejected as an incomplete hint.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScWorkshopResolveRequest {
@@ -117,6 +116,8 @@ pub struct ScWorkshopResolveRequest {
     pub app_id: u32,
     /// The Workshop item to resolve; must be non-zero.
     pub item_id: u64,
+    /// The item's own content manifest from published-file details, or zero for the original details path.
+    pub content_manifest_id: u64,
 }
 
 /// One Workshop item resolved to the identity the download family consumes.
@@ -279,8 +280,8 @@ pub unsafe extern "C" fn sc_workshop_resolve(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
-        let full = std::mem::size_of::<ScWorkshopResolveRequest>() as u32;
-        if declared < full {
+        const ORIGINAL_SIZE: u32 = 16;
+        if declared < ORIGINAL_SIZE {
             set_error("workshop resolve struct size is below the supported size");
             return ScStatus::InvalidStructSize;
         }
@@ -290,18 +291,42 @@ pub unsafe extern "C" fn sc_workshop_resolve(
             set_error("workshop resolve output struct size is below the supported size");
             return ScStatus::InvalidStructSize;
         }
-        // The request is read and validated before the provider is consulted, so a malformed request is a
-        // caller error on every engine rather than a provider answer.
-        let values = unsafe { std::ptr::read_unaligned(request) };
-        if values.item_id == 0 {
+        // Read the stable prefix independently so a 16-byte caller is never read past its allocation. The
+        // appended hint exists only when the caller's declared size reaches that field.
+        let app_id = unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(4).cast::<u32>()) };
+        let item_id = unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(8).cast::<u64>()) };
+        let content_manifest_id = if declared >= std::mem::size_of::<ScWorkshopResolveRequest>() as u32 {
+            unsafe { std::ptr::read_unaligned(request.cast::<u8>().add(16).cast::<u64>()) }
+        } else {
+            0
+        };
+        if item_id == 0 {
             set_error("a workshop resolution needs a non-zero item");
             return ScStatus::InvalidArgument;
         }
+        if content_manifest_id != 0 && app_id == 0 {
+            set_error("a workshop content manifest hint needs a non-zero app");
+            return ScStatus::InvalidArgument;
+        }
+        let hint = if content_manifest_id != 0 {
+            match sc_content::WorkshopContentIdentityHint::new(
+                sc_types::AppId::new(u64::from(app_id)),
+                sc_types::ManifestId::new(content_manifest_id),
+            ) {
+                Some(hint) => Some(hint),
+                None => {
+                    set_error("the workshop identity hint is invalid");
+                    return ScStatus::InvalidArgument;
+                }
+            }
+        } else {
+            None
+        };
         // Every path below writes a response, including the refusals, so a caller always has the stage and the
         // row states for the item it asked about instead of whatever its own buffer happened to hold.
         let mut response = ScWorkshopResolveResponse {
             struct_size: out_declared,
-            item_id: values.item_id,
+            item_id,
             ..ScWorkshopResolveResponse::default()
         };
         let entry = match lock(engines(), "engine") {
@@ -325,9 +350,9 @@ pub unsafe extern "C" fn sc_workshop_resolve(
             return ScStatus::Closed;
         }
         let client = engine_entry.engine.workshop();
-        if client.capabilities().is_err() {
-            // An engine with no Workshop provider cannot read the item's details at all, which is the first
-            // stage of this chain and the same refusal the read operations report.
+        if hint.is_none() && client.capabilities().is_err() {
+            // Without a complete identity hint, an engine with no Workshop provider cannot read the item's
+            // details at all. A complete hint deliberately bypasses only that duplicate public read.
             response.stage = workshop_resolve_stage::WORKSHOP_DETAILS;
             response.app = unknown_identity_row(workshop_resolve_stage::WORKSHOP_DETAILS);
             response.depot = unknown_identity_row(workshop_resolve_stage::WORKSHOP_DETAILS);
@@ -342,14 +367,15 @@ pub unsafe extern "C" fn sc_workshop_resolve(
         };
         // Resolution reads a provider, so it runs on the library runtime and the caller waits on a channel,
         // exactly like the other Workshop operations.
-        let item_id = sc_content::WorkshopId::new(values.item_id);
+        let item_id = sc_content::WorkshopId::new(item_id);
         let (sender, receiver) = std::sync::mpsc::channel();
         runtime.spawn(async move {
             let answer = engine_entry
                 .engine
-                .resolve_workshop_content_in_app(
+                .resolve_workshop_content_with_hint(
                     item_id,
-                    (values.app_id != 0).then(|| sc_types::AppId::new(u64::from(values.app_id))),
+                    (app_id != 0).then(|| sc_types::AppId::new(u64::from(app_id))),
+                    hint,
                 )
                 .await;
             let _ = sender.send(answer);
@@ -6235,6 +6261,7 @@ mod read_tests {
             struct_size: std::mem::size_of::<ScWorkshopResolveRequest>() as u32,
             app_id: 0,
             item_id,
+            content_manifest_id: 0,
         }
     }
 
@@ -6329,6 +6356,25 @@ mod read_tests {
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
 
+    #[test]
+    fn a_complete_identity_hint_bypasses_workshop_details() {
+        let engine = engine_without_workshop_provider();
+        let request = ScWorkshopResolveRequest {
+            app_id: 431_960,
+            content_manifest_id: 18_000_000_000_000_000_001,
+            ..resolve_request(42)
+        };
+        let mut response = resolve_response();
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &request, &mut response) },
+            ScStatus::Ok
+        );
+        assert_eq!(response.app_id, 431_960);
+        assert_eq!(response.depot_id, 431_961);
+        assert_eq!(response.manifest_id, 18_000_000_000_000_000_001);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
     /// An engine with no Workshop provider cannot read the item at all, so the first stage is the reading and
     /// the response still names the item that was asked about.
     #[test]
@@ -6386,6 +6432,26 @@ mod read_tests {
         );
         // A caller error leaves the caller's own bytes alone rather than writing a zero identity into them.
         assert_eq!(zero, resolve_response());
+
+        let incomplete_hint = ScWorkshopResolveRequest {
+            content_manifest_id: 9,
+            ..resolve_request(1)
+        };
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &incomplete_hint, &mut response) },
+            ScStatus::InvalidArgument
+        );
+
+        // The original 16-byte prefix remains accepted and ignores bytes in the appended tail.
+        let old_prefix = ScWorkshopResolveRequest {
+            struct_size: 16,
+            content_manifest_id: 9,
+            ..resolve_request(1)
+        };
+        assert_eq!(
+            unsafe { sc_workshop_resolve(engine, &old_prefix, &mut response) },
+            ScStatus::Unsupported
+        );
 
         // An unknown engine handle is reported, not dereferenced.
         assert_eq!(
