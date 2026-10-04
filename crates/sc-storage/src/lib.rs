@@ -417,6 +417,14 @@ impl ContentCache {
         )
     }
 
+    /// Removes one cached Manifest.
+    ///
+    /// Callers use this after the content decoder rejects an otherwise storage-valid entry. Missing entries
+    /// are accepted so corruption recovery can remain best effort and immediately continue to the network.
+    pub fn remove_manifest(&self, key: ManifestCacheKey) -> Result<(), StorageError> {
+        self.storage.remove_published(&manifest_cache_path(key)?)
+    }
+
     /// Returns one cached encoded Chunk, or `None` when it is absent or corrupt.
     pub fn load_chunk(&self, key: ChunkCacheKey) -> Result<Option<Vec<u8>>, StorageError> {
         self.load(

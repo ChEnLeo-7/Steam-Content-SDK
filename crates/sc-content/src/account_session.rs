@@ -355,11 +355,27 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     cdn_proxy: Option<(String, u16)>,
     /// Small memory-only startup material cache, fenced whenever the authenticated generation changes.
     startup_cache: std::sync::Mutex<StartupCache>,
+    /// Durable manifest bytes rooted in application-private storage by the composition root.
+    ///
+    /// The cache stores only CDN response bytes. Depot keys, request codes, tokens, and candidate material remain
+    /// in memory and never cross this seam.
+    manifest_cache: Option<sc_storage::ContentCache>,
 }
 
-const WORKSHOP_FACTS_TTL: Duration = Duration::from_secs(300);
-const CONTENT_DIRECTORY_TTL: Duration = Duration::from_secs(30);
+const WORKSHOP_FACTS_TTL: Duration = Duration::from_secs(15 * 60);
+/// A content-server directory is shared download infrastructure, not one item's authorization.
+/// Keep a recently successful reading on the click-to-first-byte fast path; candidate exhaustion still
+/// clears it synchronously through `invalidate_startup_content` before the task's one recovery attempt.
+const CONTENT_DIRECTORY_FRESH_TTL: Duration = Duration::from_secs(5 * 60);
+/// An older directory is only a network-error fallback. A successful live refresh always replaces it,
+/// while a directory older than this is never used.
+const CONTENT_DIRECTORY_STALE_TTL: Duration = Duration::from_secs(30 * 60);
 const CDN_TOKEN_EXPIRY_MARGIN_SECS: u64 = 30;
+/// Resolve enough authorization eagerly for the preferred CDN and its immediate failover only.
+///
+/// One entry is one distinct token host, not one directory record: every eligible record sharing either host
+/// remains in the candidate set without causing another authorization RPC.
+const EAGER_CDN_AUTHORIZATION_HOST_LIMIT: usize = 2;
 const STARTUP_CACHE_MAX_ENTRIES: usize = 32;
 
 #[derive(Default)]
@@ -409,6 +425,30 @@ impl StartupCache {
         if map.len() >= STARTUP_CACHE_MAX_ENTRIES {
             map.clear();
         }
+    }
+}
+
+/// Returns a fresh directory for direct reuse, or a stale one reserved for a failed live refresh.
+fn content_directory_reading(
+    cache: &StartupCache,
+    content_generation: u64,
+) -> (
+    Option<Vec<sc_protocol::ProtoContentServerInfo>>,
+    Option<Vec<sc_protocol::ProtoContentServerInfo>>,
+) {
+    let Some(entry) = (cache.content_generation == content_generation)
+        .then(|| cache.content_servers.as_ref())
+        .flatten()
+    else {
+        return (None, None);
+    };
+    let age = entry.stored_at.elapsed();
+    if age < CONTENT_DIRECTORY_FRESH_TTL {
+        (Some(entry.value.clone()), None)
+    } else if age < CONTENT_DIRECTORY_STALE_TTL {
+        (None, Some(entry.value.clone()))
+    } else {
+        (None, None)
     }
 }
 
@@ -565,6 +605,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             content_filter_fallback: std::sync::Mutex::new(None),
             cdn_proxy: None,
             startup_cache: std::sync::Mutex::new(StartupCache::default()),
+            manifest_cache: None,
         })
     }
 
@@ -576,6 +617,12 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     /// the device readings proved reachable.
     pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
         self.cdn_proxy = Some((host.into(), port));
+        self
+    }
+
+    /// Installs the durable manifest cache constructed by the Rust composition root.
+    pub(crate) fn with_manifest_cache(mut self, cache: sc_storage::ContentCache) -> Self {
+        self.manifest_cache = Some(cache);
         self
     }
 
@@ -2461,37 +2508,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 manifest: None,
             });
         };
-        let request_code = match client
-            .get_manifest_request_code(app_id, depot_id, manifest_id)
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(Failure {
-                    stage: Stage::ManifestRequestCode,
-                    result: map_content_probe_error(
-                        AccountContentProbeStage::PicsProductInfo,
-                        error,
-                    )
-                    .result,
-                    cdn: None,
-                    manifest: None,
-                })
-            }
-        };
-        observer(crate::session_download::preparation_stage::MANIFEST_REQUEST_CODE_READY);
-        let cached_servers = {
-            let cache = self
+        let (fresh_servers, stale_servers) = content_directory_reading(
+            &self
                 .startup_cache
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cache.content_generation == content_generation)
-                .then(|| cache.content_servers.as_ref())
-                .flatten()
-                .filter(|entry| entry.stored_at.elapsed() < CONTENT_DIRECTORY_TTL)
-                .map(|entry| entry.value.clone())
-        };
-        let servers = match cached_servers {
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            content_generation,
+        );
+        let servers = match fresh_servers {
             Some(value) => value,
             None => match client.get_content_servers(0, 8).await {
                 Ok(value) => {
@@ -2507,18 +2531,21 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                     value
                 }
-                Err(error) => {
-                    return Err(Failure {
-                        stage: Stage::ContentServers,
-                        result: map_content_probe_error(
-                            AccountContentProbeStage::PicsAccessToken,
-                            error,
-                        )
-                        .result,
-                        cdn: None,
-                        manifest: None,
-                    })
-                }
+                Err(error) => match stale_servers {
+                    Some(value) => value,
+                    None => {
+                        return Err(Failure {
+                            stage: Stage::ContentServers,
+                            result: map_content_probe_error(
+                                AccountContentProbeStage::PicsAccessToken,
+                                error,
+                            )
+                            .result,
+                            cdn: None,
+                            manifest: None,
+                        })
+                    }
+                },
             },
         };
         observer(crate::session_download::preparation_stage::CONTENT_SERVERS_READY);
@@ -2557,6 +2584,47 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             },
         };
         observer(crate::session_download::preparation_stage::DEPOT_KEY_READY);
+        let manifest_cache_key = sc_storage::ManifestCacheKey {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+        };
+        let cached_manifest = self.manifest_cache.as_ref().and_then(|cache| {
+            load_cached_manifest(
+                cache,
+                manifest_cache_key,
+                app_id,
+                depot_id,
+                manifest_id,
+                depot_key,
+            )
+        });
+        let request_code = if cached_manifest.is_some() {
+            // Chunk URLs do not contain a manifest request code. Zero explicitly records that this target came
+            // from a fully verified cache hit and prevents request-only material from becoming durable state.
+            0
+        } else {
+            let value = match client
+                .get_manifest_request_code(app_id, depot_id, manifest_id)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(Failure {
+                        stage: Stage::ManifestRequestCode,
+                        result: map_content_probe_error(
+                            AccountContentProbeStage::PicsProductInfo,
+                            error,
+                        )
+                        .result,
+                        cdn: None,
+                        manifest: None,
+                    })
+                }
+            };
+            observer(crate::session_download::preparation_stage::MANIFEST_REQUEST_CODE_READY);
+            value
+        };
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
         // The selection's redacted fallback word is recorded before anything else can fail, so a reading
@@ -2571,7 +2639,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // closed it, as the diagnostics probe below records for the same reason.
         let mut authorized = Vec::new();
         let mut first_candidate_auth_failure = None;
-        for (token_host, records) in content_server_authorization_plan(&servers, indices) {
+        for (token_host, records) in eager_content_server_authorization_plan(&servers, indices) {
             let token_cache_key = (app_id, depot_id, token_host.clone());
             let now_epoch_seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2643,6 +2711,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // unable to heartbeat while a slow CDN node is being walked. Nothing below reads session state.
         drop(client);
         drop(operation);
+        // Authorization is grouped by token host, but candidates retain the eligible directory order. Without
+        // this restoration, interleaved records for one shared host would leapfrog the immediate backup host.
+        authorized.sort_by_key(|(index, _, _, _, _)| *index);
         for (index, target, secret, expiry, schemes) in authorized {
             for scheme in schemes {
                 let label = match scheme {
@@ -2679,6 +2750,26 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }),
                 manifest: None,
             });
+        }
+        if let Some((manifest, expected_file_sha1)) = cached_manifest {
+            observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
+            if self.state() != ConnectionState::Authenticated {
+                return Err(Failure {
+                    stage: Stage::SessionUnavailable,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                });
+            }
+            return Ok(crate::ContentTarget::new_with_file_sha1(
+                crate::content_target::content_identity(app_id, depot_id, manifest_id),
+                manifest,
+                expected_file_sha1,
+                depot_key,
+                request_code,
+                candidates,
+                authorizations,
+            ));
         }
 
         let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
@@ -2751,41 +2842,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         };
         observer(crate::session_download::preparation_stage::MANIFEST_FETCHED);
 
-        let identity = sc_depot::ContentManifestIdentity {
-            app_id: sc_types::AppId::new(u64::from(app_id)),
-            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
-            manifest_id: sc_types::ManifestId::new(manifest_id),
-        };
-        // A decode failure names the local step that refused the document, as the same redaction-safe reason
-        // word the diagnostics probes already print for a downloaded manifest. The word is static and the
-        // failure carries nothing from the document: no byte, path, size, identity, key, or URL.
-        let container = match sc_depot::extract_manifest_container(
-            &bytes,
-            sc_depot::ManifestContainerLimits::default(),
-        ) {
-            Ok(value) => value,
-            Err(error) => return Err(manifest_decode_failure(error.into())),
-        };
-        let validated = match sc_depot::decode_content_manifest_envelope_with_key(
-            identity,
-            &container,
-            sc_depot::ContentManifestDecodeLimits::default(),
-            sc_depot::ContentManifestLimits::default(),
-            Some(&depot_key),
-        ) {
-            Ok(value) => value,
-            Err(error) => return Err(manifest_decode_failure(error.into())),
-        };
-        let expected_file_sha1 = validated
-            .files()
-            .iter()
-            .filter_map(|file| {
-                file.sha_content()
-                    .copied()
-                    .map(|hash| (file.filename().clone(), hash))
-            })
-            .collect();
-        let manifest = manifest_from_validated(&validated);
+        // Network bytes become durable only after the complete bounded extraction, key-dependent filename
+        // decode, structural validation, and identity check succeeds.
+        let (manifest, expected_file_sha1) =
+            decode_manifest_bytes(app_id, depot_id, manifest_id, depot_key, &bytes)
+                .map_err(manifest_decode_failure)?;
+        if let Some(cache) = &self.manifest_cache {
+            let _ = cache.store_manifest(manifest_cache_key, &bytes);
+        }
         observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
         // The data plane ran without the session locks, so the session could have changed under it. A session
         // that is no longer authenticated fails the resolution here instead of handing back a target
@@ -5157,6 +5221,69 @@ fn manifest_decode_failure(
     }
 }
 
+/// Loads one durable entry and removes it when full content validation rejects it.
+fn load_cached_manifest(
+    cache: &sc_storage::ContentCache,
+    key: sc_storage::ManifestCacheKey,
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    depot_key: [u8; 32],
+) -> Option<(
+    sc_types::DepotManifest,
+    std::collections::BTreeMap<sc_types::RelativePath, [u8; 20]>,
+)> {
+    let bytes = cache.load_manifest(key).ok().flatten()?;
+    match decode_manifest_bytes(app_id, depot_id, manifest_id, depot_key, &bytes) {
+        Ok(decoded) => Some(decoded),
+        Err(_) => {
+            let _ = cache.remove_manifest(key);
+            None
+        }
+    }
+}
+
+/// Fully extracts and validates cached or freshly fetched manifest bytes under the current depot key.
+fn decode_manifest_bytes(
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    depot_key: [u8; 32],
+    bytes: &[u8],
+) -> Result<
+    (
+        sc_types::DepotManifest,
+        std::collections::BTreeMap<sc_types::RelativePath, [u8; 20]>,
+    ),
+    sc_depot::DownloadedManifestError,
+> {
+    let container = sc_depot::extract_manifest_container(
+        bytes,
+        sc_depot::ManifestContainerLimits::default(),
+    )?;
+    let validated = sc_depot::decode_content_manifest_envelope_with_key(
+        sc_depot::ContentManifestIdentity {
+            app_id: sc_types::AppId::new(u64::from(app_id)),
+            depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+            manifest_id: sc_types::ManifestId::new(manifest_id),
+        },
+        &container,
+        sc_depot::ContentManifestDecodeLimits::default(),
+        sc_depot::ContentManifestLimits::default(),
+        Some(&depot_key),
+    )?;
+    let expected_file_sha1 = validated
+        .files()
+        .iter()
+        .filter_map(|file| {
+            file.sha_content()
+                .copied()
+                .map(|hash| (file.filename().clone(), hash))
+        })
+        .collect();
+    Ok((manifest_from_validated(&validated), expected_file_sha1))
+}
+
 /// Converts a validated real manifest into the model the download plan consumes.
 ///
 /// A real manifest states no compression method - the payload declares it - so every chunk records `Stored` as
@@ -5612,6 +5739,20 @@ fn content_server_authorization_plan(
         }
     }
     groups
+}
+
+/// Bounds eager control-plane preparation to the preferred token host and its immediate backup.
+///
+/// Grouping happens before the bound is applied, so every eligible record sharing either selected host remains
+/// available as a candidate while later distinct hosts cost no authorization RPC and create no eager candidate.
+fn eager_content_server_authorization_plan(
+    servers: &[sc_protocol::ProtoContentServerInfo],
+    indices: Vec<usize>,
+) -> ContentServerAuthorizationPlan {
+    content_server_authorization_plan(servers, indices)
+        .into_iter()
+        .take(EAGER_CDN_AUTHORIZATION_HOST_LIMIT)
+        .collect()
 }
 
 /// The two names one ContentServerDirectory record contributes to a CDN request.
@@ -6231,6 +6372,55 @@ mod tests {
     }
 
     #[test]
+    fn content_directory_fresh_stale_and_expired_windows_are_distinct() {
+        let mut cache = StartupCache {
+            content_generation: 7,
+            content_servers: Some(TimedValue {
+                value: vec![sc_protocol::ProtoContentServerInfo::default()],
+                stored_at: Instant::now(),
+            }),
+            ..StartupCache::default()
+        };
+        let (fresh, stale) = content_directory_reading(&cache, 7);
+        assert_eq!(fresh.map(|value| value.len()), Some(1));
+        assert!(stale.is_none());
+
+        cache.content_servers.as_mut().unwrap().stored_at =
+            Instant::now() - CONTENT_DIRECTORY_FRESH_TTL - Duration::from_secs(1);
+        let (fresh, stale) = content_directory_reading(&cache, 7);
+        assert!(fresh.is_none());
+        assert_eq!(stale.map(|value| value.len()), Some(1));
+
+        cache.content_servers.as_mut().unwrap().stored_at =
+            Instant::now() - CONTENT_DIRECTORY_STALE_TTL - Duration::from_secs(1);
+        assert_eq!(content_directory_reading(&cache, 7), (None, None));
+        assert_eq!(content_directory_reading(&cache, 8), (None, None));
+    }
+
+    #[test]
+    fn a_content_invalid_cached_manifest_is_removed_for_network_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "sc-content-manifest-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = sc_storage::ContentCache::new(&root, 1024).unwrap();
+        let key = sc_storage::ManifestCacheKey {
+            app_id: sc_types::AppId::new(1),
+            depot_id: sc_types::DepotId::new(2),
+            manifest_id: sc_types::ManifestId::new(3),
+        };
+        cache.store_manifest(key, b"not a manifest container").unwrap();
+
+        assert!(load_cached_manifest(&cache, key, 1, 2, 3, [7; 32]).is_none());
+        assert_eq!(cache.load_manifest(key).unwrap(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn startup_cache_is_bounded() {
         let mut entries = HashMap::new();
         for value in 0..STARTUP_CACHE_MAX_ENTRIES {
@@ -6545,6 +6735,31 @@ mod tests {
     }
 
     #[test]
+    fn eager_authorization_prepares_only_the_first_two_distinct_token_hosts() {
+        let servers = ["first.example", "backup.example", "unused.example"]
+            .into_iter()
+            .map(|host| sc_protocol::ProtoContentServerInfo {
+                host: Some(host.to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            })
+            .collect::<Vec<_>>();
+
+        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1, 2]);
+
+        assert_eq!(plan.len(), 2, "the plan drives exactly two authorization RPCs");
+        assert_eq!(plan[0].0, "first.example");
+        assert_eq!(plan[1].0, "backup.example");
+        assert_eq!(
+            plan.iter()
+                .flat_map(|(_, records)| records.iter().map(|(index, _, _)| *index))
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "only the first candidate and immediate backup are prepared"
+        );
+    }
+
+    #[test]
     fn records_sharing_a_token_host_share_one_authorization_without_losing_candidates() {
         let servers = vec![
             sc_protocol::ProtoContentServerInfo {
@@ -6561,9 +6776,9 @@ mod tests {
             },
         ];
 
-        let plan = content_server_authorization_plan(&servers, vec![0, 1]);
+        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1]);
 
-        assert_eq!(plan.len(), 1, "one token request per distinct token host");
+        assert_eq!(plan.len(), 1, "one authorization RPC per distinct token host");
         assert_eq!(plan[0].0, "shared.example");
         assert_eq!(
             plan[0].1.len(),
@@ -6574,6 +6789,54 @@ mod tests {
         assert_eq!(plan[0].1[0].1.authority, "first.example");
         assert_eq!(plan[0].1[1].0, 1);
         assert_eq!(plan[0].1[1].1.authority, "second.example");
+    }
+
+    #[test]
+    fn eager_authorization_preserves_the_first_candidate_and_immediate_backup_order() {
+        let servers = vec![
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("shared.example".to_owned()),
+                vhost: Some("first.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("backup.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("shared.example".to_owned()),
+                vhost: Some("later-shared.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                host: Some("unused.example".to_owned()),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+        ];
+
+        let plan = eager_content_server_authorization_plan(&servers, vec![0, 1, 2, 3]);
+        let mut prepared = plan
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .collect::<Vec<_>>();
+        prepared.sort_by_key(|(index, _, _)| *index);
+
+        assert_eq!(
+            prepared
+                .iter()
+                .map(|(index, target, _)| (*index, target.authority.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "first.example"),
+                (1, "backup.example"),
+                (2, "later-shared.example"),
+            ],
+            "grouping must not move a later shared-host record ahead of the immediate backup"
+        );
     }
 
     #[test]

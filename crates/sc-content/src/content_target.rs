@@ -170,8 +170,8 @@ pub struct ContentTarget {
     manifest: DepotManifest,
     expected_file_sha1: BTreeMap<sc_types::RelativePath, [u8; 20]>,
     depot_key: [u8; 32],
-    /// The code Steam issued for this exact manifest identity, which a CDN client's own validation needs
-    /// even when it is only ever asked for chunks.
+    /// The code Steam issued for this exact manifest identity, or zero after a verified durable cache hit.
+    /// Chunk URLs do not use this value; a manifest fetch refuses the zero sentinel.
     manifest_request_code: u64,
     candidates: Vec<CdnCandidate>,
     authorizations: Vec<CandidateAuthorization>,

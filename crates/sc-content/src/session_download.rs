@@ -363,6 +363,11 @@ pub async fn build_session_content_engine(
     {
         options = options.with_cdn_proxy(host, port);
     }
+    options.manifest_cache_root = config
+        .data_plane
+        .as_ref()
+        .filter(|plane| !plane.storage_root.is_empty())
+        .map(|plane| PathBuf::from(&plane.storage_root).join(".sc-content-cache"));
     let Some((mode, bootstrap)) = config.session else {
         if config
             .data_plane

@@ -301,15 +301,13 @@ impl fmt::Debug for DepotAccess {
 impl DepotAccess {
     /// Validates non-zero identities and requires at least one unique endpoint.
     pub fn validate(&self) -> Result<(), CdnError> {
-        if self.app_id.is_zero()
-            || self.depot_id.is_zero()
-            || self.manifest_id.is_zero()
-            || self.manifest_request_code == 0
-        {
+        if self.app_id.is_zero() || self.depot_id.is_zero() || self.manifest_id.is_zero() {
             return Err(CdnError::InvalidAccessMaterial(
-                "depot access identities and request code must be non-zero",
+                "depot access identities must be non-zero",
             ));
         }
+        // A verified manifest cache hit creates a chunk-only target without asking Steam for a new Manifest
+        // Request Code. The code is required lazily by `fetch_manifest`; chunk URLs never contain it.
         if self.candidates.is_empty() {
             return Err(CdnError::InvalidAccessMaterial(
                 "at least one CDN candidate is required",
@@ -1100,6 +1098,11 @@ impl<H, T, A> CdnClient<H, T, A> {
         T: TrustProvider,
         A: AuthorizationRefresher,
     {
+        if self.access.manifest_request_code == 0 {
+            return Err(CdnError::InvalidAccessMaterial(
+                "manifest fetch requires a non-zero request code",
+            ));
+        }
         self.fetch(CdnRequest::Manifest)
     }
 
@@ -2066,6 +2069,23 @@ mod tests {
 
     fn candidate(id: &str, host: &str, rank: u32) -> CdnCandidate {
         CdnCandidate::new(id, host, "cache/root", rank).unwrap()
+    }
+
+    #[test]
+    fn chunk_only_access_accepts_an_absent_manifest_request_code() {
+        let mut material = access(vec![candidate("one", "one.example", 0)]);
+        material.manifest_request_code = 0;
+        assert!(material.validate().is_ok());
+        assert!(build_url(
+            &material.candidates[0],
+            &material,
+            CdnRequest::Chunk {
+                id: ChunkId::from_bytes([1; 20]),
+                expected_length: 8,
+            },
+        )
+        .unwrap()
+        .ends_with(&format!("/chunk/{}", ChunkId::from_bytes([1; 20]))));
     }
 
     #[test]
