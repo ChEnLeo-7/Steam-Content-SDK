@@ -1845,6 +1845,18 @@ object TaskEventKind {
     const val CANCELLED: Int = 16
     const val PAUSED: Int = 17
     const val RESUMED: Int = 18
+    const val PREPARATION_RESOLUTION_STARTED: Int = 19
+    const val PREPARATION_MANIFEST_REQUEST_CODE_READY: Int = 20
+    const val PREPARATION_CONTENT_SERVERS_READY: Int = 21
+    const val PREPARATION_DEPOT_KEY_READY: Int = 22
+    const val PREPARATION_CDN_TOKENS_READY: Int = 23
+    const val PREPARATION_MANIFEST_FETCHED: Int = 24
+    const val PREPARATION_MANIFEST_DECODED: Int = 25
+    const val PREPARATION_EXECUTION_ADMITTED: Int = 26
+    const val PREPARATION_RESUME_SCAN_COMPLETED: Int = 27
+    const val PREPARATION_FIRST_NETWORK_RECEIVED: Int = 28
+    const val PREPARATION_FIRST_WRITE_COMPLETED: Int = 29
+    const val PREPARATION_FIRST_CHECKPOINT_COMPLETED: Int = 30
 }
 
 /** Stable task failure ordinals carried by [TaskEventKind.FAILED]. */

@@ -15,11 +15,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use sc_download::{DownloadConfig, DownloadError, DownloadOutcome, SharedChunkSource};
+use sc_download::{
+    DownloadConfig, DownloadError, DownloadMilestone, DownloadOutcome, SharedChunkSource,
+};
 use sc_runtime::{CancellationToken, EngineOptions, EventBus};
 use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState};
 
-use crate::composition::{download_depot, DepotDownloadRequest};
+use crate::composition::{download_depot_observed, DepotDownloadRequest};
 use crate::{
     AccountPasswordProvider, AccountSessionConfig, BoxFuture, CachedResolver, ContentEngine,
     ContentEngineOptions, ContentError, ContentId, ContentRangeStream, ContentResolutionError,
@@ -31,6 +33,24 @@ use crate::{
 ///
 /// The account session implements this; a test or another host can implement it differently without the
 /// download provider knowing which one it holds.
+/// Redacted preparation stages exported as append-only task timing events.
+pub mod preparation_stage {
+    pub const RESOLUTION_STARTED: u32 = 1;
+    pub const MANIFEST_REQUEST_CODE_READY: u32 = 2;
+    pub const CONTENT_SERVERS_READY: u32 = 3;
+    pub const DEPOT_KEY_READY: u32 = 4;
+    pub const CDN_TOKENS_READY: u32 = 5;
+    pub const MANIFEST_FETCHED: u32 = 6;
+    pub const MANIFEST_DECODED: u32 = 7;
+    pub const EXECUTION_ADMITTED: u32 = 8;
+    pub const RESUME_SCAN_COMPLETED: u32 = 9;
+    pub const FIRST_NETWORK_RECEIVED: u32 = 10;
+    pub const FIRST_WRITE_COMPLETED: u32 = 11;
+    pub const FIRST_CHECKPOINT_COMPLETED: u32 = 12;
+}
+
+pub type PreparationObserver = Arc<dyn Fn(u32) + Send + Sync>;
+
 pub trait ContentResolver: Send + Sync {
     /// Resolves one depot identity into an authorized target.
     ///
@@ -42,6 +62,16 @@ pub trait ContentResolver: Send + Sync {
         content: ContentId,
         trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>;
+
+    /// Resolves while optionally reporting redacted one-shot preparation stages.
+    fn resolve_observed<'a>(
+        &'a self,
+        content: ContentId,
+        trust_roots_pem: &'a [u8],
+        _observer: PreparationObserver,
+    ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+        self.resolve(content, trust_roots_pem)
+    }
 
     /// Forgets prepared authorization for one identity after the data plane proves it unusable.
     ///
@@ -75,13 +105,23 @@ where
         content: ContentId,
         trust_roots_pem: &'a [u8],
     ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+        self.resolve_observed(content, trust_roots_pem, Arc::new(|_| {}))
+    }
+
+    fn resolve_observed<'a>(
+        &'a self,
+        content: ContentId,
+        trust_roots_pem: &'a [u8],
+        observer: PreparationObserver,
+    ) -> BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
         Box::pin(async move {
             let (app_id, depot_id, manifest_id) = resolution_request_identity(content);
-            self.resolve_content_target_with_manifest(
+            self.resolve_content_target_with_manifest_observed(
                 app_id,
                 depot_id,
                 manifest_id,
                 trust_roots_pem,
+                observer,
             )
             .await
             .map(Arc::new)
@@ -576,6 +616,19 @@ impl DownloadProvider for SessionDownloadProvider {
         events: EventBus<TaskEvent>,
     ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
         Box::pin(async move {
+            let timing_origin = std::time::Instant::now();
+            let timing_events = events.clone();
+            let timing_observer: PreparationObserver = Arc::new(move |stage| {
+                publish(
+                    &timing_events,
+                    TaskEvent::PreparationTiming {
+                        stage,
+                        elapsed_micros: u64::try_from(timing_origin.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                    },
+                );
+            });
+            timing_observer(preparation_stage::RESOLUTION_STARTED);
             // `TaskCreated` and the one terminal event belong to the manager that wrapped this provider; this
             // provider publishes phases, progress, manifest, checkpoint, retry, challenge, and the paused
             // outcome. Publishing a terminal event here as well is what gave a host two of them.
@@ -600,7 +653,11 @@ impl DownloadProvider for SessionDownloadProvider {
 
             let target = match self
                 .resolver
-                .resolve(request.content, self.trust_roots_pem.as_slice())
+                .resolve_observed(
+                    request.content,
+                    self.trust_roots_pem.as_slice(),
+                    timing_observer.clone(),
+                )
                 .await
             {
                 Ok(target) => target,
@@ -772,6 +829,7 @@ impl DownloadProvider for SessionDownloadProvider {
                     }
                 }
             };
+            timing_observer(preparation_stage::EXECUTION_ADMITTED);
             publish(
                 &events,
                 TaskEvent::PhaseChanged {
@@ -800,7 +858,32 @@ impl DownloadProvider for SessionDownloadProvider {
                         TaskEvent::ChunkProgress { chunk_id, progress },
                     );
                 };
-                download_depot(depot_request, &source, &control, None, Some(&mut progress))
+                let milestone_timing = timing_observer.clone();
+                let mut milestones = move |milestone| {
+                    let stage = match milestone {
+                        DownloadMilestone::ResumeScanCompleted => {
+                            preparation_stage::RESUME_SCAN_COMPLETED
+                        }
+                        DownloadMilestone::FirstNetworkReceived => {
+                            preparation_stage::FIRST_NETWORK_RECEIVED
+                        }
+                        DownloadMilestone::FirstWriteCompleted => {
+                            preparation_stage::FIRST_WRITE_COMPLETED
+                        }
+                        DownloadMilestone::FirstCheckpointCompleted => {
+                            preparation_stage::FIRST_CHECKPOINT_COMPLETED
+                        }
+                    };
+                    milestone_timing(stage);
+                };
+                download_depot_observed(
+                    depot_request,
+                    &source,
+                    &control,
+                    None,
+                    Some(&mut progress),
+                    Some(&mut milestones),
+                )
             })
             .await;
             let final_network_bytes = transport_cancellation.received_bytes();

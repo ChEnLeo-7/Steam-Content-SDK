@@ -26,6 +26,41 @@ pub mod task_event_kind {
     pub const CANCELLED: u32 = 16;
     pub const PAUSED: u32 = 17;
     pub const RESUMED: u32 = 18;
+    pub const PREPARATION_RESOLUTION_STARTED: u32 = 19;
+    pub const PREPARATION_MANIFEST_REQUEST_CODE_READY: u32 = 20;
+    pub const PREPARATION_CONTENT_SERVERS_READY: u32 = 21;
+    pub const PREPARATION_DEPOT_KEY_READY: u32 = 22;
+    pub const PREPARATION_CDN_TOKENS_READY: u32 = 23;
+    pub const PREPARATION_MANIFEST_FETCHED: u32 = 24;
+    pub const PREPARATION_MANIFEST_DECODED: u32 = 25;
+    pub const PREPARATION_EXECUTION_ADMITTED: u32 = 26;
+    pub const PREPARATION_RESUME_SCAN_COMPLETED: u32 = 27;
+    pub const PREPARATION_FIRST_NETWORK_RECEIVED: u32 = 28;
+    pub const PREPARATION_FIRST_WRITE_COMPLETED: u32 = 29;
+    pub const PREPARATION_FIRST_CHECKPOINT_COMPLETED: u32 = 30;
+}
+
+fn preparation_event_kind(stage: u32) -> Option<u32> {
+    use sc_content::preparation_stage as stage_kind;
+    Some(match stage {
+        stage_kind::RESOLUTION_STARTED => task_event_kind::PREPARATION_RESOLUTION_STARTED,
+        stage_kind::MANIFEST_REQUEST_CODE_READY => {
+            task_event_kind::PREPARATION_MANIFEST_REQUEST_CODE_READY
+        }
+        stage_kind::CONTENT_SERVERS_READY => task_event_kind::PREPARATION_CONTENT_SERVERS_READY,
+        stage_kind::DEPOT_KEY_READY => task_event_kind::PREPARATION_DEPOT_KEY_READY,
+        stage_kind::CDN_TOKENS_READY => task_event_kind::PREPARATION_CDN_TOKENS_READY,
+        stage_kind::MANIFEST_FETCHED => task_event_kind::PREPARATION_MANIFEST_FETCHED,
+        stage_kind::MANIFEST_DECODED => task_event_kind::PREPARATION_MANIFEST_DECODED,
+        stage_kind::EXECUTION_ADMITTED => task_event_kind::PREPARATION_EXECUTION_ADMITTED,
+        stage_kind::RESUME_SCAN_COMPLETED => task_event_kind::PREPARATION_RESUME_SCAN_COMPLETED,
+        stage_kind::FIRST_NETWORK_RECEIVED => task_event_kind::PREPARATION_FIRST_NETWORK_RECEIVED,
+        stage_kind::FIRST_WRITE_COMPLETED => task_event_kind::PREPARATION_FIRST_WRITE_COMPLETED,
+        stage_kind::FIRST_CHECKPOINT_COMPLETED => {
+            task_event_kind::PREPARATION_FIRST_CHECKPOINT_COMPLETED
+        }
+        _ => return None,
+    })
 }
 
 /// Stable task failure ordinals, mirroring the session family's rule: a host switches on a number, not text.
@@ -251,6 +286,10 @@ impl DownloadState {
                 ))
             }
             TaskEvent::CheckpointRecovered { .. } => None,
+            TaskEvent::PreparationTiming {
+                stage,
+                elapsed_micros,
+            } => preparation_event_kind(stage).map(|kind| (kind, elapsed_micros)),
             TaskEvent::Paused => {
                 self.state = task_state::PAUSED;
                 Some((task_event_kind::PAUSED, u64::from(task_state::PAUSED)))

@@ -103,6 +103,39 @@ impl CachedResolver {
 }
 
 impl ContentResolver for CachedResolver {
+    fn resolve_observed<'a>(
+        &'a self,
+        content: ContentId,
+        trust_roots_pem: &'a [u8],
+        observer: crate::session_download::PreparationObserver,
+    ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+        let inner = Arc::clone(&self.inner);
+        let key_epoch = self.key_epoch(content);
+        let key_generation = key_epoch.load(Ordering::Acquire);
+        let clear_generation = self.clear_epoch.load(Ordering::Acquire);
+        Box::pin(async move {
+            let target = self
+                .entries
+                .get_or_try_init(content, || async move {
+                    inner
+                        .resolve_observed(content, trust_roots_pem, observer)
+                        .await
+                })
+                .await?;
+            if self.clear_epoch.load(Ordering::Acquire) != clear_generation
+                || key_epoch.load(Ordering::Acquire) != key_generation
+            {
+                return Err(ContentResolutionError {
+                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                });
+            }
+            Ok(target)
+        })
+    }
+
     fn invalidate(&self, content: ContentId) {
         CachedResolver::invalidate(self, content);
     }

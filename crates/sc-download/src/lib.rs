@@ -593,6 +593,15 @@ pub struct DownloadResult {
     pub telemetry: DownloadTelemetry,
 }
 
+/// One-shot boundaries in preparation and the first durable chunk commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadMilestone {
+    ResumeScanCompleted,
+    FirstNetworkReceived,
+    FirstWriteCompleted,
+    FirstCheckpointCompleted,
+}
+
 /// A terminal outcome that is not an engine error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadOutcome {
@@ -676,6 +685,18 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         control: &TaskControl,
         progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     ) -> Result<DownloadResult, DownloadError> {
+        self.run_observed(request, source, control, progress, None)
+    }
+
+    /// Runs a serial request while reporting one-shot preparation and durability milestones.
+    pub fn run_observed<C: ChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &mut C,
+        control: &TaskControl,
+        progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+        milestones: Option<&mut dyn FnMut(DownloadMilestone)>,
+    ) -> Result<DownloadResult, DownloadError> {
         let order = request.plan.order().to_vec();
         let mut provider = match DirectProvider::new(source, control) {
             Ok(provider) => provider,
@@ -684,7 +705,14 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             }
             Err(error) => return Err(error),
         };
-        self.run_with_provider(request, control, &order, &mut provider, progress)
+        self.run_with_provider(
+            request,
+            control,
+            &order,
+            &mut provider,
+            progress,
+            milestones,
+        )
     }
 
     /// Runs a request in an explicit chunk order while keeping the same durability semantics.
@@ -708,7 +736,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             }
             Err(error) => return Err(error),
         };
-        self.run_with_provider(request, control, &order, &mut provider, None)
+        self.run_with_provider(request, control, &order, &mut provider, None, None)
     }
 
     /// Runs a request with bounded concurrent prefetching in front of the serial commit path.
@@ -738,6 +766,19 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         schedule: &DownloadSchedule,
         progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     ) -> Result<DownloadResult, DownloadError> {
+        self.run_concurrent_observed(request, source, control, schedule, progress, None)
+    }
+
+    /// Runs a concurrent request while reporting one-shot preparation and durability milestones.
+    pub fn run_concurrent_observed<C: SharedChunkSource>(
+        &self,
+        request: &DownloadRequest,
+        source: &C,
+        control: &TaskControl,
+        schedule: &DownloadSchedule,
+        progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+        milestones: Option<&mut dyn FnMut(DownloadMilestone)>,
+    ) -> Result<DownloadResult, DownloadError> {
         schedule.validate_for(&request.plan)?;
         let order = schedule.order();
         let budget = usize::try_from(schedule.max_in_flight()).unwrap_or(usize::MAX);
@@ -762,7 +803,14 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 budget,
                 &task_permit,
             );
-            self.run_with_provider(request, control, &order, &mut provider, progress)
+            self.run_with_provider(
+                request,
+                control,
+                &order,
+                &mut provider,
+                progress,
+                milestones,
+            )
         })
     }
 
@@ -773,6 +821,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         order: &[ChunkKey],
         provider: &mut P,
         mut progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+        mut milestones: Option<&mut dyn FnMut(DownloadMilestone)>,
     ) -> Result<DownloadResult, DownloadError> {
         let task_number = NEXT_TASK_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -920,6 +969,9 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             valid.insert(*key, is_valid);
         }
         provider.plan_pending(&pending);
+        if let Some(observer) = milestones.as_mut() {
+            observer(DownloadMilestone::ResumeScanCompleted);
+        }
 
         phase(&mut task, TaskState::Downloading);
         if task.progress.committed_bytes != 0 {
@@ -1008,6 +1060,11 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                     Err(error) => return Err(error),
                 }
             };
+            if telemetry.network_bytes == 0 {
+                if let Some(observer) = milestones.as_mut() {
+                    observer(DownloadMilestone::FirstNetworkReceived);
+                }
+            }
             telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
             telemetry.duplicate_bytes =
                 checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
@@ -1056,6 +1113,11 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 sink.sync()?;
                 Ok(())
             })?;
+            if telemetry.written_bytes == 0 {
+                if let Some(observer) = milestones.as_mut() {
+                    observer(DownloadMilestone::FirstWriteCompleted);
+                }
+            }
             add_progress(&mut telemetry.decoded_bytes, decoded_length)?;
             add_progress(&mut task.progress.decoded_bytes, decoded_length)?;
             add_progress(&mut telemetry.written_bytes, decoded_length)?;
@@ -1068,6 +1130,11 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 journal.append(record)?;
                 Ok(())
             })?;
+            if telemetry.checkpoint_count == 0 {
+                if let Some(observer) = milestones.as_mut() {
+                    observer(DownloadMilestone::FirstCheckpointCompleted);
+                }
+            }
             durable.insert(*key, record);
             add_progress(&mut telemetry.committed_bytes, decoded_length)?;
             add_progress(&mut task.progress.committed_bytes, decoded_length)?;

@@ -2382,6 +2382,24 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         manifest_id: Option<u64>,
         trust_roots_pem: &[u8],
     ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
+        self.resolve_content_target_with_manifest_observed(
+            app_id,
+            depot_id,
+            manifest_id,
+            trust_roots_pem,
+            std::sync::Arc::new(|_| {}),
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_content_target_with_manifest_observed(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        manifest_id: Option<u64>,
+        trust_roots_pem: &[u8],
+        observer: crate::session_download::PreparationObserver,
+    ) -> Result<crate::ContentTarget, crate::ContentResolutionError> {
         use crate::content_target::{
             CdnFailure, ContentResolutionError as Failure, ContentResolutionStage as Stage,
         };
@@ -2445,6 +2463,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 })
             }
         };
+        observer(crate::session_download::preparation_stage::MANIFEST_REQUEST_CODE_READY);
         let cached_servers = self
             .startup_cache
             .lock()
@@ -2480,6 +2499,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             },
         };
+        observer(crate::session_download::preparation_stage::CONTENT_SERVERS_READY);
         let key_cache_key = (app_id, depot_id);
         let cached_key = self
             .startup_cache
@@ -2514,6 +2534,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             },
         };
+        observer(crate::session_download::preparation_stage::DEPOT_KEY_READY);
         let mut candidates = Vec::new();
         let mut authorizations = Vec::new();
         // The selection's redacted fallback word is recorded before anything else can fail, so a reading
@@ -2589,6 +2610,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 authorized.push((index, target, secret.clone(), expiry, schemes));
             }
         }
+        observer(crate::session_download::preparation_stage::CDN_TOKENS_READY);
         // Both guards go before the data plane, not just the client lock: a host-scheduled heartbeat takes the
         // operation guard as well (`maintain_heartbeat`), so releasing one alone would still leave the session
         // unable to heartbeat while a slow CDN node is being walked. Nothing below reads session state.
@@ -2700,6 +2722,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 })
             }
         };
+        observer(crate::session_download::preparation_stage::MANIFEST_FETCHED);
 
         let identity = sc_depot::ContentManifestIdentity {
             app_id: sc_types::AppId::new(u64::from(app_id)),
@@ -2736,6 +2759,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             })
             .collect();
         let manifest = manifest_from_validated(&validated);
+        observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
         // The data plane ran without the session locks, so the session could have changed under it. A session
         // that is no longer authenticated fails the resolution here instead of handing back a target
         // authorized for an account that is gone; the check is the same cheap state read the function opens with.

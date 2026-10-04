@@ -596,6 +596,11 @@ pub enum TaskEvent {
     CheckpointRecovered {
         discarded_tail_bytes: u64,
     },
+    /// One redacted preparation milestone measured from the provider run's monotonic origin.
+    PreparationTiming {
+        stage: u32,
+        elapsed_micros: u64,
+    },
     Paused,
     Resumed,
     Completed,

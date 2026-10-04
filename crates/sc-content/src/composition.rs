@@ -146,6 +146,18 @@ pub fn download_depot<S: SharedChunkSource>(
     events: Option<&EventBus<ContentEvent>>,
     progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
 ) -> Result<DownloadResult, DownloadError> {
+    download_depot_observed(request, source, control, events, progress, None)
+}
+
+/// Runs one composed depot download with optional one-shot engine milestones.
+pub fn download_depot_observed<S: SharedChunkSource>(
+    request: DepotDownloadRequest,
+    source: &S,
+    control: &TaskControl,
+    events: Option<&EventBus<ContentEvent>>,
+    progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+    milestones: Option<&mut dyn FnMut(sc_download::DownloadMilestone)>,
+) -> Result<DownloadResult, DownloadError> {
     let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
     let plan = DownloadPlan::new(request.manifest)?;
     let mut download = match request.decode_key {
@@ -160,7 +172,7 @@ pub fn download_depot<S: SharedChunkSource>(
     let result = if request.chunk_concurrency == 0 {
         // Zero asks for no prefetching at all, so the engine keeps its own serial order.
         let mut serial = SerialSharedSource { source };
-        engine.run_with_progress(&download, &mut serial, control, progress)?
+        engine.run_observed(&download, &mut serial, control, progress, milestones)?
     } else {
         // One budget for the whole run, so the concurrency the host asked for is the concurrency the engine
         // holds in flight - never one budget per file. The run really is concurrent: an earlier version built
@@ -169,7 +181,8 @@ pub fn download_depot<S: SharedChunkSource>(
             max_in_flight: request.chunk_concurrency,
             ..SchedulePolicy::default()
         })?;
-        engine.run_concurrent_with_progress(&download, source, control, &schedule, progress)?
+        engine
+            .run_concurrent_observed(&download, source, control, &schedule, progress, milestones)?
     };
     publish(
         events,

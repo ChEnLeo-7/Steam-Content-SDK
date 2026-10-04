@@ -73,7 +73,7 @@ const ABI_MAJOR: u16 = 0;
 // ADR 0036), and 30 appends task snapshot revision, live network rate, and first-content visibility to
 // `sc_task_status` while preserving its original 72-byte prefix (ADR 0038). No earlier change in this list
 // altered a signature or ordinal (ADR 0024).
-const ABI_MINOR: u16 = 30;
+const ABI_MINOR: u16 = 31;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
