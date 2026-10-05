@@ -1548,7 +1548,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         ca_bundle_path: &str,
         overrides: ManifestProbeOverrides<'_>,
     ) -> Result<ManifestReceipt, AccountContentProbeError> {
-        let _operation = self.begin_operation("probe_manifest").await;
+        let operation = self.begin_operation("probe_manifest").await;
         if self.state() != ConnectionState::Authenticated {
             return Err(AccountContentProbeError {
                 stage: AccountContentProbeStage::PicsProductInfo,
@@ -1761,24 +1761,23 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         receipt.token_reference_matches = reference_token_matches;
         // The request code's bit length, not its value, so the shape can be compared with the reference.
         receipt.code_bits = u64::BITS - request_code.leading_zeros();
-        if candidates.is_empty() {
-            receipt.cause = Some(AccountContentProbeCause::Protocol);
-            receipt.counters = self.client.lock().await.counters();
-            return Ok(receipt);
-        }
-
-        let Ok(bundle) = std::fs::read(ca_bundle_path) else {
-            receipt.cause = Some(AccountContentProbeCause::Protocol);
-            receipt.counters = self.client.lock().await.counters();
-            return Ok(receipt);
-        };
         // Every candidate is attempted on its own so the receipt can report what each node answered.
         // Every CM call this probe needs has now happened: each candidate holds the token and request code it
-        // was authorized with. The session client lock is released here, before the data plane runs, so a
-        // host-scheduled heartbeat or reconnect can drive the session while the manifest is fetched, the
-        // chunks are downloaded and a range is streamed. Holding it across that phase is what left the
-        // connection idle until the peer closed it. The guard is taken again only to read the counters.
-        drop(client);
+        // was authorized with. Both session locks are released here, before local trust validation and the CDN
+        // data plane, so a host-scheduled heartbeat or reconnect can drive the session while a slow node is
+        // fetched, downloaded, and streamed. Early returns use this same boundary and cannot re-lock the client
+        // mutex while their existing guard is still alive.
+        let (prepared_receipt, bundle) = match Self::leave_manifest_probe_control_plane(
+            receipt,
+            client,
+            operation,
+            !candidates.is_empty(),
+            ca_bundle_path,
+        ) {
+            Ok(value) => value,
+            Err(receipt) => return Ok(receipt),
+        };
+        receipt = prepared_receipt;
         // A single call over all candidates reported only the final failure and hid which candidate
         // produced it, which is the reading this probe is run for. The loop stops at the first
         // candidate that answers with a manifest.
@@ -1998,7 +1997,6 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             }
         }
-        receipt.counters = self.client.lock().await.counters();
         receipt.attempts = attempts;
         let Some(bytes) = fetched else {
             if let Some((word, status, failure)) = last {
@@ -2374,8 +2372,36 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 }
             }
         }
-        receipt.counters = self.client.lock().await.counters();
         Ok(receipt)
+    }
+
+    /// Crosses from the probe's CM control plane into its CDN data plane.
+    ///
+    /// Reading counters through the guard already in hand avoids the self-deadlock caused by re-locking
+    /// `self.client` on an early return. Both guards are then released before even the local CA read, which also
+    /// guarantees that slow filesystem or CDN work cannot block a host-scheduled heartbeat.
+    fn leave_manifest_probe_control_plane(
+        mut receipt: ManifestReceipt,
+        client: tokio::sync::MutexGuard<'_, AsyncCmClient<C>>,
+        operation: OperationGuard<'_>,
+        has_candidates: bool,
+        ca_bundle_path: &str,
+    ) -> Result<(ManifestReceipt, Vec<u8>), ManifestReceipt> {
+        let counters = client.counters();
+        drop(client);
+        drop(operation);
+        if !has_candidates {
+            receipt.cause = Some(AccountContentProbeCause::Protocol);
+            receipt.counters = counters;
+            return Err(receipt);
+        }
+        let Ok(ca_bundle) = std::fs::read(ca_bundle_path) else {
+            receipt.cause = Some(AccountContentProbeCause::Protocol);
+            receipt.counters = counters;
+            return Err(receipt);
+        };
+        receipt.counters = counters;
+        Ok((receipt, ca_bundle))
     }
 
     /// Requests one Depot decryption key and reports whether it was granted.
@@ -6569,6 +6595,90 @@ mod tests {
         assert_eq!(deadlines.first_byte, general.first_byte);
         assert_eq!(deadlines.no_progress, general.no_progress);
         assert_eq!(deadlines.total, Duration::from_secs(104));
+    }
+
+    #[tokio::test]
+    async fn manifest_probe_empty_candidates_return_and_release_the_session_locks() {
+        let provider = offline_provider();
+        let operation = provider.begin_operation("probe_manifest").await;
+        let client = provider.client.lock().await;
+
+        let receipt = OfflineAccountProvider::leave_manifest_probe_control_plane(
+            ManifestReceipt::default(),
+            client,
+            operation,
+            false,
+            "/path-is-not-read-without-a-candidate",
+        )
+        .expect_err("an empty candidate set returns a redacted probe receipt");
+
+        assert_eq!(receipt.cause, Some(AccountContentProbeCause::Protocol));
+        assert_eq!(provider.operation_holder(), None);
+        assert!(provider.client.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn manifest_probe_missing_ca_returns_and_releases_the_session_locks() {
+        let provider = offline_provider();
+        let operation = provider.begin_operation("probe_manifest").await;
+        let client = provider.client.lock().await;
+
+        let receipt = OfflineAccountProvider::leave_manifest_probe_control_plane(
+            ManifestReceipt::default(),
+            client,
+            operation,
+            true,
+            "/synthetic-missing-ca-bundle.pem",
+        )
+        .expect_err("a missing CA bundle returns a redacted probe receipt");
+
+        assert_eq!(receipt.cause, Some(AccountContentProbeCause::Protocol));
+        assert_eq!(provider.operation_holder(), None);
+        assert!(provider.client.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn manifest_probe_releases_the_operation_lock_before_the_cdn_data_plane() {
+        let provider = offline_provider();
+        let ca_bundle = std::env::temp_dir().join(format!(
+            "sc-content-probe-ca-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&ca_bundle, b"synthetic trust input").unwrap();
+        let operation = provider.begin_operation("probe_manifest").await;
+        let client = provider.client.lock().await;
+
+        let (_, loaded_bundle) = OfflineAccountProvider::leave_manifest_probe_control_plane(
+            ManifestReceipt::default(),
+            client,
+            operation,
+            true,
+            ca_bundle.to_str().unwrap(),
+        )
+        .expect("a usable control-plane result enters the CDN data plane");
+
+        // Keep the prepared data-plane input alive to model a slow fetch. Heartbeat maintenance takes this same
+        // operation lock, so reacquiring it here proves the probe no longer blocks heartbeat for that duration.
+        assert_eq!(loaded_bundle, b"synthetic trust input");
+        assert_eq!(provider.operation_holder(), None);
+        let heartbeat = tokio::time::timeout(
+            Duration::from_millis(50),
+            provider.begin_operation("maintain_heartbeat"),
+        )
+        .await
+        .expect("the operation lock must be available before slow CDN work");
+        assert_eq!(
+            provider.operation_holder().map(|holder| holder.operation),
+            Some("maintain_heartbeat")
+        );
+        drop(heartbeat);
+        assert_eq!(provider.operation_holder(), None);
+        assert!(provider.client.try_lock().is_ok());
+        let _ = std::fs::remove_file(ca_bundle);
     }
 
     #[tokio::test]
