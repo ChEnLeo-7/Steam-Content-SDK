@@ -52,6 +52,11 @@ pub mod preparation_stage {
 pub type PreparationObserver = Arc<dyn Fn(u32) + Send + Sync>;
 
 pub trait ContentResolver: Send + Sync {
+    /// Monotonic authorization generation. A caching wrapper fences prepared targets when it changes.
+    fn authorization_generation(&self) -> u64 {
+        0
+    }
+
     /// Resolves one depot identity into an authorized target.
     ///
     /// The answer is shared rather than owned so a resolver that already holds this identity's material can
@@ -103,6 +108,10 @@ where
     C: sc_protocol::AsyncCmChannel + 'static,
     P: crate::AccountPasswordProvider + ?Sized + Send + Sync + 'static,
 {
+    fn authorization_generation(&self) -> u64 {
+        crate::AccountSessionProvider::content_generation(self)
+    }
+
     fn resolve<'a>(
         &'a self,
         content: ContentId,
@@ -235,6 +244,7 @@ pub struct SessionContentPlane {
     resolver_cache: Arc<CachedResolver>,
     resolver: Arc<dyn ContentResolver>,
     stream_sources: Arc<dyn ContentChunkSourceFactory>,
+    transport: Option<Arc<sc_cdn::HttpTransportContext>>,
     trust_roots_pem: Vec<u8>,
 }
 
@@ -242,6 +252,9 @@ impl SessionContentPlane {
     /// Invalidates resolution material after the owning authenticated session changes generation.
     pub fn clear_resolution_cache(&self) {
         self.resolver_cache.clear();
+        if let Some(transport) = &self.transport {
+            transport.bump_generation();
+        }
     }
 
     /// Resolves and lists one manifest through this plane's shared authenticated cache.
@@ -462,7 +475,7 @@ pub async fn build_session_content_engine(
 }
 
 /// Composes the download and range arms over one cached authenticated resolver.
-pub fn compose_session_content_plane(
+pub(crate) fn compose_session_content_plane(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
@@ -513,6 +526,7 @@ fn compose_session_content_plane_with_sources(
         download_sources = download_sources.with_proxy(host.clone(), port);
         stream_sources = stream_sources.with_proxy(host, port);
     }
+    let transport = download_sources.transport_context();
     let provider = SessionDownloadProvider::new(
         Arc::clone(&resolver),
         Arc::new(download_sources),
@@ -525,6 +539,7 @@ fn compose_session_content_plane_with_sources(
             resolver_cache,
             resolver,
             stream_sources: Arc::new(stream_sources),
+            transport,
             trust_roots_pem,
         }),
     }
@@ -1129,17 +1144,25 @@ impl CdnContentSourceFactory {
         )
     }
 
-    fn http_client(&self) -> Result<sc_cdn::TlsHttpClient, SdkError> {
-        self.transport
-            .as_ref()
-            .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?
-            .client(sc_cdn::TlsHttpClientConfig::default())
-            .map_err(|_| {
-                SdkError::new(
-                    ErrorCode::InvalidInput,
-                    "the HTTPS client configuration is not usable",
-                )
-            })
+    fn transport_context(&self) -> Option<Arc<sc_cdn::HttpTransportContext>> {
+        self.transport.as_ref().ok().cloned()
+    }
+
+    fn http_client(&self, generation: u64) -> Result<sc_cdn::TlsHttpClient, SdkError> {
+        let transport = self.transport.as_ref().map_err(|_| {
+            SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable")
+        })?;
+        if generation == 0 {
+            transport.client(sc_cdn::TlsHttpClientConfig::default())
+        } else {
+            transport.client_for_generation(generation, sc_cdn::TlsHttpClientConfig::default())
+        }
+        .map_err(|_| {
+            SdkError::new(
+                ErrorCode::InvalidInput,
+                "the HTTPS client configuration is not usable",
+            )
+        })
     }
 
     /// Reads the bundle from a file, which is what a desktop or test host usually has.
@@ -1223,9 +1246,16 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         cancellation: sc_cdn::HttpCancellation,
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
         let pool_budget = fetch_window.clamp(1, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY);
-        let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
-            target.parts_ref();
-        let http = self.http_client()?;
+        let (
+            identity,
+            _manifest,
+            depot_key,
+            manifest_request_code,
+            candidates,
+            authorizations,
+            authorization_generation,
+        ) = target.parts_ref();
+        let http = self.http_client(authorization_generation)?;
         let transport = self
             .transport
             .as_ref()
@@ -1268,13 +1298,19 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             // the list, which is what `DepotAccess::rotate` does: selection orders by rank before position.
             let mut access = base_access.clone();
             access.rotate(rotation);
-            let http = transport
-                .client(sc_cdn::TlsHttpClientConfig::default())
-                .map_err(|_| {
-                    DownloadError::SourcePermanent(
-                        "the HTTPS client configuration is not usable".to_owned(),
-                    )
-                })?;
+            let http = if authorization_generation == 0 {
+                transport.client(sc_cdn::TlsHttpClientConfig::default())
+            } else {
+                transport.client_for_generation(
+                    authorization_generation,
+                    sc_cdn::TlsHttpClientConfig::default(),
+                )
+            }
+            .map_err(|_| {
+                DownloadError::SourcePermanent(
+                    "the HTTPS client configuration is not usable".to_owned(),
+                )
+            })?;
             sc_cdn::CdnClient::new(
                 http,
                 crate::account_session::OperatorTrustProfile,

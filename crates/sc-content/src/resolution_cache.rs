@@ -35,7 +35,7 @@ pub const RESOLUTION_CACHE_WINDOW: Duration = Duration::from_secs(300);
 /// is dropped when [`MAX_CACHED_RESOLUTIONS`] is reached, and an entry past the window is never served.
 pub struct CachedResolver {
     inner: Arc<dyn ContentResolver>,
-    entries: BoundedSingleFlight<ContentId, ContentTarget, ContentResolutionError>,
+    entries: BoundedSingleFlight<(u64, ContentId), ContentTarget, ContentResolutionError>,
     key_epochs: Mutex<Vec<(ContentId, Weak<AtomicU64>)>>,
     clear_epoch: AtomicU64,
 }
@@ -88,7 +88,8 @@ impl CachedResolver {
     /// Drops one identity's prepared target so its next request reauthorizes it.
     pub fn invalidate(&self, content: ContentId) {
         self.key_epoch(content).fetch_add(1, Ordering::AcqRel);
-        self.entries.invalidate(content);
+        self.entries
+            .invalidate((self.inner.authorization_generation(), content));
     }
 
     /// Drops every prepared target and fences in-flight producers from an earlier account generation.
@@ -103,6 +104,10 @@ impl CachedResolver {
 }
 
 impl ContentResolver for CachedResolver {
+    fn authorization_generation(&self) -> u64 {
+        self.inner.authorization_generation()
+    }
+
     fn resolve_observed<'a>(
         &'a self,
         content: ContentId,
@@ -113,10 +118,11 @@ impl ContentResolver for CachedResolver {
         let key_epoch = self.key_epoch(content);
         let key_generation = key_epoch.load(Ordering::Acquire);
         let clear_generation = self.clear_epoch.load(Ordering::Acquire);
+        let authorization_generation = self.inner.authorization_generation();
         Box::pin(async move {
             let target = self
                 .entries
-                .get_or_try_init(content, || async move {
+                .get_or_try_init((authorization_generation, content), || async move {
                     inner
                         .resolve_observed(content, trust_roots_pem, observer)
                         .await
@@ -124,6 +130,7 @@ impl ContentResolver for CachedResolver {
                 .await?;
             if self.clear_epoch.load(Ordering::Acquire) != clear_generation
                 || key_epoch.load(Ordering::Acquire) != key_generation
+                || self.inner.authorization_generation() != authorization_generation
             {
                 return Err(ContentResolutionError {
                     stage: crate::ContentResolutionStage::SessionUnavailable,
@@ -153,15 +160,17 @@ impl ContentResolver for CachedResolver {
         let key_epoch = self.key_epoch(content);
         let key_generation = key_epoch.load(Ordering::Acquire);
         let clear_generation = self.clear_epoch.load(Ordering::Acquire);
+        let authorization_generation = self.inner.authorization_generation();
         Box::pin(async move {
             let target = self
                 .entries
-                .get_or_try_init(content, || async move {
+                .get_or_try_init((authorization_generation, content), || async move {
                     inner.resolve(content, trust_roots_pem).await
                 })
                 .await?;
             if self.clear_epoch.load(Ordering::Acquire) != clear_generation
                 || key_epoch.load(Ordering::Acquire) != key_generation
+                || self.inner.authorization_generation() != authorization_generation
             {
                 return Err(ContentResolutionError {
                     stage: crate::ContentResolutionStage::SessionUnavailable,
@@ -446,6 +455,47 @@ mod tests {
         );
         block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves");
         block_on(resolver.resolve(identity(431_961), b"roots")).expect("resolves");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_account_generation_change_never_serves_the_previous_target() {
+        struct GenerationalResolver {
+            generation: AtomicU64,
+            calls: AtomicUsize,
+        }
+
+        impl ContentResolver for GenerationalResolver {
+            fn authorization_generation(&self) -> u64 {
+                self.generation.load(Ordering::Acquire)
+            }
+
+            fn resolve<'a>(
+                &'a self,
+                content: ContentId,
+                _trust_roots_pem: &'a [u8],
+            ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>>
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(Arc::new(target(
+                        u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+                    )))
+                })
+            }
+        }
+
+        let inner = Arc::new(GenerationalResolver {
+            generation: AtomicU64::new(1),
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = CachedResolver::new(Arc::clone(&inner) as Arc<dyn ContentResolver>);
+        block_on(resolver.resolve(identity(431_961), b"roots")).expect("first generation");
+        block_on(resolver.resolve(identity(431_961), b"roots")).expect("cached generation");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+
+        inner.generation.store(2, Ordering::Release);
+        block_on(resolver.resolve(identity(431_961), b"roots")).expect("new generation");
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 

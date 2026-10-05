@@ -684,17 +684,20 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation_changed = (*current == ConnectionState::Authenticated)
             != (state == ConnectionState::Authenticated);
-        *current = state;
-        drop(current);
+        // Fence content material while the state write lock still hides the transition. A resolver that overlaps
+        // this boundary either captured the old generation and fails its final check, or observes both the new
+        // state and the new generation; it can never combine a new Authenticated state with old account material.
+        self.startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .session_transition(state);
         if generation_changed {
             if let Some(transport) = &self.cdn_transport {
                 transport.bump_generation();
             }
         }
-        self.startup_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .session_transition(state);
+        *current = state;
+        drop(current);
         let _ = self.events.publish(SessionEvent::StateChanged(state));
     }
 
@@ -2502,6 +2505,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// `manifest_id` is therefore used as it stands, and the product-info read happens only when the caller
     /// stated none, where its own result is the answer. Nothing else about the read changes: the Depot Key,
     /// the Manifest Request Code, the CDN candidates, and the decode all key off the same identity.
+    pub(crate) fn content_generation(&self) -> u64 {
+        self.startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .content_generation
+    }
+
     pub(crate) fn invalidate_startup_content(&self) {
         let mut cache = self
             .startup_cache
@@ -2557,6 +2567,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .content_generation;
+        let transport_generation = self
+            .cdn_transport
+            .as_ref()
+            .map_or(0, |transport| transport.generation());
         let mut client = self.client.lock().await;
         // The product-info read is the fallback, not the source: a caller that already holds the identity is
         // asked for nothing, and an item's own manifest is never displaced by the App's branch manifest.
@@ -2645,8 +2659,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         .startup_cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    StartupCache::prune_to_bound(&mut cache.depot_keys);
-                    cache.depot_keys.insert(key_cache_key, value);
+                    if cache.content_generation == content_generation {
+                        StartupCache::prune_to_bound(&mut cache.depot_keys);
+                        cache.depot_keys.insert(key_cache_key, value);
+                    }
                     value
                 }
                 Err(error) => {
@@ -2864,11 +2880,15 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 request_code,
                 candidates,
                 authorizations,
+                transport_generation,
             ));
         }
 
         let http = match &self.cdn_transport {
-            Some(transport) => transport.client(sc_cdn::TlsHttpClientConfig::default()),
+            Some(transport) => transport.client_for_generation(
+                transport_generation,
+                sc_cdn::TlsHttpClientConfig::default(),
+            ),
             None => sc_cdn::TlsHttpClient::from_pem_bundle(
                 trust_roots_pem,
                 sc_cdn::TlsHttpClientConfig::default(),
@@ -2976,6 +2996,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             request_code,
             candidates,
             authorizations,
+            transport_generation,
         ))
     }
 
@@ -3966,6 +3987,7 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
         CdnError::NoCandidateAvailable => ("no_candidate", None, None),
         CdnError::Cancelled { .. } => ("cancelled", None, None),
         CdnError::ArithmeticOverflow => ("arithmetic_overflow", None, None),
+        CdnError::StaleSession => ("stale_session", None, None),
         CdnError::AuthorizationRefreshFailed => ("authorization_refresh_failed", None, None),
         CdnError::InvalidAccessMaterial(_) => ("invalid_access_material", None, None),
         CdnError::InvalidCandidate(_) => ("invalid_candidate", None, None),

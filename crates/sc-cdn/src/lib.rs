@@ -821,6 +821,8 @@ pub enum HttpError {
     TlsFailure(TlsFailureKind),
     /// Proxy setup or forwarding failed.
     ProxyFailure,
+    /// The session generation that created this client is no longer current.
+    StaleSession,
     /// Request was cancelled.
     Cancelled,
     /// Other sanitized transport failure.
@@ -1452,6 +1454,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         let candidate = self.candidates[index].candidate.id.clone();
         match error {
             HttpError::ProxyFailure => CdnError::Proxy { candidate },
+            HttpError::StaleSession => CdnError::StaleSession,
             HttpError::Cancelled => CdnError::Cancelled { candidate },
             HttpError::Other => CdnError::Transport {
                 candidate,
@@ -1732,6 +1735,8 @@ pub enum CdnError {
     InvalidRangeResponse { candidate: String },
     /// Checked arithmetic failed.
     ArithmeticOverflow,
+    /// The authenticated session generation that owned this request is no longer current.
+    StaleSession,
     /// The injected refresh callback returned a sanitized failure.
     AuthorizationRefreshFailed,
 }
@@ -1769,6 +1774,7 @@ impl CdnError {
             | Self::NoCandidateAvailable
             | Self::Cancelled { .. }
             | Self::ArithmeticOverflow
+            | Self::StaleSession
             | Self::AuthorizationRefreshFailed => None,
         }
     }
@@ -1921,6 +1927,7 @@ impl fmt::Display for CdnError {
                 "CDN candidate {candidate} returned an invalid ranged response"
             ),
             Self::ArithmeticOverflow => formatter.write_str("CDN arithmetic overflowed"),
+            Self::StaleSession => formatter.write_str("CDN session generation changed"),
             Self::AuthorizationRefreshFailed => {
                 formatter.write_str("CDN authorization refresh failed")
             }

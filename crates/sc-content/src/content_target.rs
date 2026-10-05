@@ -175,6 +175,7 @@ pub struct ContentTarget {
     manifest_request_code: u64,
     candidates: Vec<CdnCandidate>,
     authorizations: Vec<CandidateAuthorization>,
+    authorization_generation: u64,
 }
 
 impl ContentTarget {
@@ -195,6 +196,7 @@ impl ContentTarget {
             manifest_request_code,
             candidates,
             authorizations,
+            0,
         )
     }
 
@@ -206,6 +208,7 @@ impl ContentTarget {
         manifest_request_code: u64,
         candidates: Vec<CdnCandidate>,
         authorizations: Vec<CandidateAuthorization>,
+        authorization_generation: u64,
     ) -> Self {
         Self {
             identity,
@@ -215,6 +218,7 @@ impl ContentTarget {
             manifest_request_code,
             candidates,
             authorizations,
+            authorization_generation,
         }
     }
 
@@ -276,6 +280,7 @@ impl ContentTarget {
         u64,
         Vec<CdnCandidate>,
         Vec<CandidateAuthorization>,
+        u64,
     ) {
         (
             self.identity,
@@ -284,6 +289,7 @@ impl ContentTarget {
             self.manifest_request_code,
             self.candidates.clone(),
             self.authorizations.clone(),
+            self.authorization_generation,
         )
     }
 }
@@ -388,7 +394,7 @@ mod tests {
         // the code could therefore never open a source, so the code travels with the rest of the material and
         // stays behind the crate-internal parts boundary with the Depot key.
         let target = target();
-        let (_, _, _, request_code, _, _) = target.parts_ref();
+        let (_, _, _, request_code, _, _, _) = target.parts_ref();
         assert_eq!(request_code, 12);
     }
 

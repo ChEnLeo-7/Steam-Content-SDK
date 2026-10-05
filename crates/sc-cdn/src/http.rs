@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, RwLock, RwLockReadGuard,
 };
 use std::time::{Duration, Instant};
 
@@ -212,7 +212,12 @@ fn evict_expired(state: &mut PoolState, now: Instant) {
 pub struct HttpTransportContext {
     tls: SharedTlsConfig,
     pool: HttpTransportPool,
-    scope: Arc<AtomicU64>,
+    scope: Arc<SessionScope>,
+}
+
+struct SessionScope {
+    generation: AtomicU64,
+    request_barrier: RwLock<()>,
 }
 
 impl fmt::Debug for HttpTransportContext {
@@ -233,7 +238,10 @@ impl HttpTransportContext {
         Ok(Self {
             tls: SharedTlsConfig::from_pem_bundle(bundle)?,
             pool: HttpTransportPool::new(),
-            scope: Arc::new(AtomicU64::new(scope)),
+            scope: Arc::new(SessionScope {
+                generation: AtomicU64::new(scope),
+                request_barrier: RwLock::new(()),
+            }),
         })
     }
 
@@ -241,12 +249,16 @@ impl HttpTransportContext {
         &self,
         config: TlsHttpClientConfig,
     ) -> Result<TlsHttpClient, HttpClientConfigError> {
-        let mut client = TlsHttpClient::from_shared(
-            self.tls.clone(),
-            self.pool.clone(),
-            self.scope.load(Ordering::Acquire),
-            config,
-        )?;
+        self.client_for_generation(self.scope.generation.load(Ordering::Acquire), config)
+    }
+
+    pub fn client_for_generation(
+        &self,
+        generation: u64,
+        config: TlsHttpClientConfig,
+    ) -> Result<TlsHttpClient, HttpClientConfigError> {
+        let mut client =
+            TlsHttpClient::from_shared(self.tls.clone(), self.pool.clone(), generation, config)?;
         client.scope_guard = Some(Arc::clone(&self.scope));
         Ok(client)
     }
@@ -255,14 +267,23 @@ impl HttpTransportContext {
         self.pool.telemetry()
     }
 
+    pub fn generation(&self) -> u64 {
+        self.scope.generation.load(Ordering::Acquire)
+    }
+
     pub fn bump_generation(&self) {
-        self.scope.fetch_add(1, Ordering::AcqRel);
+        let _transition = self
+            .scope
+            .request_barrier
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.scope.generation.fetch_add(1, Ordering::AcqRel);
         self.pool.clear();
     }
 
     #[cfg(test)]
     fn scope(&self) -> u64 {
-        self.scope.load(Ordering::Acquire)
+        self.scope.generation.load(Ordering::Acquire)
     }
 }
 
@@ -329,7 +350,7 @@ pub struct TlsHttpClient {
     tls: SharedTlsConfig,
     pool: HttpTransportPool,
     session_scope: u64,
-    scope_guard: Option<Arc<AtomicU64>>,
+    scope_guard: Option<Arc<SessionScope>>,
 }
 
 impl fmt::Debug for TlsHttpClient {
@@ -397,7 +418,27 @@ impl TlsHttpClient {
     fn scope_is_current(&self) -> bool {
         self.scope_guard
             .as_ref()
-            .is_none_or(|scope| scope.load(Ordering::Acquire) == self.session_scope)
+            .is_none_or(|scope| scope.generation.load(Ordering::Acquire) == self.session_scope)
+    }
+
+    fn require_current_scope(&self) -> Result<(), HttpError> {
+        self.scope_is_current()
+            .then_some(())
+            .ok_or(HttpError::StaleSession)
+    }
+
+    fn lock_current_scope(&self) -> Result<Option<RwLockReadGuard<'_, ()>>, HttpError> {
+        let Some(scope) = &self.scope_guard else {
+            return Ok(None);
+        };
+        let guard = scope
+            .request_barrier
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if scope.generation.load(Ordering::Acquire) != self.session_scope {
+            return Err(HttpError::StaleSession);
+        }
+        Ok(Some(guard))
     }
 }
 
@@ -406,6 +447,7 @@ impl HttpClient for TlsHttpClient {
 
     fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
         check_cancelled(request)?;
+        self.require_current_scope()?;
         let target = ParsedUrl::parse(&request.url)?;
         // Only an explicitly configured endpoint is used. Discovery is the host's job: an opaque profile is
         // resolved before a request reaches this client, and this client never reads the environment.
@@ -458,9 +500,11 @@ impl HttpClient for TlsHttpClient {
         let reusable = request.omit_connection_close;
 
         if let Some(mut connection) = self.pool.checkout(&key, Instant::now()) {
+            let scope_request = self.lock_current_scope()?;
             match exchange_connection(
                 &mut connection,
                 &wire_request,
+                scope_request,
                 request,
                 started,
                 total_deadline,
@@ -469,9 +513,11 @@ impl HttpClient for TlsHttpClient {
                 read_buffer_bytes,
             ) {
                 Ok((response, keep_alive)) => {
+                    if !self.scope_is_current() {
+                        return Err(HttpError::StaleSession);
+                    }
                     if keep_alive
                         && reusable
-                        && self.scope_is_current()
                         && !request
                             .cancellation
                             .as_ref()
@@ -488,6 +534,9 @@ impl HttpClient for TlsHttpClient {
             }
         }
 
+        // A stale pooled exchange may have overlapped an account-generation transition. Recheck before the
+        // fresh fallback so the previous generation cannot transmit its authorization on a newly opened socket.
+        self.require_current_scope()?;
         let mut connection = connect_connection(
             &self.tls.client_config,
             key,
@@ -503,9 +552,11 @@ impl HttpClient for TlsHttpClient {
             address_override,
         )?;
         self.pool.created();
+        let scope_request = self.lock_current_scope()?;
         match exchange_connection(
             &mut connection,
             &wire_request,
+            scope_request,
             request,
             started,
             total_deadline,
@@ -514,9 +565,11 @@ impl HttpClient for TlsHttpClient {
             read_buffer_bytes,
         ) {
             Ok((response, keep_alive)) => {
+                if !self.scope_is_current() {
+                    return Err(HttpError::StaleSession);
+                }
                 if keep_alive
                     && reusable
-                    && self.scope_is_current()
                     && !request
                         .cancellation
                         .as_ref()
@@ -758,6 +811,7 @@ fn classify_tls_io_error(error: &io::Error) -> TlsFailureKind {
 fn exchange_connection(
     connection: &mut Connection,
     wire_request: &str,
+    scope_request: Option<RwLockReadGuard<'_, ()>>,
     request: &HttpRequest,
     started: Instant,
     total_deadline: Instant,
@@ -773,6 +827,7 @@ fn exchange_connection(
             stream,
             socket,
             wire_request,
+            scope_request,
             request,
             started,
             total_deadline,
@@ -784,6 +839,7 @@ fn exchange_connection(
             &mut **stream,
             socket,
             wire_request,
+            scope_request,
             request,
             started,
             total_deadline,
@@ -800,6 +856,7 @@ fn exchange<S: Read + Write>(
     stream: &mut S,
     socket: &TcpStream,
     wire_request: &str,
+    scope_request: Option<RwLockReadGuard<'_, ()>>,
     request: &HttpRequest,
     started: Instant,
     total_deadline: Instant,
@@ -818,6 +875,9 @@ fn exchange<S: Read + Write>(
     stream
         .flush()
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
+    // The authorization has crossed the wire. A generation transition may proceed while the response is read;
+    // the caller rechecks before exposing that response or returning the socket to the shared pool.
+    drop(scope_request);
     let (head, initial_body) = read_headers(
         &mut *stream,
         socket,
@@ -2646,12 +2706,18 @@ mod tests {
         let first = HttpTransportContext {
             tls: SharedTlsConfig::from_root_certificates(roots.clone()).unwrap(),
             pool: HttpTransportPool::new(),
-            scope: Arc::new(AtomicU64::new(1)),
+            scope: Arc::new(SessionScope {
+                generation: AtomicU64::new(1),
+                request_barrier: RwLock::new(()),
+            }),
         };
         let second = HttpTransportContext {
             tls: SharedTlsConfig::from_root_certificates(roots).unwrap(),
             pool: HttpTransportPool::new(),
-            scope: Arc::new(AtomicU64::new(2)),
+            scope: Arc::new(SessionScope {
+                generation: AtomicU64::new(2),
+                request_barrier: RwLock::new(()),
+            }),
         };
         assert_ne!(first.scope(), second.scope());
         assert_ne!(
@@ -2677,7 +2743,33 @@ mod tests {
         first.bump_generation();
         assert_eq!(first.scope(), 2);
         assert!(!in_flight.scope_is_current());
+        assert_eq!(
+            in_flight.require_current_scope(),
+            Err(HttpError::StaleSession)
+        );
         assert_eq!(first.telemetry().current_idle, 0);
+    }
+
+    #[test]
+    fn a_client_from_an_old_session_generation_opens_no_connection() {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let context = HttpTransportContext {
+            tls: SharedTlsConfig::from_root_certificates(roots).unwrap(),
+            pool: HttpTransportPool::new(),
+            scope: Arc::new(SessionScope {
+                generation: AtomicU64::new(1),
+                request_barrier: RwLock::new(()),
+            }),
+        };
+        let mut client = context.client(Default::default()).unwrap();
+        context.bump_generation();
+        let request = request(":9/chunk".to_owned(), None);
+
+        assert!(matches!(client.get(&request), Err(HttpError::StaleSession)));
+        assert_eq!(context.telemetry().created, 0);
     }
 
     #[test]
