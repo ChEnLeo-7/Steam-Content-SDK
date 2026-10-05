@@ -1904,6 +1904,11 @@ mod tests {
         });
 
         partial_receiver.recv().unwrap();
+        let observed_deadline = Instant::now() + Duration::from_secs(1);
+        while observed.received_bytes() < 2 && Instant::now() < observed_deadline {
+            thread::yield_now();
+        }
+        assert_eq!(observed.received_bytes(), 2);
         observed.cancel();
         release_sender.send(()).unwrap();
         assert!(matches!(client.join().unwrap(), Err(HttpError::Cancelled)));

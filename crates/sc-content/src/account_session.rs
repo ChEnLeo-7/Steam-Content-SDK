@@ -425,9 +425,14 @@ impl StartupCache {
     fn session_transition(&mut self, state: ConnectionState) {
         let authenticated = state == ConnectionState::Authenticated;
         if self.authenticated != authenticated {
+            self.content_generation = self.content_generation.wrapping_add(1);
             self.clear();
             self.authenticated = authenticated;
         }
+    }
+
+    fn belongs_to_content_generation(&self, generation: u64) -> bool {
+        self.authenticated && self.content_generation == generation
     }
 
     fn clear(&mut self) {
@@ -2838,7 +2843,12 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         if let Some((manifest, expected_file_sha1)) = cached_manifest {
             observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
-            if self.state() != ConnectionState::Authenticated {
+            let same_generation = self
+                .startup_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .belongs_to_content_generation(content_generation);
+            if !same_generation {
                 return Err(Failure {
                     stage: Stage::SessionUnavailable,
                     result: None,
@@ -2936,22 +2946,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let (manifest, expected_file_sha1) =
             decode_manifest_bytes(app_id, depot_id, manifest_id, depot_key, &bytes)
                 .map_err(manifest_decode_failure)?;
-        if let Some(cache) = &self.manifest_cache {
-            if cache.store_manifest(manifest_cache_key, &bytes).is_ok() {
-                let _ = enforce_manifest_cache_budget(cache);
-            }
-        }
         observer(crate::session_download::preparation_stage::MANIFEST_DECODED);
-        // The data plane ran without the session locks, so the session could have changed under it. A session
-        // that is no longer authenticated fails the resolution here instead of handing back a target
-        // authorized for an account that is gone; the check is the same cheap state read the function opens with.
-        if self.state() != ConnectionState::Authenticated {
+        // The data plane ran without the session locks, so a different account generation may have authenticated
+        // while this Manifest was in flight. Authentication alone is insufficient: only the exact generation
+        // that supplied this Depot Key and CDN authorization may cache or return the target.
+        let same_generation = self
+            .startup_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .belongs_to_content_generation(content_generation);
+        if !same_generation {
             return Err(Failure {
                 stage: Stage::SessionUnavailable,
                 result: None,
                 cdn: None,
                 manifest: None,
             });
+        }
+        if let Some(cache) = &self.manifest_cache {
+            if cache.store_manifest(manifest_cache_key, &bytes).is_ok() {
+                let _ = enforce_manifest_cache_budget(cache);
+            }
         }
         Ok(crate::ContentTarget::new_with_file_sha1(
             crate::content_target::content_identity(app_id, depot_id, manifest_id),
@@ -6453,6 +6468,20 @@ mod tests {
         assert!(cache.content_servers.is_none());
         assert!(cache.depot_keys.is_empty());
         assert!(cache.cdn_tokens.is_empty());
+    }
+
+    #[test]
+    fn authenticated_content_material_is_fenced_by_session_generation() {
+        let mut cache = StartupCache::default();
+        cache.session_transition(ConnectionState::Authenticated);
+        let first = cache.content_generation;
+        assert!(cache.belongs_to_content_generation(first));
+
+        cache.session_transition(ConnectionState::Disconnected);
+        assert!(!cache.belongs_to_content_generation(first));
+        cache.session_transition(ConnectionState::Authenticated);
+        assert!(!cache.belongs_to_content_generation(first));
+        assert!(cache.belongs_to_content_generation(cache.content_generation));
     }
 
     #[test]
