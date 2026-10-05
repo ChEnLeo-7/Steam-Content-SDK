@@ -24,6 +24,8 @@ pub use sc_storage::{RandomAccessSource, StorageError};
 use sc_types::{ChunkId, ManifestChunk, ManifestFile};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// A source of decoded bytes for one manifest chunk.
 pub trait ChunkReader {
@@ -377,7 +379,6 @@ impl<R: ChunkReader> RangeStream<R> {
         }
         let chunks = self
             .chunk_indices(offset, end)?
-            .into_iter()
             .map(|chunk_index| {
                 let chunk = &self.file.chunks[chunk_index];
                 PrefetchChunk {
@@ -642,21 +643,22 @@ impl<R: ChunkReader> RangeStream<R> {
         &self,
         offset: u64,
         end: u64,
-    ) -> Result<Vec<usize>, RangeStreamError<R::Error>> {
+    ) -> Result<Range<usize>, RangeStreamError<R::Error>> {
         if offset == end {
-            return Ok(Vec::new());
+            return Ok(0..0);
         }
-        let mut indices = Vec::new();
-        for (index, chunk) in self.file.chunks.iter().enumerate() {
-            let chunk_end = chunk
-                .offset
-                .checked_add(chunk.uncompressed_size)
-                .ok_or(RangeStreamError::ArithmeticOverflow)?;
-            if chunk.offset < end && chunk_end > offset {
-                indices.push(index);
-            }
-        }
-        Ok(indices)
+
+        // Construction validates a contiguous, non-empty layout, so the first chunk whose end is
+        // after `offset` is also the chunk containing `offset`. Find it without scanning or
+        // allocating, then stop at the first chunk that starts at or beyond the requested end.
+        let first = self.file.chunks.partition_point(|chunk| {
+            chunk.offset.saturating_add(chunk.uncompressed_size) <= offset
+        });
+        let relative_last = self.file.chunks[first..].partition_point(|chunk| chunk.offset < end);
+        let last = first
+            .checked_add(relative_last)
+            .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        Ok(first..last)
     }
 
     fn load_chunk(
@@ -678,13 +680,14 @@ impl<R: ChunkReader> RangeStream<R> {
                 cache_hit: true,
             });
         }
-        let bytes = self
+        let bytes: Arc<[u8]> = self
             .reader
             .read_chunk(chunk)
             .map_err(|error| RangeStreamError::ChunkRead {
                 chunk_id: chunk.id,
                 error,
-            })?;
+            })?
+            .into();
         let actual =
             u64::try_from(bytes.len()).map_err(|_| RangeStreamError::ArithmeticOverflow)?;
         if actual != chunk.uncompressed_size {
@@ -702,7 +705,7 @@ impl<R: ChunkReader> RangeStream<R> {
                 actual: checksum,
             });
         }
-        self.cache.insert(chunk.id, bytes.clone())?;
+        self.cache.insert(chunk.id, Arc::clone(&bytes))?;
         Ok(LoadedChunk {
             bytes,
             cache_hit: false,
@@ -711,7 +714,7 @@ impl<R: ChunkReader> RangeStream<R> {
 }
 
 struct LoadedChunk {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     cache_hit: bool,
 }
 
@@ -753,7 +756,7 @@ fn validate_file<E>(file: &ManifestFile) -> Result<(), RangeStreamError<E>> {
 }
 
 struct LruCacheEntry {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     last_used: u64,
 }
 
@@ -780,7 +783,7 @@ impl LruCache {
         }
     }
 
-    fn get<E>(&mut self, id: &ChunkId) -> Result<Option<Vec<u8>>, RangeStreamError<E>> {
+    fn get<E>(&mut self, id: &ChunkId) -> Result<Option<Arc<[u8]>>, RangeStreamError<E>> {
         let time = self.next_clock()?;
         if let Some(entry) = self.entries.get_mut(id) {
             self.hits = self
@@ -788,7 +791,7 @@ impl LruCache {
                 .checked_add(1)
                 .ok_or(RangeStreamError::ArithmeticOverflow)?;
             entry.last_used = time;
-            Ok(Some(entry.bytes.clone()))
+            Ok(Some(Arc::clone(&entry.bytes)))
         } else {
             self.misses = self
                 .misses
@@ -798,7 +801,7 @@ impl LruCache {
         }
     }
 
-    fn insert<E>(&mut self, id: ChunkId, bytes: Vec<u8>) -> Result<(), RangeStreamError<E>> {
+    fn insert<E>(&mut self, id: ChunkId, bytes: Arc<[u8]>) -> Result<(), RangeStreamError<E>> {
         let length =
             u64::try_from(bytes.len()).map_err(|_| RangeStreamError::ArithmeticOverflow)?;
         if self.capacity_bytes == 0 || length > self.capacity_bytes {
