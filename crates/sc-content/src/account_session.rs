@@ -539,6 +539,16 @@ struct RestorableSession {
 /// declared none keeps the direct connection the device readings proved reachable, rather than the CDN
 /// client's system-proxy default that refuses every candidate before connecting. Its phase budget is its own,
 /// because a manifest is not a chunk: see `resolution_manifest_timeouts`.
+fn fence_isolated_http_client(
+    transport: Option<&Arc<sc_cdn::HttpTransportContext>>,
+    generation: u64,
+    client: sc_cdn::TlsHttpClient,
+) -> sc_cdn::TlsHttpClient {
+    transport.map_or(client, |transport| {
+        transport.fence_isolated_client(client, generation)
+    })
+}
+
 fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
     sc_cdn::CdnConfig {
         auth_placement: sc_cdn::AuthPlacement::Query,
@@ -1588,6 +1598,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 product_info_diagnostics: None,
             });
         }
+        let probe_transport_generation = self
+            .cdn_transport
+            .as_ref()
+            .map_or(0, |transport| transport.generation());
         let mut client = self.client.lock().await;
         let mut receipt = ManifestReceipt {
             app_id,
@@ -1852,6 +1866,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     attempts.push(format!("{attempt_label}:trust_bundle"));
                     break;
                 };
+                let http = fence_isolated_http_client(
+                    self.cdn_transport.as_ref(),
+                    probe_transport_generation,
+                    http,
+                );
                 let single = sc_cdn::DepotAccess {
                     app_id: sc_types::AppId::new(u64::from(app_id)),
                     depot_id: sc_types::DepotId::new(u64::from(depot_id)),
@@ -1967,6 +1986,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             attempts.push(format!("{label}:trust_bundle"));
                             break;
                         };
+                        let http = fence_isolated_http_client(
+                            self.cdn_transport.as_ref(),
+                            probe_transport_generation,
+                            http,
+                        );
                         let single = sc_cdn::DepotAccess {
                             app_id: sc_types::AppId::new(u64::from(app_id)),
                             depot_id: sc_types::DepotId::new(u64::from(depot_id)),
@@ -2095,6 +2119,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                 &bundle,
                                 sc_cdn::TlsHttpClientConfig::default(),
                             ) {
+                                let http = fence_isolated_http_client(
+                                    self.cdn_transport.as_ref(),
+                                    probe_transport_generation,
+                                    http,
+                                );
                                 let single = sc_cdn::DepotAccess {
                                     app_id: sc_types::AppId::new(u64::from(app_id)),
                                     depot_id: sc_types::DepotId::new(u64::from(depot_id)),
@@ -2254,6 +2283,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                             &bundle,
                                             sc_cdn::TlsHttpClientConfig::default(),
                                         ) {
+                                            let http = fence_isolated_http_client(
+                                                self.cdn_transport.as_ref(),
+                                                probe_transport_generation,
+                                                http,
+                                            );
                                             let stream_access = sc_cdn::DepotAccess {
                                                 app_id: sc_types::AppId::new(u64::from(app_id)),
                                                 depot_id: sc_types::DepotId::new(u64::from(
@@ -2293,6 +2327,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                 // second one; this probe reads one bounded range, so it in
                                                 // practice stays on the client built here.
                                                 let stream_roots = bundle.clone();
+                                                let stream_transport = self.cdn_transport.clone();
+                                                let stream_transport_generation =
+                                                    probe_transport_generation;
                                                 let stream_base_access = stream_access.clone();
                                                 let builder: crate::cdn_chunk_source::CdnClientBuilder<
                                                     sc_cdn::TlsHttpClient,
@@ -2305,6 +2342,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                         stream_roots.as_slice(),
                                                         sc_cdn::TlsHttpClientConfig::default(),
                                                     )
+                                                    .map(|http| {
+                                                        fence_isolated_http_client(
+                                                            stream_transport.as_ref(),
+                                                            stream_transport_generation,
+                                                            http,
+                                                        )
+                                                    })
                                                     .map_err(|_| {
                                                         sc_download::DownloadError::SourcePermanent(
                                                             "the trust bundle is not usable".to_owned(),

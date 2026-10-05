@@ -263,6 +263,18 @@ impl HttpTransportContext {
         Ok(client)
     }
 
+    /// Fences an otherwise isolated client to this session generation without attaching it to this pool.
+    /// Diagnostic probes use this so their routes and headers cannot contaminate operational idle transports.
+    pub fn fence_isolated_client(
+        &self,
+        mut client: TlsHttpClient,
+        generation: u64,
+    ) -> TlsHttpClient {
+        client.session_scope = generation;
+        client.scope_guard = Some(Arc::clone(&self.scope));
+        client
+    }
+
     pub fn telemetry(&self) -> TransportPoolTelemetry {
         self.pool.telemetry()
     }
