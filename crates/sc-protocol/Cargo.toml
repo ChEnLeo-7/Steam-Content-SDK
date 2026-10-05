@@ -23,5 +23,8 @@ rustls = { workspace = true, optional = true }
 sha1.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lib]
 path = "src/lib.rs"

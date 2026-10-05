@@ -1014,10 +1014,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             return Err(AsyncCmDiscoveryError::NoEligibleCandidate);
         }
 
-        let started_at = Instant::now();
+        let started_at = tokio::time::Instant::now();
+        let candidate_count = candidates.len();
         let mut attempts = 0_u32;
         let mut last_failure: Option<AsyncCmDiscoveryError> = None;
-        for candidate in candidates {
+        for (candidate_index, candidate) in candidates.into_iter().enumerate() {
             let elapsed = started_at.elapsed();
             let Some(remaining) = policy.overall_timeout.checked_sub(elapsed) else {
                 self.close();
@@ -1033,10 +1034,20 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     candidate: last_failure.as_ref().and_then(discovery_error_candidate),
                 });
             }
+            let remaining_candidates = candidate_count.saturating_sub(candidate_index);
+            let attempt_timeout =
+                remaining / u32::try_from(remaining_candidates).unwrap_or(u32::MAX);
+            if attempt_timeout.is_zero() {
+                self.close();
+                return Err(AsyncCmDiscoveryError::DeadlineExceeded {
+                    attempts,
+                    candidate: last_failure.as_ref().and_then(discovery_error_candidate),
+                });
+            }
 
             let endpoint = candidate.endpoint().clone();
             attempts = attempts.saturating_add(1);
-            match tokio::time::timeout(remaining, self.connect(&endpoint)).await {
+            match tokio::time::timeout(attempt_timeout, self.connect(&endpoint)).await {
                 Ok(Ok(())) => {
                     discovery
                         .record_success(&endpoint)
@@ -1052,9 +1063,18 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                             now.saturating_add(started_at.elapsed()),
                         )
                         .map_err(AsyncCmDiscoveryError::Discovery)?;
-                    return Err(AsyncCmDiscoveryError::DeadlineExceeded {
-                        attempts,
-                        candidate: Some(endpoint),
+                    if remaining_candidates == 1 {
+                        return Err(AsyncCmDiscoveryError::DeadlineExceeded {
+                            attempts,
+                            candidate: Some(endpoint),
+                        });
+                    }
+                    last_failure = Some(AsyncCmDiscoveryError::Candidate {
+                        candidate: endpoint,
+                        failure: DiscoveryFailure::ConnectTimeout,
+                        source: Box::new(AsyncCmClientError::Link(AsyncTcpLinkError::Channel(
+                            super::AsyncTcpChannelError::ConnectTimeout,
+                        ))),
                     });
                 }
                 Ok(Err(error)) => {
