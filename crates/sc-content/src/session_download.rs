@@ -349,11 +349,27 @@ pub struct BuiltSessionContentEngine {
 pub async fn build_session_content_engine(
     config: SessionContentEngineConfig,
 ) -> Result<BuiltSessionContentEngine, ContentError> {
+    let cdn_transport = config
+        .data_plane
+        .as_ref()
+        .filter(|plane| !plane.storage_root.is_empty())
+        .map(|plane| {
+            sc_cdn::HttpTransportContext::from_pem_bundle(&plane.trust_roots_pem)
+                .map(Arc::new)
+                .map_err(|_| {
+                    ContentError::Sdk(SdkError::new(
+                        ErrorCode::InvalidInput,
+                        "the trust bundle is not usable",
+                    ))
+                })
+        })
+        .transpose()?;
     let mut options = ContentEngineOptions {
         runtime: EngineOptions {
             event_capacity: config.event_capacity,
         },
         account_password_provider: Some(config.account_password_provider),
+        cdn_transport,
         ..ContentEngineOptions::default()
     };
     if let Some((host, port)) = config
@@ -419,11 +435,18 @@ pub async fn build_session_content_engine(
                     "this session cannot authorize content",
                 ))
             })?;
-            let composed = compose_session_content_plane(
+            let transport = options.cdn_transport.clone().ok_or_else(|| {
+                ContentError::Sdk(SdkError::new(
+                    ErrorCode::InvalidInput,
+                    "the session content transport is unavailable",
+                ))
+            })?;
+            let composed = compose_session_content_plane_with_transport(
                 resolver,
                 data_plane.storage_root,
                 data_plane.trust_roots_pem,
                 data_plane.cdn_proxy,
+                transport,
             );
             let installed = composed.install_into(options);
             options = installed.0;
@@ -445,10 +468,47 @@ pub fn compose_session_content_plane(
     trust_roots_pem: Vec<u8>,
     proxy: Option<(String, u16)>,
 ) -> ComposedSessionContentPlane {
+    let (download_sources, stream_sources) =
+        CdnContentSourceFactory::session_plane_pair(trust_roots_pem.clone());
+    compose_session_content_plane_with_sources(
+        resolver,
+        storage_root,
+        trust_roots_pem,
+        proxy,
+        download_sources,
+        stream_sources,
+    )
+}
+
+fn compose_session_content_plane_with_transport(
+    resolver: Arc<dyn ContentResolver>,
+    storage_root: impl Into<PathBuf>,
+    trust_roots_pem: Vec<u8>,
+    proxy: Option<(String, u16)>,
+    transport: Arc<sc_cdn::HttpTransportContext>,
+) -> ComposedSessionContentPlane {
+    let (download_sources, stream_sources) =
+        CdnContentSourceFactory::session_plane_pair_with_transport(transport);
+    compose_session_content_plane_with_sources(
+        resolver,
+        storage_root,
+        trust_roots_pem,
+        proxy,
+        download_sources,
+        stream_sources,
+    )
+}
+
+fn compose_session_content_plane_with_sources(
+    resolver: Arc<dyn ContentResolver>,
+    storage_root: impl Into<PathBuf>,
+    trust_roots_pem: Vec<u8>,
+    proxy: Option<(String, u16)>,
+    mut download_sources: CdnContentSourceFactory,
+    mut stream_sources: CdnContentSourceFactory,
+) -> ComposedSessionContentPlane {
     let resolver_cache = Arc::new(CachedResolver::new(resolver));
     let resolver: Arc<dyn ContentResolver> = resolver_cache.clone();
-    let mut download_sources = CdnContentSourceFactory::from_pem(trust_roots_pem.clone());
-    let mut stream_sources = CdnContentSourceFactory::decoding_from_pem(trust_roots_pem.clone());
     if let Some((host, port)) = proxy {
         download_sources = download_sources.with_proxy(host.clone(), port);
         stream_sources = stream_sources.with_proxy(host, port);
@@ -1006,7 +1066,7 @@ impl DownloadProvider for SessionDownloadProvider {
 /// Trust arrives as PEM bytes rather than a path, because a platform store is not always a file: Android keeps
 /// one PEM file per certificate and an application assembles the bundle itself.
 pub struct CdnContentSourceFactory {
-    trust_roots_pem: Arc<Vec<u8>>,
+    transport: Result<Arc<sc_cdn::HttpTransportContext>, sc_cdn::HttpClientConfigError>,
     proxy: Option<(String, u16)>,
     /// Whether the sources it opens hand out decoded payloads.
     ///
@@ -1020,10 +1080,20 @@ pub struct CdnContentSourceFactory {
 impl CdnContentSourceFactory {
     /// Creates a factory that trusts exactly the supplied bundle and hands out encoded payloads.
     pub fn from_pem(trust_roots_pem: impl Into<Vec<u8>>) -> Self {
+        let trust_roots_pem = trust_roots_pem.into();
+        let transport =
+            sc_cdn::HttpTransportContext::from_pem_bundle(&trust_roots_pem).map(Arc::new);
+        Self::from_transport(transport, false)
+    }
+
+    fn from_transport(
+        transport: Result<Arc<sc_cdn::HttpTransportContext>, sc_cdn::HttpClientConfigError>,
+        decoding: bool,
+    ) -> Self {
         Self {
-            trust_roots_pem: Arc::new(trust_roots_pem.into()),
+            transport,
             proxy: None,
-            decoding: false,
+            decoding,
         }
     }
 
@@ -1036,6 +1106,40 @@ impl CdnContentSourceFactory {
             decoding: true,
             ..Self::from_pem(trust_roots_pem)
         }
+    }
+
+    /// Creates encoded and decoded factories sharing one session-plane TLS parse and transport pool.
+    pub fn session_plane_pair(trust_roots_pem: impl Into<Vec<u8>>) -> (Self, Self) {
+        let trust_roots_pem = Arc::new(trust_roots_pem.into());
+        let transport =
+            sc_cdn::HttpTransportContext::from_pem_bundle(trust_roots_pem.as_slice()).map(Arc::new);
+        (
+            Self::from_transport(transport.clone(), false),
+            Self::from_transport(transport, true),
+        )
+    }
+
+    pub(crate) fn session_plane_pair_with_transport(
+        transport: Arc<sc_cdn::HttpTransportContext>,
+    ) -> (Self, Self) {
+        let transport = Ok(transport);
+        (
+            Self::from_transport(transport.clone(), false),
+            Self::from_transport(transport, true),
+        )
+    }
+
+    fn http_client(&self) -> Result<sc_cdn::TlsHttpClient, SdkError> {
+        self.transport
+            .as_ref()
+            .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?
+            .client(sc_cdn::TlsHttpClientConfig::default())
+            .map_err(|_| {
+                SdkError::new(
+                    ErrorCode::InvalidInput,
+                    "the HTTPS client configuration is not usable",
+                )
+            })
     }
 
     /// Reads the bundle from a file, which is what a desktop or test host usually has.
@@ -1121,12 +1225,12 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
         let pool_budget = fetch_window.clamp(1, sc_download::MAX_PROCESS_CHUNK_CONCURRENCY);
         let (identity, _manifest, depot_key, manifest_request_code, candidates, authorizations) =
             target.parts_ref();
-        let trust_roots = self.trust_roots_pem.clone();
-        let http = sc_cdn::TlsHttpClient::from_pem_bundle(
-            trust_roots.as_slice(),
-            sc_cdn::TlsHttpClientConfig::default(),
-        )
-        .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?;
+        let http = self.http_client()?;
+        let transport = self
+            .transport
+            .as_ref()
+            .map_err(|_| SdkError::new(ErrorCode::InvalidInput, "the trust bundle is not usable"))?
+            .clone();
         let access = sc_cdn::DepotAccess {
             app_id: identity.app_id,
             depot_id: identity.depot_id,
@@ -1164,13 +1268,13 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
             // the list, which is what `DepotAccess::rotate` does: selection orders by rank before position.
             let mut access = base_access.clone();
             access.rotate(rotation);
-            let http = sc_cdn::TlsHttpClient::from_pem_bundle(
-                trust_roots.as_slice(),
-                sc_cdn::TlsHttpClientConfig::default(),
-            )
-            .map_err(|_| {
-                DownloadError::SourcePermanent("the trust bundle is not usable".to_owned())
-            })?;
+            let http = transport
+                .client(sc_cdn::TlsHttpClientConfig::default())
+                .map_err(|_| {
+                    DownloadError::SourcePermanent(
+                        "the HTTPS client configuration is not usable".to_owned(),
+                    )
+                })?;
             sc_cdn::CdnClient::new(
                 http,
                 crate::account_session::OperatorTrustProfile,
@@ -1296,8 +1400,8 @@ mod tests {
     /// decoded, which is the single difference between them.
     #[test]
     fn the_two_arms_differ_only_in_the_payload_they_hand_back() {
-        let download = CdnContentSourceFactory::from_pem(vec![1_u8, 2]);
-        let stream = CdnContentSourceFactory::decoding_from_pem(vec![1_u8, 2]);
+        let (download, stream) = CdnContentSourceFactory::session_plane_pair(vec![1_u8, 2]);
+        assert_eq!(download.transport.is_ok(), stream.transport.is_ok());
         assert!(!download.decodes_payloads());
         assert!(stream.decodes_payloads());
         assert_eq!(download.proxy(), None);

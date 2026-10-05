@@ -353,6 +353,8 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// route as the chunk and stream fetches, so a network that blocks the CDN edges directly reaches the
     /// manifest through the host's own bridge instead of failing on a direct connection.
     cdn_proxy: Option<(String, u16)>,
+    /// Operational manifest/chunk/range TLS and idle transport authority for this session plane.
+    cdn_transport: Option<Arc<sc_cdn::HttpTransportContext>>,
     /// Small memory-only startup material cache, fenced whenever the authenticated generation changes.
     startup_cache: std::sync::Mutex<StartupCache>,
     /// Durable manifest bytes rooted in application-private storage by the composition root.
@@ -627,6 +629,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             operation_holder: Arc::new(std::sync::Mutex::new(None)),
             content_filter_fallback: std::sync::Mutex::new(None),
             cdn_proxy: None,
+            cdn_transport: None,
             startup_cache: std::sync::Mutex::new(StartupCache::default()),
             manifest_cache: None,
         })
@@ -640,6 +643,15 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     /// the device readings proved reachable.
     pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
         self.cdn_proxy = Some((host.into(), port));
+        self
+    }
+
+    /// Installs the session-plane transport used by operational Manifest fetches and subsequent chunks.
+    pub(crate) fn with_cdn_transport(
+        mut self,
+        transport: Arc<sc_cdn::HttpTransportContext>,
+    ) -> Self {
+        self.cdn_transport = Some(transport);
         self
     }
 
@@ -661,10 +673,19 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     }
 
     fn transition(&self, state: ConnectionState) {
-        *self
+        let mut current = self
             .state
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let generation_changed = (*current == ConnectionState::Authenticated)
+            != (state == ConnectionState::Authenticated);
+        *current = state;
+        drop(current);
+        if generation_changed {
+            if let Some(transport) = &self.cdn_transport {
+                transport.bump_generation();
+            }
+        }
         self.startup_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2836,10 +2857,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             ));
         }
 
-        let Ok(http) = sc_cdn::TlsHttpClient::from_pem_bundle(
-            trust_roots_pem,
-            sc_cdn::TlsHttpClientConfig::default(),
-        ) else {
+        let http = match &self.cdn_transport {
+            Some(transport) => transport.client(sc_cdn::TlsHttpClientConfig::default()),
+            None => sc_cdn::TlsHttpClient::from_pem_bundle(
+                trust_roots_pem,
+                sc_cdn::TlsHttpClientConfig::default(),
+            ),
+        };
+        let Ok(http) = http else {
             // No node was reached, so the reason names the local step that refused the same bundle the
             // session already connected with, rather than reporting an indistinguishable empty stage.
             return Err(Failure {

@@ -6,11 +6,265 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_BUFFER_BYTES: usize = 16 * 1024;
+const MAX_IDLE_PER_KEY: usize = 2;
+const MAX_IDLE_GLOBAL: usize = 8;
+const IDLE_TTL: Duration = Duration::from_secs(30);
+
+/// Redacted connection-reuse counters. No authority, address, URL, or credential is retained.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransportPoolTelemetry {
+    pub created: u64,
+    pub reused: u64,
+    pub stale_discarded: u64,
+    pub idle_evicted: u64,
+    pub current_idle: u64,
+}
+
+/// Parsed, verification-enabled TLS state shared by one session content plane.
+///
+/// Building this value parses PEM roots and constructs rustls exactly once. Its unforgeable process-local
+/// identity is used only in transport keys and is never rendered in diagnostics.
+#[derive(Clone)]
+pub struct SharedTlsConfig {
+    client_config: Arc<ClientConfig>,
+    trust_generation: u64,
+}
+
+impl fmt::Debug for SharedTlsConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedTlsConfig")
+            .field("client_config", &"[REDACTED]")
+            .field("trust_generation", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SharedTlsConfig {
+    pub fn from_pem_bundle(bundle: &[u8]) -> Result<Self, HttpClientConfigError> {
+        let certificates = super::pem::pem_certificates(bundle)
+            .map_err(|_| HttpClientConfigError::EmptyRootStore)?;
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(certificate))
+                .map_err(|_| HttpClientConfigError::InvalidTlsConfiguration)?;
+        }
+        Self::from_root_certificates(roots)
+    }
+
+    pub fn from_root_certificates(roots: RootCertStore) -> Result<Self, HttpClientConfigError> {
+        if roots.is_empty() {
+            return Err(HttpClientConfigError::EmptyRootStore);
+        }
+        let client_config =
+            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .map_err(|_| HttpClientConfigError::InvalidTlsConfiguration)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        static NEXT_TRUST_IDENTITY: AtomicU64 = AtomicU64::new(1);
+        Ok(Self {
+            client_config: Arc::new(client_config),
+            trust_generation: NEXT_TRUST_IDENTITY.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+}
+
+/// Session-plane transport authority. Clones share only idle TCP/TLS connections and redacted counters.
+#[derive(Clone)]
+pub struct HttpTransportPool {
+    inner: Arc<Mutex<PoolState>>,
+}
+
+struct PoolState {
+    idle: VecDeque<IdleConnection>,
+    telemetry: TransportPoolTelemetry,
+}
+
+struct IdleConnection {
+    connection: Connection,
+    idle_since: Instant,
+}
+
+impl Default for HttpTransportPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpTransportPool {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolState {
+                idle: VecDeque::new(),
+                telemetry: TransportPoolTelemetry::default(),
+            })),
+        }
+    }
+
+    pub fn telemetry(&self) -> TransportPoolTelemetry {
+        self.inner
+            .lock()
+            .map(|state| state.telemetry)
+            .unwrap_or_default()
+    }
+
+    /// Drops every idle socket while retaining the redacted lifetime counters.
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            let evicted = state.idle.len();
+            state.idle.clear();
+            state.telemetry.idle_evicted = state
+                .telemetry
+                .idle_evicted
+                .saturating_add(u64::try_from(evicted).unwrap_or(u64::MAX));
+            state.telemetry.current_idle = 0;
+        }
+    }
+
+    fn checkout(&self, key: &ConnectionKey, now: Instant) -> Option<Connection> {
+        let mut state = self.inner.lock().ok()?;
+        evict_expired(&mut state, now);
+        let index = state
+            .idle
+            .iter()
+            .rposition(|idle| &idle.connection.key == key)?;
+        let idle = state.idle.remove(index)?;
+        state.telemetry.reused = state.telemetry.reused.saturating_add(1);
+        state.telemetry.current_idle = u64::try_from(state.idle.len()).unwrap_or(u64::MAX);
+        Some(idle.connection)
+    }
+
+    fn created(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.telemetry.created = state.telemetry.created.saturating_add(1);
+        }
+    }
+
+    fn stale(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.telemetry.stale_discarded = state.telemetry.stale_discarded.saturating_add(1);
+        }
+    }
+
+    fn checkin(&self, connection: Connection, now: Instant) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        evict_expired(&mut state, now);
+        while state
+            .idle
+            .iter()
+            .filter(|idle| idle.connection.key == connection.key)
+            .count()
+            >= MAX_IDLE_PER_KEY
+        {
+            if let Some(index) = state
+                .idle
+                .iter()
+                .position(|idle| idle.connection.key == connection.key)
+            {
+                state.idle.remove(index);
+                state.telemetry.idle_evicted = state.telemetry.idle_evicted.saturating_add(1);
+            }
+        }
+        while state.idle.len() >= MAX_IDLE_GLOBAL {
+            state.idle.pop_front();
+            state.telemetry.idle_evicted = state.telemetry.idle_evicted.saturating_add(1);
+        }
+        state.idle.push_back(IdleConnection {
+            connection,
+            idle_since: now,
+        });
+        state.telemetry.current_idle = u64::try_from(state.idle.len()).unwrap_or(u64::MAX);
+    }
+}
+
+fn evict_expired(state: &mut PoolState, now: Instant) {
+    let before = state.idle.len();
+    state
+        .idle
+        .retain(|idle| now.saturating_duration_since(idle.idle_since) < IDLE_TTL);
+    let evicted = before.saturating_sub(state.idle.len());
+    state.telemetry.idle_evicted = state
+        .telemetry
+        .idle_evicted
+        .saturating_add(u64::try_from(evicted).unwrap_or(u64::MAX));
+    state.telemetry.current_idle = u64::try_from(state.idle.len()).unwrap_or(u64::MAX);
+}
+
+/// Shared TLS and bounded sockets for one operational session content plane.
+///
+/// The context owns no CDN authorization or request state. Each operation constructs its own
+/// [`TlsHttpClient`] and `CdnClient`; only verified TLS configuration and idle exact-key transports cross
+/// those task boundaries. Bumping the generation atomically fences checked-out sockets and immediately drops
+/// idle ones, so an authenticated-account transition cannot reuse the prior generation's connection.
+#[derive(Clone)]
+pub struct HttpTransportContext {
+    tls: SharedTlsConfig,
+    pool: HttpTransportPool,
+    scope: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for HttpTransportContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpTransportContext")
+            .field("tls", &"[REDACTED]")
+            .field("pool", &"[REDACTED]")
+            .field("scope", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl HttpTransportContext {
+    pub fn from_pem_bundle(bundle: &[u8]) -> Result<Self, HttpClientConfigError> {
+        static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+        let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            tls: SharedTlsConfig::from_pem_bundle(bundle)?,
+            pool: HttpTransportPool::new(),
+            scope: Arc::new(AtomicU64::new(scope)),
+        })
+    }
+
+    pub fn client(
+        &self,
+        config: TlsHttpClientConfig,
+    ) -> Result<TlsHttpClient, HttpClientConfigError> {
+        let mut client = TlsHttpClient::from_shared(
+            self.tls.clone(),
+            self.pool.clone(),
+            self.scope.load(Ordering::Acquire),
+            config,
+        )?;
+        client.scope_guard = Some(Arc::clone(&self.scope));
+        Ok(client)
+    }
+
+    pub fn telemetry(&self) -> TransportPoolTelemetry {
+        self.pool.telemetry()
+    }
+
+    pub fn bump_generation(&self) {
+        self.scope.fetch_add(1, Ordering::AcqRel);
+        self.pool.clear();
+    }
+
+    #[cfg(test)]
+    fn scope(&self) -> u64 {
+        self.scope.load(Ordering::Acquire)
+    }
+}
 
 /// Configuration for the concrete, verification-enabled HTTPS client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,14 +323,13 @@ impl fmt::Display for HttpClientConfigError {
 
 impl std::error::Error for HttpClientConfigError {}
 
-/// A concrete HTTPS GET client with explicit certificate roots, bounded reads, and at most one reusable
-/// connection per authority.
+/// A concrete HTTPS GET client over a session-plane bounded transport authority.
 pub struct TlsHttpClient {
     config: TlsHttpClientConfig,
-    client_config: Arc<ClientConfig>,
-    /// The most recently completed connection, retained only while the peer's framing allows another
-    /// request on it. At most one authority is held; a request for a different authority drops it.
-    connection: Option<Connection>,
+    tls: SharedTlsConfig,
+    pool: HttpTransportPool,
+    session_scope: u64,
+    scope_guard: Option<Arc<AtomicU64>>,
 }
 
 impl fmt::Debug for TlsHttpClient {
@@ -85,7 +338,8 @@ impl fmt::Debug for TlsHttpClient {
             .debug_struct("TlsHttpClient")
             .field("config", &self.config)
             .field("client_config", &"[REDACTED]")
-            .field("reusable_connection", &self.connection.is_some())
+            .field("transport_pool", &"[REDACTED]")
+            .field("session_scope", &"[REDACTED]")
             .finish()
     }
 }
@@ -100,18 +354,8 @@ impl TlsHttpClient {
         bundle: &[u8],
         config: TlsHttpClientConfig,
     ) -> Result<Self, HttpClientConfigError> {
-        let certificates = super::pem::pem_certificates(bundle)
-            .map_err(|_| HttpClientConfigError::EmptyRootStore)?;
-        let mut roots = RootCertStore::empty();
-        for certificate in certificates {
-            roots
-                .add(rustls::pki_types::CertificateDer::from(certificate))
-                .map_err(|_| HttpClientConfigError::InvalidTlsConfiguration)?;
-        }
-        if roots.is_empty() {
-            return Err(HttpClientConfigError::EmptyRootStore);
-        }
-        Self::from_root_certificates(roots, config)
+        let tls = SharedTlsConfig::from_pem_bundle(bundle)?;
+        Self::from_shared(tls, HttpTransportPool::new(), 0, config)
     }
 
     /// Builds a client from an explicit root store. System roots are never selected implicitly.
@@ -119,26 +363,41 @@ impl TlsHttpClient {
         roots: RootCertStore,
         config: TlsHttpClientConfig,
     ) -> Result<Self, HttpClientConfigError> {
+        let tls = SharedTlsConfig::from_root_certificates(roots)?;
+        Self::from_shared(tls, HttpTransportPool::new(), 0, config)
+    }
+
+    /// Builds a task-local HTTP client over session-plane TLS and transport state.
+    pub fn from_shared(
+        tls: SharedTlsConfig,
+        pool: HttpTransportPool,
+        session_scope: u64,
+        config: TlsHttpClientConfig,
+    ) -> Result<Self, HttpClientConfigError> {
         config.validate()?;
-        if roots.is_empty() {
-            return Err(HttpClientConfigError::EmptyRootStore);
-        }
-        let client_config =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(|_| HttpClientConfigError::InvalidTlsConfiguration)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
         Ok(Self {
             config,
-            client_config: Arc::new(client_config),
-            connection: None,
+            tls,
+            pool,
+            session_scope,
+            scope_guard: None,
         })
+    }
+
+    /// Returns only redacted pool counters.
+    pub fn transport_telemetry(&self) -> TransportPoolTelemetry {
+        self.pool.telemetry()
     }
 
     /// Returns the bounded client configuration.
     pub const fn config(&self) -> TlsHttpClientConfig {
         self.config
+    }
+
+    fn scope_is_current(&self) -> bool {
+        self.scope_guard
+            .as_ref()
+            .is_none_or(|scope| scope.load(Ordering::Acquire) == self.session_scope)
     }
 }
 
@@ -174,7 +433,15 @@ impl HttpClient for TlsHttpClient {
             .is_none()
             .then_some(request.address_override)
             .flatten();
-        let key = ConnectionKey::new(connect_host, connect_port, &target, address_override);
+        let key = ConnectionKey::new(
+            connect_host,
+            connect_port,
+            &target,
+            address_override,
+            self.tls.trust_generation,
+            self.session_scope,
+            request.must_be_public,
+        );
         // A plain target behind a proxy is sent with an absolute request target instead, which is the form
         // a proxy routes on.
         let target_form = if proxy.is_some() && !target.tls {
@@ -190,45 +457,39 @@ impl HttpClient for TlsHttpClient {
         // default request still sends it, so reuse is exactly the diagnostic shape that omits it.
         let reusable = request.omit_connection_close;
 
-        // At most one connection is retained, and only for the authority it was opened to. A request for a
-        // different host, port, scheme, or proxy target drops it and connects again, so a keep-alive socket
-        // can never carry a request to an authority it was not opened for.
-        if self
-            .connection
-            .as_ref()
-            .is_some_and(|connection| connection.key == key)
-        {
-            let outcome = {
-                let connection = self.connection.as_mut().ok_or(HttpError::Other)?;
-                exchange_connection(
-                    connection,
-                    &wire_request,
-                    request,
-                    started,
-                    total_deadline,
-                    headers_deadline,
-                    max_wire_header_bytes,
-                    read_buffer_bytes,
-                )
-            };
-            match outcome {
+        if let Some(mut connection) = self.pool.checkout(&key, Instant::now()) {
+            match exchange_connection(
+                &mut connection,
+                &wire_request,
+                request,
+                started,
+                total_deadline,
+                headers_deadline,
+                max_wire_header_bytes,
+                read_buffer_bytes,
+            ) {
                 Ok((response, keep_alive)) => {
-                    if !(keep_alive && reusable) {
-                        self.connection = None;
+                    if keep_alive
+                        && reusable
+                        && self.scope_is_current()
+                        && !request
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(super::HttpCancellation::is_cancelled)
+                    {
+                        self.pool.checkin(connection, Instant::now());
                     }
                     return Ok(response);
                 }
-                // A keep-alive peer may have closed an idle socket without this client observing it. The
-                // stale connection is dropped and the request is made once on a fresh one: a GET is
-                // idempotent, and the same absolute deadline still bounds both attempts.
-                Err(_) => {
-                    self.connection = None;
-                }
+                Err(HttpError::Cancelled) => return Err(HttpError::Cancelled),
+                // An idle peer can close without a local read. Discard that ambiguous socket and retry this
+                // idempotent GET once, under the original absolute deadline.
+                Err(_) => self.pool.stale(),
             }
         }
 
-        let connection = connect_connection(
-            &self.client_config,
+        let mut connection = connect_connection(
+            &self.tls.client_config,
             key,
             connect_host,
             connect_port,
@@ -241,34 +502,33 @@ impl HttpClient for TlsHttpClient {
             proxy.is_some(),
             address_override,
         )?;
-        self.connection = Some(connection);
-        let outcome = {
-            let connection = self.connection.as_mut().ok_or(HttpError::Other)?;
-            exchange_connection(
-                connection,
-                &wire_request,
-                request,
-                started,
-                total_deadline,
-                headers_deadline,
-                max_wire_header_bytes,
-                read_buffer_bytes,
-            )
-        };
-        match outcome {
+        self.pool.created();
+        match exchange_connection(
+            &mut connection,
+            &wire_request,
+            request,
+            started,
+            total_deadline,
+            headers_deadline,
+            max_wire_header_bytes,
+            read_buffer_bytes,
+        ) {
             Ok((response, keep_alive)) => {
-                // The peer's framing and this request together decide whether the socket can serve another
-                // request. Anything else - a close token, a body delimited by the connection ending, or a
-                // request that sent `Connection: close` - leaves nothing to reuse.
-                if !(keep_alive && reusable) {
-                    self.connection = None;
+                if keep_alive
+                    && reusable
+                    && self.scope_is_current()
+                    && !request
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(super::HttpCancellation::is_cancelled)
+                {
+                    self.pool.checkin(connection, Instant::now());
                 }
                 Ok(response)
             }
-            Err(error) => {
-                self.connection = None;
-                Err(error)
-            }
+            // Any failure after bytes may have crossed the wire leaves framing ambiguous; dropping `connection`
+            // is the only safe per-request cancellation/error behavior.
+            Err(error) => Err(error),
         }
     }
 }
@@ -287,6 +547,9 @@ struct ConnectionKey {
     target_port: u16,
     tls: bool,
     address_override: Option<IpAddr>,
+    trust_generation: u64,
+    session_scope: u64,
+    must_be_public: bool,
 }
 
 impl ConnectionKey {
@@ -295,6 +558,9 @@ impl ConnectionKey {
         connect_port: u16,
         target: &ParsedUrl,
         address_override: Option<IpAddr>,
+        trust_generation: u64,
+        session_scope: u64,
+        must_be_public: bool,
     ) -> Self {
         Self {
             connect_host: connect_host.to_ascii_lowercase(),
@@ -303,6 +569,9 @@ impl ConnectionKey {
             target_port: target.port,
             tls: target.tls,
             address_override,
+            trust_generation,
+            session_scope,
+            must_be_public,
         }
     }
 }
@@ -1592,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_http_client_exposes_body_bytes_before_the_response_finishes() {
+    fn cancellation_after_partial_body_discards_the_ambiguous_connection() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (partial_sender, partial_receiver) = mpsc::channel();
@@ -1615,8 +1884,8 @@ mod tests {
             stream.flush().unwrap();
             partial_sender.send(()).unwrap();
             release_receiver.recv().unwrap();
-            stream.write_all(b"cdef").unwrap();
-            stream.flush().unwrap();
+            let _ = stream.write_all(b"cdef");
+            let _ = stream.flush();
         });
 
         let cancellation = super::super::HttpCancellation::new();
@@ -1631,23 +1900,14 @@ mod tests {
             let mut http_request = request(format!(":{port}/chunk"), None);
             http_request.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
             http_request.cancellation = Some(cancellation);
-            client.get(&http_request).unwrap()
+            client.get(&http_request)
         });
 
         partial_receiver.recv().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while observed.received_bytes() < 2 && Instant::now() < deadline {
-            thread::yield_now();
-        }
-        assert_eq!(observed.received_bytes(), 2);
-        assert!(
-            !client.is_finished(),
-            "the whole response must still be blocked"
-        );
+        observed.cancel();
         release_sender.send(()).unwrap();
-        let response = client.join().unwrap();
-        assert_eq!(observed.received_bytes(), 6);
-        drop(response);
+        assert!(matches!(client.join().unwrap(), Err(HttpError::Cancelled)));
+        assert_eq!(observed.received_bytes(), 2);
         server.join().unwrap();
     }
 
@@ -2298,8 +2558,17 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
             true,
         );
-        let mut client = loopback_client();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let tls = SharedTlsConfig::from_root_certificates(roots).unwrap();
+        let pool = HttpTransportPool::new();
         for _ in 0..2 {
+            // A fresh task-local client still checks out the prior client's exact-key connection.
+            let mut client =
+                TlsHttpClient::from_shared(tls.clone(), pool.clone(), 11, Default::default())
+                    .unwrap();
             let response = client.get(&plain_request_to("cdn.example", port)).unwrap();
             assert_eq!(response.status(), 200);
             let mut body = response.into_body();
@@ -2311,6 +2580,15 @@ mod tests {
             *accepted.lock().unwrap(),
             1,
             "the second request must reuse the first connection"
+        );
+        assert_eq!(
+            pool.telemetry(),
+            TransportPoolTelemetry {
+                created: 1,
+                reused: 1,
+                current_idle: 1,
+                ..TransportPoolTelemetry::default()
+            }
         );
     }
 
@@ -2339,6 +2617,103 @@ mod tests {
         );
     }
 
+    fn pooled_plain_connection(key: ConnectionKey) -> (Connection, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let socket = client.try_clone().unwrap();
+        (
+            Connection {
+                key,
+                socket,
+                transport: Transport::Plain(client),
+            },
+            peer,
+        )
+    }
+
+    #[test]
+    fn transport_contexts_have_unique_generation_scopes_and_bumps_clear_idle() {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let first = HttpTransportContext {
+            tls: SharedTlsConfig::from_root_certificates(roots.clone()).unwrap(),
+            pool: HttpTransportPool::new(),
+            scope: Arc::new(AtomicU64::new(1)),
+        };
+        let second = HttpTransportContext {
+            tls: SharedTlsConfig::from_root_certificates(roots).unwrap(),
+            pool: HttpTransportPool::new(),
+            scope: Arc::new(AtomicU64::new(2)),
+        };
+        assert_ne!(first.scope(), second.scope());
+        assert_ne!(
+            first.tls.trust_generation, second.tls.trust_generation,
+            "independently parsed trust stores must never alias in a shared pool"
+        );
+
+        let in_flight = first.client(Default::default()).unwrap();
+        assert!(in_flight.scope_is_current());
+        let target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
+        let key = ConnectionKey::new(
+            "one.example",
+            80,
+            &target,
+            None,
+            first.tls.trust_generation,
+            first.scope(),
+            false,
+        );
+        let (connection, _peer) = pooled_plain_connection(key);
+        first.pool.checkin(connection, Instant::now());
+        assert_eq!(first.telemetry().current_idle, 1);
+        first.bump_generation();
+        assert_eq!(first.scope(), 2);
+        assert!(!in_flight.scope_is_current());
+        assert_eq!(first.telemetry().current_idle, 0);
+    }
+
+    #[test]
+    fn the_transport_pool_enforces_per_key_global_and_ttl_bounds() {
+        let pool = HttpTransportPool::new();
+        let first_target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
+        let now = Instant::now();
+        let mut peers = Vec::new();
+        for index in 0..3_u64 {
+            let key = ConnectionKey::new("one.example", 80, &first_target, None, 7, 11, false);
+            let (connection, peer) = pooled_plain_connection(key);
+            peers.push(peer);
+            pool.checkin(connection, now + Duration::from_millis(index));
+        }
+        assert_eq!(pool.telemetry().current_idle, 2);
+        assert_eq!(pool.telemetry().idle_evicted, 1);
+
+        for index in 0..8_u16 {
+            let host = format!("host{index}.example");
+            let target = ParsedUrl::parse(&format!("http://{host}/depot/11/chunk/ab")).unwrap();
+            let key = ConnectionKey::new(&host, 80, &target, None, 7, 11, false);
+            let (connection, peer) = pooled_plain_connection(key);
+            peers.push(peer);
+            pool.checkin(
+                connection,
+                now + Duration::from_millis(u64::from(index) + 10),
+            );
+        }
+        assert_eq!(pool.telemetry().current_idle, 8);
+        assert!(pool.telemetry().idle_evicted >= 3);
+
+        let missing_target = ParsedUrl::parse("http://missing.example/depot/11/chunk/ab").unwrap();
+        let missing =
+            ConnectionKey::new("missing.example", 80, &missing_target, None, 7, 11, false);
+        assert!(pool
+            .checkout(&missing, now + IDLE_TTL + Duration::from_secs(1))
+            .is_none());
+        assert_eq!(pool.telemetry().current_idle, 0);
+        let _ = peers;
+    }
+
     #[test]
     fn a_connection_key_separates_every_authority_component() {
         // A cached connection is reusable only for the exact authority it was opened to: a different target
@@ -2346,26 +2721,47 @@ mod tests {
         // different key and forces a reconnect. The host comparison is case-insensitive, matching a
         // sanitized candidate host.
         let target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
-        let base = ConnectionKey::new("one.example", 80, &target, None);
+        let base = ConnectionKey::new("one.example", 80, &target, None, 7, 11, false);
         let other_host = ParsedUrl::parse("http://two.example/depot/11/chunk/ab").unwrap();
         let other_port = ParsedUrl::parse("http://one.example:8080/depot/11/chunk/ab").unwrap();
         let other_scheme = ParsedUrl::parse("https://one.example/depot/11/chunk/ab").unwrap();
         let pin = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
-        assert_eq!(base, ConnectionKey::new("ONE.example", 80, &target, None));
-        assert_ne!(
+        assert_eq!(
             base,
-            ConnectionKey::new("one.example", 80, &other_host, None)
+            ConnectionKey::new("ONE.example", 80, &target, None, 7, 11, false)
         );
         assert_ne!(
             base,
-            ConnectionKey::new("one.example", 80, &other_port, None)
+            ConnectionKey::new("one.example", 80, &other_host, None, 7, 11, false)
         );
         assert_ne!(
             base,
-            ConnectionKey::new("one.example", 80, &other_scheme, None)
+            ConnectionKey::new("one.example", 80, &other_port, None, 7, 11, false)
         );
-        assert_ne!(base, ConnectionKey::new("proxy.example", 80, &target, None));
-        assert_ne!(base, ConnectionKey::new("one.example", 80, &target, pin));
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &other_scheme, None, 7, 11, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("proxy.example", 80, &target, None, 7, 11, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &target, pin, 7, 11, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &target, None, 8, 11, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &target, None, 7, 12, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new("one.example", 80, &target, None, 7, 11, true)
+        );
     }
 
     #[test]

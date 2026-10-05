@@ -316,6 +316,10 @@ pub struct ContentEngineOptions {
     ///
     /// This is consumed while constructing the account provider; no authorization material is written there.
     pub manifest_cache_root: Option<std::path::PathBuf>,
+    /// Parsed TLS and bounded idle transports shared by this session's operational content plane.
+    /// Authorization and CDN clients remain operation-local.
+    #[doc(hidden)]
+    pub cdn_transport: Option<Arc<sc_cdn::HttpTransportContext>>,
     /// Optional Workshop implementation supplied by the host application.
     pub workshop_provider: Option<Arc<dyn WorkshopProvider>>,
     /// Whether the Workshop facade should be built over the injected session instead of over a separately
@@ -355,6 +359,7 @@ impl fmt::Debug for ContentEngineOptions {
                 &self.account_password_provider.is_some(),
             )
             .field("manifest_cache_root", &self.manifest_cache_root.is_some())
+            .field("cdn_transport", &self.cdn_transport.is_some())
             .field("workshop_provider", &self.workshop_provider.is_some())
             .field("player_provider", &self.player_provider.is_some())
             .field("provider_close_hook", &self.provider_close_hook.is_some())
@@ -512,6 +517,10 @@ impl ContentEngineOptions {
         // provider itself rather than only on the chunk source composed from it later.
         let provider = match self.cdn_proxy.clone() {
             Some((host, port)) => provider.with_cdn_proxy(host, port),
+            None => provider,
+        };
+        let provider = match self.cdn_transport.clone() {
+            Some(transport) => provider.with_cdn_transport(transport),
             None => provider,
         };
         let provider = match self.manifest_cache_root.take() {

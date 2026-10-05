@@ -8,7 +8,10 @@
 
 mod http;
 
-pub use http::{HttpClientConfigError, TlsHttpClient, TlsHttpClientConfig};
+pub use http::{
+    HttpClientConfigError, HttpTransportContext, HttpTransportPool, SharedTlsConfig, TlsHttpClient,
+    TlsHttpClientConfig, TransportPoolTelemetry,
+};
 
 pub mod pem;
 pub use pem::{pem_certificates, PemError};
