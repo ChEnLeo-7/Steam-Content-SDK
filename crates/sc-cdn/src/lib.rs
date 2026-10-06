@@ -1032,6 +1032,13 @@ impl<H, T, A> CdnClient<H, T, A> {
         T: TrustProvider,
     {
         access.validate()?;
+        if matches!(config.proxy, ProxyPolicy::Http { .. })
+            && config.address_policy == AddressPolicy::PublicOnly
+        {
+            return Err(CdnError::InvalidPolicy(
+                "an explicit proxy requires the Any address policy",
+            ));
+        }
         if !valid_label(trust.profile_id(), 64) {
             return Err(CdnError::InvalidPolicy("invalid trust profile identifier"));
         }
@@ -3025,6 +3032,44 @@ mod tests {
         .unwrap();
         assert_eq!(client.fetch_manifest().unwrap(), b"ok");
         assert_eq!(client.http.requests[0].proxy, ProxyPolicy::Direct);
+    }
+
+    #[test]
+    fn an_explicit_proxy_requires_the_any_address_policy() {
+        let mut public_proxy = CdnConfig::default();
+        public_proxy.proxy = ProxyPolicy::Http {
+            host: "proxy.example".to_owned(),
+            port: 8080,
+        };
+        assert!(matches!(
+            CdnClient::new(
+                FakeClient::new([]),
+                Trust,
+                Refresher::default(),
+                access(vec![candidate("edge", "cdn.example", 0)]),
+                public_proxy,
+            ),
+            Err(CdnError::InvalidPolicy(
+                "an explicit proxy requires the Any address policy"
+            ))
+        ));
+
+        let mut trusted_proxy = CdnConfig::default();
+        trusted_proxy.address_policy = AddressPolicy::Any;
+        trusted_proxy.proxy = ProxyPolicy::Http {
+            host: "proxy.example".to_owned(),
+            port: 8080,
+        };
+        let mut client = CdnClient::new(
+            FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]),
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            trusted_proxy,
+        )
+        .unwrap();
+        assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+        assert!(!client.http.requests[0].must_be_public);
     }
 
     #[test]

@@ -3,6 +3,15 @@
 use sc_download::{DownloadError, SharedChunkSource};
 use sc_stream::ChunkReader;
 use sc_types::ManifestChunk;
+use std::time::Duration;
+
+/// Absolute ceiling on transient retries for one streamed chunk.
+///
+/// All public stream settings are validated against this ceiling before network or resolver work begins.
+pub const MAX_STREAM_RETRY_LIMIT: u32 = 8;
+
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_millis(40);
 
 /// Fetches the chunks a streaming reader asks for through a shared chunk source.
 ///
@@ -42,6 +51,14 @@ fn is_retryable(error: &DownloadError) -> bool {
     matches!(error, DownloadError::Source(_))
 }
 
+fn retry_delay(retry: u32) -> Duration {
+    let shift = retry.saturating_sub(1).min(3);
+    INITIAL_RETRY_DELAY
+        .checked_mul(1_u32 << shift)
+        .unwrap_or(MAX_RETRY_DELAY)
+        .min(MAX_RETRY_DELAY)
+}
+
 impl<S: SharedChunkSource> ChunkReader for SourceChunkReader<S> {
     type Error = DownloadError;
 
@@ -53,6 +70,9 @@ impl<S: SharedChunkSource> ChunkReader for SourceChunkReader<S> {
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {
                     attempt = attempt.saturating_add(1);
                     self.retries = self.retries.saturating_add(1);
+                    // Keep retries from hammering a failing transport. The next fetch re-checks the
+                    // stream cancellation control before doing any source work.
+                    std::thread::sleep(retry_delay(attempt));
                 }
                 Err(error) => return Err(error),
             }

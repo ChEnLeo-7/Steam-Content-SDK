@@ -77,6 +77,18 @@ const ABI_MAJOR: u16 = 0;
 const ABI_MINOR: u16 = 32;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
+const MAX_SETTINGS_TEXT_BYTES: usize = 4 * 1024;
+/// Maximum storage-root text accepted from engine settings before caller memory is read.
+const MAX_STORAGE_ROOT_BYTES: usize = 16 * 1024;
+/// Maximum proxy authorization text accepted before the secret is copied.
+const MAX_PROXY_AUTHORIZATION_BYTES: usize = 16 * 1024;
+/// Maximum encoded CM candidate list accepted before caller memory is read.
+const MAX_CM_CANDIDATE_TOTAL_BYTES: usize = 64 * 1024;
+/// Maximum number of non-comment CM candidates accepted from one settings value.
+const MAX_CM_CANDIDATE_COUNT: usize = 256;
+/// Maximum bytes accepted for one CM candidate line before parsing or allocation.
+const MAX_CM_CANDIDATE_LINE_BYTES: usize = 1024;
 /// Event capacity a caller gets when it leaves the field zero, matching every binding's own default.
 const DEFAULT_EVENT_CAPACITY: u32 = 64;
 
@@ -316,8 +328,17 @@ const SETTINGS_SIZE_THROUGH_CM_PROXY: u32 =
 const SETTINGS_SIZE_THROUGH_DEVICE_SEED: u32 =
     (DEVICE_SEED_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
 
-/// Reads one UTF-8 text field from caller memory.
-fn read_text(pointer: *const u8, length: usize, label: &str) -> Result<String, ScStatus> {
+/// Reads one bounded UTF-8 text field from caller memory.
+fn read_text(
+    pointer: *const u8,
+    length: usize,
+    max_length: usize,
+    label: &str,
+) -> Result<String, ScStatus> {
+    if length > max_length {
+        set_error(format!("{label} exceeds the maximum byte length"));
+        return Err(ScStatus::InvalidArgument);
+    }
     if length == 0 {
         return Ok(String::new());
     }
@@ -362,6 +383,10 @@ fn parse_host_port(text: &str, label: &str) -> Result<(String, u16), ScStatus> {
 
 /// Parses a newline-separated `host:port` candidate list. Blank lines and `#` comments are skipped.
 fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String, u16)>, ScStatus> {
+    if length > MAX_CM_CANDIDATE_TOTAL_BYTES {
+        set_error("the CM candidate list exceeds the maximum byte length");
+        return Err(ScStatus::InvalidArgument);
+    }
     if length == 0 {
         return Ok(Vec::new());
     }
@@ -379,9 +404,17 @@ fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String,
     };
     let mut entries = Vec::new();
     for line in text.lines() {
+        if line.len() > MAX_CM_CANDIDATE_LINE_BYTES {
+            set_error("a CM candidate line exceeds the maximum byte length");
+            return Err(ScStatus::InvalidArgument);
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if entries.len() == MAX_CM_CANDIDATE_COUNT {
+            set_error("the CM candidate list exceeds the maximum entry count");
+            return Err(ScStatus::InvalidArgument);
         }
         let Some((host, port)) = line.rsplit_once(':') else {
             set_error("a CM candidate must be written as host:port");
@@ -1102,7 +1135,12 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             let storage_length: usize = unsafe {
                 std::ptr::read_unaligned(base.add(STORAGE_ROOT_LENGTH_OFFSET).cast::<usize>())
             };
-            let storage_root = match read_text(storage_pointer, storage_length, "storage root") {
+            let storage_root = match read_text(
+                storage_pointer,
+                storage_length,
+                MAX_STORAGE_ROOT_BYTES,
+                "storage root",
+            ) {
                 Ok(value) => value,
                 Err(status) => return status,
             };
@@ -1111,7 +1149,12 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             let proxy_length: usize = unsafe {
                 std::ptr::read_unaligned(base.add(CDN_PROXY_LENGTH_OFFSET).cast::<usize>())
             };
-            let proxy_text = match read_text(proxy_pointer, proxy_length, "CDN proxy") {
+            let proxy_text = match read_text(
+                proxy_pointer,
+                proxy_length,
+                MAX_SETTINGS_TEXT_BYTES,
+                "CDN proxy",
+            ) {
                 Ok(value) => value,
                 Err(status) => return status,
             };
@@ -1137,7 +1180,12 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             let proxy_length: usize = unsafe {
                 std::ptr::read_unaligned(base.add(CM_PROXY_LENGTH_OFFSET).cast::<usize>())
             };
-            let proxy_text = match read_text(proxy_pointer, proxy_length, "CM proxy") {
+            let proxy_text = match read_text(
+                proxy_pointer,
+                proxy_length,
+                MAX_SETTINGS_TEXT_BYTES,
+                "CM proxy",
+            ) {
                 Ok(value) => value,
                 Err(status) => return status,
             };
@@ -1155,6 +1203,7 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             let authorization_text = match read_text(
                 authorization_pointer,
                 authorization_length,
+                MAX_PROXY_AUTHORIZATION_BYTES,
                 "CM proxy authorization",
             ) {
                 Ok(value) => value,
@@ -1748,6 +1797,10 @@ pub unsafe extern "C" fn sc_stream_open(
         }
         if values.file_path_length == 0 || values.file_path.is_null() {
             set_error("a stream request needs a file path");
+            return ScStatus::InvalidArgument;
+        }
+        if values.retry_limit > sc_content::MAX_STREAM_RETRY_LIMIT {
+            set_error("stream retry limit exceeds the absolute maximum");
             return ScStatus::InvalidArgument;
         }
         let path_bytes =
@@ -3209,6 +3262,15 @@ mod tests {
             ScStatus::Unsupported
         );
         assert_eq!(stream, 0);
+
+        // An excessive retry setting is rejected before capability lookup or network work.
+        request.retry_limit = sc_content::MAX_STREAM_RETRY_LIMIT + 1;
+        assert_eq!(
+            unsafe { sc_stream_open(token, &request, &mut stream) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(stream, 0);
+        request.retry_limit = 0;
 
         // A missing file path is a caller error before any capability is consulted.
         request.file_path_length = 0;

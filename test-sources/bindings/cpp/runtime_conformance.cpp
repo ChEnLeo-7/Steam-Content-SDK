@@ -1,5 +1,6 @@
 #include "sc/steam_content.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -28,6 +29,21 @@ sc_event expect_event(const sc::engine& engine, std::uint32_t kind, std::uint64_
   require(event.id == id, "unexpected event id");
   require(event.value == 0, "unexpected event value");
   return event;
+}
+
+void test_copy_text_accepts_buffer_too_small_queries() {
+  int calls = 0;
+  const std::string text = sc::copy_text(
+      [&](std::uint8_t* out, std::size_t capacity, std::size_t* length) -> sc_status {
+        ++calls;
+        *length = 5;
+        if (capacity < *length) return SC_STATUS_BUFFER_TOO_SMALL;
+        const std::array<std::uint8_t, 5> value{'h', 'e', 'l', 'l', 'o'};
+        std::copy(value.begin(), value.end(), out);
+        return SC_STATUS_OK;
+      });
+  require(text == "hello", "two-pass text helper rejected BUFFER_TOO_SMALL");
+  require(calls == 2, "two-pass text helper used an unexpected number of calls");
 }
 
 void test_status_error() {
@@ -132,6 +148,7 @@ int main() {
     sc_version version{};
     sc::check(sc_abi_version(&version));
     require(version.major == 0, "unexpected ABI major version");
+    test_copy_text_accepts_buffer_too_small_queries();
     test_status_error();
     test_engine_and_task_lifecycle();
     test_caller_owned_stream();

@@ -1305,6 +1305,11 @@ impl CdnContentSourceFactory {
         }
         sc_cdn::CdnConfig {
             timeouts,
+            address_policy: if self.proxy.is_some() {
+                sc_cdn::AddressPolicy::Any
+            } else {
+                sc_cdn::AddressPolicy::PublicOnly
+            },
             proxy: match &self.proxy {
                 Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                     host: host.clone(),

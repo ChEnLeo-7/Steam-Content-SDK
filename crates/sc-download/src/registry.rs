@@ -15,12 +15,15 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const REGISTRY_MAGIC: [u8; 4] = *b"SCRT";
 const REGISTRY_VERSION: u16 = 1;
 const RECORD_HEADER_BYTES: u64 = 4;
 const RECORD_CHECKSUM_BYTES: u64 = 4;
 const MAX_NAME_BYTES: usize = 255;
+const TEMP_CREATE_ATTEMPTS: u32 = 128;
+static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// Bounds for a registry file. Both limits exist so a corrupted file cannot force unbounded work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -440,7 +443,7 @@ fn write_registry(
     write_atomic(path, &bytes)
 }
 
-/// Writes through a temporary file in the same directory and renames it into place.
+/// Writes through a private temporary file in the same directory and atomically replaces `path`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), TaskRegistryError> {
     reject_symlink_file(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -448,20 +451,141 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), TaskRegistryError> {
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or(TaskRegistryError::InvalidRecord("registry file name"))?;
-    let temporary = parent.join(format!(".{name}.tmp"));
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let (mut file, temporary) = create_temporary(parent, name)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    let destination_exists = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(TaskRegistryError::InvalidRecord(
+                "registry path is not a file",
+            ));
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(TaskRegistryError::Io(error)),
+    };
+    replace_file(temporary.path(), path, destination_exists)?;
+    sync_parent_directory(parent)?;
+    Ok(())
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+}
+
+impl TemporaryFile {
+    fn path(&self) -> &Path {
+        &self.path
     }
-    fs::rename(&temporary, path)?;
-    if let Ok(directory) = File::open(parent) {
-        let _ = directory.sync_all();
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
     }
+}
+
+fn create_temporary(parent: &Path, name: &str) -> Result<(File, TemporaryFile), TaskRegistryError> {
+    for _ in 0..TEMP_CREATE_ATTEMPTS {
+        let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, TemporaryFile { path })),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(TaskRegistryError::Io(error)),
+        }
+    }
+    Err(TaskRegistryError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique registry temporary file",
+    )))
+}
+
+#[cfg(not(windows))]
+fn replace_file(
+    source: &Path,
+    destination: &Path,
+    _destination_exists: bool,
+) -> Result<(), TaskRegistryError> {
+    fs::rename(source, destination)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(
+    source: &Path,
+    destination: &Path,
+    destination_exists: bool,
+) -> Result<(), TaskRegistryError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *const core::ffi::c_void,
+            reserved: *const core::ffi::c_void,
+        ) -> i32;
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let moved = if destination_exists {
+        // Windows' ordinary rename does not replace an existing target. ReplaceFileW does so without
+        // creating a delete-before-move window.
+        unsafe {
+            ReplaceFileW(
+                destination.as_ptr(),
+                source.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        }
+    } else {
+        unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+    };
+    if moved == 0 {
+        return Err(TaskRegistryError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> Result<(), TaskRegistryError> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_path: &Path) -> Result<(), TaskRegistryError> {
+    // MoveFileExW uses WRITE_THROUGH when creating a target. ReplaceFileW is the supported atomic
+    // replacement primitive; Windows directory handles require separate access flags and cannot be
+    // opened as ordinary files.
     Ok(())
 }
 
@@ -582,6 +706,59 @@ mod tests {
         let (reopened, _) = TaskRegistry::open(&path).unwrap();
         assert_eq!(reopened.records().len(), 1);
         assert_eq!(reopened.records()[0].manifest_id, ManifestId::new(31));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_registry_updates_replace_the_target_without_reusing_a_temp_file() {
+        let root = root();
+        let path = root.join("tasks.registry");
+        let conventional_temporary = root.join(".tasks.registry.tmp");
+        fs::create_dir(&conventional_temporary).unwrap();
+        fs::write(conventional_temporary.join("unrelated"), b"keep").unwrap();
+
+        let (mut registry, _) = TaskRegistry::open(&path).unwrap();
+        for sequence in 0..8 {
+            let checkpoint = format!("checkpoint-{sequence}.journal");
+            assert!(registry
+                .register(record(30, "output", &checkpoint))
+                .unwrap());
+            let (reopened, load) = TaskRegistry::open(&path).unwrap();
+            assert_eq!(load.discarded_records, 0);
+            assert_eq!(load.discarded_tail_bytes, 0);
+            assert_eq!(reopened.records(), registry.records());
+            assert_eq!(reopened.records()[0].checkpoint_file, checkpoint);
+        }
+
+        assert_eq!(
+            fs::read(conventional_temporary.join("unrelated")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read_dir(&conventional_temporary).unwrap().count(), 1);
+        let mut remaining: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec![".tasks.registry.tmp", "tasks.registry"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_replaces_an_existing_file_on_windows() {
+        let root = root();
+        let path = root.join("tasks.registry");
+        let (mut registry, _) = TaskRegistry::open(&path).unwrap();
+        registry
+            .register(record(30, "output", "first.journal"))
+            .unwrap();
+        registry
+            .register(record(30, "output", "replacement.journal"))
+            .unwrap();
+
+        let (reopened, _) = TaskRegistry::open(&path).unwrap();
+        assert_eq!(reopened.records()[0].checkpoint_file, "replacement.journal");
         let _ = fs::remove_dir_all(root);
     }
 

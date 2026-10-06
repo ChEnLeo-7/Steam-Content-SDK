@@ -80,7 +80,7 @@ pub use chunk_download::{
     download_chunks, download_expected_chunks, download_expected_chunks_with_events,
     ChunkDownloadLimits, ChunkDownloadReport, ExpectedChunk,
 };
-pub use chunk_reader::SourceChunkReader;
+pub use chunk_reader::{SourceChunkReader, MAX_STREAM_RETRY_LIMIT};
 pub use composition::{download_depot, open_range_stream, read_range_into, DepotDownloadRequest};
 pub use device_identity::{DeviceIdentityError, SeedDeviceIdentity};
 pub use events::ContentEvent;

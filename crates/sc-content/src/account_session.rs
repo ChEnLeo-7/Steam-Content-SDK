@@ -584,6 +584,11 @@ fn resolution_cdn_config_with_timeouts(
         auth_placement: sc_cdn::AuthPlacement::Query,
         omit_connection_close: true,
         prefer_ipv4: true,
+        address_policy: if proxy.is_some() {
+            sc_cdn::AddressPolicy::Any
+        } else {
+            sc_cdn::AddressPolicy::PublicOnly
+        },
         proxy: match proxy {
             Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                 host: host.clone(),

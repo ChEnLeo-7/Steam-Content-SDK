@@ -20,6 +20,8 @@ use crate::{
     ContentResolver,
 };
 
+pub use crate::chunk_reader::MAX_STREAM_RETRY_LIMIT;
+
 /// Owns one factory-opened source so both planes can hold it: a stream reads it, a download shares it.
 ///
 /// A factory hands out a source that is already safe to read from several workers - the CDN source's own client
@@ -199,6 +201,12 @@ pub async fn open_content_range_stream(
     config: RangeStreamConfig,
     retry_limit: u32,
 ) -> Result<ContentRangeStream, ContentError> {
+    if retry_limit > MAX_STREAM_RETRY_LIMIT {
+        return Err(ContentError::Sdk(SdkError::new(
+            ContentStreamError::InvalidConfiguration.error_code(),
+            "the range stream retry limit exceeds the absolute maximum",
+        )));
+    }
     if config.cache_capacity_bytes == 0 {
         return Err(ContentError::Sdk(SdkError::new(
             ContentStreamError::InvalidConfiguration.error_code(),
@@ -258,6 +266,7 @@ pub async fn open_content_range_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sc_stream::ChunkReader;
     use sc_types::{
         AppId, ChunkCompression, ChunkId, DepotId, DepotManifest, ManifestChunk, ManifestFile,
         ManifestId, RelativePath,
@@ -300,6 +309,22 @@ mod tests {
 
     struct FixedResolver {
         manifest: DepotManifest,
+    }
+
+    struct CountingResolver {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContentResolver for CountingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> crate::BoxFuture<'a, Result<Arc<crate::ContentTarget>, crate::ContentResolutionError>>
+        {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+            panic!("an invalid retry limit must be rejected before resolution")
+        }
     }
 
     impl ContentResolver for FixedResolver {
@@ -428,6 +453,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_limit_above_the_absolute_maximum_is_rejected_before_work() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = CountingResolver {
+            calls: Arc::clone(&calls),
+        };
+        let factory = FixedFactory { payloads: data() };
+        let error = open_content_range_stream(
+            &resolver,
+            &factory,
+            ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
+            "video/a.bin",
+            b"not-a-bundle",
+            RangeStreamConfig {
+                cache_capacity_bytes: 4096,
+            },
+            MAX_STREAM_RETRY_LIMIT + 1,
+        )
+        .await
+        .err()
+        .expect("an excessive retry limit must not open a stream");
+
+        let ContentError::Sdk(ref inner) = error else {
+            panic!("an invalid retry limit must be an SDK error")
+        };
+        assert_eq!(inner.code, ErrorCode::InvalidInput);
+        assert!(error.to_string().contains("retry"));
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn an_unknown_or_unsafe_path_is_a_typed_failure() {
         let resolver = FixedResolver {
             manifest: manifest(),
@@ -468,6 +523,39 @@ mod tests {
         .err()
         .expect("an unsafe path must not open a stream");
         assert!(unsafe_path.to_string().contains("safe relative"));
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_a_retry_fetch() {
+        struct CancellingSource {
+            cancellation: ContentStreamCancellation,
+            fetches: Arc<AtomicUsize>,
+        }
+        impl SharedChunkSource for CancellingSource {
+            fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+                self.fetches.fetch_add(1, AtomicOrdering::Relaxed);
+                self.cancellation.cancel();
+                Err(DownloadError::Source("transport failure".to_owned()))
+            }
+        }
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let cancellation = ContentStreamCancellation::default();
+        let source = CancellableSource {
+            inner: Box::new(CancellingSource {
+                cancellation: cancellation.clone(),
+                fetches: Arc::clone(&fetches),
+            }),
+            cancellation,
+        };
+        let mut reader = SourceChunkReader::new(source, 2);
+
+        assert!(matches!(
+            reader.read_chunk(&payload(4, b"retry").0),
+            Err(DownloadError::Cancelled)
+        ));
+        assert_eq!(fetches.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(reader.retries(), 1);
     }
 
     #[test]

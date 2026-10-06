@@ -1135,6 +1135,28 @@ inline void check(sc_status status) {
   if (status != SC_STATUS_OK) throw status_error(status, last_error_message());
 }
 
+/// Copies text from an ABI function that reports its required length with BUFFER_TOO_SMALL.
+template <typename Copy>
+inline std::string copy_text(Copy&& copy) {
+  std::size_t length = 0;
+  const sc_status query = copy(nullptr, 0, &length);
+  if (query != SC_STATUS_OK && query != SC_STATUS_BUFFER_TOO_SMALL) check(query);
+  if (length == 0) return {};
+
+  std::string text(length, '\0');
+  for (;;) {
+    std::size_t actual = 0;
+    const sc_status status = copy(reinterpret_cast<std::uint8_t*>(text.data()), text.size(), &actual);
+    if (status == SC_STATUS_BUFFER_TOO_SMALL) {
+      text.resize(actual);
+      continue;
+    }
+    check(status);
+    text.resize(actual);
+    return text;
+  }
+}
+
 /// Returns the feature mask the library's ABI provides.
 inline std::uint64_t abi_features() {
   std::uint64_t features = 0;
@@ -1220,14 +1242,9 @@ class session {
   }
   /// Reads the pending challenge identifier or QR URI. A QR URI is a secret; never log it.
   std::string challenge_text(std::uint32_t field) const {
-    std::size_t length = 0;
-    check(sc_session_challenge_text(value_, field, nullptr, 0, &length));
-    std::string text(length, '\0');
-    std::size_t actual = 0;
-    check(sc_session_challenge_text(value_, field, reinterpret_cast<std::uint8_t*>(text.data()),
-                                     text.size(), &actual));
-    text.resize(actual);
-    return text;
+    return copy_text([&](std::uint8_t* out, std::size_t capacity, std::size_t* length) {
+      return sc_session_challenge_text(value_, field, out, capacity, length);
+    });
   }
   void begin_anonymous_logon() const { check(sc_session_begin_anonymous_logon(value_)); }
   /// The password exists only for this call; the SDK never returns, logs, or stores it.
@@ -1266,14 +1283,9 @@ class session {
     return value;
   }
   std::string last_error() const {
-    std::size_t length = 0;
-    check(sc_session_last_error(value_, nullptr, 0, &length));
-    std::string text(length, '\0');
-    std::size_t actual = 0;
-    check(sc_session_last_error(value_, reinterpret_cast<std::uint8_t*>(text.data()), text.size(),
-                                &actual));
-    text.resize(actual);
-    return text;
+    return copy_text([&](std::uint8_t* out, std::size_t capacity, std::size_t* length) {
+      return sc_session_last_error(value_, out, capacity, length);
+    });
   }
   void release() {
     if (value_ != 0) {

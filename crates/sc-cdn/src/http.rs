@@ -5,7 +5,7 @@ use sc_transport::{Header, InMemoryByteSource, Response};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, RwLock, RwLockReadGuard,
@@ -535,6 +535,11 @@ impl HttpClient for TlsHttpClient {
         let proxy = match &request.proxy {
             super::ProxyPolicy::Direct => None,
             super::ProxyPolicy::Http { host, port } => {
+                // The proxy, not this client, resolves and connects to the target. Claiming PublicOnly here
+                // would silently waive the target-address check, so the caller must explicitly select Any.
+                if request.must_be_public {
+                    return Err(HttpError::AddressPolicyRefused);
+                }
                 if host.is_empty() || *port == 0 {
                     return Err(HttpError::ProxyFailure);
                 }
@@ -1251,35 +1256,62 @@ fn connect_tcp(
     Err(last_error)
 }
 
-/// Returns whether an address is one a public CDN record can legitimately resolve to.
+/// Returns whether an address is globally routable unicast space a public CDN may use.
 ///
-/// The ranges are written out rather than taken from a helper so the policy is readable where it is enforced:
-/// loopback, the RFC 1918 private ranges, the link-local range, the unspecified address, and multicast are not
-/// public. IPv6 adds the unique-local range, the link-local range, the unspecified address, and multicast.
+/// IPv4-mapped IPv6 is normalized first so `::ffff:127.0.0.1` and every other mapped special-use address
+/// receive exactly the IPv4 decision. The exclusions follow the IANA special-purpose registries rather than a
+/// denylist of only the most familiar local ranges.
 fn is_public_address(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(address) => {
-            let octets = address.octets();
-            !(address.is_loopback()
-                || address.is_unspecified()
-                || address.is_multicast()
-                || address.is_link_local()
-                || octets[0] == 10
-                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 168)
-                || (octets[0] == 0))
-        }
-        IpAddr::V6(address) => {
-            let segments = address.segments();
-            !(address.is_loopback()
-                || address.is_unspecified()
-                || address.is_multicast()
-                // fe80::/10
-                || (segments[0] & 0xffc0) == 0xfe80
-                // fc00::/7
-                || (segments[0] & 0xfe00) == 0xfc00)
-        }
+        IpAddr::V4(address) => is_global_ipv4(address),
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or_else(|| is_global_ipv6(address), is_global_ipv4),
     }
+}
+
+fn is_global_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, d] = address.octets();
+    !(
+        // "This network", private-use, shared CGNAT, loopback and link-local.
+        a == 0
+            || a == 10
+            || (a == 100 && (64..=127).contains(&b))
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            // IETF protocol assignments. The two anycast service addresses are globally reachable.
+            || (a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10))
+            // Documentation and benchmarking networks.
+            || (a == 192 && b == 0 && c == 2)
+            || (a == 198 && (b == 18 || b == 19))
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113)
+            // Multicast, reserved future-use and limited broadcast.
+            || a >= 224
+    )
+}
+
+fn is_global_ipv6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    !(address.is_unspecified()
+        || address.is_loopback()
+        || address.is_multicast()
+        // IPv4-compatible (deprecated) and other special ::/96 values.
+        || (segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0)
+        // Discard-only, benchmarking and documentation prefixes.
+        || (segments[0] == 0x0100 && segments[1] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0x0002)
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // Unique-local and link-local.
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80)
 }
 
 fn check_cancelled(request: &HttpRequest) -> Result<(), HttpError> {
@@ -2356,24 +2388,23 @@ mod tests {
     }
 
     #[test]
-    fn a_host_supplied_proxy_on_a_non_public_address_is_still_connected() {
-        // The address policy is about a *directory* name resolving into the local network, never about the
-        // host's own proxy: a proxy is deliberately configured and is often on loopback or the LAN, so applying
-        // the policy to it refuses the one endpoint the host knows works. A gateway proxy at 192.168.2.1 was
-        // filtered exactly that way and the request failed with no byte transferred, so this drives the
-        // loopback proxy with the public policy stated on the request.
-        let path = "/depot/11/chunk/ab";
-        let (captured, result) = through_proxy(
-            &format!("http://cdn.example{path}"),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            true,
+    fn an_explicit_proxy_cannot_silently_bypass_the_public_address_policy() {
+        // An HTTP proxy resolves or connects to the target on this client's behalf, so this client cannot prove
+        // that a PublicOnly target is globally routable. Refuse the incompatible policy before opening a socket;
+        // callers that deliberately trust their proxy path must explicitly select AddressPolicy::Any.
+        let mut client = loopback_client();
+        let mut prepared = request(String::new(), None);
+        prepared.url = "http://cdn.example/depot/11/chunk/ab".to_owned();
+        prepared.must_be_public = true;
+        prepared.proxy = ProxyPolicy::Http {
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+        };
+
+        assert_eq!(
+            client.get(&prepared).unwrap_err(),
+            HttpError::AddressPolicyRefused
         );
-        assert!(
-            captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
-            "{captured}"
-        );
-        let response = result.expect("the policy must never refuse the host's own proxy endpoint");
-        assert_eq!(response.status(), 200);
     }
 
     #[test]
@@ -2668,32 +2699,61 @@ mod tests {
     }
 
     #[test]
-    fn the_public_address_policy_names_the_local_ranges() {
+    fn the_public_address_policy_requires_global_unicast() {
         for address in [
-            "127.0.0.1",
+            // IPv4 unspecified/current network, private, shared, loopback, link-local, documentation,
+            // benchmarking, reserved, multicast and broadcast space.
+            "0.0.0.0",
             "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
             "172.16.0.1",
             "172.31.255.255",
+            "192.0.0.1",
+            "192.0.2.1",
             "192.168.1.1",
-            "169.254.1.1",
-            "0.0.0.0",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
             "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            // IPv6 unspecified, loopback, mapped non-global IPv4, documentation, unique-local,
+            // link-local and multicast space.
+            "::",
             "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:198.18.0.1",
+            "2001:db8::1",
             "fc00::1",
             "fd12::1",
             "fe80::1",
-            "::",
             "ff02::1",
         ] {
             let address: IpAddr = address.parse().unwrap();
             assert!(
                 !is_public_address(address),
-                "{address} is not a public answer"
+                "{address} is not a global-unicast answer"
             );
         }
-        for address in ["1.1.1.1", "8.8.8.8", "23.2.2.2", "2606:4700:4700::1111"] {
+        for address in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "23.2.2.2",
+            "::ffff:8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
             let address: IpAddr = address.parse().unwrap();
-            assert!(is_public_address(address), "{address} is a public answer");
+            assert!(
+                is_public_address(address),
+                "{address} is a global-unicast answer"
+            );
         }
     }
 
