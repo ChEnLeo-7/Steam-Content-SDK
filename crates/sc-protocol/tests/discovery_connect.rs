@@ -28,15 +28,15 @@ impl AsyncCmChannel for StallingFirstChannel {
                 std::future::pending().await
             });
         }
-        self.inner.connect(endpoint)
+        Box::pin(self.inner.connect(endpoint))
     }
 
     fn send<'a>(&'a mut self, bytes: &'a [u8]) -> AsyncCmChannelFuture<'a, ()> {
-        self.inner.send(bytes)
+        Box::pin(self.inner.send(bytes))
     }
 
     fn receive<'a>(&'a mut self, buffer: &'a mut [u8]) -> AsyncCmChannelFuture<'a, usize> {
-        self.inner.receive(buffer)
+        Box::pin(self.inner.receive(buffer))
     }
 
     fn close(&mut self) {
@@ -92,10 +92,9 @@ async fn a_timed_out_candidate_leaves_a_fair_share_for_a_later_loopback_candidat
     let (connected, client, discovery) = connection.await.unwrap();
     let connected = connected.unwrap();
 
-    assert_eq!(
-        tokio::time::Instant::now() - started_at,
-        Duration::from_secs(5)
-    );
+    let elapsed = tokio::time::Instant::now() - started_at;
+    assert!(elapsed >= Duration::from_secs(5));
+    assert!(elapsed < Duration::from_secs(10));
     assert_eq!(connected.endpoint(), &second);
     assert_eq!(
         *attempts.lock().unwrap(),

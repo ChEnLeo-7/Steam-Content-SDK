@@ -16,6 +16,7 @@ mod device_identity;
 mod events;
 mod host_ports;
 mod manifest_files;
+mod operational_policy;
 mod player;
 mod product_info;
 mod published_file_model;
@@ -113,6 +114,12 @@ pub use content_target::{
 };
 
 pub use manifest_files::{list_manifest_files, ManifestFileSummary};
+pub use operational_policy::{
+    ContentOperationalPolicy, ContentOperationalPolicyError, MAX_POLICY_CDN_AUTHORIZATIONS,
+    MAX_POLICY_DURATION, MAX_POLICY_EAGER_CDN_HOSTS, MAX_POLICY_MANIFEST_CACHE_BYTES,
+    MAX_POLICY_MANIFEST_SCAN_ENTRIES, MAX_POLICY_RESOLUTION_CACHE_ENTRIES,
+    MAX_POLICY_STARTUP_CACHE_ENTRIES, MAX_WORKSHOP_BRANCH_BYTES,
+};
 
 /// The player family's core seam (ADR 0032).
 pub use player::{
@@ -125,10 +132,11 @@ pub use session_stream::{
 };
 
 pub use session_download::{
-    build_session_content_engine, preparation_stage, BuiltSessionContentEngine,
-    CdnContentSourceFactory, ComposedSessionContentPlane, ContentChunkSourceFactory,
-    ContentResolver, DepotDirectoryLayout, DownloadLayout, SessionContentEngineConfig,
-    SessionContentPlane, SessionDataPlaneConfig, SessionDownloadProvider, SessionEngineMode,
+    build_session_content_engine, build_session_content_engine_with_policy, preparation_stage,
+    BuiltSessionContentEngine, CdnContentSourceFactory, ComposedSessionContentPlane,
+    ContentChunkSourceFactory, ContentResolver, DepotDirectoryLayout, DownloadLayout,
+    SessionContentEngineConfig, SessionContentPlane, SessionDataPlaneConfig,
+    SessionDownloadProvider, SessionEngineMode,
 };
 pub use wire::{
     command_encoding, decode_command, decode_content_event, encode_command, encode_content_event,
@@ -485,12 +493,32 @@ impl ContentEngineOptions {
     /// supplies only the channel, candidate plan, and a password source; credentials never enter
     /// [`LoginRequest`] or the stable binding payload.
     pub fn with_account_session<C: sc_protocol::AsyncCmChannel + 'static>(
+        self,
+        channel: C,
+        client_config: sc_protocol::CmClientConfig,
+        discovery: sc_protocol::CmDiscovery,
+        connect_policy: sc_protocol::DiscoveryConnectPolicy,
+        session_config: AccountSessionConfig,
+    ) -> Result<Self, ContentError> {
+        self.with_account_session_with_policy(
+            channel,
+            client_config,
+            discovery,
+            connect_policy,
+            session_config,
+            ContentOperationalPolicy::default(),
+        )
+    }
+
+    /// Attaches the same account session with caller-selected operational bounds.
+    pub(crate) fn with_account_session_with_policy<C: sc_protocol::AsyncCmChannel + 'static>(
         mut self,
         channel: C,
         client_config: sc_protocol::CmClientConfig,
         discovery: sc_protocol::CmDiscovery,
         connect_policy: sc_protocol::DiscoveryConnectPolicy,
         session_config: AccountSessionConfig,
+        operational_policy: ContentOperationalPolicy,
     ) -> Result<Self, ContentError> {
         let password_provider = self.account_password_provider.clone().ok_or_else(|| {
             ContentError::Sdk(SdkError::new(
@@ -514,6 +542,10 @@ impl ContentEngineOptions {
         })?;
         // The resolver owns the operational manifest fetch, so the host's CDN proxy is recorded on the
         // provider itself rather than only on the chunk source composed from it later.
+        operational_policy.validate().map_err(|error| {
+            ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+        })?;
+        let provider = provider.with_operational_policy(operational_policy.clone());
         let provider = match self.cdn_proxy.clone() {
             Some((host, port)) => provider.with_cdn_proxy(host, port),
             None => provider,
@@ -524,9 +556,10 @@ impl ContentEngineOptions {
         };
         let provider = match self.manifest_cache_root.take() {
             Some(root) => provider.with_manifest_cache(
-                sc_storage::ContentCache::new(root, 64 * 1024 * 1024).map_err(|error| {
-                    ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
-                })?,
+                sc_storage::ContentCache::new(root, operational_policy.manifest_cache_bytes)
+                    .map_err(|error| {
+                        ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+                    })?,
             ),
             None => provider,
         };
@@ -690,13 +723,6 @@ impl WorkshopContentIdentityHint {
             })
     }
 }
-
-/// The branch a Workshop depot resolution reads.
-///
-/// A Workshop item has no branch selector at the published-file read, and the pinned reference resolves a
-/// UGC item from the App's default branch, which is the same branch the App/Depot resolution treats as the
-/// default.
-const WORKSHOP_DEFAULT_BRANCH: &str = "public";
 
 /// The resolution stage a session failure becomes.
 ///
@@ -2224,6 +2250,14 @@ impl ControlPlaneLifecycle {
     }
 }
 
+type WorkshopResolutionKey = (
+    WorkshopId,
+    Option<AppId>,
+    Option<WorkshopContentIdentityHint>,
+);
+type WorkshopResolutionCache =
+    single_flight::BoundedSingleFlight<WorkshopResolutionKey, ContentId, ContentResolutionError>;
+
 /// The application-facing content engine.
 #[derive(Clone)]
 pub struct ContentEngine {
@@ -2232,17 +2266,8 @@ pub struct ContentEngine {
     stream_provider: Option<Arc<dyn StreamProvider>>,
     session_provider: Option<Arc<dyn SessionProvider>>,
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
-    workshop_resolutions: Arc<
-        single_flight::BoundedSingleFlight<
-            (
-                WorkshopId,
-                Option<AppId>,
-                Option<WorkshopContentIdentityHint>,
-            ),
-            ContentId,
-            ContentResolutionError,
-        >,
-    >,
+    workshop_resolutions: Arc<WorkshopResolutionCache>,
+    workshop_branch: String,
     player_provider: Option<Arc<dyn PlayerProvider>>,
     session_capabilities: Option<SessionCapabilityReport>,
     workshop_capabilities: Option<WorkshopCapabilityReport>,
@@ -2324,6 +2349,7 @@ impl ContentEngine {
                 RESOLUTION_CACHE_WINDOW,
                 MAX_CACHED_RESOLUTIONS,
             )),
+            workshop_branch: "public".to_owned(),
             player_provider,
             session_capabilities,
             workshop_capabilities,
@@ -2593,7 +2619,7 @@ impl ContentEngine {
             .as_ref()
             .ok_or_else(|| failure(ContentResolutionStage::SessionUnavailable))?;
         let facts = session
-            .workshop_depot_facts(app_raw, WORKSHOP_DEFAULT_BRANCH)
+            .workshop_depot_facts(app_raw, &self.workshop_branch)
             .await
             .map_err(|error| ContentResolutionError {
                 stage: resolution_stage_for_session(&error),

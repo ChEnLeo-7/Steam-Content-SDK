@@ -14,9 +14,16 @@ use std::time::{Duration, Instant};
 
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_BUFFER_BYTES: usize = 16 * 1024;
-const MAX_IDLE_PER_KEY: usize = 2;
-const MAX_IDLE_GLOBAL: usize = 8;
-const IDLE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_IDLE_PER_KEY: usize = 2;
+const DEFAULT_MAX_IDLE_GLOBAL: usize = 8;
+const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
+
+/// Fixed safety ceiling for idle connections retained for one exact transport key.
+pub const MAX_HTTP_IDLE_PER_KEY: usize = 32;
+/// Fixed safety ceiling for all idle connections retained by one transport pool.
+pub const MAX_HTTP_IDLE_GLOBAL: usize = 256;
+/// Fixed safety ceiling for how long an unused connection may remain reusable.
+pub const MAX_HTTP_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Redacted connection-reuse counters. No authority, address, URL, or credential is retained.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,10 +86,48 @@ impl SharedTlsConfig {
     }
 }
 
+/// Validated bounds for idle HTTP transport reuse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpTransportPoolConfig {
+    /// Maximum idle connections retained for one exact transport key.
+    pub max_idle_per_key: usize,
+    /// Maximum idle connections retained across the pool.
+    pub max_idle_global: usize,
+    /// Maximum time an unused connection remains reusable.
+    pub idle_ttl: Duration,
+}
+
+impl Default for HttpTransportPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_idle_per_key: DEFAULT_MAX_IDLE_PER_KEY,
+            max_idle_global: DEFAULT_MAX_IDLE_GLOBAL,
+            idle_ttl: DEFAULT_IDLE_TTL,
+        }
+    }
+}
+
+impl HttpTransportPoolConfig {
+    pub fn validate(self) -> Result<(), HttpClientConfigError> {
+        if self.max_idle_per_key == 0
+            || self.max_idle_per_key > MAX_HTTP_IDLE_PER_KEY
+            || self.max_idle_global == 0
+            || self.max_idle_global > MAX_HTTP_IDLE_GLOBAL
+            || self.max_idle_per_key > self.max_idle_global
+            || self.idle_ttl.is_zero()
+            || self.idle_ttl > MAX_HTTP_IDLE_TTL
+        {
+            return Err(HttpClientConfigError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+}
+
 /// Session-plane transport authority. Clones share only idle TCP/TLS connections and redacted counters.
 #[derive(Clone)]
 pub struct HttpTransportPool {
     inner: Arc<Mutex<PoolState>>,
+    config: HttpTransportPoolConfig,
 }
 
 struct PoolState {
@@ -102,13 +147,27 @@ impl Default for HttpTransportPool {
 }
 
 impl HttpTransportPool {
+    /// Creates a pool with the shipped defaults.
     pub fn new() -> Self {
-        Self {
+        Self::with_config(HttpTransportPoolConfig::default())
+            .expect("the default HTTP transport pool configuration is valid")
+    }
+
+    /// Creates a pool after validating caller-selected bounds against fixed safety ceilings.
+    pub fn with_config(config: HttpTransportPoolConfig) -> Result<Self, HttpClientConfigError> {
+        config.validate()?;
+        Ok(Self {
             inner: Arc::new(Mutex::new(PoolState {
                 idle: VecDeque::new(),
                 telemetry: TransportPoolTelemetry::default(),
             })),
-        }
+            config,
+        })
+    }
+
+    /// Returns the validated pool configuration.
+    pub const fn config(&self) -> HttpTransportPoolConfig {
+        self.config
     }
 
     pub fn telemetry(&self) -> TransportPoolTelemetry {
@@ -133,7 +192,7 @@ impl HttpTransportPool {
 
     fn checkout(&self, key: &ConnectionKey, now: Instant) -> Option<Connection> {
         let mut state = self.inner.lock().ok()?;
-        evict_expired(&mut state, now);
+        evict_expired(&mut state, now, self.config.idle_ttl);
         let index = state
             .idle
             .iter()
@@ -160,13 +219,13 @@ impl HttpTransportPool {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
-        evict_expired(&mut state, now);
+        evict_expired(&mut state, now, self.config.idle_ttl);
         while state
             .idle
             .iter()
             .filter(|idle| idle.connection.key == connection.key)
             .count()
-            >= MAX_IDLE_PER_KEY
+            >= self.config.max_idle_per_key
         {
             if let Some(index) = state
                 .idle
@@ -177,7 +236,7 @@ impl HttpTransportPool {
                 state.telemetry.idle_evicted = state.telemetry.idle_evicted.saturating_add(1);
             }
         }
-        while state.idle.len() >= MAX_IDLE_GLOBAL {
+        while state.idle.len() >= self.config.max_idle_global {
             state.idle.pop_front();
             state.telemetry.idle_evicted = state.telemetry.idle_evicted.saturating_add(1);
         }
@@ -189,11 +248,11 @@ impl HttpTransportPool {
     }
 }
 
-fn evict_expired(state: &mut PoolState, now: Instant) {
+fn evict_expired(state: &mut PoolState, now: Instant, idle_ttl: Duration) {
     let before = state.idle.len();
     state
         .idle
-        .retain(|idle| now.saturating_duration_since(idle.idle_since) < IDLE_TTL);
+        .retain(|idle| now.saturating_duration_since(idle.idle_since) < idle_ttl);
     let evicted = before.saturating_sub(state.idle.len());
     state.telemetry.idle_evicted = state
         .telemetry
@@ -232,12 +291,22 @@ impl fmt::Debug for HttpTransportContext {
 }
 
 impl HttpTransportContext {
+    /// Creates a context with the shipped idle-pool defaults.
     pub fn from_pem_bundle(bundle: &[u8]) -> Result<Self, HttpClientConfigError> {
+        Self::from_pem_bundle_with_pool_config(bundle, HttpTransportPoolConfig::default())
+    }
+
+    /// Creates a context with validated caller-selected idle-pool bounds.
+    pub fn from_pem_bundle_with_pool_config(
+        bundle: &[u8],
+        pool_config: HttpTransportPoolConfig,
+    ) -> Result<Self, HttpClientConfigError> {
+        pool_config.validate()?;
         static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
         let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             tls: SharedTlsConfig::from_pem_bundle(bundle)?,
-            pool: HttpTransportPool::new(),
+            pool: HttpTransportPool::with_config(pool_config)?,
             scope: Arc::new(SessionScope {
                 generation: AtomicU64::new(scope),
                 request_barrier: RwLock::new(()),
@@ -985,7 +1054,7 @@ impl ParsedUrl {
 }
 
 /// This client's own product token. It never impersonates another implementation's user agent.
-const USER_AGENT: &str = "sc-content-sdk/0.1";
+const USER_AGENT: &str = concat!("sc-content-sdk/", env!("CARGO_PKG_VERSION"));
 
 /// The `Host` header value for a target: the port appears only when it is not the scheme's default.
 ///
@@ -2183,7 +2252,10 @@ mod tests {
         server.join().unwrap();
         println!("CAPTURED_HEAD_BEGIN{head}CAPTURED_HEAD_END");
         assert!(head.starts_with("GET /depot/11/manifest/22/5/33?TESTTOKEN HTTP/1.1\r\n"));
-        assert!(head.contains(&format!("User-Agent: {USER_AGENT}\r\n")));
+        assert!(head.contains(&format!(
+            "User-Agent: sc-content-sdk/{}\r\n",
+            env!("CARGO_PKG_VERSION")
+        )));
     }
 
     /// Runs one request through a loopback proxy and returns the proxy's capture and the client's result.
@@ -2785,21 +2857,27 @@ mod tests {
     }
 
     #[test]
-    fn the_transport_pool_enforces_per_key_global_and_ttl_bounds() {
-        let pool = HttpTransportPool::new();
+    fn the_transport_pool_enforces_custom_per_key_global_and_ttl_bounds() {
+        let config = HttpTransportPoolConfig {
+            max_idle_per_key: 1,
+            max_idle_global: 3,
+            idle_ttl: Duration::from_millis(20),
+        };
+        let pool = HttpTransportPool::with_config(config).unwrap();
+        assert_eq!(pool.config(), config);
         let first_target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
         let now = Instant::now();
         let mut peers = Vec::new();
-        for index in 0..3_u64 {
+        for index in 0..2_u64 {
             let key = ConnectionKey::new("one.example", 80, &first_target, None, 7, 11, false);
             let (connection, peer) = pooled_plain_connection(key);
             peers.push(peer);
             pool.checkin(connection, now + Duration::from_millis(index));
         }
-        assert_eq!(pool.telemetry().current_idle, 2);
+        assert_eq!(pool.telemetry().current_idle, 1);
         assert_eq!(pool.telemetry().idle_evicted, 1);
 
-        for index in 0..8_u16 {
+        for index in 0..3_u16 {
             let host = format!("host{index}.example");
             let target = ParsedUrl::parse(&format!("http://{host}/depot/11/chunk/ab")).unwrap();
             let key = ConnectionKey::new(&host, 80, &target, None, 7, 11, false);
@@ -2807,20 +2885,102 @@ mod tests {
             peers.push(peer);
             pool.checkin(
                 connection,
-                now + Duration::from_millis(u64::from(index) + 10),
+                now + Duration::from_millis(u64::from(index) + 2),
             );
         }
-        assert_eq!(pool.telemetry().current_idle, 8);
-        assert!(pool.telemetry().idle_evicted >= 3);
+        assert_eq!(pool.telemetry().current_idle, 3);
+        assert!(pool.telemetry().idle_evicted >= 2);
 
         let missing_target = ParsedUrl::parse("http://missing.example/depot/11/chunk/ab").unwrap();
         let missing =
             ConnectionKey::new("missing.example", 80, &missing_target, None, 7, 11, false);
         assert!(pool
-            .checkout(&missing, now + IDLE_TTL + Duration::from_secs(1))
+            .checkout(&missing, now + config.idle_ttl + Duration::from_millis(10))
             .is_none());
         assert_eq!(pool.telemetry().current_idle, 0);
         let _ = peers;
+    }
+
+    #[test]
+    fn the_transport_context_accepts_custom_pool_bounds_and_rejects_invalid_ones() {
+        let custom = HttpTransportPoolConfig {
+            max_idle_per_key: 1,
+            max_idle_global: 2,
+            idle_ttl: Duration::from_millis(50),
+        };
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let tls = SharedTlsConfig::from_root_certificates(roots).unwrap();
+        let context = HttpTransportContext {
+            tls,
+            pool: HttpTransportPool::with_config(custom).unwrap(),
+            scope: Arc::new(SessionScope {
+                generation: AtomicU64::new(1),
+                request_barrier: RwLock::new(()),
+            }),
+        };
+        assert_eq!(context.pool.config(), custom);
+
+        assert!(matches!(
+            HttpTransportContext::from_pem_bundle_with_pool_config(
+                b"not parsed because the pool config is invalid",
+                HttpTransportPoolConfig {
+                    max_idle_global: 0,
+                    ..Default::default()
+                },
+            ),
+            Err(HttpClientConfigError::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn transport_pool_configuration_is_validated_at_the_public_seam() {
+        assert_eq!(
+            HttpTransportPoolConfig::default(),
+            HttpTransportPoolConfig {
+                max_idle_per_key: 2,
+                max_idle_global: 8,
+                idle_ttl: Duration::from_secs(30),
+            }
+        );
+        for config in [
+            HttpTransportPoolConfig {
+                max_idle_per_key: 0,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                max_idle_global: 0,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                idle_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                max_idle_per_key: 3,
+                max_idle_global: 2,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                max_idle_per_key: MAX_HTTP_IDLE_PER_KEY + 1,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                max_idle_global: MAX_HTTP_IDLE_GLOBAL + 1,
+                ..Default::default()
+            },
+            HttpTransportPoolConfig {
+                idle_ttl: MAX_HTTP_IDLE_TTL + Duration::from_nanos(1),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                HttpTransportPool::with_config(config),
+                Err(HttpClientConfigError::InvalidConfiguration)
+            ));
+        }
     }
 
     #[test]

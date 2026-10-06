@@ -9,8 +9,9 @@
 mod http;
 
 pub use http::{
-    HttpClientConfigError, HttpTransportContext, HttpTransportPool, SharedTlsConfig, TlsHttpClient,
-    TlsHttpClientConfig, TransportPoolTelemetry,
+    HttpClientConfigError, HttpTransportContext, HttpTransportPool, HttpTransportPoolConfig,
+    SharedTlsConfig, TlsHttpClient, TlsHttpClientConfig, TransportPoolTelemetry,
+    MAX_HTTP_IDLE_GLOBAL, MAX_HTTP_IDLE_PER_KEY, MAX_HTTP_IDLE_TTL,
 };
 
 pub mod pem;

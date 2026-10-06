@@ -200,6 +200,7 @@ impl ContentTarget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_file_sha1(
         identity: ContentId,
         manifest: DepotManifest,

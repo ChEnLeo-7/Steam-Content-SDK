@@ -362,33 +362,36 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// The cache stores only CDN response bytes. Depot keys, request codes, tokens, and candidate material remain
     /// in memory and never cross this seam.
     manifest_cache: Option<sc_storage::ContentCache>,
+    operational_policy: crate::ContentOperationalPolicy,
 }
 
-const WORKSHOP_FACTS_TTL: Duration = Duration::from_secs(15 * 60);
 /// A content-server directory is shared download infrastructure, not one item's authorization.
 /// Keep a recently successful reading on the click-to-first-byte fast path; candidate exhaustion still
 /// clears it synchronously through `invalidate_startup_content` before the task's one recovery attempt.
+#[cfg(test)]
 const CONTENT_DIRECTORY_FRESH_TTL: Duration = Duration::from_secs(5 * 60);
 /// An older directory is only a network-error fallback. A successful live refresh always replaces it,
 /// while a directory older than this is never used.
+#[cfg(test)]
 const CONTENT_DIRECTORY_STALE_TTL: Duration = Duration::from_secs(30 * 60);
 const CDN_TOKEN_EXPIRY_MARGIN_SECS: u64 = 30;
 /// Resolve enough authorization eagerly for the preferred CDN and its immediate failover only.
 ///
 /// One entry is one distinct token host, not one directory record: every eligible record sharing either host
 /// remains in the candidate set without causing another authorization RPC.
+#[cfg(test)]
 const EAGER_CDN_AUTHORIZATION_HOST_LIMIT: usize = 2;
+#[cfg(test)]
 const STARTUP_CACHE_MAX_ENTRIES: usize = 32;
-/// Aggregate private Manifest cache budget; eviction never touches staging, journals, or published content.
-const MANIFEST_CACHE_TOTAL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-const MANIFEST_CACHE_SCAN_MAX_ENTRIES: u32 = 1_000_000;
-
-fn enforce_manifest_cache_budget(cache: &sc_storage::ContentCache) -> bool {
+fn enforce_manifest_cache_budget(
+    cache: &sc_storage::ContentCache,
+    policy: &crate::ContentOperationalPolicy,
+) -> bool {
     cache
         .evict_to_budget(
-            MANIFEST_CACHE_TOTAL_BUDGET_BYTES,
+            policy.manifest_cache_bytes,
             sc_storage::ContentCacheLimits {
-                max_entries: MANIFEST_CACHE_SCAN_MAX_ENTRIES,
+                max_entries: policy.manifest_cache_scan_entries,
             },
         )
         .is_ok()
@@ -442,8 +445,8 @@ impl StartupCache {
         self.cdn_tokens.clear();
     }
 
-    fn prune_to_bound<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
-        if map.len() >= STARTUP_CACHE_MAX_ENTRIES {
+    fn prune_to_bound<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, max_entries: usize) {
+        if map.len() >= max_entries {
             map.clear();
         }
     }
@@ -459,6 +462,7 @@ fn is_transient_content_directory_failure(cause: AccountContentProbeCause) -> bo
     )
 }
 
+#[cfg(test)]
 fn content_directory_reading(
     cache: &StartupCache,
     content_generation: u64,
@@ -466,16 +470,33 @@ fn content_directory_reading(
     Option<Vec<sc_protocol::ProtoContentServerInfo>>,
     Option<Vec<sc_protocol::ProtoContentServerInfo>>,
 ) {
+    content_directory_reading_with_ttls(
+        cache,
+        content_generation,
+        CONTENT_DIRECTORY_FRESH_TTL,
+        CONTENT_DIRECTORY_STALE_TTL,
+    )
+}
+
+fn content_directory_reading_with_ttls(
+    cache: &StartupCache,
+    content_generation: u64,
+    fresh_ttl: Duration,
+    stale_ttl: Duration,
+) -> (
+    Option<Vec<sc_protocol::ProtoContentServerInfo>>,
+    Option<Vec<sc_protocol::ProtoContentServerInfo>>,
+) {
     let Some(entry) = (cache.content_generation == content_generation)
-        .then(|| cache.content_servers.as_ref())
+        .then_some(cache.content_servers.as_ref())
         .flatten()
     else {
         return (None, None);
     };
     let age = entry.stored_at.elapsed();
-    if age < CONTENT_DIRECTORY_FRESH_TTL {
+    if age < fresh_ttl {
         (Some(entry.value.clone()), None)
-    } else if age < CONTENT_DIRECTORY_STALE_TTL {
+    } else if age < stale_ttl {
         (None, Some(entry.value.clone()))
     } else {
         (None, None)
@@ -544,12 +565,21 @@ fn fence_isolated_http_client(
     generation: u64,
     client: sc_cdn::TlsHttpClient,
 ) -> sc_cdn::TlsHttpClient {
-    transport.map_or(client, |transport| {
-        transport.fence_isolated_client(client, generation)
-    })
+    match transport {
+        Some(transport) => transport.fence_isolated_client(client, generation),
+        None => client,
+    }
 }
 
+#[cfg(test)]
 fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
+    resolution_cdn_config_with_timeouts(proxy, resolution_manifest_timeouts(proxy.is_some()))
+}
+
+fn resolution_cdn_config_with_timeouts(
+    proxy: Option<&(String, u16)>,
+    timeouts: sc_cdn::TimeoutPolicy,
+) -> sc_cdn::CdnConfig {
     sc_cdn::CdnConfig {
         auth_placement: sc_cdn::AuthPlacement::Query,
         omit_connection_close: true,
@@ -561,7 +591,7 @@ fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
             },
             None => sc_cdn::ProxyPolicy::Direct,
         },
-        timeouts: resolution_manifest_timeouts(proxy.is_some()),
+        timeouts,
         ..sc_cdn::CdnConfig::default()
     }
 }
@@ -586,6 +616,7 @@ fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
 /// request says, and the general 64 KiB/s floor turns the 64 MiB ceiling into eighteen minutes. No manifest is
 /// that large and a body that trickles at that rate is not serving, so the floor is raised and the total
 /// becomes 30 + 64 + 10 seconds.
+#[cfg(test)]
 fn resolution_manifest_timeouts(through_proxy: bool) -> sc_cdn::TimeoutPolicy {
     let (connect, first_byte) = if through_proxy {
         // 5 + 5 + 25 keeps the general policy's 35-second first-byte offset.
@@ -647,7 +678,17 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             cdn_transport: None,
             startup_cache: std::sync::Mutex::new(StartupCache::default()),
             manifest_cache: None,
+            operational_policy: crate::ContentOperationalPolicy::default(),
         })
+    }
+
+    /// Applies validated operational bounds supplied by the canonical content builder.
+    pub(crate) fn with_operational_policy(
+        mut self,
+        policy: crate::ContentOperationalPolicy,
+    ) -> Self {
+        self.operational_policy = policy;
+        self
     }
 
     /// Routes this session's operational CDN work - the manifest fetch inside resolution as well as the
@@ -674,7 +715,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     pub(crate) fn with_manifest_cache(mut self, cache: sc_storage::ContentCache) -> Self {
         // Refuse to attach a cache whose existing contents cannot be scanned and reduced to the product budget.
         // Downloads remain correct without this optimization and, importantly, will not add more entries.
-        if enforce_manifest_cache_budget(&cache) {
+        if enforce_manifest_cache_budget(&cache, &self.operational_policy) {
             self.manifest_cache = Some(cache);
         }
         self
@@ -1847,14 +1888,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 break;
             }
             let label = candidate.id().to_owned();
-            // The head this client writes is byte-identical to a captured reference head except for the
-            // user agent's value, and `Connection: close` was excluded by a live reading. The value is the
-            // last variable, so a diagnostic run tries this client's own product token and then the exact
-            // value the reference sends. The override is probe-only: no shipped default carries another
-            // implementation's token.
-            for user_agent in [None, Some(REFERENCE_USER_AGENT.to_owned())] {
+            // A user-agent override is diagnostic input only. A normal probe sends the CDN client's own
+            // identity and never impersonates another implementation.
+            for user_agent in std::iter::once(None) {
                 let profile = if user_agent.is_some() {
-                    "refua"
+                    "overrideua"
                 } else {
                     "ownua"
                 };
@@ -2453,6 +2491,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// Reading counters through the guard already in hand avoids the self-deadlock caused by re-locking
     /// `self.client` on an early return. Both guards are then released before even the local CA read, which also
     /// guarantees that slow filesystem or CDN work cannot block a host-scheduled heartbeat.
+    #[allow(clippy::result_large_err)]
     fn leave_manifest_probe_control_plane(
         mut receipt: ManifestReceipt,
         client: tokio::sync::MutexGuard<'_, AsyncCmClient<C>>,
@@ -2645,12 +2684,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 manifest: None,
             });
         };
-        let (fresh_servers, stale_servers) = content_directory_reading(
+        let (fresh_servers, stale_servers) = content_directory_reading_with_ttls(
             &self
                 .startup_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             content_generation,
+            self.operational_policy.directory_fresh_ttl,
+            self.operational_policy.directory_stale_ttl,
         );
         let servers = match fresh_servers {
             Some(value) => value,
@@ -2704,7 +2745,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if cache.content_generation == content_generation {
-                        StartupCache::prune_to_bound(&mut cache.depot_keys);
+                        StartupCache::prune_to_bound(
+                            &mut cache.depot_keys,
+                            self.operational_policy.startup_cache_entries,
+                        );
                         cache.depot_keys.insert(key_cache_key, value);
                     }
                     value
@@ -2781,6 +2825,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut authorized_hosts = 0_usize;
         let mut first_candidate_auth_failure = None;
         for (token_host, records) in content_server_authorization_plan(&servers, indices) {
+            if authorized.len() >= self.operational_policy.cdn_total_authorizations {
+                break;
+            }
             let token_cache_key = (app_id, depot_id, token_host.clone());
             let now_epoch_seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2809,7 +2856,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if cache.content_generation == content_generation {
-                            StartupCache::prune_to_bound(&mut cache.cdn_tokens);
+                            StartupCache::prune_to_bound(
+                                &mut cache.cdn_tokens,
+                                self.operational_policy.startup_cache_entries,
+                            );
                             cache.cdn_tokens.insert(
                                 token_cache_key,
                                 ExpiringToken {
@@ -2858,6 +2908,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     ) else {
                         continue;
                     };
+                    if authorized.len().saturating_add(host_authorized.len())
+                        >= self.operational_policy.cdn_total_authorizations
+                    {
+                        break;
+                    }
                     host_authorized.push((index, candidate, authorization));
                 }
             }
@@ -2866,7 +2921,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
             authorized.extend(host_authorized);
             authorized_hosts += 1;
-            if eager_authorization_complete(authorized_hosts) {
+            if eager_authorization_complete(
+                authorized_hosts,
+                self.operational_policy.cdn_eager_host_count,
+            ) {
                 break;
             }
         }
@@ -2960,7 +3018,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             candidates: candidates.clone(),
             candidate_authorizations: authorizations.clone(),
         };
-        let config = resolution_cdn_config(self.cdn_proxy.as_ref());
+        let config = resolution_cdn_config_with_timeouts(
+            self.cdn_proxy.as_ref(),
+            if self.cdn_proxy.is_some() {
+                self.operational_policy.manifest_proxy_network_timeouts
+            } else {
+                self.operational_policy.manifest_network_timeouts
+            },
+        );
         let Ok(mut cdn) = sc_cdn::CdnClient::new(
             http,
             OperatorTrustProfile,
@@ -3029,7 +3094,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         if let Some(cache) = &self.manifest_cache {
             if cache.store_manifest(manifest_cache_key, &bytes).is_ok() {
-                let _ = enforce_manifest_cache_budget(cache);
+                let _ = enforce_manifest_cache_budget(cache, &self.operational_policy);
             }
         }
         Ok(crate::ContentTarget::new_with_file_sha1(
@@ -3677,7 +3742,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .workshop_facts
             .get(&cache_key)
-            .filter(|entry| entry.stored_at.elapsed() < WORKSHOP_FACTS_TTL)
+            .filter(|entry| entry.stored_at.elapsed() < self.operational_policy.workshop_facts_ttl)
             .map(|entry| entry.value)
         {
             return Ok(facts);
@@ -3728,7 +3793,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .startup_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        StartupCache::prune_to_bound(&mut cache.workshop_facts);
+        StartupCache::prune_to_bound(
+            &mut cache.workshop_facts,
+            self.operational_policy.startup_cache_entries,
+        );
         cache.workshop_facts.insert(
             cache_key,
             TimedValue {
@@ -5916,8 +5984,8 @@ fn content_server_authorization_plan(
 /// Refused or malformed token material does not consume this allowance: resolution continues through later
 /// directory groups until it has both a preferred host and an immediate authorized backup, or the directory
 /// is exhausted.
-fn eager_authorization_complete(authorized_hosts: usize) -> bool {
-    authorized_hosts >= EAGER_CDN_AUTHORIZATION_HOST_LIMIT
+fn eager_authorization_complete(authorized_hosts: usize, eager_host_limit: usize) -> bool {
+    authorized_hosts >= eager_host_limit
 }
 
 /// The two names one ContentServerDirectory record contributes to a CDN request.
@@ -6373,10 +6441,6 @@ fn classify_secret(value: &str) -> String {
     format!("alnum={alnum} punct={punctuation} percent={percent} other={other}")
 }
 
-/// The user agent the pinned reference sends. It is used only by a diagnostic probe to decide
-/// whether the CDN's answer depends on this value; this client ships its own product token.
-const REFERENCE_USER_AGENT: &str = "SteamKit/3.4.0";
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ManifestReceipt {
     pub app_id: u32,
@@ -6627,7 +6691,7 @@ mod tests {
         for value in 0..STARTUP_CACHE_MAX_ENTRIES {
             entries.insert(value, value);
         }
-        StartupCache::prune_to_bound(&mut entries);
+        StartupCache::prune_to_bound(&mut entries, STARTUP_CACHE_MAX_ENTRIES);
         assert!(entries.is_empty());
     }
 
@@ -7021,9 +7085,9 @@ mod tests {
 
     #[test]
     fn rejected_token_hosts_do_not_consume_the_usable_host_budget() {
-        assert!(!eager_authorization_complete(0));
-        assert!(!eager_authorization_complete(1));
-        assert!(eager_authorization_complete(2));
+        assert!(!eager_authorization_complete(0, 2));
+        assert!(!eager_authorization_complete(1, 2));
+        assert!(eager_authorization_complete(2, 2));
     }
 
     #[test]

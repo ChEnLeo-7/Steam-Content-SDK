@@ -46,22 +46,138 @@ pub const MAX_PROCESS_IN_FLIGHT_ESTIMATED_BYTES: u64 = governor::MAX_IN_FLIGHT_E
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// How many attempts one chunk gets while its source reports a *transient* failure.
-///
-/// A generic source may report a dropped socket, timeout, or similar failure as [`DownloadError::Source`]
-/// before doing any failover of its own. Retrying here keeps one bad connection from failing a whole run. A CDN
-/// source that already walked its complete candidate set instead returns [`DownloadError::CandidateSetExhausted`]
-/// so the host, rather than this inner loop, owns the next full pass.
-const TRANSIENT_FETCH_ATTEMPTS: u32 = 3;
-const TRANSIENT_BACKOFF_BASE_MS: u64 = 100;
-const TRANSIENT_BACKOFF_MAX_MS: u64 = 1_000;
+/// Absolute ceiling for attempts of one chunk whose source reports a transient failure.
+pub const MAX_TRANSIENT_FETCH_ATTEMPTS: u32 = 8;
+/// Absolute ceiling for a configured transient retry delay.
+pub const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(60);
 const TRANSIENT_BACKOFF_POLL_MS: u64 = 25;
 
-fn transient_backoff_ms(chunk: &ManifestChunk, attempt: u32) -> u64 {
-    let exponent = attempt.saturating_sub(2).min(3);
-    let base = TRANSIENT_BACKOFF_BASE_MS
+/// A validated retry and exponential-backoff policy for transient chunk-source failures.
+///
+/// Attempts include the initial fetch. The default preserves the original three attempts and
+/// 100–1,000 ms backoff range. Construction enforces process safety maxima before a policy can enter
+/// [`DownloadConfig`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransientRetryPolicy {
+    attempts: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+}
+
+impl TransientRetryPolicy {
+    /// Validates a transient retry policy against the crate's fixed absolute maxima.
+    pub fn new(
+        attempts: u32,
+        base_delay: Duration,
+        max_delay: Duration,
+    ) -> Result<Self, RuntimePolicyError> {
+        if attempts == 0 {
+            return Err(RuntimePolicyError::InvalidRetryPolicy(
+                "attempt count must be non-zero",
+            ));
+        }
+        if attempts > MAX_TRANSIENT_FETCH_ATTEMPTS {
+            return Err(RuntimePolicyError::LimitExceeded {
+                resource: "transient fetch attempts",
+                requested: u64::from(attempts),
+                limit: u64::from(MAX_TRANSIENT_FETCH_ATTEMPTS),
+            });
+        }
+        let base_delay_ms = u64::try_from(base_delay.as_millis()).map_err(|_| {
+            RuntimePolicyError::LimitExceeded {
+                resource: "transient backoff",
+                requested: u64::MAX,
+                limit: MAX_TRANSIENT_BACKOFF.as_millis() as u64,
+            }
+        })?;
+        let max_delay_ms = u64::try_from(max_delay.as_millis()).map_err(|_| {
+            RuntimePolicyError::LimitExceeded {
+                resource: "transient backoff",
+                requested: u64::MAX,
+                limit: MAX_TRANSIENT_BACKOFF.as_millis() as u64,
+            }
+        })?;
+        if base_delay_ms == 0 || max_delay_ms == 0 || base_delay_ms > max_delay_ms {
+            return Err(RuntimePolicyError::InvalidRetryPolicy(
+                "backoff delays must be non-zero and base must not exceed maximum",
+            ));
+        }
+        let absolute_max_ms = MAX_TRANSIENT_BACKOFF.as_millis() as u64;
+        if max_delay_ms > absolute_max_ms {
+            return Err(RuntimePolicyError::LimitExceeded {
+                resource: "transient backoff",
+                requested: max_delay_ms,
+                limit: absolute_max_ms,
+            });
+        }
+        Ok(Self {
+            attempts,
+            base_delay_ms,
+            max_delay_ms,
+        })
+    }
+
+    /// Returns the total attempts, including the initial fetch.
+    pub const fn attempts(self) -> u32 {
+        self.attempts
+    }
+
+    /// Returns the first retry's base delay.
+    pub const fn base_delay(self) -> Duration {
+        Duration::from_millis(self.base_delay_ms)
+    }
+
+    /// Returns the maximum retry delay.
+    pub const fn max_delay(self) -> Duration {
+        Duration::from_millis(self.max_delay_ms)
+    }
+}
+
+impl Default for TransientRetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 1_000,
+        }
+    }
+}
+
+/// Validation or lifecycle failure from a runtime resource policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimePolicyError {
+    InvalidRetryPolicy(&'static str),
+    LimitExceeded {
+        resource: &'static str,
+        requested: u64,
+        limit: u64,
+    },
+}
+
+impl fmt::Display for RuntimePolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRetryPolicy(reason) => write!(formatter, "invalid retry policy: {reason}"),
+            Self::LimitExceeded {
+                resource,
+                requested,
+                limit,
+            } => write!(
+                formatter,
+                "{resource} value {requested} exceeds the absolute maximum {limit}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RuntimePolicyError {}
+
+fn transient_backoff_ms(policy: TransientRetryPolicy, chunk: &ManifestChunk, attempt: u32) -> u64 {
+    let exponent = attempt.saturating_sub(2).min(63);
+    let base = policy
+        .base_delay_ms
         .saturating_mul(1_u64 << exponent)
-        .min(TRANSIENT_BACKOFF_MAX_MS);
+        .min(policy.max_delay_ms);
     // Stable per-chunk jitter avoids synchronizing concurrent workers without requiring shared RNG state.
     let jitter_ceiling = (base / 4).max(1);
     let seed = chunk
@@ -72,7 +188,7 @@ fn transient_backoff_ms(chunk: &ManifestChunk, attempt: u32) -> u64 {
             value.rotate_left(5) ^ u64::from(*byte)
         });
     base.saturating_add(seed % jitter_ceiling)
-        .min(TRANSIENT_BACKOFF_MAX_MS)
+        .min(policy.max_delay_ms)
 }
 
 fn wait_for_retry(control: &TaskControl, delay_ms: u64) -> Result<(), DownloadError> {
@@ -630,6 +746,7 @@ impl DownloadTask {
 pub struct DownloadEngine<S, C = SystemClock> {
     storage: S,
     config: DownloadConfig,
+    retry_policy: TransientRetryPolicy,
     clock: C,
 }
 
@@ -639,6 +756,7 @@ impl<S> DownloadEngine<S, SystemClock> {
         Self {
             storage,
             config,
+            retry_policy: TransientRetryPolicy::default(),
             clock: SystemClock::default(),
         }
     }
@@ -650,8 +768,15 @@ impl<S, C> DownloadEngine<S, C> {
         Self {
             storage,
             config,
+            retry_policy: TransientRetryPolicy::default(),
             clock,
         }
+    }
+
+    /// Replaces the transient chunk retry policy without changing the legacy config shape.
+    pub fn with_retry_policy(mut self, retry_policy: TransientRetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
     }
 
     /// Returns the configured storage provider.
@@ -1024,7 +1149,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 match outcome {
                     Ok(fetched) => break fetched,
                     Err(error)
-                        if attempt < TRANSIENT_FETCH_ATTEMPTS
+                        if attempt < self.retry_policy.attempts()
                             && error.retry_disposition() == RetryDisposition::Retry =>
                     {
                         // A transient failure is the one class a fresh pass can change, and the retry is
@@ -1032,7 +1157,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                         // a cancellation is returned as it is: repeating it would only waste the link.
                         attempt += 1;
                         telemetry.retry_count = checked_add(telemetry.retry_count, 1)?;
-                        let delay_ms = transient_backoff_ms(chunk, attempt);
+                        let delay_ms = transient_backoff_ms(self.retry_policy, chunk, attempt);
                         task.events
                             .push(TaskEvent::RetryScheduled { attempt, delay_ms });
                         match wait_for_retry(control, delay_ms) {
@@ -4538,6 +4663,48 @@ mod tests {
     /// client has already walked its candidates by then, so one more pass from the engine is what a transient
     /// class is worth. The attempt is reported as retry traffic.
     #[test]
+    fn runtime_retry_policy_is_validated_and_controls_attempts() {
+        assert!(matches!(
+            TransientRetryPolicy::new(0, Duration::from_millis(1), Duration::from_millis(1)),
+            Err(RuntimePolicyError::InvalidRetryPolicy(_))
+        ));
+        assert!(matches!(
+            TransientRetryPolicy::new(
+                MAX_TRANSIENT_FETCH_ATTEMPTS + 1,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            ),
+            Err(RuntimePolicyError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            TransientRetryPolicy::new(2, Duration::from_millis(2), Duration::from_millis(1),),
+            Err(RuntimePolicyError::InvalidRetryPolicy(_))
+        ));
+
+        let root = root();
+        let storage = FileStorage::new(&root).unwrap();
+        let (manifest, source) = fixture();
+        let request = request(&root, manifest);
+        let failed_id = ChunkId::from_bytes([1; 20]);
+        let mut source = CdnTransientFailureSource {
+            source,
+            failure_id: failed_id,
+            remaining: 2,
+        };
+        let retry_policy =
+            TransientRetryPolicy::new(2, Duration::from_millis(1), Duration::from_millis(1))
+                .unwrap();
+        let error = DownloadEngine::new(storage, DownloadConfig::default())
+            .with_retry_policy(retry_policy)
+            .run(&request, &mut source, &TaskControl::default())
+            .unwrap_err();
+
+        assert!(matches!(error, DownloadError::Source(_)));
+        assert_eq!(source.remaining, 0, "the configured two attempts are used");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_transient_source_failure_is_retried_within_the_run() {
         let root = root();
         let storage = FileStorage::new(&root).unwrap();
@@ -4635,7 +4802,7 @@ mod tests {
         let mut source = CdnTransientFailureSource {
             source,
             failure_id: failed_id,
-            remaining: TRANSIENT_FETCH_ATTEMPTS,
+            remaining: TransientRetryPolicy::default().attempts(),
         };
         let engine = DownloadEngine::new(storage, DownloadConfig::default());
 

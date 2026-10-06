@@ -275,18 +275,33 @@ impl ContentEngineOptions {
     pub async fn with_account_session_from_bootstrap(
         self,
         bootstrap: SessionBootstrap,
+        config: AccountSessionConfig,
+    ) -> Result<Self, ContentError> {
+        self.with_account_session_from_bootstrap_with_policy(
+            bootstrap,
+            config,
+            crate::ContentOperationalPolicy::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_account_session_from_bootstrap_with_policy(
+        self,
+        bootstrap: SessionBootstrap,
         mut config: AccountSessionConfig,
+        operational_policy: crate::ContentOperationalPolicy,
     ) -> Result<Self, ContentError> {
         let prepared = bootstrap.prepare().await.map_err(bootstrap_error)?;
         if config.heartbeat_policy.is_none() {
             config.heartbeat_policy = prepared.heartbeat;
         }
-        self.with_account_session(
+        self.with_account_session_with_policy(
             prepared.channel,
             prepared.client_config,
             prepared.discovery,
             prepared.connect_policy,
             config,
+            operational_policy,
         )
     }
 }

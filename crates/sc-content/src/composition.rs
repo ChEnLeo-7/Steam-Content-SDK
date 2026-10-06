@@ -158,6 +158,26 @@ pub fn download_depot_observed<S: SharedChunkSource>(
     progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
     milestones: Option<&mut dyn FnMut(sc_download::DownloadMilestone)>,
 ) -> Result<DownloadResult, DownloadError> {
+    download_depot_observed_with_retry(
+        request,
+        source,
+        control,
+        events,
+        progress,
+        milestones,
+        sc_download::TransientRetryPolicy::default(),
+    )
+}
+
+pub(crate) fn download_depot_observed_with_retry<S: SharedChunkSource>(
+    request: DepotDownloadRequest,
+    source: &S,
+    control: &TaskControl,
+    events: Option<&EventBus<ContentEvent>>,
+    progress: Option<&mut dyn FnMut(ChunkId, TaskProgress)>,
+    milestones: Option<&mut dyn FnMut(sc_download::DownloadMilestone)>,
+    retry_policy: sc_download::TransientRetryPolicy,
+) -> Result<DownloadResult, DownloadError> {
     let storage = FileStorage::new(request.storage_root).map_err(DownloadError::Storage)?;
     let plan = DownloadPlan::new(request.manifest)?;
     let mut download = match request.decode_key {
@@ -168,7 +188,7 @@ pub fn download_depot_observed<S: SharedChunkSource>(
     for (path, hash) in request.expected_file_sha1 {
         download = download.with_file_sha1(path.as_str(), hash)?;
     }
-    let engine = DownloadEngine::new(storage, request.config);
+    let engine = DownloadEngine::new(storage, request.config).with_retry_policy(retry_policy);
     let result = if request.chunk_concurrency == 0 {
         // Zero asks for no prefetching at all, so the engine keeps its own serial order.
         let mut serial = SerialSharedSource { source };

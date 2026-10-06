@@ -21,7 +21,7 @@ use sc_download::{
 use sc_runtime::{CancellationToken, EngineOptions, EventBus};
 use sc_types::{ChunkId, ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState};
 
-use crate::composition::{download_depot_observed, DepotDownloadRequest};
+use crate::composition::{download_depot_observed_with_retry, DepotDownloadRequest};
 use crate::{
     AccountPasswordProvider, AccountSessionConfig, BoxFuture, CachedResolver, ContentEngine,
     ContentEngineOptions, ContentError, ContentId, ContentRangeStream, ContentResolutionError,
@@ -358,23 +358,49 @@ pub struct BuiltSessionContentEngine {
     pub has_resolution_plane: bool,
 }
 
-/// Builds the complete session/provider/data-plane graph inside the sole Rust composition root.
+/// Builds the complete session/provider/data-plane graph with the shipped operational defaults.
 pub async fn build_session_content_engine(
     config: SessionContentEngineConfig,
 ) -> Result<BuiltSessionContentEngine, ContentError> {
+    build_session_content_engine_with_policy(config, crate::ContentOperationalPolicy::default())
+        .await
+}
+
+/// Builds the same graph with caller-selected, validated Rust-only operational policy.
+pub async fn build_session_content_engine_with_policy(
+    config: SessionContentEngineConfig,
+    operational_policy: crate::ContentOperationalPolicy,
+) -> Result<BuiltSessionContentEngine, ContentError> {
+    operational_policy.validate().map_err(|error| {
+        ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
+    })?;
+    if config.session.is_none()
+        && config
+            .data_plane
+            .as_ref()
+            .is_some_and(|plane| !plane.storage_root.is_empty())
+    {
+        return Err(ContentError::Sdk(SdkError::new(
+            ErrorCode::AuthenticationRequired,
+            "a download storage root needs an account session",
+        )));
+    }
     let cdn_transport = config
         .data_plane
         .as_ref()
         .filter(|plane| !plane.storage_root.is_empty())
         .map(|plane| {
-            sc_cdn::HttpTransportContext::from_pem_bundle(&plane.trust_roots_pem)
-                .map(Arc::new)
-                .map_err(|_| {
-                    ContentError::Sdk(SdkError::new(
-                        ErrorCode::InvalidInput,
-                        "the trust bundle is not usable",
-                    ))
-                })
+            sc_cdn::HttpTransportContext::from_pem_bundle_with_pool_config(
+                &plane.trust_roots_pem,
+                operational_policy.transport_pool,
+            )
+            .map(Arc::new)
+            .map_err(|_| {
+                ContentError::Sdk(SdkError::new(
+                    ErrorCode::InvalidInput,
+                    "the trust bundle is not usable",
+                ))
+            })
         })
         .transpose()?;
     let mut options = ContentEngineOptions {
@@ -418,7 +444,7 @@ pub async fn build_session_content_engine(
     options = match mode {
         SessionEngineMode::Account => {
             options
-                .with_account_session_from_bootstrap(
+                .with_account_session_from_bootstrap_with_policy(
                     bootstrap,
                     AccountSessionConfig {
                         protocol_version,
@@ -427,6 +453,7 @@ pub async fn build_session_content_engine(
                         cell_id: None,
                         heartbeat_policy: None,
                     },
+                    operational_policy.clone(),
                 )
                 .await?
         }
@@ -460,6 +487,7 @@ pub async fn build_session_content_engine(
                 data_plane.trust_roots_pem,
                 data_plane.cdn_proxy,
                 transport,
+                &operational_policy,
             );
             let installed = composed.install_into(options);
             options = installed.0;
@@ -467,14 +495,17 @@ pub async fn build_session_content_engine(
         }
         Some(_) | None => None,
     };
+    let mut engine = ContentEngine::new(options)?;
+    engine.workshop_branch = operational_policy.workshop_branch.clone();
     Ok(BuiltSessionContentEngine {
-        engine: ContentEngine::new(options)?,
+        engine,
         plane,
         has_resolution_plane,
     })
 }
 
 /// Composes the download and range arms over one cached authenticated resolver.
+#[cfg(test)]
 pub(crate) fn compose_session_content_plane(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
@@ -499,28 +530,57 @@ fn compose_session_content_plane_with_transport(
     trust_roots_pem: Vec<u8>,
     proxy: Option<(String, u16)>,
     transport: Arc<sc_cdn::HttpTransportContext>,
+    policy: &crate::ContentOperationalPolicy,
 ) -> ComposedSessionContentPlane {
     let (download_sources, stream_sources) =
         CdnContentSourceFactory::session_plane_pair_with_transport(transport);
-    compose_session_content_plane_with_sources(
+    compose_session_content_plane_with_sources_and_policy(
         resolver,
         storage_root,
         trust_roots_pem,
         proxy,
         download_sources,
         stream_sources,
+        policy,
     )
 }
 
+#[cfg(test)]
 fn compose_session_content_plane_with_sources(
+    resolver: Arc<dyn ContentResolver>,
+    storage_root: impl Into<PathBuf>,
+    trust_roots_pem: Vec<u8>,
+    proxy: Option<(String, u16)>,
+    download_sources: CdnContentSourceFactory,
+    stream_sources: CdnContentSourceFactory,
+) -> ComposedSessionContentPlane {
+    compose_session_content_plane_with_sources_and_policy(
+        resolver,
+        storage_root,
+        trust_roots_pem,
+        proxy,
+        download_sources,
+        stream_sources,
+        &crate::ContentOperationalPolicy::default(),
+    )
+}
+
+fn compose_session_content_plane_with_sources_and_policy(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
     proxy: Option<(String, u16)>,
     mut download_sources: CdnContentSourceFactory,
     mut stream_sources: CdnContentSourceFactory,
+    policy: &crate::ContentOperationalPolicy,
 ) -> ComposedSessionContentPlane {
-    let resolver_cache = Arc::new(CachedResolver::new(resolver));
+    let resolver_cache = Arc::new(CachedResolver::with_limits(
+        resolver,
+        policy.resolution_cache_ttl,
+        policy.resolution_cache_capacity,
+    ));
+    download_sources.chunk_timeouts = Some(policy.chunk_network_timeouts);
+    stream_sources.chunk_timeouts = Some(policy.stream_network_timeouts);
     let resolver: Arc<dyn ContentResolver> = resolver_cache.clone();
     if let Some((host, port)) = proxy {
         download_sources = download_sources.with_proxy(host.clone(), port);
@@ -532,7 +592,12 @@ fn compose_session_content_plane_with_sources(
         Arc::new(download_sources),
         Arc::new(DepotDirectoryLayout::new(storage_root)),
         trust_roots_pem.clone(),
-    );
+    )
+    .with_config(sc_download::DownloadConfig {
+        budgets: policy.download_budgets,
+        ..sc_download::DownloadConfig::default()
+    })
+    .with_retry_policy(policy.download_retry);
     ComposedSessionContentPlane {
         download_provider: Arc::new(provider),
         plane: Arc::new(SessionContentPlane {
@@ -552,6 +617,7 @@ pub struct SessionDownloadProvider {
     layout: Arc<dyn DownloadLayout>,
     trust_roots_pem: Arc<Vec<u8>>,
     config: DownloadConfig,
+    retry_policy: sc_download::TransientRetryPolicy,
     active: Arc<Mutex<ActiveDownloads>>,
 }
 
@@ -612,6 +678,7 @@ impl SessionDownloadProvider {
             layout,
             trust_roots_pem: Arc::new(trust_roots_pem.into()),
             config: DownloadConfig::default(),
+            retry_policy: sc_download::TransientRetryPolicy::default(),
             active: Arc::new(Mutex::new(ActiveDownloads::default())),
         }
     }
@@ -619,6 +686,11 @@ impl SessionDownloadProvider {
     /// Replaces the engine's stage budgets and decode limits.
     pub fn with_config(mut self, config: DownloadConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_retry_policy(mut self, retry_policy: sc_download::TransientRetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -932,6 +1004,7 @@ impl DownloadProvider for SessionDownloadProvider {
                 let run_control = control.clone();
                 let run_timing = timing_observer.clone();
                 let run_lease = Arc::clone(&lease);
+                let retry_policy = self.retry_policy;
                 let run = tokio::task::spawn_blocking(move || {
                     // The lease lives with the synchronous writer, not with the async join future. Dropping or
                     // aborting a `DownloadTask` detaches `spawn_blocking` work rather than stopping its thread; if
@@ -966,13 +1039,14 @@ impl DownloadProvider for SessionDownloadProvider {
                         };
                         milestone_timing(stage);
                     };
-                    download_depot_observed(
+                    download_depot_observed_with_retry(
                         depot_request,
                         &source,
                         &run_control,
                         None,
                         Some(&mut progress),
                         Some(&mut milestones),
+                        retry_policy,
                     )
                 })
                 .await;
@@ -1090,6 +1164,7 @@ pub struct CdnContentSourceFactory {
     /// needs the decoding one. Handing a stream the encoded source made its first read fail the length check -
     /// the device reading `the range stream could not serve that read`.
     decoding: bool,
+    chunk_timeouts: Option<sc_cdn::TimeoutPolicy>,
 }
 
 impl CdnContentSourceFactory {
@@ -1109,6 +1184,7 @@ impl CdnContentSourceFactory {
             transport,
             proxy: None,
             decoding,
+            chunk_timeouts: None,
         }
     }
 
@@ -1201,8 +1277,8 @@ impl CdnContentSourceFactory {
     }
 
     fn client_config(&self, cancellation: sc_cdn::HttpCancellation) -> sc_cdn::CdnConfig {
-        let mut timeouts = sc_cdn::TimeoutPolicy::default();
-        if !self.decoding {
+        let mut timeouts = self.chunk_timeouts.unwrap_or_default();
+        if self.chunk_timeouts.is_none() && !self.decoding {
             timeouts.no_progress = std::time::Duration::from_secs(8);
         }
         sc_cdn::CdnConfig {
@@ -2548,6 +2624,35 @@ mod tests {
         assert!(!failure.retry.is_automatic());
         assert_eq!(invalidations.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn engine_builder_rejects_an_invalid_operational_policy_before_work() {
+        let password: Arc<dyn AccountPasswordProvider> =
+            Arc::new(crate::InMemoryAccountPasswordProvider::new(
+                sc_session::SecretText::new("unused".to_owned()),
+            ));
+        let result = build_session_content_engine_with_policy(
+            SessionContentEngineConfig {
+                event_capacity: 8,
+                session: None,
+                account_password_provider: password,
+                machine_id: None,
+                data_plane: None,
+            },
+            crate::ContentOperationalPolicy {
+                workshop_branch: "../unsafe".to_owned(),
+                ..crate::ContentOperationalPolicy::default()
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ContentError::Sdk(SdkError {
+                code: ErrorCode::InvalidInput,
+                ..
+            }))
+        ));
     }
 
     #[tokio::test]
