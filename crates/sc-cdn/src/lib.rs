@@ -3036,10 +3036,12 @@ mod tests {
 
     #[test]
     fn an_explicit_proxy_requires_the_any_address_policy() {
-        let mut public_proxy = CdnConfig::default();
-        public_proxy.proxy = ProxyPolicy::Http {
-            host: "proxy.example".to_owned(),
-            port: 8080,
+        let public_proxy = CdnConfig {
+            proxy: ProxyPolicy::Http {
+                host: "proxy.example".to_owned(),
+                port: 8080,
+            },
+            ..CdnConfig::default()
         };
         assert!(matches!(
             CdnClient::new(
@@ -3054,11 +3056,13 @@ mod tests {
             ))
         ));
 
-        let mut trusted_proxy = CdnConfig::default();
-        trusted_proxy.address_policy = AddressPolicy::Any;
-        trusted_proxy.proxy = ProxyPolicy::Http {
-            host: "proxy.example".to_owned(),
-            port: 8080,
+        let trusted_proxy = CdnConfig {
+            address_policy: AddressPolicy::Any,
+            proxy: ProxyPolicy::Http {
+                host: "proxy.example".to_owned(),
+                port: 8080,
+            },
+            ..CdnConfig::default()
         };
         let mut client = CdnClient::new(
             FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]),

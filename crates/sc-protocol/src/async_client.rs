@@ -1288,6 +1288,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         &mut self,
         protocol_version: u32,
     ) -> Result<(), AsyncCmClientError> {
+        self.reset_connection_session();
         // Steam's anonymous client logon carries the anonymous SteamID in the common protobuf
         // header. The channel-encryption protocol version is separate from this client version.
         let message =
@@ -1800,6 +1801,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         machine_id: Option<Vec<u8>>,
         protocol_version: u32,
     ) -> Result<AnonymousLogonResult, AsyncCmClientError> {
+        self.reset_connection_session();
         let request = TypedMessage::ClientLogon(super::ProtoClientLogon {
             account_name: Some(account_name.to_owned()),
             cell_id,

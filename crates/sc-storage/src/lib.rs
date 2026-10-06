@@ -216,6 +216,11 @@ impl FileStorage {
             Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&staging)?,
             Err(error) => return Err(StorageError::Io(error)),
         }
+        // Creation can race with replacement of any pathname component, so validate the completed
+        // tree rather than relying only on the pre-creation check.
+        reject_symlink_components(&staging)?;
+        validate_private_directory(&root)?;
+        validate_private_directory(&staging)?;
         Ok(Self { root, staging })
     }
 
@@ -234,6 +239,11 @@ impl FileStorage {
                 Err(StorageError::UnsafePath)
             }
             Ok(_) => {
+                self.revalidate_parent(&path)?;
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                    return Err(StorageError::UnsafePath);
+                }
                 fs::remove_file(path)?;
                 Ok(())
             }
@@ -243,6 +253,8 @@ impl FileStorage {
     }
 
     fn checked_path(&self, path: &RelativePath) -> Result<PathBuf, StorageError> {
+        reject_symlink_components(&self.root)?;
+        validate_private_directory(&self.root)?;
         let relative = Path::new(path.as_str());
         if relative.components().any(|component| {
             matches!(
@@ -262,6 +274,9 @@ impl FileStorage {
     }
 
     fn checked_staging_path(&self, path: &RelativePath) -> Result<PathBuf, StorageError> {
+        reject_symlink_components(&self.staging)?;
+        validate_private_directory(&self.root)?;
+        validate_private_directory(&self.staging)?;
         let relative = Path::new(path.as_str());
         if relative.components().any(|component| {
             matches!(
@@ -285,14 +300,20 @@ impl FileStorage {
 
     fn ensure_parent(&self, path: &Path) -> Result<(), StorageError> {
         if let Some(parent) = path.parent() {
-            if parent
-                .ancestors()
-                .take_while(|candidate| candidate.starts_with(&self.root))
-                .any(|candidate| candidate.is_symlink())
-            {
-                return Err(StorageError::UnsafePath);
-            }
+            reject_symlink_components(parent)?;
             fs::create_dir_all(parent)?;
+            // `create_dir_all` operates by pathname. Recheck all components after creation so a
+            // symlink installed during creation cannot be accepted as an application-private tree.
+            reject_symlink_components(parent)?;
+        }
+        Ok(())
+    }
+
+    fn revalidate_parent(&self, path: &Path) -> Result<(), StorageError> {
+        let parent = path.parent().ok_or(StorageError::UnsafePath)?;
+        reject_symlink_components(parent)?;
+        if !parent.starts_with(&self.root) {
+            return Err(StorageError::UnsafePath);
         }
         Ok(())
     }
@@ -580,6 +601,11 @@ impl ContentCache {
                 }
                 Err(error) => return Err(StorageError::Io(error)),
             }
+            self.storage.revalidate_parent(&path)?;
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(StorageError::UnsafePath);
+            }
             fs::remove_file(&path)?;
             report.removed_files = report.removed_files.saturating_add(1);
             report.removed_bytes = report.removed_bytes.saturating_add(entry.bytes);
@@ -826,35 +852,29 @@ impl StorageProvider for FileStorage {
 
     fn open_source(&self, path: &RelativePath) -> Result<Self::Source, StorageError> {
         let path = self.checked_path(path)?;
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-            return Err(StorageError::UnsafePath);
-        }
-        Ok(FileSource {
-            file: File::open(path)?,
-        })
+        let path_metadata = safe_regular_file_metadata(&path, false)?;
+        let file = File::open(&path)?;
+        validate_opened_file(&path_metadata, &file.metadata()?, false)?;
+        Ok(FileSource { file })
     }
 
     fn open_staging(&self, path: &RelativePath, length: u64) -> Result<Self::Sink, StorageError> {
         let path = self.checked_staging_path(path)?;
         self.ensure_parent(&path)?;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(StorageError::UnsafePath)
+        let file = match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                validate_regular_file_metadata(&metadata, true)?;
+                OpenOptions::new().read(true).write(true).open(&path)?
             }
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                return Err(StorageError::UnsafePath)
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)?,
             Err(error) => return Err(StorageError::Io(error)),
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        };
+        let path_metadata = safe_regular_file_metadata(&path, true)?;
+        validate_opened_file(&path_metadata, &file.metadata()?, true)?;
         file.set_len(length)?;
         Ok(FileSink { file, length })
     }
@@ -865,24 +885,29 @@ impl StorageProvider for FileStorage {
         destination: &RelativePath,
     ) -> Result<(), StorageError> {
         let source = self.checked_staging_path(staging)?;
-        if !source.exists() || !fs::symlink_metadata(&source)?.file_type().is_file() {
-            return Err(StorageError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "staging file does not exist",
-            )));
+        match fs::symlink_metadata(&source) {
+            Ok(metadata) => validate_regular_file_metadata(&metadata, true)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "staging file does not exist",
+                )))
+            }
+            Err(error) => return Err(StorageError::Io(error)),
         }
         let destination = self.checked_path(destination)?;
         self.ensure_parent(&destination)?;
         let destination_exists = match fs::symlink_metadata(&destination) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
-            {
-                return Err(StorageError::UnsafePath)
+            Ok(metadata) => {
+                validate_regular_file_metadata(&metadata, false)?;
+                true
             }
-            Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(StorageError::Io(error)),
         };
+        self.revalidate_parent(&source)?;
+        self.revalidate_parent(&destination)?;
+        validate_regular_file_metadata(&fs::symlink_metadata(&source)?, true)?;
         replace_file(&source, &destination, destination_exists)?;
         sync_directory_chain(destination.parent(), &self.root)?;
         Ok(())
@@ -895,20 +920,26 @@ impl StorageProvider for FileStorage {
 
     fn remove(&self, path: &RelativePath) -> Result<(), StorageError> {
         let path = self.checked_staging_path(path)?;
-        if path.exists() {
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                return Err(StorageError::UnsafePath);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                validate_regular_file_metadata(&metadata, true)?;
+                self.revalidate_parent(&path)?;
+                validate_regular_file_metadata(&fs::symlink_metadata(&path)?, true)?;
+                fs::remove_file(path)?;
+                Ok(())
             }
-            fs::remove_file(path)?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
         }
-        Ok(())
     }
 
     fn cleanup_staging(
         &self,
         policy: StagingCleanupPolicy,
     ) -> Result<StagingCleanupReport, StorageError> {
+        reject_symlink_components(&self.staging)?;
+        validate_private_directory(&self.root)?;
+        validate_private_directory(&self.staging)?;
         clean_tree(&self.staging, policy)
     }
 }
@@ -934,6 +965,11 @@ fn clean_tree(
                 .removed_bytes
                 .checked_add(child.removed_bytes)
                 .ok_or(StorageError::ArithmeticOverflow)?;
+            reject_symlink_components(path.parent().unwrap_or_else(|| Path::new("")))?;
+            let current = fs::symlink_metadata(&path)?;
+            if current.file_type().is_symlink() || !current.file_type().is_dir() {
+                return Err(StorageError::UnsafePath);
+            }
             match fs::remove_dir(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
@@ -941,6 +977,8 @@ fn clean_tree(
             }
         } else if metadata.file_type().is_file() && metadata.modified()? <= policy.modified_before {
             let length = metadata.len();
+            reject_symlink_components(path.parent().unwrap_or_else(|| Path::new("")))?;
+            validate_regular_file_metadata(&fs::symlink_metadata(&path)?, true)?;
             fs::remove_file(path)?;
             report.removed_files = report
                 .removed_files
@@ -1175,13 +1213,23 @@ impl CheckpointJournal {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
+                reject_symlink_components(parent)?;
             }
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let mut file = match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                validate_regular_file_metadata(&metadata, true)?;
+                OpenOptions::new().read(true).append(true).open(path)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .append(true)
+                .open(path)?,
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let path_metadata = safe_regular_file_metadata(path, true)?;
+        validate_opened_file(&path_metadata, &file.metadata()?, true)?;
         let (records, good_offset, truncated) = replay(&mut file, app_id, depot_id, manifest_id)?;
         let mut discarded_tail_bytes = 0_u64;
         if truncated {
@@ -1192,7 +1240,10 @@ impl CheckpointJournal {
             // The truncation therefore goes through a second handle opened for writing; the append handle
             // stays valid and its next append lands at the new end.
             {
+                reject_symlink_components(path)?;
+                let metadata = safe_regular_file_metadata(path, true)?;
                 let truncate = OpenOptions::new().write(true).open(path)?;
+                validate_opened_file(&metadata, &truncate.metadata()?, true)?;
                 truncate.set_len(good_offset)?;
             }
             file.sync_all()?;
@@ -1236,6 +1287,10 @@ impl CheckpointJournal {
             if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(StorageError::UnsafePath);
             }
+        }
+        reject_symlink_components(path.parent().unwrap_or_else(|| Path::new("")))?;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            validate_regular_file_metadata(&metadata, true)?;
         }
         match fs::remove_file(path) {
             Ok(()) => sync_directory(path.parent()),
@@ -1304,6 +1359,94 @@ fn replay(
         records.push(record);
         good_offset = file.stream_position().map_err(StorageError::Io)?;
     }
+}
+
+#[cfg(unix)]
+fn validate_private_directory(path: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_dir()
+        || metadata.permissions().mode() & 0o022 != 0
+    {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_directory(path: &Path) -> Result<(), StorageError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
+fn safe_regular_file_metadata(
+    path: &Path,
+    reject_multiple_links: bool,
+) -> Result<fs::Metadata, StorageError> {
+    let metadata = fs::symlink_metadata(path)?;
+    validate_regular_file_metadata(&metadata, reject_multiple_links)?;
+    Ok(metadata)
+}
+
+fn validate_regular_file_metadata(
+    metadata: &fs::Metadata,
+    reject_multiple_links: bool,
+) -> Result<(), StorageError> {
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(StorageError::UnsafePath);
+    }
+    validate_link_count(metadata, reject_multiple_links)
+}
+
+#[cfg(unix)]
+fn validate_link_count(
+    metadata: &fs::Metadata,
+    reject_multiple_links: bool,
+) -> Result<(), StorageError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if reject_multiple_links && metadata.nlink() != 1 {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_link_count(
+    _metadata: &fs::Metadata,
+    _reject_multiple_links: bool,
+) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_opened_file(
+    path_metadata: &fs::Metadata,
+    opened_metadata: &fs::Metadata,
+    reject_multiple_links: bool,
+) -> Result<(), StorageError> {
+    use std::os::unix::fs::MetadataExt;
+
+    validate_regular_file_metadata(opened_metadata, reject_multiple_links)?;
+    if path_metadata.dev() != opened_metadata.dev() || path_metadata.ino() != opened_metadata.ino()
+    {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_opened_file(
+    _path_metadata: &fs::Metadata,
+    opened_metadata: &fs::Metadata,
+    reject_multiple_links: bool,
+) -> Result<(), StorageError> {
+    validate_regular_file_metadata(opened_metadata, reject_multiple_links)
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), StorageError> {
@@ -1688,6 +1831,77 @@ mod tests {
         sink.sync().unwrap();
         drop(sink);
         storage.publish(&staging, &destination).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_storage_rejects_a_group_or_other_writable_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert!(matches!(
+            FileStorage::new(&root),
+            Err(StorageError::UnsafePath)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_a_hardlinked_regular_file() {
+        let root = temp_root();
+        let storage = FileStorage::new(&root).unwrap();
+        let staging = RelativePath::new("linked.part").unwrap();
+        let original = root.join(".sc-staging/linked.part");
+        fs::write(&original, b"data").unwrap();
+        fs::hard_link(&original, root.join("outside-link")).unwrap();
+
+        assert!(matches!(
+            storage.open_staging(&staging, 4),
+            Err(StorageError::UnsafePath)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_rejects_a_hardlinked_journal() {
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("linked.journal");
+        fs::write(&path, []).unwrap();
+        fs::hard_link(&path, root.join("outside-link")).unwrap();
+
+        assert!(matches!(
+            CheckpointJournal::open(&path, AppId::new(1), DepotId::new(2), ManifestId::new(3)),
+            Err(StorageError::UnsafePath)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_a_directory_swapped_to_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root();
+        let outside = temp_root();
+        let storage = FileStorage::new(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::remove_dir(root.join(".sc-staging")).unwrap();
+        symlink(&outside, root.join(".sc-staging")).unwrap();
+
+        let staging = RelativePath::new("escaped.part").unwrap();
+        assert!(matches!(
+            storage.open_staging(&staging, 4),
+            Err(StorageError::UnsafePath)
+        ));
+        assert!(!outside.join("escaped.part").exists());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]

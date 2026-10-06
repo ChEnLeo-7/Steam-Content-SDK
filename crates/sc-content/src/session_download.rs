@@ -279,12 +279,14 @@ impl SessionContentPlane {
         content: ContentId,
     ) -> Result<Vec<ManifestFileSummary>, ContentError> {
         self.ensure_open()?;
-        crate::list_manifest_files(
+        let files = crate::list_manifest_files(
             self.resolver.as_ref(),
             content,
             self.trust_roots_pem.as_slice(),
         )
-        .await
+        .await?;
+        self.ensure_open()?;
+        Ok(files)
     }
 
     /// Opens one cancellable range stream without exposing resolver, source, or trust composition.
@@ -297,7 +299,15 @@ impl SessionContentPlane {
         cancellation: ContentStreamCancellation,
     ) -> Result<ContentRangeStream, ContentError> {
         self.ensure_open()?;
-        crate::session_stream::open_cancellable_content_range_stream(
+        if let Some(lifecycle) = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            lifecycle.register_stream(cancellation.clone())?;
+        }
+        let stream = crate::session_stream::open_cancellable_content_range_stream(
             self.resolver.as_ref(),
             self.stream_sources.as_ref(),
             content,
@@ -309,7 +319,9 @@ impl SessionContentPlane {
                 cancellation,
             },
         )
-        .await
+        .await?;
+        self.ensure_open()?;
+        Ok(stream)
     }
 }
 

@@ -2228,6 +2228,7 @@ impl PlayerClient {
 pub(crate) struct ControlPlaneLifecycle {
     closing: AtomicBool,
     provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
+    stream_cancellations: std::sync::Mutex<Vec<ContentStreamCancellation>>,
 }
 
 impl ControlPlaneLifecycle {
@@ -2240,7 +2241,29 @@ impl ControlPlaneLifecycle {
     }
 
     fn begin_close(&self) -> bool {
-        !self.closing.swap(true, Ordering::AcqRel)
+        let first = !self.closing.swap(true, Ordering::AcqRel);
+        if first {
+            if let Ok(mut cancellations) = self.stream_cancellations.lock() {
+                for cancellation in cancellations.drain(..) {
+                    cancellation.cancel();
+                }
+            }
+        }
+        first
+    }
+
+    pub(crate) fn register_stream(
+        &self,
+        cancellation: ContentStreamCancellation,
+    ) -> Result<(), ContentError> {
+        self.ensure_open()?;
+        let mut cancellations = self
+            .stream_cancellations
+            .lock()
+            .map_err(|_| ContentError::Closed)?;
+        self.ensure_open()?;
+        cancellations.push(cancellation);
+        Ok(())
     }
 
     fn close_provider(&self) {
@@ -2360,6 +2383,7 @@ impl ContentEngine {
             lifecycle: Arc::new(ControlPlaneLifecycle {
                 closing: AtomicBool::new(false),
                 provider_close_hook: options.provider_close_hook,
+                stream_cancellations: std::sync::Mutex::new(Vec::new()),
             }),
             owners: Arc::new(()),
             event_capacity,

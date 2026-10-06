@@ -837,6 +837,11 @@ impl Engine {
 
     /// Starts the engine.  Calling start while already running is idempotent.
     pub fn start(&self) -> Result<(), SdkError> {
+        let _lifecycle = self
+            .inner
+            .lifecycle_gate
+            .lock()
+            .map_err(|_| internal_error("engine lifecycle gate is poisoned"))?;
         loop {
             let state = self.state();
             match state {
