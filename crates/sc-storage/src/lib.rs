@@ -1362,13 +1362,40 @@ fn replay(
 }
 
 #[cfg(unix)]
+fn private_directory_identity_is_safe(
+    mode: u32,
+    owner_uid: u32,
+    owner_gid: u32,
+    process_uid: u32,
+    process_gid: u32,
+    allow_owned_group_write: bool,
+) -> bool {
+    owner_uid == process_uid
+        && owner_gid == process_gid
+        && mode & 0o002 == 0
+        && (allow_owned_group_write || mode & 0o020 == 0)
+}
+
+#[cfg(unix)]
 fn validate_private_directory(path: &Path) -> Result<(), StorageError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = fs::symlink_metadata(path)?;
+    // Android's application sandbox commonly creates filesDir as 0770/0771. The group is the same
+    // isolated app identity and SELinux domain, so group write is not a second principal there. Other Unix
+    // hosts retain the stricter owner-only rule. Both paths still reject another owner/group and other-write.
+    let process_uid = unsafe { libc::geteuid() };
+    let process_gid = unsafe { libc::getegid() };
     if metadata.file_type().is_symlink()
         || !metadata.file_type().is_dir()
-        || metadata.permissions().mode() & 0o022 != 0
+        || !private_directory_identity_is_safe(
+            metadata.permissions().mode(),
+            metadata.uid(),
+            metadata.gid(),
+            process_uid,
+            process_gid,
+            cfg!(target_os = "android"),
+        )
     {
         return Err(StorageError::UnsafePath);
     }
@@ -1831,6 +1858,26 @@ mod tests {
         sink.sync().unwrap();
         drop(sink);
         storage.publish(&staging, &destination).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_private_directory_policy_allows_only_the_apps_own_group() {
+        assert!(private_directory_identity_is_safe(
+            0o771, 10_123, 10_123, 10_123, 10_123, true,
+        ));
+        assert!(!private_directory_identity_is_safe(
+            0o771, 10_124, 10_123, 10_123, 10_123, true,
+        ));
+        assert!(!private_directory_identity_is_safe(
+            0o771, 10_123, 10_124, 10_123, 10_123, true,
+        ));
+        assert!(!private_directory_identity_is_safe(
+            0o777, 10_123, 10_123, 10_123, 10_123, true,
+        ));
+        assert!(!private_directory_identity_is_safe(
+            0o770, 10_123, 10_123, 10_123, 10_123, false,
+        ));
     }
 
     #[cfg(unix)]
