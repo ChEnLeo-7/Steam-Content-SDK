@@ -638,6 +638,18 @@ pub(crate) struct TaskEntry {
     pub(crate) download: Option<Mutex<download::DownloadState>>,
 }
 
+impl TaskEntry {
+    fn cancel_and_close(&self) {
+        if let Some(download) = &self.download {
+            if let Ok(download) = download.lock() {
+                download.cancel();
+            }
+        }
+        self.handle.cancel();
+        self.handle.close();
+    }
+}
+
 /// What one stream serves: an in-memory buffer, or a depot-backed range stream over one manifest file.
 enum StreamBody {
     Preview { bytes: Vec<u8> },
@@ -868,7 +880,14 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
     }
     let task_status = match lock(tasks(), "task") {
         Ok(mut registry) => {
-            registry.retain(|_, task| task.owner != owner);
+            registry.retain(|_, task| {
+                if task.owner == owner {
+                    task.cancel_and_close();
+                    false
+                } else {
+                    true
+                }
+            });
             ScStatus::Ok
         }
         Err(status) => status,
@@ -1388,16 +1407,7 @@ pub unsafe extern "C" fn sc_task_cancel(task: u64) -> ScStatus {
     catch_abi(|| match lock(tasks(), "task") {
         Ok(registry) => match registry.get(&task) {
             Some(entry) => {
-                entry.handle.cancel();
-                // The runtime handle belongs to the run that existed when the token was created. A resume
-                // starts a new run against the same token, so cancelling only that handle left a resumed run
-                // fetching after the host had cancelled it, and the host was still shown a completed task.
-                // The control is shared with every run of this task, so it is what reaches the live one.
-                if let Some(state) = entry.download.as_ref() {
-                    if let Ok(state) = state.lock() {
-                        state.cancel();
-                    }
-                }
+                entry.cancel_and_close();
                 ScStatus::Ok
             }
             None => invalid_handle("task"),
@@ -1521,7 +1531,7 @@ pub unsafe extern "C" fn sc_task_release(task: u64) -> ScStatus {
     catch_abi(|| match lock(tasks(), "task") {
         Ok(mut registry) => match registry.remove(&task) {
             Some(entry) => {
-                entry.handle.close();
+                entry.cancel_and_close();
                 ScStatus::Ok
             }
             None => invalid_handle("task"),
@@ -2950,6 +2960,85 @@ mod tests {
         assert_eq!(status, ScStatus::Ok);
         buffer.truncate(length);
         String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    #[test]
+    fn engine_settings_reject_oversized_text_before_reading_caller_memory() {
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const();
+        let mut engine = 0_u64;
+
+        for settings in [
+            ScEngineSettings {
+                struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+                storage_root: dangling,
+                storage_root_length: MAX_STORAGE_ROOT_BYTES + 1,
+                ..zeroed_settings()
+            },
+            ScEngineSettings {
+                struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+                cdn_proxy: dangling,
+                cdn_proxy_length: MAX_SETTINGS_TEXT_BYTES + 1,
+                ..zeroed_settings()
+            },
+            ScEngineSettings {
+                struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+                cm_proxy: dangling,
+                cm_proxy_length: MAX_SETTINGS_TEXT_BYTES + 1,
+                ..zeroed_settings()
+            },
+            ScEngineSettings {
+                struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+                cm_proxy_authorization: dangling,
+                cm_proxy_authorization_length: MAX_PROXY_AUTHORIZATION_BYTES + 1,
+                ..zeroed_settings()
+            },
+        ] {
+            assert_eq!(
+                unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+                ScStatus::InvalidArgument
+            );
+            assert_eq!(engine, 0);
+        }
+    }
+
+    #[test]
+    fn engine_settings_bound_candidate_bytes_count_and_line_length() {
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const();
+        let mut engine = 0_u64;
+        let oversized_total = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            cm_candidates: dangling,
+            cm_candidates_length: MAX_CM_CANDIDATE_TOTAL_BYTES + 1,
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&oversized_total, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+
+        let oversized_line = format!("{}:443", "x".repeat(MAX_CM_CANDIDATE_LINE_BYTES));
+        let settings = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            cm_candidates: oversized_line.as_ptr(),
+            cm_candidates_length: oversized_line.len(),
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::InvalidArgument
+        );
+
+        let too_many = "a:1\n".repeat(MAX_CM_CANDIDATE_COUNT + 1);
+        let settings = ScEngineSettings {
+            struct_size: SETTINGS_SIZE_THROUGH_DEVICE_SEED,
+            cm_candidates: too_many.as_ptr(),
+            cm_candidates_length: too_many.len(),
+            ..zeroed_settings()
+        };
+        assert_eq!(
+            unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
+            ScStatus::InvalidArgument
+        );
     }
 
     #[test]

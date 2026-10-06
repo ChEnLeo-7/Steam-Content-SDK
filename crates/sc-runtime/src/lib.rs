@@ -801,6 +801,7 @@ impl Default for EngineOptions {
 }
 
 struct EngineInner {
+    lifecycle_gate: Mutex<()>,
     state: AtomicU8,
     next_task_id: AtomicU64,
     next_stream_id: AtomicU64,
@@ -819,6 +820,7 @@ impl Engine {
     pub fn new(options: EngineOptions) -> Result<Self, SdkError> {
         Ok(Self {
             inner: Arc::new(EngineInner {
+                lifecycle_gate: Mutex::new(()),
                 state: AtomicU8::new(EngineState::Created.as_u8()),
                 next_task_id: AtomicU64::new(1),
                 next_stream_id: AtomicU64::new(1),
@@ -861,23 +863,17 @@ impl Engine {
     /// producers, and each group closes in ascending creation order. New tasks and streams are
     /// rejected as soon as the engine leaves `Running`.
     pub fn close(&self) -> Result<(), SdkError> {
-        loop {
-            let state = self.state();
-            match state {
-                EngineState::Closed => return Ok(()),
-                EngineState::Closing => return Ok(()),
-                EngineState::Created | EngineState::Running => {
-                    match self.inner.state.compare_exchange(
-                        state.as_u8(),
-                        EngineState::Closing.as_u8(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(_) => continue,
-                    }
-                }
-            }
+        let _lifecycle = self
+            .inner
+            .lifecycle_gate
+            .lock()
+            .map_err(|_| internal_error("engine lifecycle gate is poisoned"))?;
+        match self.state() {
+            EngineState::Closed => return Ok(()),
+            EngineState::Created | EngineState::Running | EngineState::Closing => self
+                .inner
+                .state
+                .store(EngineState::Closing.as_u8(), Ordering::Release),
         }
 
         let mut handles = self
@@ -917,6 +913,11 @@ impl Engine {
 
     /// Allocates a child task handle.  Tasks can only be created after start.
     pub fn create_task(&self) -> Result<TaskHandle, SdkError> {
+        let _lifecycle = self
+            .inner
+            .lifecycle_gate
+            .lock()
+            .map_err(|_| internal_error("engine lifecycle gate is poisoned"))?;
         self.ensure_running()?;
         let task_id = TaskId::new(next_id(&self.inner.next_task_id)?);
         let state = Arc::new(HandleState {
@@ -927,12 +928,25 @@ impl Engine {
             events: self.inner.events.clone(),
         });
         self.register_child(&state)?;
-        publish_runtime(&self.inner.events, RuntimeEvent::TaskCreated { task_id })?;
+        if let Err(error) =
+            publish_runtime(&self.inner.events, RuntimeEvent::TaskCreated { task_id })
+        {
+            if let Ok(mut children) = self.inner.children.lock() {
+                children.remove(&state.kind);
+            }
+            state.close();
+            return Err(error);
+        }
         Ok(TaskHandle { state, task_id })
     }
 
     /// Allocates a child stream handle.  Streams can only be opened after start.
     pub fn create_stream(&self) -> Result<StreamHandle, SdkError> {
+        let _lifecycle = self
+            .inner
+            .lifecycle_gate
+            .lock()
+            .map_err(|_| internal_error("engine lifecycle gate is poisoned"))?;
         self.ensure_running()?;
         let stream_id = StreamId::new(next_id(&self.inner.next_stream_id)?);
         let state = Arc::new(HandleState {
@@ -943,10 +957,16 @@ impl Engine {
             events: self.inner.events.clone(),
         });
         self.register_child(&state)?;
-        publish_runtime(
+        if let Err(error) = publish_runtime(
             &self.inner.events,
             RuntimeEvent::StreamCreated { stream_id },
-        )?;
+        ) {
+            if let Ok(mut children) = self.inner.children.lock() {
+                children.remove(&state.kind);
+            }
+            state.close();
+            return Err(error);
+        }
         Ok(StreamHandle { state, stream_id })
     }
 

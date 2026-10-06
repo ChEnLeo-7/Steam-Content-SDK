@@ -245,10 +245,26 @@ pub struct SessionContentPlane {
     resolver: Arc<dyn ContentResolver>,
     stream_sources: Arc<dyn ContentChunkSourceFactory>,
     transport: Option<Arc<sc_cdn::HttpTransportContext>>,
+    lifecycle: std::sync::RwLock<Option<Arc<crate::ControlPlaneLifecycle>>>,
     trust_roots_pem: Vec<u8>,
 }
 
 impl SessionContentPlane {
+    fn attach_lifecycle(&self, lifecycle: Arc<crate::ControlPlaneLifecycle>) {
+        *self
+            .lifecycle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lifecycle);
+    }
+
+    fn ensure_open(&self) -> Result<(), ContentError> {
+        self.lifecycle
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(Ok(()), |lifecycle| lifecycle.ensure_open())
+    }
+
     /// Invalidates resolution material after the owning authenticated session changes generation.
     pub fn clear_resolution_cache(&self) {
         self.resolver_cache.clear();
@@ -262,6 +278,7 @@ impl SessionContentPlane {
         &self,
         content: ContentId,
     ) -> Result<Vec<ManifestFileSummary>, ContentError> {
+        self.ensure_open()?;
         crate::list_manifest_files(
             self.resolver.as_ref(),
             content,
@@ -279,6 +296,7 @@ impl SessionContentPlane {
         retry_limit: u32,
         cancellation: ContentStreamCancellation,
     ) -> Result<ContentRangeStream, ContentError> {
+        self.ensure_open()?;
         crate::session_stream::open_cancellable_content_range_stream(
             self.resolver.as_ref(),
             self.stream_sources.as_ref(),
@@ -497,6 +515,9 @@ pub async fn build_session_content_engine_with_policy(
     };
     let mut engine = ContentEngine::new(options)?;
     engine.workshop_branch = operational_policy.workshop_branch.clone();
+    if let Some(plane) = &plane {
+        plane.attach_lifecycle(engine.shared_lifecycle());
+    }
     Ok(BuiltSessionContentEngine {
         engine,
         plane,
@@ -605,6 +626,7 @@ fn compose_session_content_plane_with_sources_and_policy(
             resolver,
             stream_sources: Arc::new(stream_sources),
             transport,
+            lifecycle: std::sync::RwLock::new(None),
             trust_roots_pem,
         }),
     }

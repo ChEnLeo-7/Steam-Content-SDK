@@ -947,7 +947,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn connect(&mut self, endpoint: &CmEndpoint) -> Result<(), AsyncCmClientError> {
         self.router.clear_pending();
         self.replayable_ids.clear();
-        self.reset_session_end();
+        self.reset_connection_session();
         self.link.connect(endpoint).await?;
         self.reset_heartbeat();
         Ok(())
@@ -1109,6 +1109,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         self.link.close();
         self.router.clear_pending();
         self.replayable_ids.clear();
+        self.reset_connection_session();
     }
 
     pub async fn send_typed_request(
@@ -2903,8 +2904,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         Ok(())
     }
 
-    /// Forgets a logoff because a new physical connection starts a new session.
-    fn reset_session_end(&mut self) {
+    /// Clears every fact learned from one authenticated physical connection.
+    fn reset_connection_session(&mut self) {
+        self.session_steam_id = None;
+        self.session_client_id = None;
+        self.pushed_licenses = None;
         self.observations.logged_off_seen = 0;
         self.observations.logged_off_result = None;
     }

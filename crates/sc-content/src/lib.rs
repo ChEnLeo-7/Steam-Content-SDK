@@ -2225,13 +2225,13 @@ impl PlayerClient {
     }
 }
 
-struct ControlPlaneLifecycle {
+pub(crate) struct ControlPlaneLifecycle {
     closing: AtomicBool,
     provider_close_hook: Option<Arc<dyn ProviderCloseHook>>,
 }
 
 impl ControlPlaneLifecycle {
-    fn ensure_open(&self) -> Result<(), ContentError> {
+    pub(crate) fn ensure_open(&self) -> Result<(), ContentError> {
         if self.closing.load(Ordering::Acquire) {
             Err(ContentError::Closed)
         } else {
@@ -2278,6 +2278,10 @@ pub struct ContentEngine {
 }
 
 impl ContentEngine {
+    pub(crate) fn shared_lifecycle(&self) -> Arc<ControlPlaneLifecycle> {
+        Arc::clone(&self.lifecycle)
+    }
+
     /// Creates an engine in the `Created` state without contacting Steam.
     pub fn new(options: ContentEngineOptions) -> Result<Self, ContentError> {
         if let Some(ports) = &options.platform_ports {
