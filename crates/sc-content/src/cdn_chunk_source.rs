@@ -39,7 +39,6 @@ enum ContinuationFailure {
     Retryable(String),
     Permanent(String),
     Authorization,
-    Upstream(sc_types::SdkError),
 }
 
 impl ContinuationFailure {
@@ -50,7 +49,6 @@ impl ContinuationFailure {
                 Self::Retryable(reason.clone())
             }
             DownloadError::AuthorizationExhausted => Self::Authorization,
-            DownloadError::Upstream(error) => Self::Upstream(error.clone()),
             DownloadError::SourcePermanent(reason) => Self::Permanent(reason.clone()),
             other => Self::Permanent(other.to_string()),
         }
@@ -62,7 +60,6 @@ impl ContinuationFailure {
             Self::Retryable(reason) => DownloadError::Source(reason),
             Self::Permanent(reason) => DownloadError::SourcePermanent(reason),
             Self::Authorization => DownloadError::AuthorizationExhausted,
-            Self::Upstream(error) => DownloadError::Upstream(error),
         }
     }
 }

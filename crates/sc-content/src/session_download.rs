@@ -1461,8 +1461,12 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
                 if next.is_err() {
                     continuation_task.abort();
                 }
-                let next = next?.map_err(|error| {
-                    DownloadError::Upstream(SdkError::new(error.error_code(), error.to_string()))
+                let next = next?.map_err(|error| match error.error_code() {
+                    ErrorCode::CdnUnavailable
+                    | ErrorCode::NetworkTimeout
+                    | ErrorCode::NetworkChanged
+                    | ErrorCode::ProxyFailure => DownloadError::Source(error.to_string()),
+                    _ => DownloadError::SourcePermanent(error.to_string()),
                 })?;
                 let Some(next) = next else {
                     return Ok(None);
