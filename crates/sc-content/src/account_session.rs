@@ -1551,7 +1551,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             }
         }
 
-        let servers = match client.get_content_servers(0, 8).await {
+        let servers = match client
+            .get_content_servers(0, crate::candidate_authorization::CDN_DIRECTORY_MAX_RECORDS)
+            .await
+        {
             Ok(servers) => servers,
             Err(error) => {
                 fail(&mut probe, AccountContentProbeStage::PicsAccessToken, error);
@@ -1705,7 +1708,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         receipt.token_override_loaded = overrides.reference_token.is_some();
         receipt.proxy_configured = overrides.proxy.is_some();
         let servers = stop_on!(
-            client.get_content_servers(0, 8).await,
+            client
+                .get_content_servers(0, crate::candidate_authorization::CDN_DIRECTORY_MAX_RECORDS)
+                .await,
             AccountContentProbeStage::PicsAccessToken
         );
         let depot_key = stop_on!(
@@ -2610,6 +2615,220 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         cache.cdn_tokens.clear();
     }
 
+    pub(crate) async fn advance_content_access(
+        &self,
+        exhausted: &crate::ContentTarget,
+        observer: crate::session_download::PreparationObserver,
+    ) -> Result<Option<crate::ContentTarget>, crate::ContentResolutionError> {
+        use crate::content_target::{
+            ContentResolutionError as Failure, ContentResolutionStage as Stage,
+        };
+        let Some(mut continuation) = exhausted.continuation().cloned() else {
+            return Ok(None);
+        };
+        let transport_generation = self
+            .cdn_transport
+            .as_ref()
+            .map_or(0, |value| value.generation());
+        if self.content_generation() != continuation.session_generation
+            || transport_generation != continuation.transport_generation
+        {
+            return Err(Failure {
+                stage: Stage::SessionUnavailable,
+                result: None,
+                cdn: None,
+                manifest: None,
+            });
+        }
+        if continuation.attempted_hosts >= continuation.max_hosts {
+            return Ok(None);
+        }
+        let identity = exhausted.identity();
+        let app_id = u32::try_from(u64::from(identity.app_id)).unwrap_or(0);
+        let depot_id = u32::try_from(u64::from(identity.depot_id)).unwrap_or(0);
+        let operation = self.begin_operation("advance_content_access").await;
+        let mut client = self.client.lock().await;
+        if continuation.next_host >= continuation.remaining.len()
+            && !continuation.directory_refreshed
+        {
+            continuation.directory_refreshed = true;
+            let servers = client
+                .get_content_servers(0, crate::candidate_authorization::CDN_DIRECTORY_MAX_RECORDS)
+                .await
+                .map_err(|error| {
+                    let mapped =
+                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
+                    Failure {
+                        stage: Stage::ContentServers,
+                        result: mapped.result,
+                        cdn: None,
+                        manifest: None,
+                    }
+                })?;
+            let (indices, _) = eligible_content_server_indices(&servers, app_id);
+            let known = continuation
+                .remaining
+                .iter()
+                .map(|host| host.token_host.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            continuation.remaining.extend(
+                content_server_authorization_plan(&servers, indices)
+                    .into_iter()
+                    .filter(|(token_host, _)| !known.contains(token_host))
+                    .map(
+                        |(token_host, records)| crate::content_target::PendingCdnHost {
+                            token_host,
+                            candidates: records
+                                .into_iter()
+                                .flat_map(|(index, target, schemes)| {
+                                    schemes.into_iter().map(move |scheme| {
+                                        let label = match scheme {
+                                            sc_cdn::CandidateScheme::Https => {
+                                                format!("cdn-refresh-{index}-https")
+                                            }
+                                            sc_cdn::CandidateScheme::Http => {
+                                                format!("cdn-refresh-{index}-http")
+                                            }
+                                        };
+                                        (
+                                            label,
+                                            target.authority.clone(),
+                                            scheme,
+                                            u32::try_from(index).unwrap_or(u32::MAX),
+                                        )
+                                    })
+                                })
+                                .collect(),
+                        },
+                    ),
+            );
+        }
+        if continuation.next_host >= continuation.remaining.len() {
+            return Ok(None);
+        }
+        let mut candidates = Vec::new();
+        let mut authorizations = Vec::new();
+        let mut added = 0_usize;
+        let mut attempted_in_window = 0_usize;
+        while continuation.next_host < continuation.remaining.len()
+            && continuation.attempted_hosts < continuation.max_hosts
+        {
+            if attempted_in_window >= continuation.hosts_per_window {
+                if added != 0 {
+                    break;
+                }
+                attempted_in_window = 0;
+            }
+            let host = continuation.remaining[continuation.next_host].clone();
+            continuation.next_host = continuation.next_host.saturating_add(1);
+            continuation.attempted_hosts = continuation.attempted_hosts.saturating_add(1);
+            attempted_in_window = attempted_in_window.saturating_add(1);
+            let token_cache_key = (app_id, depot_id, host.token_host.clone());
+            let now_epoch_seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(u64::MAX);
+            let cached_token = {
+                let cache = self
+                    .startup_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (cache.content_generation == continuation.session_generation)
+                    .then(|| cache.cdn_tokens.get(&token_cache_key))
+                    .flatten()
+                    .filter(|entry| entry.is_usable_at(now_epoch_seconds))
+                    .map(|entry| (entry.token.clone(), entry.expires_at_epoch_seconds as u32))
+            };
+            let (token, expiry) = match cached_token {
+                Some(value) => value,
+                None => match client
+                    .get_cdn_auth_token(app_id, depot_id, &host.token_host)
+                    .await
+                {
+                    Ok(value) => {
+                        let mut cache = self
+                            .startup_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if cache.content_generation == continuation.session_generation {
+                            StartupCache::prune_to_bound(
+                                &mut cache.cdn_tokens,
+                                self.operational_policy.startup_cache_entries,
+                            );
+                            cache.cdn_tokens.insert(
+                                token_cache_key,
+                                ExpiringToken {
+                                    token: value.0.clone(),
+                                    expires_at_epoch_seconds: u64::from(value.1),
+                                },
+                            );
+                        }
+                        value
+                    }
+                    Err(error) if is_candidate_cdn_auth_failure(&error) => continue,
+                    Err(error) => {
+                        let mapped = map_content_probe_error(
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        );
+                        return Err(Failure {
+                            stage: Stage::ContentServers,
+                            result: mapped.result,
+                            cdn: None,
+                            manifest: None,
+                        });
+                    }
+                },
+            };
+            let Ok(secret) = sc_cdn::Secret::new(token.expose_secret().to_owned()) else {
+                continue;
+            };
+            let mut host_added = false;
+            for (label, authority, scheme, rank) in host.candidates {
+                let Ok(candidate) = sc_cdn::CdnCandidate::new(&label, authority, "", rank) else {
+                    continue;
+                };
+                let Ok(authorization) =
+                    sc_cdn::CandidateAuthorization::new(&label, Some(secret.clone()), Some(expiry))
+                else {
+                    continue;
+                };
+                candidates.push(candidate.with_scheme(scheme));
+                authorizations.push(authorization);
+                host_added = true;
+            }
+            if host_added {
+                added = added.saturating_add(1);
+                continuation.authorized_hosts = continuation.authorized_hosts.saturating_add(1);
+            }
+        }
+        observer(crate::session_download::preparation_stage::CDN_TOKENS_READY);
+        drop(client);
+        drop(operation);
+        if self.content_generation() != continuation.session_generation
+            || self
+                .cdn_transport
+                .as_ref()
+                .map_or(0, |value| value.generation())
+                != continuation.transport_generation
+        {
+            return Err(Failure {
+                stage: Stage::SessionUnavailable,
+                result: None,
+                cdn: None,
+                manifest: None,
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(exhausted.replacement_access(
+            candidates,
+            authorizations,
+            continuation,
+        )))
+    }
+
     pub async fn resolve_content_target_with_manifest(
         &self,
         app_id: u32,
@@ -2700,7 +2919,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         );
         let servers = match fresh_servers {
             Some(value) => value,
-            None => match client.get_content_servers(0, 8).await {
+            None => match client
+                .get_content_servers(0, crate::candidate_authorization::CDN_DIRECTORY_MAX_RECORDS)
+                .await
+            {
                 Ok(value) => {
                     let mut cache = self
                         .startup_cache
@@ -2826,13 +3048,53 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         // plane runs, so a host-scheduled heartbeat, pump, or reconnect can drive the session while the manifest
         // is fetched and decoded. Holding it across that phase is what left the connection idle until the peer
         // closed it, as the diagnostics probe below records for the same reason.
+        let authorization_plan = content_server_authorization_plan(&servers, indices);
+        let pending_hosts = authorization_plan
+            .iter()
+            .map(
+                |(token_host, records)| crate::content_target::PendingCdnHost {
+                    token_host: token_host.clone(),
+                    candidates: records
+                        .iter()
+                        .flat_map(|(index, target, schemes)| {
+                            schemes.iter().map(move |scheme| {
+                                let label = match scheme {
+                                    sc_cdn::CandidateScheme::Https => format!("cdn-{index}-https"),
+                                    sc_cdn::CandidateScheme::Http => format!("cdn-{index}-http"),
+                                };
+                                (
+                                    label,
+                                    target.authority.clone(),
+                                    *scheme,
+                                    u32::try_from(*index).unwrap_or(u32::MAX),
+                                )
+                            })
+                        })
+                        .collect(),
+                },
+            )
+            .collect::<Vec<_>>();
         let mut authorized = Vec::new();
         let mut authorized_hosts = 0_usize;
+        let mut attempted_hosts = 0_usize;
+        let max_hosts = self
+            .operational_policy
+            .cdn_eager_host_count
+            .saturating_mul(crate::candidate_authorization::CDN_AUTHORIZATION_MAX_WINDOWS)
+            .min(crate::candidate_authorization::CDN_AUTHORIZATION_MAX_DISTINCT_HOSTS);
+        let mut next_host = 0_usize;
         let mut first_candidate_auth_failure = None;
-        for (token_host, records) in content_server_authorization_plan(&servers, indices) {
-            if authorized.len() >= self.operational_policy.cdn_total_authorizations {
+        for (host_index, (token_host, records)) in authorization_plan.into_iter().enumerate() {
+            if attempted_hosts >= max_hosts
+                || (attempted_hosts != 0
+                    && attempted_hosts % self.operational_policy.cdn_eager_host_count == 0
+                    && authorized_hosts != 0)
+                || authorized.len() >= self.operational_policy.cdn_total_authorizations
+            {
                 break;
             }
+            next_host = host_index.saturating_add(1);
+            attempted_hosts = attempted_hosts.saturating_add(1);
             let token_cache_key = (app_id, depot_id, token_host.clone());
             let now_epoch_seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2979,6 +3241,17 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     manifest: None,
                 });
             }
+            let continuation = crate::content_target::CdnContinuation {
+                session_generation: content_generation,
+                transport_generation,
+                remaining: pending_hosts,
+                next_host,
+                authorized_hosts,
+                attempted_hosts,
+                max_hosts,
+                hosts_per_window: self.operational_policy.cdn_eager_host_count,
+                directory_refreshed: false,
+            };
             return Ok(crate::ContentTarget::new_with_file_sha1(
                 crate::content_target::content_identity(app_id, depot_id, manifest_id),
                 manifest,
@@ -2988,41 +3261,38 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 candidates,
                 authorizations,
                 transport_generation,
-            ));
+            )
+            .with_continuation(continuation));
         }
 
-        let http = match &self.cdn_transport {
-            Some(transport) => transport.client_for_generation(
-                transport_generation,
-                sc_cdn::TlsHttpClientConfig::default(),
-            ),
-            None => sc_cdn::TlsHttpClient::from_pem_bundle(
-                trust_roots_pem,
-                sc_cdn::TlsHttpClientConfig::default(),
-            ),
+        let continuation = crate::content_target::CdnContinuation {
+            session_generation: content_generation,
+            transport_generation,
+            remaining: pending_hosts,
+            next_host,
+            authorized_hosts,
+            attempted_hosts,
+            max_hosts,
+            hosts_per_window: self.operational_policy.cdn_eager_host_count,
+            directory_refreshed: false,
         };
-        let Ok(http) = http else {
-            // No node was reached, so the reason names the local step that refused the same bundle the
-            // session already connected with, rather than reporting an indistinguishable empty stage.
-            return Err(Failure {
-                stage: Stage::ManifestFetch,
-                result: None,
-                cdn: Some(CdnFailure {
-                    kind: "trust_bundle",
-                    http_status: None,
-                }),
-                manifest: None,
-            });
-        };
-        let access = sc_cdn::DepotAccess {
+        let empty_manifest = sc_types::DepotManifest {
             app_id: sc_types::AppId::new(u64::from(app_id)),
             depot_id: sc_types::DepotId::new(u64::from(depot_id)),
             manifest_id: sc_types::ManifestId::new(manifest_id),
-            depot_key,
-            manifest_request_code: request_code,
-            candidates: candidates.clone(),
-            candidate_authorizations: authorizations.clone(),
+            files: Vec::new(),
         };
+        let mut manifest_target = crate::ContentTarget::new_with_file_sha1(
+            crate::content_target::content_identity(app_id, depot_id, manifest_id),
+            empty_manifest,
+            std::collections::BTreeMap::new(),
+            depot_key,
+            request_code,
+            candidates,
+            authorizations,
+            transport_generation,
+        )
+        .with_continuation(continuation);
         let config = resolution_cdn_config_with_timeouts(
             self.cdn_proxy.as_ref(),
             if self.cdn_proxy.is_some() {
@@ -3031,46 +3301,86 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 self.operational_policy.manifest_network_timeouts
             },
         );
-        let Ok(mut cdn) = sc_cdn::CdnClient::new(
-            http,
-            OperatorTrustProfile,
-            sc_cdn::NoAuthorizationRefresh,
-            access,
-            config,
-        ) else {
-            return Err(Failure {
-                stage: Stage::ManifestFetch,
-                result: None,
-                cdn: Some(CdnFailure {
-                    kind: "cdn_client",
-                    http_status: None,
-                }),
-                manifest: None,
-            });
-        };
-        let bytes = match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
-            Ok(Ok(value)) => value,
-            // The CDN's own answer is the one fact Steam's replies cannot carry and the one a refusal is read
-            // for, so it travels with the failure as a short word plus the node's status and nothing else.
-            Ok(Err(error)) => {
-                let (kind, http_status, _) = describe_cdn_error(&error);
-                return Err(Failure {
-                    stage: Stage::ManifestFetch,
-                    result: None,
-                    cdn: Some(CdnFailure { kind, http_status }),
-                    manifest: None,
-                });
-            }
-            Err(_) => {
+        let bytes = loop {
+            let http = match &self.cdn_transport {
+                Some(transport) => transport.client_for_generation(
+                    transport_generation,
+                    sc_cdn::TlsHttpClientConfig::default(),
+                ),
+                None => sc_cdn::TlsHttpClient::from_pem_bundle(
+                    trust_roots_pem,
+                    sc_cdn::TlsHttpClientConfig::default(),
+                ),
+            };
+            let Ok(http) = http else {
                 return Err(Failure {
                     stage: Stage::ManifestFetch,
                     result: None,
                     cdn: Some(CdnFailure {
-                        kind: "blocking_task_failed",
+                        kind: "trust_bundle",
                         http_status: None,
                     }),
                     manifest: None,
-                })
+                });
+            };
+            let (_, _, _, _, active_candidates, active_authorizations, _) =
+                manifest_target.parts_ref();
+            let access = sc_cdn::DepotAccess {
+                app_id: sc_types::AppId::new(u64::from(app_id)),
+                depot_id: sc_types::DepotId::new(u64::from(depot_id)),
+                manifest_id: sc_types::ManifestId::new(manifest_id),
+                depot_key,
+                manifest_request_code: request_code,
+                candidates: active_candidates,
+                candidate_authorizations: active_authorizations,
+            };
+            let Ok(mut cdn) = sc_cdn::CdnClient::new(
+                http,
+                OperatorTrustProfile,
+                sc_cdn::NoAuthorizationRefresh,
+                access,
+                config.clone(),
+            ) else {
+                return Err(Failure {
+                    stage: Stage::ManifestFetch,
+                    result: None,
+                    cdn: Some(CdnFailure {
+                        kind: "cdn_client",
+                        http_status: None,
+                    }),
+                    manifest: None,
+                });
+            };
+            match tokio::task::spawn_blocking(move || cdn.fetch_manifest()).await {
+                Ok(Ok(value)) => break value,
+                Ok(Err(error)) => {
+                    let (kind, http_status, _) = describe_cdn_error(&error);
+                    match self
+                        .advance_content_access(&manifest_target, observer.clone())
+                        .await?
+                    {
+                        Some(next) => manifest_target = next,
+                        None => {
+                            return Err(Failure {
+                                stage: Stage::ManifestFetch,
+                                result: None,
+                                cdn: Some(CdnFailure { kind, http_status }),
+                                manifest: None,
+                            })
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(Failure {
+                        stage: Stage::ManifestFetch,
+                        result: None,
+                        cdn: Some(CdnFailure {
+                            kind: "blocking_task_failed",
+                            http_status: None,
+                        }),
+                        manifest: None,
+                    })
+                }
             }
         };
         observer(crate::session_download::preparation_stage::MANIFEST_FETCHED);
@@ -3102,16 +3412,22 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 let _ = enforce_manifest_cache_budget(cache, &self.operational_policy);
             }
         }
+        let (_, _, _, _, active_candidates, active_authorizations, _) = manifest_target.parts_ref();
+        let continuation = manifest_target
+            .continuation()
+            .cloned()
+            .expect("manifest continuation is attached before fetching");
         Ok(crate::ContentTarget::new_with_file_sha1(
             crate::content_target::content_identity(app_id, depot_id, manifest_id),
             manifest,
             expected_file_sha1,
             depot_key,
             request_code,
-            candidates,
-            authorizations,
+            active_candidates,
+            active_authorizations,
             transport_generation,
-        ))
+        )
+        .with_continuation(continuation))
     }
 
     pub async fn probe_depot_key(
@@ -6001,6 +6317,7 @@ fn eager_authorization_complete(authorized_hosts: usize, eager_host_limit: usize
 /// record's own `host`, because the token is issued per host. A record that states no `vhost`, or states a
 /// name the candidate's own host validation rejects, falls back to its `host` for the request authority.
 /// The `sc-services` content-access handoff prefers the `vhost` the same way.
+#[derive(Clone)]
 struct CdnRequestTarget {
     /// The record's own host: the name `GetCDNAuthToken` is requested for.
     token_host: String,
@@ -7125,6 +7442,27 @@ mod tests {
             vec![0, 1],
             "only the first candidate and immediate backup are prepared"
         );
+    }
+
+    #[test]
+    fn a_twenty_record_directory_retains_the_tail_after_the_eager_window() {
+        let servers = (0..20)
+            .map(|index| sc_protocol::ProtoContentServerInfo {
+                host: Some(format!("cdn-{index}.example")),
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            })
+            .collect::<Vec<_>>();
+        let plan = content_server_authorization_plan(&servers, (0..20).collect());
+        assert_eq!(plan.len(), 20);
+        let pending = plan
+            .iter()
+            .skip(EAGER_CDN_AUTHORIZATION_HOST_LIMIT)
+            .map(|(host, _)| host.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(pending.len(), 18);
+        assert_eq!(pending.first().copied(), Some("cdn-2.example"));
+        assert_eq!(pending.last().copied(), Some("cdn-19.example"));
     }
 
     #[test]

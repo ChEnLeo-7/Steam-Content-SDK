@@ -1591,6 +1591,9 @@ fn read_body(
                 },
             )
         })?;
+        // Cancellation may race with a blocked socket read. Re-check before accepting or accounting for bytes
+        // that arrived after the caller requested cancellation; that response cannot be reused safely.
+        check_cancelled(request)?;
         if count == 0 {
             if declared_length.is_some() {
                 return Err(HttpError::ConnectionClosed);

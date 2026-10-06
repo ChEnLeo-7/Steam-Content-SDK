@@ -2252,6 +2252,8 @@ fn checked_add(left: u64, right: u64) -> Result<u64, DownloadError> {
 #[derive(Debug)]
 pub enum DownloadError {
     Storage(StorageError),
+    /// A sanitized SDK failure preserved across a synchronous chunk-source boundary.
+    Upstream(SdkError),
     Decode(DepotError),
     Source(String),
     /// A CDN source already walked its complete candidate set and ended on a transient failure.
@@ -2325,6 +2327,7 @@ impl fmt::Display for DownloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(error) => error.fmt(formatter),
+            Self::Upstream(error) => error.fmt(formatter),
             Self::Registry(error) => error.fmt(formatter),
             Self::PartialCommit {
                 published_files,
@@ -2409,6 +2412,7 @@ impl DownloadError {
     pub const fn retry_disposition(&self) -> RetryDisposition {
         match self {
             Self::Source(_) | Self::MissingChunk(_) => RetryDisposition::Retry,
+            Self::Upstream(error) if error.is_retryable() => RetryDisposition::Retry,
             Self::Cancelled | Self::Paused => RetryDisposition::Cancelled,
             _ => RetryDisposition::Permanent,
         }
@@ -2417,6 +2421,7 @@ impl DownloadError {
     /// Maps the failure to the stable shared error family.
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::Upstream(error) => error.code,
             Self::Storage(StorageError::CheckpointIdentityMismatch)
             | Self::Storage(StorageError::InvalidCheckpoint(_)) => ErrorCode::CheckpointInvalid,
             Self::Storage(StorageError::StorageFull { .. }) => ErrorCode::StorageFull,
@@ -2444,7 +2449,10 @@ impl DownloadError {
 
     /// Produces the shared sanitized error value.
     pub fn sdk_error(&self) -> SdkError {
-        SdkError::new(self.code(), self.to_string())
+        match self {
+            Self::Upstream(error) => error.clone(),
+            _ => SdkError::new(self.code(), self.to_string()),
+        }
     }
 }
 

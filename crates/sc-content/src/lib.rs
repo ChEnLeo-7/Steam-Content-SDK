@@ -7,6 +7,7 @@
 mod account_session;
 mod anonymous_session;
 mod api_version;
+mod candidate_authorization;
 mod cdn_chunk_source;
 mod chunk_download;
 mod chunk_reader;

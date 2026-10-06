@@ -283,6 +283,15 @@ mod tests {
             "manifest_cache_bytes"
         );
 
+        let oversized_host_window = ContentOperationalPolicy {
+            cdn_eager_host_count: MAX_POLICY_EAGER_CDN_HOSTS + 1,
+            ..ContentOperationalPolicy::default()
+        };
+        assert_eq!(
+            oversized_host_window.validate().unwrap_err().field(),
+            "cdn_eager_host_count"
+        );
+
         let mut impossible_rate = ContentOperationalPolicy::default();
         impossible_rate
             .chunk_network_timeouts

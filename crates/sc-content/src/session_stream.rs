@@ -55,12 +55,14 @@ pub type ContentRangeStream = RangeStream<SourceChunkReader<SharedOpenedSource>>
 #[derive(Clone, Debug, Default)]
 pub struct ContentStreamCancellation {
     cancelled: Arc<AtomicBool>,
+    transport: sc_cdn::HttpCancellation,
 }
 
 impl ContentStreamCancellation {
     /// Requests that this stream stop before its next source fetch.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.transport.cancel();
     }
 
     /// Whether cancellation has already been requested.
@@ -79,8 +81,31 @@ impl ContentChunkSourceFactory for CancellableSourceFactory<'_> {
         &self,
         target: &crate::ContentTarget,
     ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open_with_transport(
+            target,
+            sc_download::MAX_PROCESS_CHUNK_CONCURRENCY,
+            self.cancellation.transport.clone(),
+        )
+    }
+
+    fn open_with_budget(
+        &self,
+        target: &crate::ContentTarget,
+        fetch_window: usize,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
+        self.open_with_transport(target, fetch_window, self.cancellation.transport.clone())
+    }
+
+    fn open_with_transport(
+        &self,
+        target: &crate::ContentTarget,
+        fetch_window: usize,
+        transport_cancellation: sc_cdn::HttpCancellation,
+    ) -> Result<Box<dyn SharedChunkSource + Send + Sync>, SdkError> {
         Ok(Box::new(CancellableSource {
-            inner: self.inner.open(target)?,
+            inner: self
+                .inner
+                .open_with_transport(target, fetch_window, transport_cancellation)?,
             cancellation: self.cancellation.clone(),
         }))
     }
@@ -569,6 +594,7 @@ mod tests {
         }
         let fetches = Arc::new(AtomicUsize::new(0));
         let cancellation = ContentStreamCancellation::default();
+        let transport_cancellation = cancellation.transport.clone();
         let source = CancellableSource {
             inner: Box::new(CountingSource(Arc::clone(&fetches))),
             cancellation: cancellation.clone(),
@@ -577,6 +603,7 @@ mod tests {
 
         assert!(source.fetch(&chunk).is_ok());
         cancellation.cancel();
+        assert!(transport_cancellation.is_cancelled());
         assert!(matches!(
             source.fetch(&chunk),
             Err(DownloadError::Cancelled)

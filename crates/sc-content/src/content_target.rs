@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sc_cdn::{CandidateAuthorization, CdnCandidate};
+use sc_cdn::{CandidateAuthorization, CandidateScheme, CdnCandidate};
 use sc_types::{AppId, DepotId, DepotManifest, ErrorCode, ManifestId};
 
 use crate::ContentId;
@@ -164,7 +164,29 @@ impl fmt::Display for ContentResolutionError {
 
 impl std::error::Error for ContentResolutionError {}
 
+/// One not-yet-authorized CDN record retained entirely inside the session process.
+#[derive(Clone)]
+pub(crate) struct PendingCdnHost {
+    pub(crate) token_host: String,
+    pub(crate) candidates: Vec<(String, String, CandidateScheme, u32)>,
+}
+
+/// Opaque bounded continuation for one generation-bound content-access operation.
+#[derive(Clone)]
+pub(crate) struct CdnContinuation {
+    pub(crate) session_generation: u64,
+    pub(crate) transport_generation: u64,
+    pub(crate) remaining: Vec<PendingCdnHost>,
+    pub(crate) next_host: usize,
+    pub(crate) authorized_hosts: usize,
+    pub(crate) attempted_hosts: usize,
+    pub(crate) max_hosts: usize,
+    pub(crate) hosts_per_window: usize,
+    pub(crate) directory_refreshed: bool,
+}
+
 /// One authorized depot, ready to download or stream inside this process.
+#[derive(Clone)]
 pub struct ContentTarget {
     identity: ContentId,
     manifest: DepotManifest,
@@ -176,6 +198,7 @@ pub struct ContentTarget {
     candidates: Vec<CdnCandidate>,
     authorizations: Vec<CandidateAuthorization>,
     authorization_generation: u64,
+    continuation: Option<CdnContinuation>,
 }
 
 impl ContentTarget {
@@ -220,11 +243,40 @@ impl ContentTarget {
             candidates,
             authorizations,
             authorization_generation,
+            continuation: None,
         }
     }
 
     pub(crate) fn expected_file_sha1(&self) -> &BTreeMap<sc_types::RelativePath, [u8; 20]> {
         &self.expected_file_sha1
+    }
+
+    pub(crate) fn with_continuation(mut self, continuation: CdnContinuation) -> Self {
+        self.continuation = Some(continuation);
+        self
+    }
+
+    pub(crate) fn continuation(&self) -> Option<&CdnContinuation> {
+        self.continuation.as_ref()
+    }
+
+    pub(crate) fn replacement_access(
+        &self,
+        candidates: Vec<CdnCandidate>,
+        authorizations: Vec<CandidateAuthorization>,
+        continuation: CdnContinuation,
+    ) -> Self {
+        Self {
+            identity: self.identity,
+            manifest: self.manifest.clone(),
+            expected_file_sha1: self.expected_file_sha1.clone(),
+            depot_key: self.depot_key,
+            manifest_request_code: self.manifest_request_code,
+            candidates,
+            authorizations,
+            authorization_generation: self.authorization_generation,
+            continuation: Some(continuation),
+        }
     }
 
     /// The depot identity this target authorizes.
@@ -386,6 +438,50 @@ mod tests {
             !text.contains("request_code"),
             "a target must not print the Manifest Request Code: {text}"
         );
+    }
+
+    #[test]
+    fn continuation_replacement_uses_only_the_new_active_window() {
+        let old_candidate = CdnCandidate::new("old", "old.example", "", 0).unwrap();
+        let old_authorization = CandidateAuthorization::new(
+            "old",
+            Some(sc_cdn::Secret::new("old-token").unwrap()),
+            Some(10),
+        )
+        .unwrap();
+        let target = ContentTarget::new(
+            content_identity(431_960, 431_961, 7),
+            manifest(),
+            [0xAB; 32],
+            12,
+            vec![old_candidate],
+            vec![old_authorization],
+        );
+        let new_candidate = CdnCandidate::new("new", "new.example", "", 1).unwrap();
+        let new_authorization = CandidateAuthorization::new(
+            "new",
+            Some(sc_cdn::Secret::new("new-token").unwrap()),
+            Some(11),
+        )
+        .unwrap();
+        let continuation = CdnContinuation {
+            session_generation: 3,
+            transport_generation: 4,
+            remaining: Vec::new(),
+            next_host: 0,
+            authorized_hosts: 2,
+            attempted_hosts: 2,
+            max_hosts: 8,
+            hosts_per_window: 2,
+            directory_refreshed: false,
+        };
+
+        let replacement =
+            target.replacement_access(vec![new_candidate], vec![new_authorization], continuation);
+        let (_, _, _, _, candidates, authorizations, _) = replacement.parts_ref();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id(), "new");
+        assert_eq!(authorizations[0].candidate_id(), "new");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use sc_cdn::{AuthorizationRefresher, CdnClient, CdnTelemetry, HttpClient, TrustP
 use sc_download::{ChunkFetch, ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::{ManifestChunk, RetryDisposition};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet, and hands
 /// it the client's ordinal so a builder can vary what that client starts with - the candidate order, above all,
@@ -19,6 +19,159 @@ pub type CdnClientBuilder<H, T, A> =
 struct PoolState<C> {
     idle: Vec<C>,
     live: usize,
+}
+
+/// One replacement access window for a continuing source.
+pub struct ContinuedClientSet<C> {
+    /// First client made from the replacement access window.
+    pub first: C,
+    /// Builds the remaining clients in the replacement window.
+    pub builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
+}
+
+/// Obtains the next bounded access window after all clients in the current one are exhausted.
+pub type CdnClientContinuation<C> =
+    Arc<dyn Fn() -> Result<Option<ContinuedClientSet<C>>, DownloadError> + Send + Sync>;
+
+#[derive(Clone)]
+enum ContinuationFailure {
+    Cancelled,
+    Retryable(String),
+    Permanent(String),
+    Authorization,
+    Upstream(sc_types::SdkError),
+}
+
+impl ContinuationFailure {
+    fn capture(error: &DownloadError) -> Self {
+        match error {
+            DownloadError::Cancelled => Self::Cancelled,
+            DownloadError::Source(reason) | DownloadError::CandidateSetExhausted(reason) => {
+                Self::Retryable(reason.clone())
+            }
+            DownloadError::AuthorizationExhausted => Self::Authorization,
+            DownloadError::Upstream(error) => Self::Upstream(error.clone()),
+            DownloadError::SourcePermanent(reason) => Self::Permanent(reason.clone()),
+            other => Self::Permanent(other.to_string()),
+        }
+    }
+
+    fn into_error(self) -> DownloadError {
+        match self {
+            Self::Cancelled => DownloadError::Cancelled,
+            Self::Retryable(reason) => DownloadError::Source(reason),
+            Self::Permanent(reason) => DownloadError::SourcePermanent(reason),
+            Self::Authorization => DownloadError::AuthorizationExhausted,
+            Self::Upstream(error) => DownloadError::Upstream(error),
+        }
+    }
+}
+
+struct ContinuingState<C> {
+    pool: Arc<CdnClientPool<C>>,
+    generation: u64,
+    refreshing: bool,
+    exhausted: bool,
+    failure: Option<ContinuationFailure>,
+}
+
+/// A single-flight sequence of bounded client pools. Exhausting one access window asks for exactly one next
+/// window, atomically replaces the pool, and retries the same chunk against it.
+pub struct ContinuingChunkSource<C> {
+    state: Mutex<ContinuingState<C>>,
+    ready: Condvar,
+    continuation: Option<CdnClientContinuation<C>>,
+    budget: usize,
+}
+
+impl<C> ContinuingChunkSource<C> {
+    pub fn new(
+        first: C,
+        builder: Box<dyn Fn(usize) -> Result<C, DownloadError> + Send + Sync>,
+        budget: usize,
+        continuation: Option<CdnClientContinuation<C>>,
+    ) -> Self {
+        let budget = budget.max(1);
+        Self {
+            state: Mutex::new(ContinuingState {
+                pool: Arc::new(CdnClientPool::with_budget(first, builder, budget)),
+                generation: 0,
+                refreshing: false,
+                exhausted: false,
+                failure: None,
+            }),
+            ready: Condvar::new(),
+            continuation,
+            budget,
+        }
+    }
+
+    fn current(&self) -> Result<(Arc<CdnClientPool<C>>, u64), DownloadError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| pool_error("continuing chunk source lock is poisoned"))?;
+        Ok((Arc::clone(&state.pool), state.generation))
+    }
+
+    fn advance(&self, observed_generation: u64) -> Result<bool, DownloadError> {
+        let Some(continuation) = &self.continuation else {
+            return Ok(false);
+        };
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| pool_error("continuing chunk source lock is poisoned"))?;
+        loop {
+            if state.generation != observed_generation {
+                return Ok(true);
+            }
+            if state.exhausted {
+                return match state.failure.clone() {
+                    Some(failure) => Err(failure.into_error()),
+                    None => Ok(false),
+                };
+            }
+            if !state.refreshing {
+                state.refreshing = true;
+                break;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .map_err(|_| pool_error("continuing chunk source lock is poisoned"))?;
+        }
+        drop(state);
+
+        let next = continuation();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| pool_error("continuing chunk source lock is poisoned"))?;
+        state.refreshing = false;
+        let result = match next {
+            Ok(Some(next)) => {
+                state.pool = Arc::new(CdnClientPool::with_budget(
+                    next.first,
+                    next.builder,
+                    self.budget,
+                ));
+                state.generation = state.generation.saturating_add(1);
+                Ok(true)
+            }
+            Ok(None) => {
+                state.exhausted = true;
+                Ok(false)
+            }
+            Err(error) => {
+                state.exhausted = true;
+                state.failure = Some(ContinuationFailure::capture(&error));
+                Err(error)
+            }
+        };
+        self.ready.notify_all();
+        result
+    }
 }
 
 /// A bounded pool of CDN clients that a shared chunk source checks out one fetch at a time.
@@ -140,14 +293,6 @@ where
     T: TrustProvider,
     A: AuthorizationRefresher,
 {
-    /// Fetches one chunk on a pooled client, returning the client even when the fetch fails.
-    ///
-    /// The client goes back before the caller sees the result, which is what keeps a slow or failed chunk from
-    /// holding a client while its error is being formatted or propagated.
-    pub fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        self.fetch_with_telemetry(chunk).map(|fetch| fetch.payload)
-    }
-
     /// Fetches one chunk and converts the CDN client's per-operation attempt/failover counters into the
     /// download engine's retry and duplicate-byte vocabulary.
     pub fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
@@ -186,8 +331,33 @@ fn pool_error(message: &str) -> DownloadError {
 
 /// The one internal payload seam shared by encoded download sources and decoded stream sources.
 /// Transport, pooling, and telemetry stay identical; only this post-fetch transformation varies.
+impl<H, T, A> ContinuingChunkSource<CdnClient<H, T, A>>
+where
+    H: HttpClient,
+    T: TrustProvider,
+    A: AuthorizationRefresher,
+{
+    fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        loop {
+            let (pool, generation) = self.current()?;
+            match pool.fetch_with_telemetry(chunk) {
+                Ok(fetch) => return Ok(fetch),
+                Err(
+                    error @ (DownloadError::CandidateSetExhausted(_)
+                    | DownloadError::AuthorizationExhausted),
+                ) => {
+                    if !self.advance(generation)? {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 fn fetch_transformed<H, T, A>(
-    pool: &CdnClientPool<CdnClient<H, T, A>>,
+    source: &ContinuingChunkSource<CdnClient<H, T, A>>,
     chunk: &ManifestChunk,
     transform: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DownloadError>,
 ) -> Result<ChunkFetch, DownloadError>
@@ -196,7 +366,7 @@ where
     T: TrustProvider,
     A: AuthorizationRefresher,
 {
-    let fetched = pool.fetch_with_telemetry(chunk)?;
+    let fetched = source.fetch_with_telemetry(chunk)?;
     let payload = transform(fetched.payload)?;
     Ok(ChunkFetch { payload, ..fetched })
 }
@@ -210,7 +380,7 @@ where
 /// before a byte was written; a device reading reported it as `content corrupted: encoded size is 46356,
 /// expected 46416` - the decoded length beside the encoded one.
 pub struct EncodedCdnSource<H, T, A> {
-    pool: CdnClientPool<CdnClient<H, T, A>>,
+    source: ContinuingChunkSource<CdnClient<H, T, A>>,
 }
 
 impl<H, T, A> EncodedCdnSource<H, T, A> {
@@ -229,14 +399,27 @@ impl<H, T, A> EncodedCdnSource<H, T, A> {
         builder: CdnClientBuilder<H, T, A>,
         budget: usize,
     ) -> Self {
+        Self::with_continuation(first, builder, budget, None)
+    }
+
+    /// Wraps a built client and continues through later authorized candidate windows.
+    pub fn with_continuation(
+        first: CdnClient<H, T, A>,
+        builder: CdnClientBuilder<H, T, A>,
+        budget: usize,
+        continuation: Option<CdnClientContinuation<CdnClient<H, T, A>>>,
+    ) -> Self {
         Self {
-            pool: CdnClientPool::with_budget(first, builder, budget),
+            source: ContinuingChunkSource::new(first, builder, budget, continuation),
         }
     }
 
-    /// The telemetry of every client this source has used.
+    /// The telemetry of the current access window.
     pub fn telemetry(&self) -> CdnTelemetry {
-        self.pool.telemetry()
+        self.source
+            .current()
+            .map(|(pool, _)| pool.telemetry())
+            .unwrap_or_default()
     }
 }
 
@@ -247,7 +430,9 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        self.pool.fetch(chunk)
+        self.source
+            .fetch_with_telemetry(chunk)
+            .map(|fetch| fetch.payload)
     }
 }
 
@@ -260,11 +445,11 @@ where
     A: AuthorizationRefresher + Send,
 {
     fn fetch(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
-        self.pool.fetch(chunk)
+        self.fetch_with_telemetry(chunk).map(|fetch| fetch.payload)
     }
 
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        fetch_transformed(&self.pool, chunk, Ok)
+        fetch_transformed(&self.source, chunk, Ok)
     }
 }
 
@@ -310,7 +495,7 @@ fn describe_source_failure(error: &sc_cdn::CdnError, candidates: usize) -> Strin
 /// client, and the client goes back to the pool before the decode, so decoding one chunk overlaps the fetch of
 /// the next instead of holding the only client while it runs.
 pub struct DecodingCdnSource<H, T, A> {
-    pool: CdnClientPool<CdnClient<H, T, A>>,
+    source: ContinuingChunkSource<CdnClient<H, T, A>>,
     depot_key: [u8; 32],
 }
 
@@ -336,15 +521,29 @@ impl<H, T, A> DecodingCdnSource<H, T, A> {
         builder: CdnClientBuilder<H, T, A>,
         budget: usize,
     ) -> Self {
+        Self::with_continuation(first, depot_key, builder, budget, None)
+    }
+
+    /// Wraps a decoding source and continues through later authorized candidate windows.
+    pub fn with_continuation(
+        first: CdnClient<H, T, A>,
+        depot_key: [u8; 32],
+        builder: CdnClientBuilder<H, T, A>,
+        budget: usize,
+        continuation: Option<CdnClientContinuation<CdnClient<H, T, A>>>,
+    ) -> Self {
         Self {
-            pool: CdnClientPool::with_budget(first, builder, budget),
+            source: ContinuingChunkSource::new(first, builder, budget, continuation),
             depot_key,
         }
     }
 
-    /// The telemetry of every client this source has used.
+    /// The telemetry of the current access window.
     pub fn telemetry(&self) -> CdnTelemetry {
-        self.pool.telemetry()
+        self.source
+            .current()
+            .map(|(pool, _)| pool.telemetry())
+            .unwrap_or_default()
     }
 }
 
@@ -372,7 +571,7 @@ where
     }
 
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
-        fetch_transformed(&self.pool, chunk, |payload| {
+        fetch_transformed(&self.source, chunk, |payload| {
             decode_payload(&payload, chunk, &self.depot_key)
         })
     }
@@ -550,6 +749,65 @@ mod tests {
             budget,
         );
         (Arc::new(pool), built)
+    }
+
+    #[test]
+    fn concurrent_exhaustion_advances_exactly_one_window() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let continuation_calls = Arc::clone(&calls);
+        let source = Arc::new(ContinuingChunkSource::new(
+            FakeClient {
+                id: 0,
+                telemetry: CdnTelemetry::default(),
+                ordinal: 0,
+            },
+            Box::new(|_| Err(pool_error("unused builder"))),
+            1,
+            Some(Arc::new(move || {
+                continuation_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(ContinuedClientSet {
+                    first: FakeClient {
+                        id: 3,
+                        telemetry: CdnTelemetry::default(),
+                        ordinal: 0,
+                    },
+                    builder: Box::new(|_| Err(pool_error("unused builder"))),
+                }))
+            })),
+        ));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let source = Arc::clone(&source);
+                std::thread::spawn(move || source.advance(0))
+            })
+            .collect();
+        for thread in threads {
+            assert!(thread.join().expect("join").expect("advance"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.current().expect("current").1, 1);
+    }
+
+    #[test]
+    fn exhausted_continuation_is_not_requested_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let continuation_calls = Arc::clone(&calls);
+        let source = ContinuingChunkSource::new(
+            FakeClient {
+                id: 0,
+                telemetry: CdnTelemetry::default(),
+                ordinal: 0,
+            },
+            Box::new(|_| Err(pool_error("unused builder"))),
+            1,
+            Some(Arc::new(move || {
+                continuation_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })),
+        );
+        assert!(!source.advance(0).expect("first exhaustion"));
+        assert!(!source.advance(0).expect("remember exhaustion"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// Returning a client makes it the next one handed out, so a run does not rebuild a client per chunk and

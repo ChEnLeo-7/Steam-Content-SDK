@@ -143,6 +143,26 @@ impl ContentResolver for CachedResolver {
         })
     }
 
+    fn advance_access<'a>(
+        &'a self,
+        exhausted: &'a ContentTarget,
+        observer: crate::session_download::PreparationObserver,
+    ) -> crate::BoxFuture<'a, Result<Option<Arc<ContentTarget>>, ContentResolutionError>> {
+        let authorization_generation = self.inner.authorization_generation();
+        Box::pin(async move {
+            let next = self.inner.advance_access(exhausted, observer).await?;
+            if self.inner.authorization_generation() != authorization_generation {
+                return Err(ContentResolutionError {
+                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                });
+            }
+            Ok(next)
+        })
+    }
+
     fn invalidate(&self, content: ContentId) {
         CachedResolver::invalidate(self, content);
     }
@@ -260,6 +280,48 @@ mod tests {
                 )))
             })
         }
+    }
+
+    struct AdvancingResolver {
+        advances: AtomicUsize,
+    }
+
+    impl ContentResolver for AdvancingResolver {
+        fn resolve<'a>(
+            &'a self,
+            content: ContentId,
+            _trust_roots_pem: &'a [u8],
+        ) -> crate::BoxFuture<'a, Result<Arc<ContentTarget>, ContentResolutionError>> {
+            Box::pin(async move {
+                Ok(Arc::new(target(
+                    u32::try_from(u64::from(content.depot_id)).unwrap_or(0),
+                )))
+            })
+        }
+
+        fn advance_access<'a>(
+            &'a self,
+            exhausted: &'a ContentTarget,
+            _observer: crate::session_download::PreparationObserver,
+        ) -> crate::BoxFuture<'a, Result<Option<Arc<ContentTarget>>, ContentResolutionError>>
+        {
+            self.advances.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(Some(Arc::new(exhausted.clone()))) })
+        }
+    }
+
+    #[test]
+    fn continuation_is_delegated_through_the_resolution_cache() {
+        let inner = Arc::new(AdvancingResolver {
+            advances: AtomicUsize::new(0),
+        });
+        let resolver = CachedResolver::new(Arc::clone(&inner) as Arc<dyn ContentResolver>);
+        let exhausted = target(7);
+        let next = block_on(resolver.advance_access(&exhausted, Arc::new(|_| {})))
+            .expect("advance")
+            .expect("replacement target");
+        assert_eq!(next.identity(), exhausted.identity());
+        assert_eq!(inner.advances.load(Ordering::SeqCst), 1);
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
