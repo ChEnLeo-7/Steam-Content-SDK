@@ -27,7 +27,8 @@ use sc_protocol::{
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{
     AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
-    ConnectionState, SecretText, ServiceCapability, SessionError, SessionEvent,
+    ConnectionState, ReconnectFailureCause, SecretText, ServiceCapability, SessionError,
+    SessionEvent,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -757,12 +758,27 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         let _ = self.events.publish(SessionEvent::StateChanged(state));
     }
 
-    fn map_client_error(_error: AsyncCmClientError) -> SessionError {
-        SessionError::AdapterFailure
+    fn map_client_error(error: AsyncCmClientError) -> SessionError {
+        match error {
+            AsyncCmClientError::Link(_)
+            | AsyncCmClientError::HeartbeatTimedOut
+            | AsyncCmClientError::ClientLoggedOff { .. }
+            | AsyncCmClientError::ServiceMethodTimeout { .. } => SessionError::TransportFailure,
+            _ => SessionError::AdapterFailure,
+        }
     }
 
-    fn map_connect_error(_error: AsyncCmDiscoveryError) -> SessionError {
-        SessionError::AdapterFailure
+    fn map_connect_error(error: AsyncCmDiscoveryError) -> SessionError {
+        match error {
+            AsyncCmDiscoveryError::NoEligibleCandidate
+            | AsyncCmDiscoveryError::DeadlineExceeded { .. } => SessionError::TransportFailure,
+            AsyncCmDiscoveryError::Candidate { source, .. }
+            | AsyncCmDiscoveryError::Client(source) => Self::map_client_error(*source),
+            AsyncCmDiscoveryError::InvalidPolicy
+            | AsyncCmDiscoveryError::Busy { .. }
+            | AsyncCmDiscoveryError::Discovery(_) => SessionError::AdapterFailure,
+            _ => SessionError::AdapterFailure,
+        }
     }
 
     async fn connect(&self) -> Result<(), SessionError> {
@@ -4896,20 +4912,33 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .await
             .as_ref()
             .map(|session| (session.account_name.clone(), session.token.clone()));
+        let replayable_requests = disposition.replayable.len();
+        let abandoned_requests = disposition.other_pending;
         let Some((account_name, token)) = stored else {
-            return Err(authentication_failure(
-                AuthenticationFailureStage::AccessTokenLogon,
-                AuthenticationFailureCause::InvalidInput,
-                None,
-            ));
+            return Err(SessionError::ReconnectFailure {
+                cause: ReconnectFailureCause::Authentication,
+                replayable_requests,
+                abandoned_requests,
+            });
         };
 
+        // Explicit host recovery is a new network generation: do not carry a prior network's permanent
+        // exclusions into it, while retaining the host-supplied candidate order.
+        self.discovery.lock().await.reset_health();
         self.transition(ConnectionState::Connecting);
-        self.connect_and_complete_token_logon(&mut client, &account_name, token)
-            .await?;
+        if let Err(cause) = self
+            .connect_and_complete_token_logon(&mut client, &account_name, token)
+            .await
+        {
+            return Err(SessionError::ReconnectFailure {
+                cause: cause.reconnect_failure_cause(),
+                replayable_requests,
+                abandoned_requests,
+            });
+        }
         Ok(ReconnectOutcome {
-            replayable_requests: disposition.replayable.len(),
-            abandoned_requests: disposition.other_pending,
+            replayable_requests,
+            abandoned_requests,
         })
     }
 
@@ -6382,7 +6411,7 @@ fn session_error_for(cause: AccountContentProbeCause) -> SessionError {
         AccountContentProbeCause::RemoteClosed
         | AccountContentProbeCause::ReadTimeout
         | AccountContentProbeCause::TransportIo
-        | AccountContentProbeCause::TransportOther => SessionError::AdapterFailure,
+        | AccountContentProbeCause::TransportOther => SessionError::TransportFailure,
         _ => SessionError::UnsupportedSchema {
             capability: ServiceCapability("published_file_read".to_owned()),
         },

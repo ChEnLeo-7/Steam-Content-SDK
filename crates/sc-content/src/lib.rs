@@ -37,8 +37,8 @@ pub use sc_runtime::{
 use sc_runtime::{CapabilityReport as RuntimeCapabilityReport, Engine};
 pub use sc_session::{
     AuthenticationChallenge, AuthenticationFailureCause, AuthenticationFailureStage,
-    ConnectionState, HeartbeatDecision, PendingFailure, SecretText, ServiceCapability,
-    SessionError, SessionEvent, SteamGuardChoice,
+    ConnectionState, HeartbeatDecision, PendingFailure, ReconnectFailureCause, SecretText,
+    ServiceCapability, SessionError, SessionEvent, SteamGuardChoice,
 };
 pub use sc_types::{
     AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, TaskProgress, TaskState,
@@ -734,6 +734,11 @@ fn resolution_stage_for_session(error: &SessionError) -> ContentResolutionStage 
         SessionError::NotConnected { .. } | SessionError::Closed => {
             ContentResolutionStage::NotAuthenticated
         }
+        SessionError::ReconnectFailure {
+            cause: ReconnectFailureCause::Authentication,
+            ..
+        } => ContentResolutionStage::NotAuthenticated,
+        SessionError::ReconnectFailure { .. } => ContentResolutionStage::ProductInfo,
         _ => ContentResolutionStage::ProductInfo,
     }
 }
@@ -742,6 +747,7 @@ fn resolution_stage_for_session(error: &SessionError) -> ContentResolutionStage 
 fn resolution_result_for_session(error: &SessionError) -> Option<i32> {
     match error {
         SessionError::AuthenticationFailure { result, .. } => *result,
+        SessionError::ReconnectFailure { .. } => None,
         _ => None,
     }
 }
@@ -3627,9 +3633,10 @@ mod tests {
             session.logout().await.unwrap();
             assert!(matches!(
                 session.reconnect().await,
-                Err(ContentError::Session(
-                    SessionError::AuthenticationFailure { .. }
-                ))
+                Err(ContentError::Session(SessionError::ReconnectFailure {
+                    cause: ReconnectFailureCause::Authentication,
+                    ..
+                }))
             ));
             assert_eq!(session.state().unwrap(), SessionState::Disconnected);
 
@@ -3931,8 +3938,8 @@ mod tests {
             // Nothing was retained, so a later reconnect fails without opening another connection.
             assert!(matches!(
                 session.reconnect().await,
-                Err(ContentError::Session(SessionError::AuthenticationFailure {
-                    cause: AuthenticationFailureCause::InvalidInput,
+                Err(ContentError::Session(SessionError::ReconnectFailure {
+                    cause: ReconnectFailureCause::Authentication,
                     ..
                 }))
             ));

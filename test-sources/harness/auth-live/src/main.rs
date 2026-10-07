@@ -779,9 +779,13 @@ const MAX_LOGON_ATTEMPTS: u32 = 3;
 fn is_transport_session_error(error: &sc_content::SessionError) -> bool {
     matches!(
         error,
-        sc_content::SessionError::AdapterFailure
+        sc_content::SessionError::TransportFailure
             | sc_content::SessionError::NotConnected { .. }
             | sc_content::SessionError::Closed
+            | sc_content::SessionError::ReconnectFailure {
+                cause: sc_content::ReconnectFailureCause::Transport,
+                ..
+            }
     )
 }
 

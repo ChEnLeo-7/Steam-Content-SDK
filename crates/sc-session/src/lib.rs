@@ -147,6 +147,16 @@ impl AuthenticationFailureCause {
     }
 }
 
+/// Stable, non-recursive cause carried when reconnect has already abandoned pending requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconnectFailureCause {
+    Authentication,
+    SessionExpired,
+    Transport,
+    ProtocolAdapter,
+    Internal,
+}
+
 /// Authentication and capability failures. No live protocol failure is represented as success.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionError {
@@ -165,7 +175,16 @@ pub enum SessionError {
     TooManyPending {
         limit: u64,
     },
+    /// The CM transport or its discovered route failed; retrying another candidate may recover it.
+    TransportFailure,
+    /// The protocol adapter violated its own state/decoding contract and must not be reused blindly.
     AdapterFailure,
+    /// A reconnect failed after pending requests were abandoned; preserves their disposition for the host.
+    ReconnectFailure {
+        cause: ReconnectFailureCause,
+        replayable_requests: usize,
+        abandoned_requests: usize,
+    },
     AuthenticationFailure {
         stage: AuthenticationFailureStage,
         cause: AuthenticationFailureCause,
@@ -182,6 +201,22 @@ pub enum SessionError {
     Pending(PendingFailure),
 }
 
+impl SessionError {
+    /** Reduces one concrete reconnect error to its bounded, non-recursive host decision. */
+    pub fn reconnect_failure_cause(&self) -> ReconnectFailureCause {
+        match self {
+            Self::AuthenticationFailure { cause, .. } if cause.is_transport() => {
+                ReconnectFailureCause::Transport
+            }
+            Self::AuthenticationFailure { .. } => ReconnectFailureCause::Authentication,
+            Self::Closed => ReconnectFailureCause::SessionExpired,
+            Self::TransportFailure | Self::NotConnected { .. } => ReconnectFailureCause::Transport,
+            Self::AdapterFailure => ReconnectFailureCause::ProtocolAdapter,
+            _ => ReconnectFailureCause::Internal,
+        }
+    }
+}
+
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -196,7 +231,11 @@ impl fmt::Display for SessionError {
                 write!(f, "payload is {actual} bytes, limit is {limit}")
             }
             Self::TooManyPending { limit } => write!(f, "pending request limit is {limit}"),
+            Self::TransportFailure => f.write_str("CM transport failed"),
             Self::AdapterFailure => f.write_str("protocol adapter failed"),
+            Self::ReconnectFailure { cause, .. } => {
+                write!(f, "session reconnect failed: {cause:?}")
+            }
             Self::AuthenticationFailure {
                 stage,
                 cause,

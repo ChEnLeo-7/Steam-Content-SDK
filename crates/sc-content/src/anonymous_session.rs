@@ -93,12 +93,27 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
         let _ = self.events.publish(SessionEvent::StateChanged(state));
     }
 
-    fn map_connect_error(_error: AsyncCmDiscoveryError) -> SessionError {
-        SessionError::AdapterFailure
+    fn map_connect_error(error: AsyncCmDiscoveryError) -> SessionError {
+        match error {
+            AsyncCmDiscoveryError::NoEligibleCandidate
+            | AsyncCmDiscoveryError::DeadlineExceeded { .. } => SessionError::TransportFailure,
+            AsyncCmDiscoveryError::Candidate { source, .. }
+            | AsyncCmDiscoveryError::Client(source) => Self::map_client_error(*source),
+            AsyncCmDiscoveryError::InvalidPolicy
+            | AsyncCmDiscoveryError::Busy { .. }
+            | AsyncCmDiscoveryError::Discovery(_) => SessionError::AdapterFailure,
+            _ => SessionError::AdapterFailure,
+        }
     }
 
-    fn map_client_error(_error: AsyncCmClientError) -> SessionError {
-        SessionError::AdapterFailure
+    fn map_client_error(error: AsyncCmClientError) -> SessionError {
+        match error {
+            AsyncCmClientError::Link(_)
+            | AsyncCmClientError::HeartbeatTimedOut
+            | AsyncCmClientError::ClientLoggedOff { .. }
+            | AsyncCmClientError::ServiceMethodTimeout { .. } => SessionError::TransportFailure,
+            _ => SessionError::AdapterFailure,
+        }
     }
 
     /// Re-establishes the physical CM connection and repeats the anonymous logon.
@@ -114,24 +129,37 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
         self.transition(ConnectionState::Disconnected);
         self.transition(ConnectionState::Connecting);
 
-        let mut discovery = self.discovery.lock().await;
-        if let Err(error) = client
-            .connect_with_discovery_at(
-                &mut discovery,
-                self.connect_policy,
-                self.started_at.elapsed(),
-            )
-            .await
-        {
+        self.discovery.lock().await.reset_health();
+        let replayable_requests = disposition.replayable.len();
+        let abandoned_requests = disposition.other_pending;
+        let reconnect = async {
+            let mut discovery = self.discovery.lock().await;
+            if let Err(error) = client
+                .connect_with_discovery_at(
+                    &mut discovery,
+                    self.connect_policy,
+                    self.started_at.elapsed(),
+                )
+                .await
+            {
+                drop(discovery);
+                self.transition(ConnectionState::Disconnected);
+                return Err(Self::map_connect_error(error));
+            }
             drop(discovery);
-            self.transition(ConnectionState::Disconnected);
-            return Err(Self::map_connect_error(error));
+            self.complete_anonymous_logon(&mut client).await
         }
-        drop(discovery);
-        self.complete_anonymous_logon(&mut client).await?;
+        .await;
+        if let Err(cause) = reconnect {
+            return Err(SessionError::ReconnectFailure {
+                cause: cause.reconnect_failure_cause(),
+                replayable_requests,
+                abandoned_requests,
+            });
+        }
         Ok(ReconnectOutcome {
-            replayable_requests: disposition.replayable.len(),
-            abandoned_requests: disposition.other_pending,
+            replayable_requests,
+            abandoned_requests,
         })
     }
 

@@ -939,6 +939,20 @@ impl CmDiscovery {
         Ok(())
     }
 
+    /**
+     * Clears runtime candidate health before an explicit host reconnect.
+     *
+     * A candidate excluded without a cooldown represents a route that could not be reached from the previous
+     * network. Keeping that verdict forever is wrong after Android resumes on another network and made every
+     * reconnect answer immediately until process restart. The configured candidate order is retained.
+     */
+    pub fn reset_health(&mut self) {
+        self.health
+            .values_mut()
+            .for_each(|health| *health = DiscoveryHealth::default());
+        self.cooldown_until.clear();
+    }
+
     /// Resets a candidate after a successful transport connection or protocol exchange.
     pub fn record_success(&mut self, endpoint: &CmEndpoint) -> Result<(), DiscoveryError> {
         let key = endpoint.key();
@@ -3581,6 +3595,12 @@ mod tests {
         discovery.record_success(&second).unwrap();
         assert_eq!(
             discovery.health(&second).unwrap(),
+            DiscoveryHealth::default()
+        );
+        discovery.reset_health();
+        assert_eq!(discovery.next().unwrap().endpoint(), &first);
+        assert_eq!(
+            discovery.health(&first).unwrap(),
             DiscoveryHealth::default()
         );
     }

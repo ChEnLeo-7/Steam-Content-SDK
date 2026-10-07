@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sc_content::{
     AccountPasswordProvider, AuthenticationChallenge, AutoReconnectPolicy, BoxFuture,
-    ChallengeResponse, ConnectionState, ContentError, LoginRequest, SecretText, Session,
-    SessionCapability, SessionCapabilityReport, SessionError, SessionEvent, SessionMaintenance,
-    SessionPump, SteamGuardChoice,
+    ChallengeResponse, ConnectionState, ContentError, LoginRequest, ReconnectFailureCause,
+    SecretText, Session, SessionCapability, SessionCapabilityReport, SessionError, SessionEvent,
+    SessionMaintenance, SessionPump, SteamGuardChoice,
 };
 use sc_runtime::EventReceiver;
 use sc_types::ErrorCode;
@@ -372,23 +372,39 @@ fn challenge_ordinal(challenge: &AuthenticationChallenge) -> u32 {
     }
 }
 
-fn failure_ordinal(error: &ContentError) -> u64 {
+fn session_error_ordinal(error: &SessionError) -> u64 {
     match error {
-        // A connection Steam closed, dropped, or left silent is the transport class, not a rejected
-        // credential. The host keys its one live-candidate retry on that class, so reporting an interrupted
-        // logon as `AUTHENTICATION_FAILED` is what left the device retrying nothing after a CM hung up.
-        ContentError::Session(SessionError::AuthenticationFailure { cause, .. })
-            if cause.is_transport() =>
-        {
+        SessionError::AuthenticationFailure { cause, .. } if cause.is_transport() => {
             session_failure::NETWORK
         }
-        ContentError::Session(SessionError::AuthenticationFailure { .. }) => {
-            session_failure::AUTHENTICATION_FAILED
+        SessionError::AuthenticationFailure { .. } => session_failure::AUTHENTICATION_FAILED,
+        SessionError::UnsupportedSchema { .. } => session_failure::UNSUPPORTED,
+        SessionError::TransportFailure | SessionError::NotConnected { .. } => {
+            session_failure::NETWORK
         }
-        ContentError::Session(SessionError::UnsupportedSchema { .. })
-        | ContentError::Unsupported { .. } => session_failure::UNSUPPORTED,
-        ContentError::Session(SessionError::AdapterFailure) => session_failure::PROTOCOL_ADAPTER,
-        ContentError::Session(SessionError::NotConnected { .. }) => session_failure::NETWORK,
+        SessionError::AdapterFailure => session_failure::PROTOCOL_ADAPTER,
+        SessionError::ReconnectFailure { cause, .. } => match cause {
+            ReconnectFailureCause::Authentication => session_failure::AUTHENTICATION_FAILED,
+            ReconnectFailureCause::SessionExpired => session_failure::SESSION_EXPIRED,
+            ReconnectFailureCause::Transport => session_failure::NETWORK,
+            ReconnectFailureCause::ProtocolAdapter => session_failure::PROTOCOL_ADAPTER,
+            ReconnectFailureCause::Internal => session_failure::INTERNAL,
+        },
+        SessionError::PayloadTooLarge { .. } => session_failure::INVALID_INPUT,
+        SessionError::Closed => session_failure::SESSION_EXPIRED,
+        SessionError::InvalidTransition { .. }
+        | SessionError::TooManyPending { .. }
+        | SessionError::CredentialStoreFailure
+        | SessionError::LogoutCredentialRevocationFailed { .. }
+        | SessionError::DeviceIdentityFailure
+        | SessionError::Pending(_) => session_failure::INTERNAL,
+    }
+}
+
+fn failure_ordinal(error: &ContentError) -> u64 {
+    match error {
+        ContentError::Session(error) => session_error_ordinal(error),
+        ContentError::Unsupported { .. } => session_failure::UNSUPPORTED,
         ContentError::Sdk(error) => match error.code {
             ErrorCode::InvalidInput => session_failure::INVALID_INPUT,
             ErrorCode::NetworkTimeout | ErrorCode::NetworkChanged | ErrorCode::ProxyFailure => {
@@ -1296,6 +1312,17 @@ pub unsafe extern "C" fn sc_session_maintain(
             Ok(value) => value,
             Err(status) => return status,
         };
+        let engine_entry = match lock(engines(), "engine") {
+            Ok(registry) => match registry.get(&entry.owner) {
+                Some(engine) => Arc::clone(engine),
+                None => return invalid_handle("engine"),
+            },
+            Err(status) => return status,
+        };
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(lease) => lease,
+            Err(status) => return status,
+        };
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(status) => return status,
@@ -1457,6 +1484,17 @@ pub unsafe extern "C" fn sc_session_reconnect(
             Ok(value) => value,
             Err(status) => return status,
         };
+        let engine_entry = match lock(engines(), "engine") {
+            Ok(registry) => match registry.get(&entry.owner) {
+                Some(engine) => Arc::clone(engine),
+                None => return invalid_handle("engine"),
+            },
+            Err(status) => return status,
+        };
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(lease) => lease,
+            Err(status) => return status,
+        };
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(status) => return status,
@@ -1475,6 +1513,17 @@ pub unsafe extern "C" fn sc_session_reconnect(
             Ok(Err(error)) => {
                 let summary = error.to_string();
                 let ordinal = failure_ordinal(&error);
+                let (replayable, abandoned) = match &error {
+                    ContentError::Session(SessionError::ReconnectFailure {
+                        replayable_requests,
+                        abandoned_requests,
+                        ..
+                    }) => (
+                        u64::try_from(*replayable_requests).unwrap_or(u64::MAX),
+                        u64::try_from(*abandoned_requests).unwrap_or(u64::MAX),
+                    ),
+                    _ => (0, 0),
+                };
                 record_failure(&entry, ordinal, &summary);
                 if declared < RECONNECT_SIZE {
                     // ABI-minor-32 callers have no failure field. Preserve their former non-OK contract rather
@@ -1482,7 +1531,7 @@ pub unsafe extern "C" fn sc_session_reconnect(
                     set_error(summary);
                     return ScStatus::Unsupported;
                 }
-                (0, 0, ordinal)
+                (replayable, abandoned, ordinal)
             }
             Err(_) => {
                 let summary = "the session did not answer the reconnect";
@@ -1584,6 +1633,34 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn every_reconnect_cause_has_one_stable_failure_ordinal() {
+        let cases = [
+            (
+                ReconnectFailureCause::Authentication,
+                session_failure::AUTHENTICATION_FAILED,
+            ),
+            (
+                ReconnectFailureCause::SessionExpired,
+                session_failure::SESSION_EXPIRED,
+            ),
+            (ReconnectFailureCause::Transport, session_failure::NETWORK),
+            (
+                ReconnectFailureCause::ProtocolAdapter,
+                session_failure::PROTOCOL_ADAPTER,
+            ),
+            (ReconnectFailureCause::Internal, session_failure::INTERNAL),
+        ];
+        for (cause, expected) in cases {
+            let error = ContentError::Session(SessionError::ReconnectFailure {
+                cause,
+                replayable_requests: 2,
+                abandoned_requests: 3,
+            });
+            assert_eq!(failure_ordinal(&error), expected, "cause {cause:?}");
+        }
+    }
+
+    #[test]
     fn an_interrupted_logon_is_the_network_class_and_a_refused_token_is_not() {
         // Both arrive as the same `SessionError` variant, and they need opposite answers: a token Steam
         // refused is final until the host obtains a new one, while a connection the CM closed is what the
@@ -1595,6 +1672,14 @@ mod tests {
             result: None,
         });
         assert_eq!(failure_ordinal(&dropped), session_failure::NETWORK);
+        assert_eq!(
+            failure_ordinal(&ContentError::Session(SessionError::TransportFailure)),
+            session_failure::NETWORK,
+        );
+        assert_eq!(
+            failure_ordinal(&ContentError::Session(SessionError::AdapterFailure)),
+            session_failure::PROTOCOL_ADAPTER,
+        );
 
         let refused = ContentError::Session(SessionError::AuthenticationFailure {
             stage: AuthenticationFailureStage::AccessTokenLogon,
@@ -1717,7 +1802,11 @@ mod tests {
         ) -> BoxFuture<'a, Result<sc_content::ReconnectOutcome, SessionError>> {
             Box::pin(async move {
                 if *self.fail_reconnect.lock().expect("reconnect failure") {
-                    return Err(SessionError::AdapterFailure);
+                    return Err(SessionError::ReconnectFailure {
+                        cause: ReconnectFailureCause::ProtocolAdapter,
+                        replayable_requests: 5,
+                        abandoned_requests: 6,
+                    });
                 }
                 self.set_state(ConnectionState::Authenticated);
                 Ok(sc_content::ReconnectOutcome {
@@ -2396,8 +2485,8 @@ mod tests {
             unsafe { sc_session_reconnect(session, &mut failed) },
             ScStatus::Ok
         );
-        assert_eq!(failed.replayable_requests, 0);
-        assert_eq!(failed.abandoned_requests, 0);
+        assert_eq!(failed.replayable_requests, 5);
+        assert_eq!(failed.abandoned_requests, 6);
         assert_eq!(failed.failure_ordinal, session_failure::PROTOCOL_ADAPTER);
         let legacy_failure = unsafe {
             sc_session_reconnect(
