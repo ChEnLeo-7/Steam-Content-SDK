@@ -69,11 +69,13 @@ _Static_assert(sizeof(sc_session_pump_result) == 16, "sc_session_pump_result lay
 _Static_assert(offsetof(sc_session_pump_result, outcome) == 4, "sc_session_pump_result.outcome offset changed");
 _Static_assert(offsetof(sc_session_pump_result, messages) == 8, "sc_session_pump_result.messages offset changed");
 
-_Static_assert(sizeof(sc_session_reconnect_result) == 24, "sc_session_reconnect_result layout changed");
+_Static_assert(sizeof(sc_session_reconnect_result) == 32, "sc_session_reconnect_result layout changed");
 _Static_assert(offsetof(sc_session_reconnect_result, replayable_requests) == 8,
                "sc_session_reconnect_result.replayable_requests offset changed");
 _Static_assert(offsetof(sc_session_reconnect_result, abandoned_requests) == 16,
                "sc_session_reconnect_result.abandoned_requests offset changed");
+_Static_assert(offsetof(sc_session_reconnect_result, failure_ordinal) == 24,
+               "sc_session_reconnect_result.failure_ordinal offset changed");
 
 _Static_assert(sizeof(sc_engine_settings) == 160, "sc_engine_settings layout changed");
 _Static_assert(offsetof(sc_engine_settings, event_capacity) == 4,

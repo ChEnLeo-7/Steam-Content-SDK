@@ -1331,8 +1331,14 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
     /** What one host-scheduled drain found; [outcome] is a [SessionPumpOutcome]. */
     data class Pump(val outcome: Int, val messages: Int)
 
-    /** What a reconnect abandoned. Reconnecting never re-sends an operation. */
-    data class Reconnect(val replayableRequests: Long, val abandonedRequests: Long)
+    /** What a reconnect abandoned or why it failed. [failureOrdinal] uses [SessionFailure]. */
+    data class Reconnect(
+        val replayableRequests: Long,
+        val abandonedRequests: Long,
+        val failureOrdinal: Long,
+    ) {
+        val succeeded: Boolean get() = failureOrdinal == SessionFailure.NONE
+    }
 
     fun capabilities(): Capabilities {
         val raw = NativeBindings.sessionCapabilities(requireOpen())
@@ -1418,10 +1424,20 @@ class SteamSession internal constructor(@Volatile private var nativeHandle: Long
         return Pump(outcome = raw[0].toInt(), messages = raw[1].toInt())
     }
 
-    /** Re-establishes the session from the retained token. Nothing is re-sent automatically. */
+    /**
+     * Re-establishes the session from the retained token. Nothing is re-sent automatically.
+     *
+     * A provider failure is returned as [Reconnect.failureOrdinal], using the same [SessionFailure] vocabulary
+     * as [SessionEventKind.COMMAND_FAILED], so Android never parses diagnostic text to choose recovery.
+     */
     fun reconnect(): Reconnect {
         val raw = NativeBindings.sessionReconnect(requireOpen())
-        return Reconnect(replayableRequests = raw[0], abandonedRequests = raw[1])
+        require(raw.size >= 3) { "native reconnect result is missing ABI minor 33 fields" }
+        return Reconnect(
+            replayableRequests = raw[0],
+            abandonedRequests = raw[1],
+            failureOrdinal = raw[2],
+        )
     }
 
     /**
@@ -1889,6 +1905,8 @@ object SessionFailure {
     const val SESSION_EXPIRED: Long = 5
     const val CANCELLED: Long = 6
     const val INTERNAL: Long = 7
+    /** The protocol adapter failed; the host may need to rebuild the engine/session route. */
+    const val PROTOCOL_ADAPTER: Long = 8
 }
 
 /**

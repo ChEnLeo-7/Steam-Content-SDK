@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 32,
+  SC_ABI_MINOR = 33,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -116,6 +116,7 @@ enum {
   SC_SESSION_FAILURE_SESSION_EXPIRED = 5,
   SC_SESSION_FAILURE_CANCELLED = 6,
   SC_SESSION_FAILURE_INTERNAL = 7,
+  SC_SESSION_FAILURE_PROTOCOL_ADAPTER = 8,
 };
 /* What one host-scheduled maintenance step did. Appended, never renumbered. */
 enum {
@@ -350,12 +351,15 @@ typedef struct sc_session_pump_result {
   uint32_t reserved;
 } sc_session_pump_result;
 
-/* What a reconnect abandoned. Reconnecting never re-sends an operation. */
+/* What a reconnect abandoned or why it failed. Reconnecting never re-sends an operation.
+   failure_ordinal is SC_SESSION_FAILURE_NONE on success and uses the existing session failure vocabulary on
+   failure. It is an ABI-minor tail; the original 24-byte prefix remains accepted. */
 typedef struct sc_session_reconnect_result {
   uint32_t struct_size;
   uint32_t reserved;
   uint64_t replayable_requests;
   uint64_t abandoned_requests;
+  uint64_t failure_ordinal;
 } sc_session_reconnect_result;
 
 /* Versioned frame struct: the caller sets struct_size to sizeof(sc_engine_info). */

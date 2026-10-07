@@ -42,6 +42,11 @@ class ApiValidationTest {
         assertEquals(4, SessionState.AUTHENTICATED)
         assertEquals(1, ChallengeKind.EMAIL)
         assertEquals(2L, SessionFailure.AUTHENTICATION_FAILED)
+        assertEquals(8L, SessionFailure.PROTOCOL_ADAPTER)
+        val failedReconnect = SteamSession.Reconnect(0, 0, SessionFailure.PROTOCOL_ADAPTER)
+        assertEquals(SessionFailure.PROTOCOL_ADAPTER, failedReconnect.failureOrdinal)
+        assertEquals(false, failedReconnect.succeeded)
+        assertEquals(true, SteamSession.Reconnect(1, 2, SessionFailure.NONE).succeeded)
     }
 
     @Test

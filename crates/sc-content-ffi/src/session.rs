@@ -60,6 +60,7 @@ pub mod challenge_field {
 
 /// Stable failure ordinals carried by a `COMMAND_FAILED` event.
 pub mod session_failure {
+    pub const NONE: u64 = 0;
     pub const INVALID_INPUT: u64 = 1;
     pub const AUTHENTICATION_FAILED: u64 = 2;
     pub const NETWORK: u64 = 3;
@@ -67,6 +68,8 @@ pub mod session_failure {
     pub const SESSION_EXPIRED: u64 = 5;
     pub const CANCELLED: u64 = 6;
     pub const INTERNAL: u64 = 7;
+    /// The Steam protocol adapter could not complete the operation; a host may rebuild the engine/session route.
+    pub const PROTOCOL_ADAPTER: u64 = 8;
 }
 
 /// What one host-scheduled maintenance step did. Appended, never renumbered.
@@ -194,7 +197,10 @@ pub struct ScSessionPumpResult {
     pub reserved: u32,
 }
 
-/// A versioned summary of what a reconnect abandoned. Reconnecting never re-sends an operation.
+/// A versioned summary of what a reconnect abandoned or why it failed.
+///
+/// `failure_ordinal` is zero on success and otherwise uses the existing `session_failure` vocabulary. It is
+/// an appended ABI-minor field: callers declaring the original 24-byte prefix remain valid.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScSessionReconnectResult {
@@ -202,6 +208,7 @@ pub struct ScSessionReconnectResult {
     pub reserved: u32,
     pub replayable_requests: u64,
     pub abandoned_requests: u64,
+    pub failure_ordinal: u64,
 }
 
 const CAPABILITIES_SIZE: u32 = std::mem::size_of::<ScSessionCapabilities>() as u32;
@@ -210,6 +217,7 @@ const EVENT_SIZE: u32 = std::mem::size_of::<ScSessionEvent>() as u32;
 const CHALLENGE_SIZE: u32 = std::mem::size_of::<ScSessionChallenge>() as u32;
 const MAINTENANCE_SIZE: u32 = std::mem::size_of::<ScSessionMaintenanceResult>() as u32;
 const PUMP_SIZE: u32 = std::mem::size_of::<ScSessionPumpResult>() as u32;
+const RECONNECT_PREFIX_SIZE: u32 = 24;
 const RECONNECT_SIZE: u32 = std::mem::size_of::<ScSessionReconnectResult>() as u32;
 const KNOWN_CAPABILITIES: u64 = session_capability::STATE
     | session_capability::EVENTS
@@ -379,9 +387,8 @@ fn failure_ordinal(error: &ContentError) -> u64 {
         }
         ContentError::Session(SessionError::UnsupportedSchema { .. })
         | ContentError::Unsupported { .. } => session_failure::UNSUPPORTED,
-        ContentError::Session(SessionError::AdapterFailure | SessionError::NotConnected { .. }) => {
-            session_failure::NETWORK
-        }
+        ContentError::Session(SessionError::AdapterFailure) => session_failure::PROTOCOL_ADAPTER,
+        ContentError::Session(SessionError::NotConnected { .. }) => session_failure::NETWORK,
         ContentError::Sdk(error) => match error.code {
             ErrorCode::InvalidInput => session_failure::INVALID_INPUT,
             ErrorCode::NetworkTimeout | ErrorCode::NetworkChanged | ErrorCode::ProxyFailure => {
@@ -1443,7 +1450,7 @@ pub unsafe extern "C" fn sc_session_reconnect(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
-        if let Err(status) = check_size(declared, RECONNECT_SIZE) {
+        if let Err(status) = check_size(declared, RECONNECT_PREFIX_SIZE) {
             return status;
         }
         let entry = match entry_for(session) {
@@ -1459,29 +1466,40 @@ pub unsafe extern "C" fn sc_session_reconnect(
         runtime.spawn(async move {
             let _ = sender.send(target.session.reconnect().await);
         });
-        let outcome = match receiver.recv() {
-            Ok(Ok(value)) => value,
+        let (replayable_requests, abandoned_requests, failure) = match receiver.recv() {
+            Ok(Ok(value)) => (
+                u64::try_from(value.replayable_requests).unwrap_or(u64::MAX),
+                u64::try_from(value.abandoned_requests).unwrap_or(u64::MAX),
+                session_failure::NONE,
+            ),
             Ok(Err(error)) => {
-                set_error(error.to_string());
-                return ScStatus::Unsupported;
+                let summary = error.to_string();
+                let ordinal = failure_ordinal(&error);
+                record_failure(&entry, ordinal, &summary);
+                if declared < RECONNECT_SIZE {
+                    // ABI-minor-32 callers have no failure field. Preserve their former non-OK contract rather
+                    // than answering a failed reconnect as zero-count success.
+                    set_error(summary);
+                    return ScStatus::Unsupported;
+                }
+                (0, 0, ordinal)
             }
             Err(_) => {
-                set_error("the session did not answer the reconnect");
+                let summary = "the session did not answer the reconnect";
+                record_failure(&entry, session_failure::INTERNAL, summary);
+                set_error(summary);
                 return ScStatus::Internal;
             }
         };
+        let bytes = out.cast::<u8>();
         unsafe {
-            std::ptr::write(
-                out,
-                ScSessionReconnectResult {
-                    struct_size: declared,
-                    reserved: 0,
-                    replayable_requests: u64::try_from(outcome.replayable_requests)
-                        .unwrap_or(u64::MAX),
-                    abandoned_requests: u64::try_from(outcome.abandoned_requests)
-                        .unwrap_or(u64::MAX),
-                },
-            )
+            std::ptr::write_unaligned(bytes.cast::<u32>(), declared);
+            std::ptr::write_unaligned(bytes.add(4).cast::<u32>(), 0);
+            std::ptr::write_unaligned(bytes.add(8).cast::<u64>(), replayable_requests);
+            std::ptr::write_unaligned(bytes.add(16).cast::<u64>(), abandoned_requests);
+            if declared >= RECONNECT_SIZE {
+                std::ptr::write_unaligned(bytes.add(24).cast::<u64>(), failure);
+            }
         };
         ScStatus::Ok
     })
@@ -1587,6 +1605,16 @@ mod tests {
             failure_ordinal(&refused),
             session_failure::AUTHENTICATION_FAILED
         );
+        assert_eq!(
+            failure_ordinal(&ContentError::Session(SessionError::AdapterFailure)),
+            session_failure::PROTOCOL_ADAPTER
+        );
+        assert_eq!(
+            failure_ordinal(&ContentError::Session(SessionError::NotConnected {
+                state: ConnectionState::Disconnected,
+            })),
+            session_failure::NETWORK
+        );
     }
 
     /// A synthetic provider: it publishes the same typed events the real providers do, so the ABI surface
@@ -1598,6 +1626,7 @@ mod tests {
         fail_login: bool,
         password_seen: Mutex<Option<String>>,
         account_id: Mutex<Option<u64>>,
+        fail_reconnect: Mutex<bool>,
     }
 
     impl FakeSession {
@@ -1609,6 +1638,7 @@ mod tests {
                 fail_login,
                 password_seen: Mutex::new(None),
                 account_id: Mutex::new(None),
+                fail_reconnect: Mutex::new(false),
             }
         }
 
@@ -1623,6 +1653,10 @@ mod tests {
 
         fn take_password(&self) -> Option<String> {
             self.password_seen.lock().expect("password").take()
+        }
+
+        fn fail_reconnect(&self) {
+            *self.fail_reconnect.lock().expect("reconnect failure") = true;
         }
     }
 
@@ -1682,6 +1716,9 @@ mod tests {
             &'a self,
         ) -> BoxFuture<'a, Result<sc_content::ReconnectOutcome, SessionError>> {
             Box::pin(async move {
+                if *self.fail_reconnect.lock().expect("reconnect failure") {
+                    return Err(SessionError::AdapterFailure);
+                }
                 self.set_state(ConnectionState::Authenticated);
                 Ok(sc_content::ReconnectOutcome {
                     replayable_requests: 5,
@@ -2317,6 +2354,66 @@ mod tests {
         );
         assert_eq!(reconnect.replayable_requests, 5);
         assert_eq!(reconnect.abandoned_requests, 6);
+        assert_eq!(reconnect.failure_ordinal, session_failure::NONE);
+
+        #[repr(C)]
+        struct ReconnectPrefixWithCanary {
+            struct_size: u32,
+            reserved: u32,
+            replayable_requests: u64,
+            abandoned_requests: u64,
+            canary: u64,
+        }
+        let mut old_caller = ReconnectPrefixWithCanary {
+            struct_size: RECONNECT_PREFIX_SIZE,
+            reserved: u32::MAX,
+            replayable_requests: 0,
+            abandoned_requests: 0,
+            canary: 0xA5A5_A5A5_A5A5_A5A5,
+        };
+        assert_eq!(
+            unsafe {
+                sc_session_reconnect(
+                    session,
+                    (&mut old_caller as *mut ReconnectPrefixWithCanary)
+                        .cast::<ScSessionReconnectResult>(),
+                )
+            },
+            ScStatus::Ok
+        );
+        assert_eq!(old_caller.replayable_requests, 5);
+        assert_eq!(old_caller.abandoned_requests, 6);
+        assert_eq!(old_caller.canary, 0xA5A5_A5A5_A5A5_A5A5);
+
+        // A direct synchronous failure is data, not an untyped status: it uses the same stable failure family
+        // as COMMAND_FAILED and records that event/diagnostic on this session.
+        provider.fail_reconnect();
+        let mut failed = ScSessionReconnectResult {
+            struct_size: RECONNECT_SIZE,
+            ..ScSessionReconnectResult::default()
+        };
+        assert_eq!(
+            unsafe { sc_session_reconnect(session, &mut failed) },
+            ScStatus::Ok
+        );
+        assert_eq!(failed.replayable_requests, 0);
+        assert_eq!(failed.abandoned_requests, 0);
+        assert_eq!(failed.failure_ordinal, session_failure::PROTOCOL_ADAPTER);
+        let legacy_failure = unsafe {
+            sc_session_reconnect(
+                session,
+                (&mut old_caller as *mut ReconnectPrefixWithCanary)
+                    .cast::<ScSessionReconnectResult>(),
+            )
+        };
+        assert_eq!(legacy_failure, ScStatus::Unsupported);
+        assert_eq!(old_caller.canary, 0xA5A5_A5A5_A5A5_A5A5);
+        let event = wait_for_kind(
+            session,
+            session_event_kind::COMMAND_FAILED,
+            Duration::from_secs(1),
+        );
+        assert_eq!(event.value, session_failure::PROTOCOL_ADAPTER);
 
         assert_eq!(unsafe { sc_session_release(session) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(token) }, ScStatus::Ok);

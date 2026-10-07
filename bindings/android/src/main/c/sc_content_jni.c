@@ -1681,10 +1681,11 @@ Java_io_steamcontent_sdk_NativeBindings_sessionReconnect(JNIEnv* env, jobject in
     throw_status(env, status);
     return NULL;
   }
-  jlong values[2] = {(jlong)reconnect.replayable_requests, (jlong)reconnect.abandoned_requests};
-  jlongArray result = (*env)->NewLongArray(env, 2);
+  jlong values[3] = {(jlong)reconnect.replayable_requests, (jlong)reconnect.abandoned_requests,
+                     (jlong)reconnect.failure_ordinal};
+  jlongArray result = (*env)->NewLongArray(env, 3);
   if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 2, values);
+  (*env)->SetLongArrayRegion(env, result, 0, 3, values);
   return result;
 }
 

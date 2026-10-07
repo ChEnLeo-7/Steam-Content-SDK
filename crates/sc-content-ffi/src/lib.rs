@@ -73,8 +73,10 @@ const ABI_MAJOR: u16 = 0;
 // ADR 0036), and 30 appends task snapshot revision, live network rate, and first-content visibility to
 // `sc_task_status` while preserving its original 72-byte prefix (ADR 0038). No earlier change in this list
 // altered a signature or ordinal (ADR 0024). 32 appends a published-file App/manifest identity hint to the
-// Workshop resolve request; the original 16-byte prefix remains accepted (ADR 0026).
-const ABI_MINOR: u16 = 32;
+// Workshop resolve request; the original 16-byte prefix remains accepted (ADR 0026). 33 appends the existing
+// per-session failure ordinal to the reconnect result so a synchronous reconnect failure is typed without text
+// parsing; its original 24-byte prefix remains accepted.
+const ABI_MINOR: u16 = 33;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
