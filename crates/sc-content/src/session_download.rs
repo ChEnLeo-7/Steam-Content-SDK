@@ -1301,10 +1301,7 @@ impl CdnContentSourceFactory {
                 None => sc_cdn::ProxyPolicy::Direct,
             },
             auth_placement: sc_cdn::AuthPlacement::Query,
-            // Keep one chunk request's transport private. Some Steam CDN edges close an idle keep-alive
-            // between the manifest and parallel chunk phases; a fresh idempotent request can still walk every
-            // address and CDN candidate without sharing that stale socket across operations.
-            omit_connection_close: false,
+            omit_connection_close: true,
             prefer_ipv4: true,
             cancellation: Some(cancellation),
             ..sc_cdn::CdnConfig::default()
