@@ -26,6 +26,9 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Maximum bytes accepted for one host-supplied proxy authorization value.
+pub const MAX_PROXY_AUTHORIZATION_BYTES: usize = 16 * 1024;
+
 /// An owned secret whose formatting implementations never expose its value.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Secret(String);
@@ -35,6 +38,7 @@ impl Secret {
     pub fn new(value: impl Into<String>) -> Result<Self, CdnError> {
         let value = value.into();
         if value.is_empty()
+            || value.len() > MAX_PROXY_AUTHORIZATION_BYTES
             || value
                 .bytes()
                 .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
@@ -590,7 +594,12 @@ pub enum ProxyPolicy {
     /// The endpoint is host-supplied. This SDK never reads proxy environment variables and never guesses an
     /// endpoint, because a proxy chosen without the operator's knowledge changes which network path a
     /// request takes and hides that from the caller.
-    Http { host: String, port: u16 },
+    Http {
+        host: String,
+        port: u16,
+        /// Optional route credential sent only to the proxy, never to the CDN origin.
+        authorization: Option<Secret>,
+    },
 }
 
 /// Percent-encodes one query value, leaving RFC 3986 unreserved characters alone.
@@ -3040,6 +3049,7 @@ mod tests {
             proxy: ProxyPolicy::Http {
                 host: "proxy.example".to_owned(),
                 port: 8080,
+                authorization: None,
             },
             ..CdnConfig::default()
         };
@@ -3061,6 +3071,7 @@ mod tests {
             proxy: ProxyPolicy::Http {
                 host: "proxy.example".to_owned(),
                 port: 8080,
+                authorization: None,
             },
             ..CdnConfig::default()
         };

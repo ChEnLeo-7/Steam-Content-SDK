@@ -353,7 +353,7 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// The host's CDN proxy, when it declared one. The operational resolution's manifest fetch uses the same
     /// route as the chunk and stream fetches, so a network that blocks the CDN edges directly reaches the
     /// manifest through the host's own bridge instead of failing on a direct connection.
-    cdn_proxy: Option<(String, u16)>,
+    cdn_proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
     /// Operational manifest/chunk/range TLS and idle transport authority for this session plane.
     cdn_transport: Option<Arc<sc_cdn::HttpTransportContext>>,
     /// Small memory-only startup material cache, fenced whenever the authenticated generation changes.
@@ -573,12 +573,14 @@ fn fence_isolated_http_client(
 }
 
 #[cfg(test)]
-fn resolution_cdn_config(proxy: Option<&(String, u16)>) -> sc_cdn::CdnConfig {
+fn resolution_cdn_config(
+    proxy: Option<&(String, u16, Option<sc_cdn::Secret>)>,
+) -> sc_cdn::CdnConfig {
     resolution_cdn_config_with_timeouts(proxy, resolution_manifest_timeouts(proxy.is_some()))
 }
 
 fn resolution_cdn_config_with_timeouts(
-    proxy: Option<&(String, u16)>,
+    proxy: Option<&(String, u16, Option<sc_cdn::Secret>)>,
     timeouts: sc_cdn::TimeoutPolicy,
 ) -> sc_cdn::CdnConfig {
     sc_cdn::CdnConfig {
@@ -591,9 +593,10 @@ fn resolution_cdn_config_with_timeouts(
             sc_cdn::AddressPolicy::PublicOnly
         },
         proxy: match proxy {
-            Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+            Some((host, port, authorization)) => sc_cdn::ProxyPolicy::Http {
                 host: host.clone(),
                 port: *port,
+                authorization: authorization.clone(),
             },
             None => sc_cdn::ProxyPolicy::Direct,
         },
@@ -704,7 +707,17 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     /// directly, the host reaches them through a bridge it runs. Declaring none keeps the direct connection
     /// the device readings proved reachable.
     pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
-        self.cdn_proxy = Some((host.into(), port));
+        self.cdn_proxy = Some((host.into(), port, None));
+        self
+    }
+
+    pub fn with_cdn_proxy_authorization(
+        mut self,
+        host: impl Into<String>,
+        port: u16,
+        authorization: Option<sc_cdn::Secret>,
+    ) -> Self {
+        self.cdn_proxy = Some((host.into(), port, authorization));
         self
     }
 
@@ -731,7 +744,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     pub fn cdn_proxy(&self) -> Option<(&str, u16)> {
         self.cdn_proxy
             .as_ref()
-            .map(|(host, port)| (host.as_str(), *port))
+            .map(|(host, port, _)| (host.as_str(), *port))
     }
 
     fn transition(&self, state: ConnectionState) {
@@ -1948,8 +1961,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     proxy: match overrides.proxy {
                         Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                             host: host.to_owned(),
-
                             port,
+                            authorization: None,
                         },
 
                         None => sc_cdn::ProxyPolicy::Direct,
@@ -2068,8 +2081,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                             proxy: match overrides.proxy {
                                 Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                                     host: host.to_owned(),
-
                                     port,
+                                    authorization: None,
                                 },
 
                                 None => sc_cdn::ProxyPolicy::Direct,
@@ -2202,6 +2215,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                         Some((host, port)) => sc_cdn::ProxyPolicy::Http {
                                             host: host.to_owned(),
                                             port,
+                                            authorization: None,
                                         },
                                         None => sc_cdn::ProxyPolicy::Direct,
                                     },
@@ -2371,6 +2385,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                         sc_cdn::ProxyPolicy::Http {
                                                             host: host.to_owned(),
                                                             port,
+                                                            authorization: None,
                                                         }
                                                     }
                                                     None => sc_cdn::ProxyPolicy::Direct,
@@ -7061,12 +7076,13 @@ mod tests {
     /// none keeps the direct connection rather than the CDN client's system-proxy default.
     #[test]
     fn the_resolution_manifest_fetch_honors_the_host_proxy() {
-        let configured = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080)));
+        let configured = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080, None)));
         assert_eq!(
             configured.proxy,
             sc_cdn::ProxyPolicy::Http {
                 host: "proxy.test".to_owned(),
                 port: 8_080,
+                authorization: None,
             }
         );
 
@@ -7093,7 +7109,7 @@ mod tests {
         assert_eq!(general.first_byte, Duration::from_secs(35));
         assert_eq!(general.total, Duration::from_secs(1064));
 
-        let proxied = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080)));
+        let proxied = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080, None)));
         let deadlines = proxied
             .timeouts
             .deadlines_for(

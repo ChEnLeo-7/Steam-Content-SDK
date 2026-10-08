@@ -68,6 +68,8 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          * without a device identity, which is what earlier layouts did.
          */
         val deviceSeed: ByteArray? = null,
+        /** Optional Proxy-Authorization value for [cdnProxy]; rejected when no CDN proxy is configured. */
+        val cdnProxyAuthorization: String? = null,
     )
 
     /** What the library and this engine negotiated (ADR 0024). */
@@ -141,6 +143,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                     cmProxy = options.cmProxy?.toByteArray(Charsets.UTF_8),
                     cmProxyAuthorization = options.cmProxyAuthorization?.toByteArray(Charsets.UTF_8),
                     deviceSeed = options.deviceSeed,
+                    cdnProxyAuthorization = options.cdnProxyAuthorization?.toByteArray(Charsets.UTF_8),
                 )
             return SteamContentEngine(token)
         }
@@ -2156,6 +2159,7 @@ internal object NativeBindings {
         cmProxy: ByteArray?,
         cmProxyAuthorization: ByteArray?,
         deviceSeed: ByteArray?,
+        cdnProxyAuthorization: ByteArray?,
     ): Long
     @JvmSynthetic external fun downloadStart(
         engine: Long,

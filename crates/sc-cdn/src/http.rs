@@ -534,7 +534,11 @@ impl HttpClient for TlsHttpClient {
         // resolved before a request reaches this client, and this client never reads the environment.
         let proxy = match &request.proxy {
             super::ProxyPolicy::Direct => None,
-            super::ProxyPolicy::Http { host, port } => {
+            super::ProxyPolicy::Http {
+                host,
+                port,
+                authorization,
+            } => {
                 // The proxy, not this client, resolves and connects to the target. Claiming PublicOnly here
                 // would silently waive the target-address check, so the caller must explicitly select Any.
                 if request.must_be_public {
@@ -543,7 +547,7 @@ impl HttpClient for TlsHttpClient {
                 if host.is_empty() || *port == 0 {
                     return Err(HttpError::ProxyFailure);
                 }
-                Some((host.clone(), *port))
+                Some((host.clone(), *port, authorization.clone()))
             }
             super::ProxyPolicy::System | super::ProxyPolicy::Profile(_) => {
                 return Err(HttpError::ProxyFailure)
@@ -553,7 +557,7 @@ impl HttpClient for TlsHttpClient {
         let total_deadline = deadline(started, request.deadlines.total)?;
         let connect_deadline = deadline(started, request.deadlines.connect)?.min(total_deadline);
         let (connect_host, connect_port) = match &proxy {
-            Some((host, port)) => (host.as_str(), *port),
+            Some((host, port, _)) => (host.as_str(), *port),
             None => (target.host.as_str(), target.port),
         };
         // An address override names the target, never the proxy.
@@ -577,7 +581,10 @@ impl HttpClient for TlsHttpClient {
         } else {
             TargetForm::Origin
         };
-        let wire_request = build_request(&target, request, target_form)?;
+        let proxy_authorization = proxy
+            .as_ref()
+            .and_then(|(_, _, authorization)| authorization.as_ref());
+        let wire_request = build_request(&target, request, target_form, proxy_authorization)?;
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
         let max_wire_header_bytes = self.config.max_wire_header_bytes;
         let read_buffer_bytes = self.config.read_buffer_bytes;
@@ -635,6 +642,7 @@ impl HttpClient for TlsHttpClient {
             request,
             &target,
             proxy.is_some(),
+            proxy_authorization,
             address_override,
         )?;
         self.pool.created();
@@ -750,6 +758,7 @@ fn connect_connection(
     request: &HttpRequest,
     target: &ParsedUrl,
     through_proxy: bool,
+    proxy_authorization: Option<&super::Secret>,
     address_override: Option<IpAddr>,
 ) -> Result<Connection, HttpError> {
     check_cancelled(request)?;
@@ -814,9 +823,14 @@ fn connect_connection(
             continue;
         }
         if through_proxy && target.tls {
-            if let Err(error) =
-                open_proxy_tunnel(&stream, target, request, candidate_deadline, total_deadline)
-            {
+            if let Err(error) = open_proxy_tunnel(
+                &stream,
+                target,
+                request,
+                proxy_authorization,
+                candidate_deadline,
+                total_deadline,
+            ) {
                 if error == HttpError::Cancelled {
                     return Err(error);
                 }
@@ -1098,14 +1112,21 @@ fn open_proxy_tunnel(
     stream: &TcpStream,
     target: &ParsedUrl,
     request: &HttpRequest,
+    proxy_authorization: Option<&super::Secret>,
     headers_deadline: Instant,
     total_deadline: Instant,
 ) -> Result<(), HttpError> {
     // A tunnel authority always carries the port, including 443: the proxy routes the tunnel on it.
     let authority = format!("{}:{}", target.host, target.port);
-    let connect_request = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n"
+    let mut connect_request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
+    if let Some(authorization) = proxy_authorization {
+        connect_request.push_str("Proxy-Authorization: ");
+        connect_request.push_str(authorization.expose());
+        connect_request.push_str("\r\n");
+    }
+    connect_request.push_str("\r\n");
     // `Write` is implemented for `&TcpStream`, so a shared handle is enough to write through it.
     let mut writer = stream;
     writer
@@ -1135,6 +1156,7 @@ fn build_request(
     target: &ParsedUrl,
     request: &HttpRequest,
     target_form: TargetForm,
+    proxy_authorization: Option<&super::Secret>,
 ) -> Result<String, HttpError> {
     let host_header = host_header_for(&target.host, target.port, target.tls);
     // The pinned reference sends a User-Agent and nothing else beyond Host, and an offline capture of
@@ -1162,6 +1184,13 @@ fn build_request(
     );
     if !request.omit_connection_close {
         output.push_str("Connection: close\r\n");
+    }
+    if target_form == TargetForm::Absolute {
+        if let Some(authorization) = proxy_authorization {
+            output.push_str("Proxy-Authorization: ");
+            output.push_str(authorization.expose());
+            output.push_str("\r\n");
+        }
     }
     if let Some(authorization) = &request.authorization {
         output.push_str("Authorization: ");
@@ -2305,6 +2334,7 @@ mod tests {
         url: &str,
         proxy_reply: &[u8],
         must_be_public: bool,
+        proxy_authorization: Option<Secret>,
     ) -> (String, Result<HttpResponse<InMemoryByteSource>, HttpError>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2364,6 +2394,7 @@ mod tests {
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
             port,
+            authorization: proxy_authorization,
         };
         let result = client.get(&prepared);
         let captured = capture_receiver
@@ -2380,12 +2411,14 @@ mod tests {
             &format!("http://cdn.example{path}"),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             false,
+            None,
         );
         assert!(
             captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
             "{captured}"
         );
         assert!(captured.contains("Host: cdn.example\r\n"), "{captured}");
+        assert!(!captured.contains("Proxy-Authorization:"), "{captured}");
         let response = result.unwrap();
         assert_eq!(response.status(), 200);
     }
@@ -2402,12 +2435,35 @@ mod tests {
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
             port: 9,
+            authorization: None,
         };
 
         assert_eq!(
             client.get(&prepared).unwrap_err(),
             HttpError::AddressPolicyRefused
         );
+    }
+
+    #[test]
+    fn proxy_authorization_is_emitted_only_to_the_proxy() {
+        let secret = Secret::new("Basic dXNlcjpwYXNz").unwrap();
+        let (connect, _) = through_proxy(
+            "https://cdn.example/depot/11/chunk/ab",
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            false,
+            Some(secret.clone()),
+        );
+        assert!(connect.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        assert!(!format!("{secret:?}").contains("dXNlcjpwYXNz"));
+
+        let (absolute, result) = through_proxy(
+            "http://cdn.example/depot/11/chunk/ab",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
+            Some(secret),
+        );
+        assert!(absolute.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        assert_eq!(result.unwrap().status(), 200);
     }
 
     #[test]
@@ -2418,6 +2474,7 @@ mod tests {
             "https://cdn.example/depot/11/chunk/ab",
             b"HTTP/1.1 200 Connection Established\r\n\r\n",
             false,
+            None,
         );
         assert!(
             captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"),
@@ -2437,6 +2494,7 @@ mod tests {
             "https://cdn.example/depot/11/chunk/ab",
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             false,
+            None,
         );
         assert!(captured.starts_with("CONNECT cdn.example:443 HTTP/1.1\r\n"));
         assert!(matches!(result, Err(HttpError::ProxyFailure)));
@@ -2487,6 +2545,7 @@ mod tests {
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
             port,
+            authorization: None,
         };
         prepared.deadlines = deadlines;
         prepared
@@ -2574,6 +2633,7 @@ mod tests {
             ProxyPolicy::Http {
                 host: String::new(),
                 port: 0,
+                authorization: None,
             },
         ] {
             let mut prepared = request(String::new(), None);

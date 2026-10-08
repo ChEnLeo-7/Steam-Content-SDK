@@ -77,7 +77,7 @@ _Static_assert(offsetof(sc_session_reconnect_result, abandoned_requests) == 16,
 _Static_assert(offsetof(sc_session_reconnect_result, failure_ordinal) == 24,
                "sc_session_reconnect_result.failure_ordinal offset changed");
 
-_Static_assert(sizeof(sc_engine_settings) == 160, "sc_engine_settings layout changed");
+_Static_assert(sizeof(sc_engine_settings) == 176, "sc_engine_settings layout changed");
 _Static_assert(offsetof(sc_engine_settings, event_capacity) == 4,
                "sc_engine_settings.event_capacity offset changed");
 _Static_assert(offsetof(sc_engine_settings, trust_roots_pem) == 8,
@@ -122,6 +122,10 @@ _Static_assert(offsetof(sc_engine_settings, device_seed) == 144,
                "sc_engine_settings.device_seed offset changed");
 _Static_assert(offsetof(sc_engine_settings, device_seed_length) == 152,
                "sc_engine_settings.device_seed_length offset changed");
+_Static_assert(offsetof(sc_engine_settings, cdn_proxy_authorization) == 160,
+               "sc_engine_settings.cdn_proxy_authorization offset changed");
+_Static_assert(offsetof(sc_engine_settings, cdn_proxy_authorization_length) == 168,
+               "sc_engine_settings.cdn_proxy_authorization_length offset changed");
 
 _Static_assert(sizeof(sc_workshop_interaction_request) == 32,
                "sc_workshop_interaction_request layout changed");

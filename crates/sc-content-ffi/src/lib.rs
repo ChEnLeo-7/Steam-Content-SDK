@@ -79,8 +79,9 @@ const ABI_MAJOR: u16 = 0;
 // per-session failure ordinal to the reconnect result so a synchronous reconnect failure is typed without text
 // parsing; its original 24-byte prefix remains accepted. 34 appends the true multi-ID Workshop details call
 // and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
-// the App-scoped form of that multi-ID call without changing the unscoped call.
-const ABI_MINOR: u16 = 35;
+// the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
+// proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
+const ABI_MINOR: u16 = 36;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -274,6 +275,9 @@ pub struct ScEngineSettings {
     /// log. An empty seed leaves the engine without a device identity, which is what earlier layouts did.
     pub device_seed: *const u8,
     pub device_seed_length: usize,
+    /// Optional `Proxy-Authorization` value for the CDN proxy, as UTF-8.
+    pub cdn_proxy_authorization: *const u8,
+    pub cdn_proxy_authorization_length: usize,
 }
 
 /// The first release of the settings struct, kept so its prefix can be read for every accepted size.
@@ -333,6 +337,11 @@ const SETTINGS_SIZE_THROUGH_CM_PROXY: u32 =
 /// Size of the settings struct through the device seed pair: the point where this appended group ends.
 const SETTINGS_SIZE_THROUGH_DEVICE_SEED: u32 =
     (DEVICE_SEED_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
+const CDN_PROXY_AUTHORIZATION_OFFSET: usize = SETTINGS_SIZE_THROUGH_DEVICE_SEED as usize;
+const CDN_PROXY_AUTHORIZATION_LENGTH_OFFSET: usize =
+    CDN_PROXY_AUTHORIZATION_OFFSET + std::mem::size_of::<*const u8>();
+const SETTINGS_SIZE_THROUGH_CDN_PROXY_AUTHORIZATION: u32 =
+    (CDN_PROXY_AUTHORIZATION_LENGTH_OFFSET + std::mem::size_of::<usize>()) as u32;
 
 /// Reads one bounded UTF-8 text field from caller memory.
 fn read_text(
@@ -542,7 +551,7 @@ fn bootstrap_from_settings(
 /// The host inputs a Rust-owned data plane needs, when the host asked for one.
 struct DataPlaneWiring {
     storage_root: String,
-    cdn_proxy: Option<(String, u16)>,
+    cdn_proxy: Option<(String, u16, Option<sc_content::CdnSecret>)>,
     trust_roots_pem: Vec<u8>,
 }
 
@@ -1176,6 +1185,46 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
         } else {
             (Vec::new(), String::new(), None)
         };
+        let cdn_proxy_authorization = if declared >= SETTINGS_SIZE_THROUGH_CDN_PROXY_AUTHORIZATION {
+            let pointer: *const u8 = unsafe {
+                std::ptr::read_unaligned(
+                    base.add(CDN_PROXY_AUTHORIZATION_OFFSET).cast::<*const u8>(),
+                )
+            };
+            let length: usize = unsafe {
+                std::ptr::read_unaligned(
+                    base.add(CDN_PROXY_AUTHORIZATION_LENGTH_OFFSET)
+                        .cast::<usize>(),
+                )
+            };
+            let text = match read_text(
+                pointer,
+                length,
+                MAX_PROXY_AUTHORIZATION_BYTES,
+                "CDN proxy authorization",
+            ) {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+            if text.is_empty() {
+                None
+            } else {
+                match sc_content::CdnSecret::new(text) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        set_error("the CDN proxy authorization value is not usable");
+                        return ScStatus::InvalidArgument;
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if cdn_proxy.is_none() && cdn_proxy_authorization.is_some() {
+            set_error("a CDN proxy authorization needs a CDN proxy endpoint");
+            return ScStatus::InvalidArgument;
+        }
+        let cdn_proxy = cdn_proxy.map(|(host, port)| (host, port, cdn_proxy_authorization));
         // The CM proxy pair is its own appended group: a caller from the layout before it keeps every field it
         // knew about, which is the whole point of versioning the struct by size rather than by a flag.
         // Keyed on this group's own end, not on the current struct size: a caller from the CM proxy layout
@@ -2954,6 +3003,8 @@ mod tests {
             cm_proxy_authorization_length: 0,
             device_seed: std::ptr::null(),
             device_seed_length: 0,
+            cdn_proxy_authorization: std::ptr::null(),
+            cdn_proxy_authorization_length: 0,
         }
     }
 

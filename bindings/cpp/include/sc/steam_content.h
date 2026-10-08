@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 35,
+  SC_ABI_MINOR = 36,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -266,6 +266,10 @@ typedef struct sc_engine_settings {
      engine without a device identity, which is what every earlier layout did. */
   const uint8_t* device_seed;
   size_t device_seed_length;
+  /* Appended in ABI 36: optional CDN proxy authorization. It is valid only with cdn_proxy and is sent only
+     in the proxy-facing CONNECT or absolute-form request, never to the CDN origin. */
+  const uint8_t* cdn_proxy_authorization;
+  size_t cdn_proxy_authorization_length;
 } sc_engine_settings;
 
 /* Versioned download structs: the caller sets struct_size to its own sizeof. */

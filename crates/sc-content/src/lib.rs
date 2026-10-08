@@ -133,6 +133,7 @@ pub use session_stream::{
     open_content_range_stream, ContentRangeStream, ContentStreamCancellation, SharedOpenedSource,
 };
 
+pub use sc_cdn::Secret as CdnSecret;
 pub use session_download::{
     build_session_content_engine, build_session_content_engine_with_policy, preparation_stage,
     BuiltSessionContentEngine, CdnContentSourceFactory, ComposedSessionContentPlane,
@@ -347,7 +348,7 @@ pub struct ContentEngineOptions {
     /// The host's CDN proxy, when it declared one. It routes the manifest fetch inside operational
     /// resolution on the same path the chunk and stream fetches use, so one host input governs every CDN
     /// request instead of only the chunk source's own.
-    pub cdn_proxy: Option<(String, u16)>,
+    pub cdn_proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
 }
 
 impl fmt::Debug for ContentEngineOptions {
@@ -462,7 +463,18 @@ impl ContentEngineOptions {
     /// never used for this route, because it refuses every candidate before connecting on the networks this
     /// SDK was measured against.
     pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
-        self.cdn_proxy = Some((host.into(), port));
+        self.cdn_proxy = Some((host.into(), port, None));
+        self
+    }
+
+    /// Records the host's CDN proxy and its optional route credential.
+    pub fn with_cdn_proxy_authorization(
+        mut self,
+        host: impl Into<String>,
+        port: u16,
+        authorization: Option<sc_cdn::Secret>,
+    ) -> Self {
+        self.cdn_proxy = Some((host.into(), port, authorization));
         self
     }
 
@@ -549,7 +561,9 @@ impl ContentEngineOptions {
         })?;
         let provider = provider.with_operational_policy(operational_policy.clone());
         let provider = match self.cdn_proxy.clone() {
-            Some((host, port)) => provider.with_cdn_proxy(host, port),
+            Some((host, port, authorization)) => {
+                provider.with_cdn_proxy_authorization(host, port, authorization)
+            }
             None => provider,
         };
         let provider = match self.cdn_transport.clone() {

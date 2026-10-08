@@ -1872,7 +1872,8 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     jint transport, jint protocol_version, jint connect_attempts, jint connect_timeout_ms,
     jint read_timeout_ms, jint write_timeout_ms, jint handshake_timeout_ms,
     jbyteArray cm_candidates, jbyteArray storage_root, jbyteArray cdn_proxy, jbyteArray cm_proxy,
-    jbyteArray cm_proxy_authorization, jbyteArray device_seed) {
+    jbyteArray cm_proxy_authorization, jbyteArray device_seed,
+    jbyteArray cdn_proxy_authorization) {
   (void)instance;
   if (event_capacity <= 0) {
     throw_argument(env, "eventCapacity must be positive");
@@ -1881,11 +1882,11 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   /* Every optional input is a byte array the SDK copies out of, so each is pinned once, released with
      JNI_ABORT, and never observed by the caller after this call returns. The proxy authorization and the
      device seed are pinned like any other host input: they cross into native memory and stop there. */
-  jbyteArray buffers[7] = {trust_roots_pem, cm_candidates, storage_root, cdn_proxy, cm_proxy,
-                           cm_proxy_authorization, device_seed};
-  jbyte* pinned[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-  jsize lengths[7] = {0, 0, 0, 0, 0, 0, 0};
-  for (int index = 0; index < 7; index++) {
+  jbyteArray buffers[8] = {trust_roots_pem, cm_candidates, storage_root, cdn_proxy, cm_proxy,
+                           cm_proxy_authorization, device_seed, cdn_proxy_authorization};
+  jbyte* pinned[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+  jsize lengths[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int index = 0; index < 8; index++) {
     if (buffers[index] == NULL) continue;
     lengths[index] = (*env)->GetArrayLength(env, buffers[index]);
     if (lengths[index] == 0) continue;
@@ -1924,9 +1925,11 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   settings.cm_proxy_authorization_length = (size_t)lengths[5];
   settings.device_seed = (const uint8_t*)pinned[6];
   settings.device_seed_length = (size_t)lengths[6];
+  settings.cdn_proxy_authorization = (const uint8_t*)pinned[7];
+  settings.cdn_proxy_authorization_length = (size_t)lengths[7];
   sc_engine_handle engine = 0;
   sc_status status = sc_engine_create_with_settings(&settings, &engine);
-  for (int index = 0; index < 7; index++) {
+  for (int index = 0; index < 8; index++) {
     if (pinned[index] != NULL) {
       (*env)->ReleaseByteArrayElements(env, buffers[index], pinned[index], JNI_ABORT);
     }

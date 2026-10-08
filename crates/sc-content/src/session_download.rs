@@ -382,7 +382,7 @@ pub struct SessionDataPlaneConfig {
     /// Trust roots used by manifest and CDN requests.
     pub trust_roots_pem: Vec<u8>,
     /// Optional host-selected CDN proxy.
-    pub cdn_proxy: Option<(String, u16)>,
+    pub cdn_proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
 }
 
 /// Complete construction request for one session-backed content engine.
@@ -462,12 +462,12 @@ pub async fn build_session_content_engine_with_policy(
         cdn_transport,
         ..ContentEngineOptions::default()
     };
-    if let Some((host, port)) = config
+    if let Some((host, port, authorization)) = config
         .data_plane
         .as_ref()
         .and_then(|plane| plane.cdn_proxy.clone())
     {
-        options = options.with_cdn_proxy(host, port);
+        options = options.with_cdn_proxy_authorization(host, port, authorization);
     }
     options.manifest_cache_root = config
         .data_plane
@@ -564,7 +564,7 @@ pub(crate) fn compose_session_content_plane(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
 ) -> ComposedSessionContentPlane {
     let (download_sources, stream_sources) =
         CdnContentSourceFactory::session_plane_pair(trust_roots_pem.clone());
@@ -582,7 +582,7 @@ fn compose_session_content_plane_with_transport(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
     transport: Arc<sc_cdn::HttpTransportContext>,
     policy: &crate::ContentOperationalPolicy,
 ) -> ComposedSessionContentPlane {
@@ -604,7 +604,7 @@ fn compose_session_content_plane_with_sources(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
     download_sources: CdnContentSourceFactory,
     stream_sources: CdnContentSourceFactory,
 ) -> ComposedSessionContentPlane {
@@ -623,7 +623,7 @@ fn compose_session_content_plane_with_sources_and_policy(
     resolver: Arc<dyn ContentResolver>,
     storage_root: impl Into<PathBuf>,
     trust_roots_pem: Vec<u8>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
     mut download_sources: CdnContentSourceFactory,
     mut stream_sources: CdnContentSourceFactory,
     policy: &crate::ContentOperationalPolicy,
@@ -638,9 +638,10 @@ fn compose_session_content_plane_with_sources_and_policy(
     let resolver: Arc<dyn ContentResolver> = resolver_cache.clone();
     download_sources = download_sources.with_resolver(Arc::clone(&resolver));
     stream_sources = stream_sources.with_resolver(Arc::clone(&resolver));
-    if let Some((host, port)) = proxy {
-        download_sources = download_sources.with_proxy(host.clone(), port);
-        stream_sources = stream_sources.with_proxy(host, port);
+    if let Some((host, port, authorization)) = proxy {
+        download_sources =
+            download_sources.with_proxy_authorization(host.clone(), port, authorization.clone());
+        stream_sources = stream_sources.with_proxy_authorization(host, port, authorization);
     }
     let transport = download_sources.transport_context();
     let provider = SessionDownloadProvider::new(
@@ -1171,7 +1172,7 @@ impl DownloadProvider for SessionDownloadProvider {
 /// one PEM file per certificate and an application assembles the bundle itself.
 pub struct CdnContentSourceFactory {
     transport: Result<Arc<sc_cdn::HttpTransportContext>, sc_cdn::HttpClientConfigError>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
     resolver: Option<Arc<dyn ContentResolver>>,
     /// Whether the sources it opens hand out decoded payloads.
     ///
@@ -1262,7 +1263,17 @@ impl CdnContentSourceFactory {
     /// A network that blocks the CDN edges directly - the same network that blocks the CM directory - reaches
     /// them through a host-run bridge, so this input belongs beside the CM candidate list.
     pub fn with_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
-        self.proxy = Some((host.into(), port));
+        self.proxy = Some((host.into(), port, None));
+        self
+    }
+
+    pub fn with_proxy_authorization(
+        mut self,
+        host: impl Into<String>,
+        port: u16,
+        authorization: Option<sc_cdn::Secret>,
+    ) -> Self {
+        self.proxy = Some((host.into(), port, authorization));
         self
     }
 
@@ -1270,7 +1281,7 @@ impl CdnContentSourceFactory {
     pub fn proxy(&self) -> Option<(&str, u16)> {
         self.proxy
             .as_ref()
-            .map(|(host, port)| (host.as_str(), *port))
+            .map(|(host, port, _)| (host.as_str(), *port))
     }
 
     /// Whether the sources this factory opens hand out decoded payloads.
@@ -1294,9 +1305,10 @@ impl CdnContentSourceFactory {
                 sc_cdn::AddressPolicy::PublicOnly
             },
             proxy: match &self.proxy {
-                Some((host, port)) => sc_cdn::ProxyPolicy::Http {
+                Some((host, port, authorization)) => sc_cdn::ProxyPolicy::Http {
                     host: host.clone(),
                     port: *port,
+                    authorization: authorization.clone(),
                 },
                 None => sc_cdn::ProxyPolicy::Direct,
             },
