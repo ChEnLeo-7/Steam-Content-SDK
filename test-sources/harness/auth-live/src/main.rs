@@ -2740,6 +2740,8 @@ fn abi_settings_with_transport(
         cm_proxy_authorization_length: 0,
         device_seed: HARNESS_DEVICE_SEED.as_ptr(),
         device_seed_length: HARNESS_DEVICE_SEED.len(),
+        cdn_proxy_authorization: std::ptr::null(),
+        cdn_proxy_authorization_length: 0,
     }
 }
 
