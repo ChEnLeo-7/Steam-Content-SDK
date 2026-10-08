@@ -106,6 +106,10 @@ class ApiValidationTest {
         assertEquals(1L shl 6, WorkshopOperation.SET_FAVORITED)
         // The bit the comment write took, one past the resolution bit (ADR 0033).
         assertEquals(1L shl 8, WorkshopOperation.POST_COMMENT)
+        assertEquals(16, SteamContentEngine.MAX_WORKSHOP_DETAILS_ITEMS)
+        assertEquals(0, WorkshopDetailsStatus.OK)
+        assertEquals(1, WorkshopDetailsStatus.NOT_FOUND)
+        assertEquals(6, WorkshopDetailsStatus.INTERNAL)
         assertEquals(1, WorkshopField.VALUE)
         assertEquals(4, WorkshopField.DENIED)
         assertEquals(3, WorkshopAuthorization.ITEM_AUTHOR)

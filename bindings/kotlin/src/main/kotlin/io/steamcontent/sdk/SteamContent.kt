@@ -87,6 +87,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         const val REQUIRED_ABI_MAJOR: Int = 0
         const val DEFAULT_EVENT_CAPACITY: Int = 64
         const val MAX_POLL_TIMEOUT_MS: Int = 60_000
+        const val MAX_WORKSHOP_DETAILS_ITEMS: Int = 16
 
         /**
          * The slots a native resolution answer carries: item, app, depot, manifest, then state/source/detail
@@ -521,6 +522,46 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
             }
         check(handle > 0L) { "the native workshop details read produced no handle" }
         return WorkshopResult(handle)
+    }
+
+    /** One position in a true multi-ID Workshop details response. */
+    data class WorkshopDetailsEntry(
+        val itemId: Long,
+        val status: Int,
+        val result: WorkshopResult?,
+        val serviceResult: Int?,
+    )
+
+    /**
+     * Resolves 1..[MAX_WORKSHOP_DETAILS_ITEMS] identities in one provider/session request.
+     *
+     * The returned list has exactly the input order and length. Missing or refused items have a null [WorkshopDetailsEntry.result]
+     * and their own status; they do not discard successful siblings. Duplicate inputs retain duplicate positions.
+     */
+    @Synchronized
+    @JvmOverloads
+    fun openWorkshopItems(itemIds: LongArray, appId: Long = 0L): List<WorkshopDetailsEntry> {
+        require(itemIds.isNotEmpty() && itemIds.size <= MAX_WORKSHOP_DETAILS_ITEMS) {
+            "a workshop multi-details read needs 1..$MAX_WORKSHOP_DETAILS_ITEMS items"
+        }
+        require(itemIds.all { it > 0L }) { "workshop item identities must be positive" }
+        require(appId >= 0L) { "a workshop item's app needs a non-negative app" }
+        val raw =
+            if (appId > 0L) {
+                NativeBindings.workshopDetailsManyInApp(requireOpen(), itemIds, appId)
+            } else {
+                NativeBindings.workshopDetailsMany(requireOpen(), itemIds)
+            }
+        check(raw.size == itemIds.size * 5) { "the native workshop multi-details answer is malformed" }
+        return itemIds.indices.map { index ->
+            val offset = index * 5
+            WorkshopDetailsEntry(
+                itemId = raw[offset],
+                status = raw[offset + 1].toInt(),
+                result = raw[offset + 2].takeIf { it > 0L }?.let(::WorkshopResult),
+                serviceResult = raw[offset + 4].toInt().takeIf { raw[offset + 3] != 0L },
+            )
+        }
     }
 
     /** Resolves the item a [WorkshopDetailsRequest] names, in the App it names when it names one. */
@@ -1577,6 +1618,16 @@ object WorkshopOperation {
  * stage of zero would not be a claim that a resolution happened. Every other number mirrors the core's
  * `ContentResolutionStage` in declaration order, one-based and contiguous and append-only.
  */
+object WorkshopDetailsStatus {
+    const val OK: Int = 0
+    const val NOT_FOUND: Int = 1
+    const val ACCESS_DENIED: Int = 2
+    const val INVALID: Int = 3
+    const val UNSUPPORTED: Int = 4
+    const val TEMPORARILY_UNAVAILABLE: Int = 5
+    const val INTERNAL: Int = 6
+}
+
 object WorkshopResolveStage {
     const val RESOLVED: Int = 0
     const val NOT_AUTHENTICATED: Int = 1
@@ -1996,6 +2047,8 @@ internal object NativeBindings {
         text: ByteArray,
     )
     @JvmSynthetic external fun workshopDetails(engine: Long, itemId: Long): Long
+    @JvmSynthetic external fun workshopDetailsMany(engine: Long, itemIds: LongArray): LongArray
+    @JvmSynthetic external fun workshopDetailsManyInApp(engine: Long, itemIds: LongArray, appId: Long): LongArray
     @JvmSynthetic external fun workshopDetailsInApp(engine: Long, itemId: Long, appId: Long): Long
     @JvmSynthetic external fun workshopResolve(
         engine: Long,

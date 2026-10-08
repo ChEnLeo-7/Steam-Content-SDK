@@ -585,6 +585,107 @@ Java_io_steamcontent_sdk_NativeBindings_workshopDetails(JNIEnv* env, jobject ins
   return (jlong)result;
 }
 
+/* Resolves many item identities through one native/provider request. Five longs per input carry item, status,
+   handle, service-result presence, and service result; positions are never reordered. */
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopDetailsMany(JNIEnv* env, jobject instance, jlong engine,
+                                                            jlongArray item_ids) {
+  (void)instance;
+  if (engine <= 0 || item_ids == NULL) {
+    throw_argument(env, "a workshop multi-details read needs a positive engine and identities");
+    return NULL;
+  }
+  jsize count = (*env)->GetArrayLength(env, item_ids);
+  if (count <= 0 || count > 16) {
+    throw_argument(env, "workshop multi-details count is outside 1..16");
+    return NULL;
+  }
+  uint64_t ids[16] = {0};
+  (*env)->GetLongArrayRegion(env, item_ids, 0, count, (jlong*)ids);
+  if ((*env)->ExceptionCheck(env)) return NULL;
+  sc_workshop_details_result outputs[16] = {0};
+  for (jsize index = 0; index < count; index++) outputs[index].struct_size = sizeof(outputs[index]);
+  sc_status status = sc_workshop_details_many((sc_engine_handle)engine, ids, (uint32_t)count, outputs,
+                                               sizeof(outputs[0]));
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong flat[16 * 5] = {0};
+  for (jsize index = 0; index < count; index++) {
+    flat[index * 5] = (jlong)outputs[index].item_id;
+    flat[index * 5 + 1] = (jlong)outputs[index].status;
+    flat[index * 5 + 2] = (jlong)outputs[index].result;
+    flat[index * 5 + 3] = (jlong)outputs[index].service_result_present;
+    flat[index * 5 + 4] = (jlong)outputs[index].service_result;
+  }
+  jlongArray result = (*env)->NewLongArray(env, count * 5);
+  if (result == NULL) {
+    for (jsize index = 0; index < count; index++) {
+      if (outputs[index].result != 0) sc_workshop_result_release(outputs[index].result);
+    }
+    return NULL;
+  }
+  (*env)->SetLongArrayRegion(env, result, 0, count * 5, flat);
+  if ((*env)->ExceptionCheck(env)) {
+    for (jsize index = 0; index < count; index++) {
+      if (outputs[index].result != 0) sc_workshop_result_release(outputs[index].result);
+    }
+    (*env)->DeleteLocalRef(env, result);
+    return NULL;
+  }
+  return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopDetailsManyInApp(JNIEnv* env, jobject instance,
+                                                                  jlong engine, jlongArray item_ids,
+                                                                  jlong app_id) {
+  (void)instance;
+  if (engine <= 0 || item_ids == NULL || app_id <= 0 || (uint64_t)app_id > UINT32_MAX) {
+    throw_argument(env, "a scoped workshop multi-details read needs a positive engine, app, and identities");
+    return NULL;
+  }
+  jsize count = (*env)->GetArrayLength(env, item_ids);
+  if (count <= 0 || count > 16) {
+    throw_argument(env, "workshop multi-details count is outside 1..16");
+    return NULL;
+  }
+  uint64_t ids[16] = {0};
+  (*env)->GetLongArrayRegion(env, item_ids, 0, count, (jlong*)ids);
+  if ((*env)->ExceptionCheck(env)) return NULL;
+  sc_workshop_details_result outputs[16] = {0};
+  for (jsize index = 0; index < count; index++) outputs[index].struct_size = sizeof(outputs[index]);
+  sc_status status = sc_workshop_details_many_in_app((sc_engine_handle)engine, ids, (uint32_t)count,
+                                                      (uint64_t)app_id, outputs, sizeof(outputs[0]));
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong flat[16 * 5] = {0};
+  for (jsize index = 0; index < count; index++) {
+    flat[index * 5] = (jlong)outputs[index].item_id;
+    flat[index * 5 + 1] = (jlong)outputs[index].status;
+    flat[index * 5 + 2] = (jlong)outputs[index].result;
+    flat[index * 5 + 3] = (jlong)outputs[index].service_result_present;
+    flat[index * 5 + 4] = (jlong)outputs[index].service_result;
+  }
+  jlongArray result = (*env)->NewLongArray(env, count * 5);
+  if (result == NULL) {
+    for (jsize index = 0; index < count; index++)
+      if (outputs[index].result != 0) sc_workshop_result_release(outputs[index].result);
+    return NULL;
+  }
+  (*env)->SetLongArrayRegion(env, result, 0, count * 5, flat);
+  if ((*env)->ExceptionCheck(env)) {
+    for (jsize index = 0; index < count; index++)
+      if (outputs[index].result != 0) sc_workshop_result_release(outputs[index].result);
+    (*env)->DeleteLocalRef(env, result);
+    return NULL;
+  }
+  return result;
+}
+
 /* Resolves one item scoped to the App it belongs to. The service answers a details read within an App, so this
    is the form a caller that knows the App uses; the unscoped `workshopDetails` stays for a caller that does
    not. Both answer the same handle. */

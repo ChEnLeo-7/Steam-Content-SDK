@@ -2,9 +2,9 @@ use crate::{
     invalid, validate_filter, validate_page, AccountId, AuthorQuery, Authorization,
     AuthorizationRequirement, CapabilityReport, CommentId, CommentPost, CommentQuery, DataSource,
     DegradationReason, Field, InteractionRequest, InteractionResult, PersonalList, PersonalQuery,
-    RetryAdvice, Sourced, WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopError,
-    WorkshopErrorCode, WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary,
-    MAX_COMMENT_BYTES, MAX_QUERY_BYTES,
+    RetryAdvice, Sourced, WorkshopCapability, WorkshopComment, WorkshopDetail, WorkshopDetailsItem,
+    WorkshopError, WorkshopErrorCode, WorkshopPage, WorkshopQuery, WorkshopResult, WorkshopSummary,
+    MAX_COMMENT_BYTES, MAX_DETAILS_ITEMS, MAX_QUERY_BYTES,
 };
 use sc_types::{AppId, WorkshopId};
 use std::future::Future;
@@ -25,6 +25,34 @@ pub trait WorkshopProvider: Send + Sync {
         &'a self,
         item_id: WorkshopId,
     ) -> BoxFuture<'a, WorkshopResult<Sourced<WorkshopDetail>>>;
+
+    /// Reads multiple item identities in one provider operation.
+    ///
+    /// Providers must override this only when their transport supports one true multi-ID request. The default
+    /// is explicitly unsupported rather than silently degrading into N network operations.
+    fn details_many<'a>(
+        &'a self,
+        _item_ids: &'a [WorkshopId],
+    ) -> BoxFuture<'a, WorkshopResult<Vec<WorkshopDetailsItem>>> {
+        Box::pin(async {
+            Err(WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "the Workshop provider has no multi-item details operation",
+                RetryAdvice::Never,
+            ))
+        })
+    }
+
+    /// Reads multiple item identities scoped to the App they belong to.
+    ///
+    /// Providers without an App notion retain their existing multi-item behavior by default.
+    fn details_many_in_app<'a>(
+        &'a self,
+        item_ids: &'a [WorkshopId],
+        _app_id: AppId,
+    ) -> BoxFuture<'a, WorkshopResult<Vec<WorkshopDetailsItem>>> {
+        self.details_many(item_ids)
+    }
 
     /// Reads one item's details scoped to the App it belongs to.
     ///
@@ -109,6 +137,74 @@ impl WorkshopClient {
 
     pub async fn details(&self, item_id: WorkshopId) -> WorkshopResult<Sourced<WorkshopDetail>> {
         self.details_with(item_id, None, false).await
+    }
+
+    /// Reads a bounded set of details while retaining one output position per input identity.
+    pub async fn details_many(
+        &self,
+        item_ids: &[WorkshopId],
+    ) -> WorkshopResult<Vec<WorkshopDetailsItem>> {
+        self.details_many_with(item_ids, None).await
+    }
+
+    /// Reads a bounded set of details scoped to the App the items belong to.
+    pub async fn details_many_in_app(
+        &self,
+        item_ids: &[WorkshopId],
+        app_id: AppId,
+    ) -> WorkshopResult<Vec<WorkshopDetailsItem>> {
+        self.details_many_with(item_ids, Some(app_id)).await
+    }
+
+    async fn details_many_with(
+        &self,
+        item_ids: &[WorkshopId],
+        app_id: Option<AppId>,
+    ) -> WorkshopResult<Vec<WorkshopDetailsItem>> {
+        let capabilities = self.require(WorkshopCapability::Details)?;
+        if item_ids.is_empty() {
+            return Err(invalid("a details request needs at least one item"));
+        }
+        if item_ids.len() > MAX_DETAILS_ITEMS {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::LimitExceeded,
+                "details item count exceeds the maximum",
+                RetryAdvice::Never,
+            ));
+        }
+        for &item_id in item_ids {
+            validate_item(item_id)?;
+        }
+        let authorization = AuthorizationContext::anonymous();
+        validate_preflight(&capabilities, WorkshopCapability::Details, authorization)?;
+        let results = match app_id {
+            Some(app_id) => self.provider.details_many_in_app(item_ids, app_id).await?,
+            None => self.provider.details_many(item_ids).await?,
+        };
+        if results.len() != item_ids.len() {
+            return Err(contract(
+                "provider returned a different details result count",
+            ));
+        }
+        for (&expected, item) in item_ids.iter().zip(&results) {
+            if item.item_id != expected {
+                return Err(contract("provider changed multi-details input order"));
+            }
+            if let Ok(result) = &item.result {
+                if result.value.summary.id != expected {
+                    return Err(contract("provider returned details for a different item"));
+                }
+                validate_sourced(result, &capabilities, WorkshopCapability::Details)?;
+                validate_selected_authorization(
+                    &capabilities,
+                    result.report.source,
+                    WorkshopCapability::Details,
+                    authorization,
+                )?;
+                validate_detail(&result.value, &result.report, &capabilities)?;
+            }
+        }
+        Ok(results)
     }
 
     /// Reads details for content identity resolution while retaining the normal details validation.

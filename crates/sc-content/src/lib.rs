@@ -52,9 +52,10 @@ pub use sc_workshop::{
     InteractionResult, PageRequest, PersonalList, PersonalQuery, RateLimitGate, RetryAdvice,
     RetryDecision as WorkshopRetryDecision, SourceCapabilities, SourceReport, Sourced,
     StopReason as WorkshopStopReason, VisibilityFilter, WorkshopCapability, WorkshopComment,
-    WorkshopContentType, WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopFilter,
-    WorkshopInteraction, WorkshopPage, WorkshopProvider, WorkshopQuery, WorkshopResult,
-    WorkshopRetryPolicy, WorkshopSort, WorkshopSummary, WorkshopTag, MAX_COMMENT_BYTES,
+    WorkshopContentType, WorkshopDetail, WorkshopDetailsItem, WorkshopError, WorkshopErrorCode,
+    WorkshopFilter, WorkshopInteraction, WorkshopPage, WorkshopProvider, WorkshopQuery,
+    WorkshopResult, WorkshopRetryPolicy, WorkshopSort, WorkshopSummary, WorkshopTag,
+    MAX_COMMENT_BYTES, MAX_DETAILS_ITEMS,
 };
 use std::fmt;
 use std::future::Future;
@@ -2055,6 +2056,39 @@ impl WorkshopClient {
                 ContentError::unsupported("workshop details", Capability::WorkshopControlPlane)
             })?
             .details(item)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    /// Reads multiple item identities through one provider request, preserving every input position.
+    pub async fn details_many(
+        &self,
+        items: &[WorkshopId],
+    ) -> Result<Vec<sc_workshop::WorkshopDetailsItem>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop details", Capability::WorkshopControlPlane)
+            })?
+            .details_many(items)
+            .await
+            .map_err(ContentError::Workshop)
+    }
+
+    /// Reads multiple item identities through one App-scoped provider request.
+    pub async fn details_many_in_app(
+        &self,
+        items: &[WorkshopId],
+        app_id: sc_types::AppId,
+    ) -> Result<Vec<sc_workshop::WorkshopDetailsItem>, ContentError> {
+        self.lifecycle.ensure_open()?;
+        self.client
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop details", Capability::WorkshopControlPlane)
+            })?
+            .details_many_in_app(items, app_id)
             .await
             .map_err(ContentError::Workshop)
     }

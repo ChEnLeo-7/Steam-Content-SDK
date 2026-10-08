@@ -1311,6 +1311,31 @@ fn source_ordinal_of_report(report: &SourceReport) -> u32 {
     }
 }
 
+/// Per-item outcome of a multi-ID details read. These ordinals are append-only.
+pub mod workshop_details_status {
+    pub const OK: u32 = 0;
+    pub const NOT_FOUND: u32 = 1;
+    pub const ACCESS_DENIED: u32 = 2;
+    pub const INVALID: u32 = 3;
+    pub const UNSUPPORTED: u32 = 4;
+    pub const TEMPORARILY_UNAVAILABLE: u32 = 5;
+    pub const INTERNAL: u32 = 6;
+}
+
+/// One output slot of [`sc_workshop_details_many`], in the caller's input order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScWorkshopDetailsResult {
+    pub struct_size: u32,
+    pub status: u32,
+    pub item_id: u64,
+    /// A normal Workshop result handle when `status == OK`, otherwise zero.
+    pub result: u64,
+    /// The service result for a refused item when present.
+    pub service_result: i32,
+    pub service_result_present: u32,
+}
+
 /// One resolved item, held until the host retires the handle.
 ///
 /// The response's own source travels with the item because `sc_workshop_field_read` reports each field's
@@ -1356,6 +1381,243 @@ pub(crate) fn register_result_for_test(detail: WorkshopDetail, response_source: 
             },
         );
     token
+}
+
+fn details_status(error: &sc_content::WorkshopError) -> u32 {
+    match error.code {
+        sc_content::WorkshopErrorCode::NotFound => workshop_details_status::NOT_FOUND,
+        sc_content::WorkshopErrorCode::AccessDenied
+        | sc_content::WorkshopErrorCode::AuthenticationRequired => {
+            workshop_details_status::ACCESS_DENIED
+        }
+        sc_content::WorkshopErrorCode::InvalidInput
+        | sc_content::WorkshopErrorCode::LimitExceeded
+        | sc_content::WorkshopErrorCode::ProviderContractViolation => {
+            workshop_details_status::INVALID
+        }
+        sc_content::WorkshopErrorCode::Unsupported => workshop_details_status::UNSUPPORTED,
+        sc_content::WorkshopErrorCode::RateLimited
+        | sc_content::WorkshopErrorCode::TemporarilyUnavailable => {
+            workshop_details_status::TEMPORARILY_UNAVAILABLE
+        }
+        _ => workshop_details_status::INTERNAL,
+    }
+}
+
+/// Resolves a bounded identity array through one provider/session details call.
+///
+/// Every output position corresponds to the same input position. A missing or refused item is written as a
+/// per-item status and a zero handle; it does not discard successful siblings. Duplicate inputs retain duplicate
+/// output positions and each successful position receives its own independently releasable result handle.
+///
+/// # Safety
+/// `item_ids` must be readable for `item_count` identities and `out_results` writable for the same number of
+/// records. Every output record must declare at least `sizeof(sc_workshop_details_result)`.
+unsafe fn workshop_details_many_into(
+    engine: u64,
+    item_ids: *const u64,
+    item_count: u32,
+    app_id: Option<sc_types::AppId>,
+    out_results: *mut ScWorkshopDetailsResult,
+    out_result_stride: u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if item_count == 0 || item_count as usize > sc_content::MAX_DETAILS_ITEMS {
+            set_error("workshop details item count is outside the supported bounds");
+            return ScStatus::InvalidArgument;
+        }
+        if item_ids.is_null() || out_results.is_null() {
+            set_error("workshop multi-details needs item and output arrays");
+            return ScStatus::InvalidArgument;
+        }
+        if out_result_stride < std::mem::size_of::<ScWorkshopDetailsResult>() as u32 {
+            set_error("workshop multi-details output stride is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let ids = unsafe { std::slice::from_raw_parts(item_ids, item_count as usize) };
+        if ids.contains(&0) {
+            set_error("a workshop multi-details item must be non-zero");
+            return ScStatus::InvalidArgument;
+        }
+        for index in 0..item_count as usize {
+            let declared = unsafe {
+                std::ptr::read_unaligned(
+                    out_results
+                        .cast::<u8>()
+                        .add(index * out_result_stride as usize)
+                        .cast::<u32>(),
+                )
+            };
+            if declared < std::mem::size_of::<ScWorkshopDetailsResult>() as u32 {
+                set_error("workshop multi-details output struct size is below the supported size");
+                return ScStatus::InvalidStructSize;
+            }
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
+        let client = engine_entry.engine.workshop();
+        if client.capabilities().is_err() {
+            set_error("this engine has no Workshop provider");
+            return ScStatus::Unsupported;
+        }
+        let requested: Vec<_> = ids
+            .iter()
+            .copied()
+            .map(sc_content::WorkshopId::new)
+            .collect();
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = match app_id {
+                Some(app_id) => client.details_many_in_app(&requested, app_id).await,
+                None => client.details_many(&requested).await,
+            };
+            let _ = sender.send(answer);
+        });
+        let items = match receiver.recv() {
+            Ok(Ok(items)) => items,
+            Ok(Err(error)) => {
+                set_error(error.to_string());
+                return ScStatus::Internal;
+            }
+            Err(_) => {
+                set_error("the workshop multi-details read did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        let mut registered = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
+            let declared = unsafe {
+                std::ptr::read_unaligned(
+                    out_results
+                        .cast::<u8>()
+                        .add(index * out_result_stride as usize)
+                        .cast::<u32>(),
+                )
+            };
+            let mut output = ScWorkshopDetailsResult {
+                struct_size: declared,
+                item_id: item.item_id.get(),
+                ..Default::default()
+            };
+            match item.result {
+                Ok(sourced) => {
+                    let token = match next_handle() {
+                        Ok(token) => token,
+                        Err(status) => {
+                            if let Ok(mut registry) = lock(workshop_results(), "workshop result") {
+                                for token in registered {
+                                    registry.remove(&token);
+                                }
+                            }
+                            return status;
+                        }
+                    };
+                    output.status = workshop_details_status::OK;
+                    output.result = token;
+                    let response_source = source_ordinal_of_report(&sourced.report);
+                    match lock(workshop_results(), "workshop result") {
+                        Ok(mut registry) => {
+                            registry.insert(
+                                token,
+                                WorkshopResultEntry {
+                                    detail: sourced.value,
+                                    response_source,
+                                    owner: engine,
+                                },
+                            );
+                        }
+                        Err(status) => return status,
+                    }
+                    registered.push(token);
+                }
+                Err(error) => {
+                    output.status = details_status(&error);
+                    if let Some(result) = error.service_result {
+                        output.service_result = result;
+                        output.service_result_present = 1;
+                    }
+                }
+            }
+            unsafe {
+                std::ptr::write(
+                    out_results
+                        .cast::<u8>()
+                        .add(index * out_result_stride as usize)
+                        .cast::<ScWorkshopDetailsResult>(),
+                    output,
+                )
+            };
+        }
+        ScStatus::Ok
+    })
+}
+
+/// Resolves multiple item identities in one provider request.
+///
+/// # Safety
+/// `item_ids` must name `item_count` readable identities. `out_results` must name the same number of writable
+/// records, each `out_result_stride` bytes apart and at least the current result size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_details_many(
+    engine: u64,
+    item_ids: *const u64,
+    item_count: u32,
+    out_results: *mut ScWorkshopDetailsResult,
+    out_result_stride: u32,
+) -> ScStatus {
+    unsafe {
+        workshop_details_many_into(
+            engine,
+            item_ids,
+            item_count,
+            None,
+            out_results,
+            out_result_stride,
+        )
+    }
+}
+
+/// Resolves multiple items scoped to the App they belong to in one provider request.
+///
+/// # Safety
+/// `item_ids` must name `item_count` readable identities. `out_results` must name the same number of writable
+/// records, each `out_result_stride` bytes apart and at least the current result size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_details_many_in_app(
+    engine: u64,
+    item_ids: *const u64,
+    item_count: u32,
+    app_id: u64,
+    out_results: *mut ScWorkshopDetailsResult,
+    out_result_stride: u32,
+) -> ScStatus {
+    if app_id == 0 || u32::try_from(app_id).is_err() {
+        set_error("a workshop multi-details App must fit the non-zero protocol field");
+        return ScStatus::InvalidArgument;
+    }
+    unsafe {
+        workshop_details_many_into(
+            engine,
+            item_ids,
+            item_count,
+            Some(sc_types::AppId::new(app_id)),
+            out_results,
+            out_result_stride,
+        )
+    }
 }
 
 /// Resolves one item's details into a result handle (ADR 0029).

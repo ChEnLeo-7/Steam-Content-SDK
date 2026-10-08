@@ -54,8 +54,8 @@ use sc_workshop::{
     CommentQuery, CommentSort, DataSource, Degradation, DegradationReason, Field,
     InteractionRequest, InteractionResult, PageRequest, PersonalList, PersonalQuery, RetryAdvice,
     SourceCapabilities, SourceReport, Sourced, TagMatch, WorkshopCapability, WorkshopComment,
-    WorkshopDetail, WorkshopError, WorkshopErrorCode, WorkshopPage, WorkshopProvider,
-    WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
+    WorkshopDetail, WorkshopDetailsItem, WorkshopError, WorkshopErrorCode, WorkshopPage,
+    WorkshopProvider, WorkshopQuery, WorkshopResult, WorkshopSort, WorkshopSummary,
 };
 use std::sync::Arc;
 
@@ -814,6 +814,40 @@ fn details_request<'a, S: PublishedFileSource + ?Sized>(
     })
 }
 
+fn details_many_request<'a, S: PublishedFileSource + ?Sized + 'static>(
+    provider: &'a SessionWorkshopProvider<S>,
+    item_ids: &'a [WorkshopId],
+    app_id: Option<u32>,
+) -> sc_workshop::BoxFuture<'a, WorkshopResult<Vec<WorkshopDetailsItem>>> {
+    Box::pin(async move {
+        let raw_ids: Vec<u64> = item_ids.iter().map(|item| item.get()).collect();
+        let returned = provider
+            .source
+            .published_file_details(app_id, &raw_ids)
+            .await
+            .map_err(workshop_error)?;
+        let mut by_id = std::collections::HashMap::with_capacity(returned.len());
+        for item in &returned {
+            by_id.entry(item.published_file_id).or_insert(item);
+        }
+        Ok(item_ids
+            .iter()
+            .map(|&item_id| {
+                let result = match by_id.get(&item_id.get()) {
+                    Some(item) => ensure_success(item).map(|()| detail_from_published_file(item)),
+                    None => Err(WorkshopError::new(
+                        WorkshopErrorCode::NotFound,
+                        "the service returned no item with this identity",
+                        RetryAdvice::Never,
+                    )
+                    .with_item(item_id)),
+                };
+                WorkshopDetailsItem { item_id, result }
+            })
+            .collect())
+    })
+}
+
 impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWorkshopProvider<S> {
     fn capabilities(&self) -> CapabilityReport {
         self.capability_report()
@@ -832,6 +866,30 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
     /// knew; a details read that names none is an unscoped question whose answer may omit the item, which is
     /// the intermittent failure a device run showed. An App the protocol's field cannot carry is refused
     /// rather than quietly turned back into that unscoped question.
+    fn details_many<'a>(
+        &'a self,
+        item_ids: &'a [WorkshopId],
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Vec<WorkshopDetailsItem>>> {
+        details_many_request(self, item_ids, None)
+    }
+
+    fn details_many_in_app<'a>(
+        &'a self,
+        item_ids: &'a [WorkshopId],
+        app_id: sc_types::AppId,
+    ) -> sc_workshop::BoxFuture<'a, WorkshopResult<Vec<WorkshopDetailsItem>>> {
+        match u32::try_from(app_id.get()) {
+            Ok(app_id) => details_many_request(self, item_ids, Some(app_id)),
+            Err(_) => Box::pin(async move {
+                Err(WorkshopError::new(
+                    WorkshopErrorCode::InvalidInput,
+                    "the App identity exceeds the protocol field",
+                    RetryAdvice::Never,
+                ))
+            }),
+        }
+    }
+
     fn details_in_app<'a>(
         &'a self,
         item_id: WorkshopId,
@@ -1111,11 +1169,11 @@ fn ensure_success(item: &ProtoPublishedFileDetails) -> WorkshopResult<()> {
         WorkshopErrorCode::AccessDenied,
         "the service did not return this item",
         RetryAdvice::Never,
-    ))
+    )
+    .with_service_result(i32::try_from(item.result).ok()))
 }
 
 /// The account identity used by interaction tests.
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,6 +1202,8 @@ mod tests {
         failure: Option<AccountContentProbeCause>,
         /// One entry per details read: the App it named, or `None` for the unscoped question.
         detail_app_ids: Mutex<Vec<Option<u32>>>,
+        /// The complete identity slice supplied to each details read.
+        detail_item_ids: Mutex<Vec<Vec<u64>>>,
         /// One entry per subscription-state read: the App it was scoped to.
         state_app_ids: Mutex<Vec<u32>>,
         /// What the subscription read answers: `Some(true)`/`Some(false)` for this item, `None` for a service
@@ -1174,6 +1234,7 @@ mod tests {
                 comment_total: None,
                 failure: None,
                 detail_app_ids: Mutex::new(Vec::new()),
+                detail_item_ids: Mutex::new(Vec::new()),
                 state_app_ids: Mutex::new(Vec::new()),
                 subscription_state: None,
                 favorite_state: None,
@@ -1195,6 +1256,7 @@ mod tests {
                 comment_total: None,
                 failure: Some(cause),
                 detail_app_ids: Mutex::new(Vec::new()),
+                detail_item_ids: Mutex::new(Vec::new()),
                 state_app_ids: Mutex::new(Vec::new()),
                 subscription_state: None,
                 favorite_state: None,
@@ -1223,11 +1285,15 @@ mod tests {
         fn published_file_details<'a>(
             &'a self,
             app_id: Option<u32>,
-            _published_file_ids: &'a [u64],
+            published_file_ids: &'a [u64],
         ) -> crate::BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, AccountContentProbeError>>
         {
             Box::pin(async move {
                 self.detail_app_ids.lock().expect("lock").push(app_id);
+                self.detail_item_ids
+                    .lock()
+                    .expect("lock")
+                    .push(published_file_ids.to_vec());
                 match self.failure {
                     Some(cause) => Err(error(cause)),
                     None => Ok(self.details.clone()),
@@ -1638,6 +1704,94 @@ mod tests {
             block_on(provider(SyntheticSource::new(vec![refused], 0)).details(WorkshopId::new(7)))
                 .expect_err("must be refused");
         assert_eq!(refused.code, WorkshopErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn details_many_uses_one_call_preserves_input_order_and_keeps_partial_results() {
+        let mut refused = item(8);
+        refused.result = 9;
+        let source = Arc::new(SyntheticSource::new(vec![item(9), refused, item(7)], 0));
+        let provider = Arc::new(SessionWorkshopProvider::new(Arc::clone(&source)));
+        let requested = [
+            WorkshopId::new(7),
+            WorkshopId::new(8),
+            WorkshopId::new(6),
+            WorkshopId::new(7),
+        ];
+
+        let results = block_on(sc_workshop::WorkshopClient::new(provider).details_many(&requested))
+            .expect("batch transport");
+
+        assert_eq!(
+            results.iter().map(|item| item.item_id).collect::<Vec<_>>(),
+            requested
+        );
+        assert_eq!(
+            results[0].result.as_ref().expect("first").value.summary.id,
+            WorkshopId::new(7)
+        );
+        assert_eq!(
+            results[1].result.as_ref().expect_err("refused").code,
+            WorkshopErrorCode::AccessDenied
+        );
+        assert_eq!(
+            results[2].result.as_ref().expect_err("missing").code,
+            WorkshopErrorCode::NotFound
+        );
+        assert_eq!(
+            results[3]
+                .result
+                .as_ref()
+                .expect("duplicate")
+                .value
+                .summary
+                .id,
+            WorkshopId::new(7)
+        );
+        assert_eq!(
+            source.detail_item_ids.lock().expect("lock").clone(),
+            vec![vec![7, 8, 6, 7]],
+        );
+        assert!(source.state_app_ids.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn details_many_in_app_uses_one_scoped_call() {
+        let source = Arc::new(SyntheticSource::new(vec![item(8), item(7)], 0));
+        let client = sc_workshop::WorkshopClient::new(Arc::new(SessionWorkshopProvider::new(
+            Arc::clone(&source),
+        )));
+        let requested = [WorkshopId::new(7), WorkshopId::new(8)];
+
+        let results =
+            block_on(client.details_many_in_app(&requested, sc_types::AppId::new(431_960)))
+                .expect("scoped batch details");
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            source.detail_app_ids.lock().expect("lock").clone(),
+            vec![Some(431_960)]
+        );
+        assert_eq!(
+            source.detail_item_ids.lock().expect("lock").clone(),
+            vec![vec![7, 8]]
+        );
+    }
+
+    #[test]
+    fn details_many_rejects_empty_zero_and_over_limit_before_calling_the_source() {
+        let source = Arc::new(SyntheticSource::new(vec![], 0));
+        let client = sc_workshop::WorkshopClient::new(Arc::new(SessionWorkshopProvider::new(
+            Arc::clone(&source),
+        )));
+        for ids in [
+            Vec::new(),
+            vec![WorkshopId::new(0)],
+            vec![WorkshopId::new(1); sc_workshop::MAX_DETAILS_ITEMS + 1],
+        ] {
+            assert!(block_on(client.details_many(&ids)).is_err());
+        }
+        assert!(source.detail_item_ids.lock().expect("lock").is_empty());
     }
 
     #[test]

@@ -3,6 +3,20 @@ use sc_types::{AppId, ManifestId, Utf8Text, WorkshopId};
 
 /// Hard maximum for items or comments returned by one request.
 pub const MAX_PAGE_SIZE: u64 = 100;
+/// Hard maximum for item identities accepted by one details request.
+///
+/// This matches the existing page ceiling and bounds both provider response work and binding allocations.
+pub const MAX_DETAILS_ITEMS: usize = 16;
+
+/// One position in a multi-item details response.
+///
+/// The input identity is retained even when that item failed, so callers can handle partial service answers
+/// without correlating by response order or losing duplicate input positions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkshopDetailsItem {
+    pub item_id: WorkshopId,
+    pub result: WorkshopResult<Sourced<WorkshopDetail>>,
+}
 /// Hard maximum for query text accepted at the provider boundary.
 pub const MAX_QUERY_BYTES: usize = 512;
 /// Hard maximum for tags in one query.

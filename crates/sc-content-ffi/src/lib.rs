@@ -19,16 +19,18 @@ pub use player::{
 
 pub use workshop::{
     sc_workshop_author_items, sc_workshop_capabilities, sc_workshop_comments, sc_workshop_details,
-    sc_workshop_details_in_app, sc_workshop_field_read, sc_workshop_page_comment_field_read,
+    sc_workshop_details_in_app, sc_workshop_details_many, sc_workshop_details_many_in_app,
+    sc_workshop_field_read, sc_workshop_page_comment_field_read,
     sc_workshop_page_comment_text_copy, sc_workshop_page_field_read, sc_workshop_page_release,
     sc_workshop_page_size, sc_workshop_page_state, sc_workshop_page_text_copy,
     sc_workshop_personal_items, sc_workshop_result_release, sc_workshop_search,
     sc_workshop_set_favorited, sc_workshop_set_subscribed, sc_workshop_text_copy,
     workshop_authorization, workshop_capability, workshop_comment_field, workshop_comment_sort,
-    workshop_content_type, workshop_field, workshop_item_field, workshop_personal_list,
-    workshop_sort, workshop_source, workshop_text_field, workshop_trend_window,
-    workshop_visibility, ScWorkshopAuthorRequest, ScWorkshopCapabilityReport,
-    ScWorkshopCommentsRequest, ScWorkshopField, ScWorkshopFieldValue, ScWorkshopInteractionRequest,
+    workshop_content_type, workshop_details_status, workshop_field, workshop_item_field,
+    workshop_personal_list, workshop_sort, workshop_source, workshop_text_field,
+    workshop_trend_window, workshop_visibility, ScWorkshopAuthorRequest,
+    ScWorkshopCapabilityReport, ScWorkshopCommentsRequest, ScWorkshopDetailsResult,
+    ScWorkshopField, ScWorkshopFieldValue, ScWorkshopInteractionRequest,
     ScWorkshopInteractionState, ScWorkshopPersonalRequest, ScWorkshopSearchPage,
     ScWorkshopSearchRequest, ScWorkshopSearchTag,
 };
@@ -75,8 +77,10 @@ const ABI_MAJOR: u16 = 0;
 // altered a signature or ordinal (ADR 0024). 32 appends a published-file App/manifest identity hint to the
 // Workshop resolve request; the original 16-byte prefix remains accepted (ADR 0026). 33 appends the existing
 // per-session failure ordinal to the reconnect result so a synchronous reconnect failure is typed without text
-// parsing; its original 24-byte prefix remains accepted.
-const ABI_MINOR: u16 = 33;
+// parsing; its original 24-byte prefix remains accepted. 34 appends the true multi-ID Workshop details call
+// and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
+// the App-scoped form of that multi-ID call without changing the unscoped call.
+const ABI_MINOR: u16 = 35;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.

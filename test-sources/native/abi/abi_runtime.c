@@ -94,6 +94,41 @@ int main(void) {
   extended.tail[0] = UINT64_C(0x1122334455667788);
   if (sc_engine_get_info(frame_engine, &extended.value) != SC_STATUS_OK) return 36;
   if (expect(extended.tail[0] == UINT64_C(0x1122334455667788), 37)) return 37;
+  uint64_t item_id = 7;
+  sc_workshop_details_result detail_result = {0};
+  detail_result.struct_size = (uint32_t)sizeof(detail_result);
+  if (sc_workshop_details_many(frame_engine, &item_id, 0, &detail_result,
+                               (uint32_t)sizeof(detail_result)) !=
+      SC_STATUS_INVALID_ARGUMENT)
+    return 138;
+  if (sc_workshop_details_many(frame_engine, &item_id, 1, &detail_result,
+                               (uint32_t)sizeof(detail_result)) != SC_STATUS_UNSUPPORTED)
+    return 139;
+  if (sc_workshop_details_many_in_app(frame_engine, &item_id, 1, 0, &detail_result,
+                                      (uint32_t)sizeof(detail_result)) !=
+      SC_STATUS_INVALID_ARGUMENT)
+    return 140;
+  if (sc_workshop_details_many_in_app(frame_engine, &item_id, 1, 431960, &detail_result,
+                                      (uint32_t)sizeof(detail_result)) !=
+      SC_STATUS_UNSUPPORTED)
+    return 141;
+  struct extended_workshop_detail_result {
+    sc_workshop_details_result value;
+    uint64_t tail;
+  } extended_results[2] = {0};
+  uint64_t two_item_ids[2] = {7, 8};
+  for (size_t index = 0; index < 2; ++index) {
+    extended_results[index].value.struct_size = (uint32_t)sizeof(extended_results[index]);
+    extended_results[index].tail = UINT64_C(0x8877665544332211);
+  }
+  if (sc_workshop_details_many(frame_engine, two_item_ids, 2,
+                               &extended_results[0].value,
+                               (uint32_t)sizeof(extended_results[0])) != SC_STATUS_UNSUPPORTED)
+    return 142;
+  if (expect(extended_results[0].tail == UINT64_C(0x8877665544332211) &&
+                 extended_results[1].tail == UINT64_C(0x8877665544332211),
+             143))
+    return 143;
   if (sc_engine_release(frame_engine) != SC_STATUS_OK) return 38;
 
   /* Session family: an engine without a session provider must say so instead of pretending. */

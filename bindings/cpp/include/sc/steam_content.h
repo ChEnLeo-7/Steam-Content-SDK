@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 33,
+  SC_ABI_MINOR = 35,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -786,6 +786,36 @@ SC_API sc_status sc_workshop_resolve(sc_engine_handle engine, const sc_workshop_
 /* Resolves one item into a result handle, read field by field with sc_workshop_field_read. The handle is
    retired with sc_workshop_result_release, and releasing the engine that produced it retires it too. */
 SC_API sc_status sc_workshop_details(sc_engine_handle engine, uint64_t item_id, uint64_t* out_result);
+/* Per-item outcome of one true multi-ID details request. */
+enum {
+  SC_WORKSHOP_DETAILS_OK = 0,
+  SC_WORKSHOP_DETAILS_NOT_FOUND = 1,
+  SC_WORKSHOP_DETAILS_ACCESS_DENIED = 2,
+  SC_WORKSHOP_DETAILS_INVALID = 3,
+  SC_WORKSHOP_DETAILS_UNSUPPORTED = 4,
+  SC_WORKSHOP_DETAILS_TEMPORARILY_UNAVAILABLE = 5,
+  SC_WORKSHOP_DETAILS_INTERNAL = 6,
+};
+typedef struct sc_workshop_details_result {
+  uint32_t struct_size;
+  uint32_t status;
+  uint64_t item_id;
+  uint64_t result;
+  int32_t service_result;
+  uint32_t service_result_present;
+} sc_workshop_details_result;
+/* Resolves 1..16 item identities through one provider/session request. Output positions match input positions;
+   missing/refused items carry a per-item status and zero handle while successful siblings remain readable. */
+SC_API sc_status sc_workshop_details_many(sc_engine_handle engine, const uint64_t* item_ids,
+                                          uint32_t item_count,
+                                          sc_workshop_details_result* out_results,
+                                          uint32_t out_result_stride);
+/* The App-scoped form of sc_workshop_details_many; all items are addressed within app_id. */
+SC_API sc_status sc_workshop_details_many_in_app(sc_engine_handle engine,
+                                                 const uint64_t* item_ids, uint32_t item_count,
+                                                 uint64_t app_id,
+                                                 sc_workshop_details_result* out_results,
+                                                 uint32_t out_result_stride);
 /* Resolves one item's details scoped to the App it belongs to. A Workshop item is addressed within an
    App, and a read that names none can come back without the item; everything else matches
    sc_workshop_details. */
