@@ -74,7 +74,9 @@ const PICS_EMPTY_REQUEST_MAX_ROUNDS: u32 = 16;
 /// A candidate that accepts the connection and then drops it is worth another endpoint, which is what the
 /// reference does by reconnecting; a longer walk than this would turn one restore into a scan of the whole
 /// directory for what is usually a single unhealthy candidate.
-const MAX_TOKEN_LOGON_ATTEMPTS: u32 = 3;
+// Match the platform's bounded candidate window: a fourth distinct CM must not be silently excluded when
+// earlier candidates close token logon or answer TryAnotherCM.
+const MAX_TOKEN_LOGON_ATTEMPTS: u32 = 4;
 
 /// The result of sending a PICS ProductInfo request with an empty body.
 ///

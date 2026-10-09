@@ -942,38 +942,25 @@ impl<R: ChunkReader> RangeStream<R> {
         chunk: ManifestChunk,
         generation: u64,
     ) -> Result<bool, RangeStreamError<R::Error>> {
-        if self
-            .cache
-            .lock()
-            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
-            .entries
-            .contains_key(&chunk.id)
-        {
-            return Ok(false);
-        }
-        // Reserve the declared decoded allocation before starting work. Speculation is optional, so
-        // insufficient budget simply skips this chunk rather than exceeding the stream's hard cap.
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
-            if !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
-                return Ok(false);
-            }
-        }
         let slot = Arc::new(FetchSlot::new());
         {
+            // Admission and completion always take state before cache. Keeping the cache check,
+            // decoded-budget reservation, worker permit, and in-flight insertion in one critical
+            // section prevents a completed chunk from being restarted between cache commit and
+            // in-flight removal.
             let mut state = self
                 .speculative
                 .state
                 .lock()
                 .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            if cache.entries.contains_key(&chunk.id) {
+                return Ok(false);
+            }
             if state.in_flight.contains_key(&chunk.id) {
-                self.cache
-                    .lock()
-                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
-                    .release_reservation::<R::Error>(chunk.uncompressed_size)?;
                 self.speculative
                     .telemetry
                     .deduplicated
@@ -981,10 +968,11 @@ impl<R: ChunkReader> RangeStream<R> {
                 return Ok(false);
             }
             if state.workers == MAX_SPECULATIVE_WORKERS {
-                self.cache
-                    .lock()
-                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
-                    .release_reservation::<R::Error>(chunk.uncompressed_size)?;
+                return Ok(false);
+            }
+            // Reserve the declared decoded allocation before starting work. Speculation is optional,
+            // so insufficient budget simply skips this chunk rather than exceeding the hard cap.
+            if !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
                 return Ok(false);
             }
             state.workers += 1;
@@ -1036,36 +1024,9 @@ impl<R: ChunkReader> RangeStream<R> {
             }
             let current = generation == shared.generation.load(Ordering::Acquire)
                 && !shared.closed.load(Ordering::Acquire);
-            // Reservation release and cache admission happen under the same lock, so no observer can
-            // see a transient total above capacity or an unaccounted decoded worker buffer.
-            let cache_lock_started = Instant::now();
-            let cache_guard = shared.cache.lock();
-            shared
-                .telemetry
-                .lock_micros
-                .fetch_add(elapsed_micros(cache_lock_started), Ordering::Relaxed);
-            if let Ok(mut cache) = cache_guard {
-                if current {
-                    if let Some(bytes) = result.as_ref() {
-                        let _ = cache.commit_reserved::<R::Error>(
-                            chunk.id,
-                            Arc::clone(bytes),
-                            chunk.uncompressed_size,
-                        );
-                    } else {
-                        let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
-                    }
-                } else {
-                    let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
-                }
-                shared.memory_available.notify_all();
-            }
-            if !current {
-                shared
-                    .telemetry
-                    .stale_completions
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            // Completion follows the same state -> cache order as admission. Cache commit and
+            // in-flight removal are one transition, so another demand cannot restart this chunk
+            // after it becomes resident but before its slot disappears.
             let state_lock_started = Instant::now();
             let state_guard = shared.state.lock();
             shared
@@ -1073,9 +1034,37 @@ impl<R: ChunkReader> RangeStream<R> {
                 .lock_micros
                 .fetch_add(elapsed_micros(state_lock_started), Ordering::Relaxed);
             if let Ok(mut state) = state_guard {
-                state.in_flight.remove(&chunk.id);
-                state.workers = state.workers.saturating_sub(1);
-                shared.drained.notify_all();
+                let cache_lock_started = Instant::now();
+                let cache_guard = shared.cache.lock();
+                shared
+                    .telemetry
+                    .lock_micros
+                    .fetch_add(elapsed_micros(cache_lock_started), Ordering::Relaxed);
+                if let Ok(mut cache) = cache_guard {
+                    if current {
+                        if let Some(bytes) = result.as_ref() {
+                            let _ = cache.commit_reserved::<R::Error>(
+                                chunk.id,
+                                Arc::clone(bytes),
+                                chunk.uncompressed_size,
+                            );
+                        } else {
+                            let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
+                        }
+                    } else {
+                        let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
+                    }
+                    state.in_flight.remove(&chunk.id);
+                    state.workers = state.workers.saturating_sub(1);
+                    shared.memory_available.notify_all();
+                    shared.drained.notify_all();
+                }
+            }
+            if !current {
+                shared
+                    .telemetry
+                    .stale_completions
+                    .fetch_add(1, Ordering::Relaxed);
             }
             let slot_lock_started = Instant::now();
             let slot_guard = slot.result.lock();

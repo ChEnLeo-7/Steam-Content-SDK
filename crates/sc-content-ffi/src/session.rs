@@ -381,6 +381,11 @@ fn session_error_ordinal(error: &SessionError) -> u64 {
             result: Some(84),
             ..
         } => session_failure::RATE_LIMITED,
+        SessionError::AuthenticationFailure {
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(48),
+            ..
+        } => session_failure::NETWORK,
         SessionError::AuthenticationFailure { cause, .. } if cause.is_transport() => {
             session_failure::NETWORK
         }
@@ -1706,6 +1711,12 @@ mod tests {
             failure_ordinal(&rate_limited),
             session_failure::RATE_LIMITED
         );
+        let try_another_cm = ContentError::Session(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(48),
+        });
+        assert_eq!(failure_ordinal(&try_another_cm), session_failure::NETWORK);
         assert_eq!(
             failure_ordinal(&ContentError::Session(SessionError::AdapterFailure)),
             session_failure::PROTOCOL_ADAPTER
