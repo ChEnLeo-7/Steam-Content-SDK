@@ -461,6 +461,10 @@ fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
     let summary = describe_source_failure(&error, candidates);
     match error {
         sc_cdn::CdnError::Unauthorized { .. } => DownloadError::AuthorizationExhausted,
+        // A session-generation fence means only this client's transport is stale. The continuing source can
+        // rebuild from the resolver's current authenticated generation, so surface it as candidate exhaustion
+        // instead of turning a long-lived preview into a permanent Media3 read failure.
+        sc_cdn::CdnError::StaleSession => DownloadError::CandidateSetExhausted(summary),
         error => match error.retry_disposition() {
             RetryDisposition::Retry => DownloadError::CandidateSetExhausted(summary),
             RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
@@ -689,6 +693,13 @@ mod tests {
         assert_eq!(error.retry_disposition(), RetryDisposition::Permanent);
         assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
         assert!(error.sdk_error().is_retryable());
+    }
+
+    #[test]
+    fn a_stale_session_rebuilds_from_the_current_continuation_generation() {
+        let error = source_failure(sc_cdn::CdnError::StaleSession, 1);
+        assert!(matches!(error, DownloadError::CandidateSetExhausted(_)));
+        assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
     }
 
     #[test]
