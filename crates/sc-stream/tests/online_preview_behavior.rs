@@ -121,6 +121,92 @@ fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
 }
 
 #[test]
+fn repeated_demands_share_one_stream_wide_four_worker_limit() {
+    let (file, reader, state) = fixture(24);
+    let stream = RangeStream::new(file, reader, 96).unwrap();
+
+    for position in [0, 16, 32, 48, 64] {
+        stream.update_playback_demand(demand(position)).unwrap();
+    }
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let mut observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 4
+        })
+        .unwrap()
+        .0;
+    assert_eq!(observed.peak, 4);
+    assert_eq!(observed.started.len(), 4);
+    observed.released = true;
+    wake.notify_all();
+}
+
+#[test]
+fn inflight_decoded_reservations_and_cache_never_exceed_capacity() {
+    let (file, reader, state) = fixture(8);
+    let stream = RangeStream::new(file, reader, 12).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let mut observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 3
+        })
+        .unwrap()
+        .0;
+    let memory = stream.decoded_memory_snapshot();
+    assert_eq!(memory.reserved_bytes, 12);
+    assert_eq!(memory.cached_bytes, 0);
+    assert!(memory.cached_bytes + memory.reserved_bytes <= memory.capacity_bytes);
+    observed.released = true;
+    wake.notify_all();
+    drop(observed);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.decoded_memory_snapshot().reserved_bytes != 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let memory = stream.decoded_memory_snapshot();
+    assert_eq!(memory.reserved_bytes, 0);
+    assert!(memory.cached_bytes <= memory.capacity_bytes);
+}
+
+#[test]
+fn close_is_bounded_and_fences_late_workers_from_cache_admission() {
+    let (file, reader, state) = fixture(8);
+    let stream = RangeStream::new(file, reader, 16).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 4
+        })
+        .unwrap()
+        .0;
+    drop(observed);
+
+    let before = Instant::now();
+    assert!(stream.close());
+    assert!(before.elapsed() < Duration::from_millis(500));
+    let mut observed = lock.lock().unwrap();
+    observed.released = true;
+    wake.notify_all();
+    drop(observed);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.decoded_memory_snapshot().reserved_bytes != 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let memory = stream.decoded_memory_snapshot();
+    assert_eq!(memory.reserved_bytes, 0);
+    assert_eq!(memory.cached_bytes, 0);
+}
+
+#[test]
 fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
     let (file, reader, state) = fixture(8);
     let stream = Arc::new(RangeStream::new(file, reader, 32).unwrap());

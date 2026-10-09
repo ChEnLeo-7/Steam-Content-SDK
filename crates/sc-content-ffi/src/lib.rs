@@ -962,18 +962,34 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
     workshop::release_engine_pages(owner);
     player::release_engine_profiles(owner);
     manifest_files::release_engine_manifest_lists(owner);
-    if let Ok(mut registry) = lock(streams(), "stream") {
-        registry.retain(|_, stream| {
-            if stream.owner == Some(owner) {
-                stream.cancelled.cancel();
-                stream.closed.store(true, Ordering::Release);
-                // The permit stays owned by the entry until the last in-flight Arc is dropped; releasing
-                // admission while a read still retains the cache would undercount process memory.
-                false
-            } else {
-                true
+    let owned_streams = if let Ok(mut registry) = lock(streams(), "stream") {
+        let handles: Vec<u64> = registry
+            .iter()
+            .filter_map(|(handle, stream)| (stream.owner == Some(owner)).then_some(*handle))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| registry.remove(&handle))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    // No registry or stream-state lock is held while invoking the public RangeStream close seam.
+    for stream in owned_streams {
+        stream.cancelled.cancel();
+        stream.closed.store(true, Ordering::Release);
+        let depot = stream.state.lock().ok().and_then(|mut state| {
+            state.closed = true;
+            state.cancelled = true;
+            match &state.body {
+                StreamBody::Depot(depot) => Some(Arc::clone(depot)),
+                StreamBody::Preview { .. } => None,
             }
         });
+        if let Some(depot) = depot {
+            depot.close();
+        }
+        retain_stream_admission_until_workers_finish(Arc::clone(&stream));
     }
     let task_status = match lock(tasks(), "task") {
         Ok(mut registry) => {
@@ -2249,21 +2265,54 @@ fn stream_mark(stream: u64, close: bool) -> ScStatus {
     let Some(entry) = entry else {
         return invalid_handle("stream");
     };
-    // The flags are set without the state lock, so a cancel or a close returns while a read is still inside a
-    // request instead of waiting for it. The stream's own flags are set only when the lock is free; when a read
-    // holds it, the flags below are what both the read and the next one observe.
     entry.cancelled.cancel();
     if close {
         entry.closed.store(true, Ordering::Release);
-        // Keep admission until release removes the registry owner and all in-flight readers drop their Arcs.
     }
-    if let Ok(mut state) = entry.state.try_lock() {
+    // Clone the public RangeStream seam while holding state, then invoke it only after releasing that lock.
+    // Its close path waits boundedly and may need locks also used by a finishing read/worker.
+    let depot = if let Ok(mut state) = entry.state.lock() {
         if close {
             state.closed = true;
         }
         state.cancelled = true;
+        match &state.body {
+            StreamBody::Depot(stream) => Some(Arc::clone(stream)),
+            StreamBody::Preview { .. } => None,
+        }
+    } else {
+        set_error("stream state is poisoned");
+        return ScStatus::Internal;
+    };
+    if let Some(depot) = depot {
+        if close {
+            depot.close();
+        } else {
+            depot.cancel();
+        }
     }
     ScStatus::Ok
+}
+
+fn retain_stream_admission_until_workers_finish(entry: Arc<StreamEntry>) {
+    let depot = entry.state.lock().ok().and_then(|state| match &state.body {
+        StreamBody::Depot(stream) => Some(Arc::clone(stream)),
+        StreamBody::Preview { .. } => None,
+    });
+    let Some(depot) = depot else {
+        return;
+    };
+    if depot.decoded_memory_snapshot().reserved_bytes == 0 && !depot.has_active_workers() {
+        return;
+    }
+    // A source fetch may not be synchronously interruptible. The detached owner is only a lifetime fence:
+    // no work is started here, and process-wide admission remains charged until every decoded reservation ends.
+    std::thread::spawn(move || {
+        while depot.decoded_memory_snapshot().reserved_bytes != 0 || depot.has_active_workers() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(entry);
+    });
 }
 
 /// Requests cancellation. Repeating the call is safe.
@@ -2290,21 +2339,38 @@ pub unsafe extern "C" fn sc_stream_close(stream: u64) -> ScStatus {
 /// `stream` is treated as an opaque token and is not dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn sc_stream_release(stream: u64) -> ScStatus {
-    catch_abi(|| match lock(streams(), "stream") {
-        Ok(mut registry) => match registry.remove(&stream) {
-            Some(entry) => {
-                entry.cancelled.cancel();
-                entry.closed.store(true, Ordering::Release);
-                // Permit release follows the entry's last Arc so concurrent reads remain fully accounted.
-                if let Ok(mut state) = entry.state.try_lock() {
-                    state.closed = true;
-                    state.cancelled = true;
+    catch_abi(|| {
+        let entry = match lock(streams(), "stream") {
+            Ok(mut registry) => registry.remove(&stream),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        entry.cancelled.cancel();
+        entry.closed.store(true, Ordering::Release);
+        let depot = match entry.state.lock() {
+            Ok(mut state) => {
+                state.closed = true;
+                state.cancelled = true;
+                match &state.body {
+                    StreamBody::Depot(stream) => Some(Arc::clone(stream)),
+                    StreamBody::Preview { .. } => None,
                 }
-                ScStatus::Ok
             }
-            None => invalid_handle("stream"),
-        },
-        Err(status) => status,
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        // Never call the inner RangeStream while the FFI state lock is held.
+        if let Some(depot) = depot {
+            depot.close();
+        }
+        // The registry token is gone now, but an uninterruptible worker may still own decoded memory.
+        // Transfer the entry (and therefore its process admission permit) to a lifetime fence in that case.
+        retain_stream_admission_until_workers_finish(Arc::clone(&entry));
+        ScStatus::Ok
     })
 }
 

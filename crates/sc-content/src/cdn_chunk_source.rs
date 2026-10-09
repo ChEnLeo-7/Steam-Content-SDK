@@ -293,6 +293,7 @@ where
     /// Fetches one chunk and converts the CDN client's per-operation attempt/failover counters into the
     /// download engine's retry and duplicate-byte vocabulary.
     pub fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        let started = std::time::Instant::now();
         let mut client = self.checkout()?;
         let candidates = client.access().candidates.len();
         let outcome = client
@@ -317,6 +318,8 @@ where
                 payload,
                 retry_count,
                 duplicate_bytes: received_bytes.saturating_sub(payload_bytes),
+                source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                decode_micros: 0,
             }
         })
     }
@@ -364,8 +367,17 @@ where
     A: AuthorizationRefresher,
 {
     let fetched = source.fetch_with_telemetry(chunk)?;
+    let transform_started = std::time::Instant::now();
     let payload = transform(fetched.payload)?;
-    Ok(ChunkFetch { payload, ..fetched })
+    Ok(ChunkFetch {
+        payload,
+        decode_micros: transform_started
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX),
+        ..fetched
+    })
 }
 
 /// Fetches chunks through CDN clients and hands the **encoded** payloads a download engine decodes.

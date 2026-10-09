@@ -1,7 +1,7 @@
 //! Streaming reads served by the same bounded chunk source the download engine uses.
 
 use sc_download::{DownloadError, SharedChunkSource};
-use sc_stream::ChunkReader;
+use sc_stream::{ChunkRead, ChunkReader};
 use sc_types::ManifestChunk;
 use std::time::Duration;
 
@@ -63,10 +63,24 @@ impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
     type Error = DownloadError;
 
     fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+        self.read_chunk_measured(chunk).map(|read| read.payload)
+    }
+
+    fn read_chunk_measured(&self, chunk: &ManifestChunk) -> Result<ChunkRead, Self::Error> {
         let mut attempt = 0_u32;
+        let mut source_micros = 0_u64;
+        let mut decode_micros = 0_u64;
         loop {
-            match self.source.fetch(chunk) {
-                Ok(payload) => return Ok(payload),
+            match self.source.fetch_with_telemetry(chunk) {
+                Ok(fetch) => {
+                    source_micros = source_micros.saturating_add(fetch.source_micros);
+                    decode_micros = decode_micros.saturating_add(fetch.decode_micros);
+                    return Ok(ChunkRead {
+                        payload: fetch.payload,
+                        source_micros,
+                        decode_micros,
+                    });
+                }
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {
                     attempt = attempt.saturating_add(1);
                     self.retries

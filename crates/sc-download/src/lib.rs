@@ -413,20 +413,35 @@ pub trait ChunkSource {
 
     /// Fetches a payload with transport accounting when the source can provide it.
     fn fetch_with_telemetry(&mut self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        let started = std::time::Instant::now();
+        let payload = self.fetch(chunk)?;
         Ok(ChunkFetch {
-            payload: self.fetch(chunk)?,
+            payload,
             retry_count: 0,
             duplicate_bytes: 0,
+            source_micros: elapsed_micros(started),
+            decode_micros: 0,
         })
     }
 }
 
-/// One fetched payload and source-observed retry traffic.
+/// One fetched payload, source-observed retry traffic, and measured phase durations.
+///
+/// `source_micros` is time spent obtaining bytes from the source (including transport and any
+/// source-owned waiting). `decode_micros` is nonzero only when the source exposes a distinct
+/// transform such as decrypt/decompress/checksum validation. Sources using the default seam report
+/// their complete operation as source time rather than inventing an unsupported split.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChunkFetch {
     pub payload: Vec<u8>,
     pub retry_count: u64,
     pub duplicate_bytes: u64,
+    pub source_micros: u64,
+    pub decode_micros: u64,
+}
+
+fn elapsed_micros(started: std::time::Instant) -> u64 {
+    started.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
 }
 
 /// A chunk source that may be read concurrently from several workers.
@@ -441,10 +456,14 @@ pub trait SharedChunkSource: Send + Sync {
 
     /// Fetches a payload with transport accounting when the source can provide it.
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        let started = std::time::Instant::now();
+        let payload = self.fetch(chunk)?;
         Ok(ChunkFetch {
-            payload: self.fetch(chunk)?,
+            payload,
             retry_count: 0,
             duplicate_bytes: 0,
+            source_micros: elapsed_micros(started),
+            decode_micros: 0,
         })
     }
 }
@@ -4407,6 +4426,8 @@ mod tests {
                 payload: self.source.fetch(chunk)?,
                 retry_count: 2,
                 duplicate_bytes: 3,
+                source_micros: 0,
+                decode_micros: 0,
             })
         }
     }
@@ -4511,6 +4532,8 @@ mod tests {
                     payload: self.0.source.fetch(chunk)?,
                     retry_count: 0,
                     duplicate_bytes: u64::MAX,
+                    source_micros: 0,
+                    decode_micros: 0,
                 })
             }
         }

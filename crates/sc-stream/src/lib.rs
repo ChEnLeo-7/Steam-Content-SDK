@@ -27,7 +27,22 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+fn elapsed_micros(started: Instant) -> u64 {
+    started.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+/// One decoded chunk with reader-observed phase durations.
+///
+/// `source_micros` covers obtaining bytes from the underlying source. `decode_micros` is nonzero
+/// only when the reader can distinguish a transform/validation phase from source work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkRead {
+    pub payload: Vec<u8>,
+    pub source_micros: u64,
+    pub decode_micros: u64,
+}
 
 /// A source of decoded bytes for one manifest chunk.
 pub trait ChunkReader: Send + Sync + 'static {
@@ -39,6 +54,20 @@ pub trait ChunkReader: Send + Sync + 'static {
     /// Calls may overlap for different chunks. Exclusive sources must serialize internally rather
     /// than making the range stream hold its coordination lock across network or decode work.
     fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error>;
+
+    /// Reads a chunk with truthful phase accounting where the implementation supports it.
+    ///
+    /// The default measures the complete operation as source time and reports no separate decode
+    /// phase. This preserves useful evidence without pretending an unsupported split.
+    fn read_chunk_measured(&self, chunk: &ManifestChunk) -> Result<ChunkRead, Self::Error> {
+        let started = Instant::now();
+        let payload = self.read_chunk(chunk)?;
+        Ok(ChunkRead {
+            payload,
+            source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            decode_micros: 0,
+        })
+    }
 }
 
 /// Serializes a legacy mutable random-access source at the source boundary.
@@ -185,6 +214,18 @@ pub struct CacheStats {
     pub entries: u64,
 }
 
+/// Current decoded-memory accounting for one stream.
+///
+/// `reserved_bytes` covers declared decoded chunk sizes from before a fetch starts until the
+/// resulting allocation is either discarded or atomically admitted to the LRU. The sum of cached
+/// and reserved bytes never exceeds `capacity_bytes`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DecodedMemorySnapshot {
+    pub capacity_bytes: u64,
+    pub cached_bytes: u64,
+    pub reserved_bytes: u64,
+}
+
 /// The priority attached to a prefetch request.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PrefetchPriority {
@@ -296,12 +337,17 @@ impl FetchSlot {
 #[derive(Default)]
 struct SpeculativeState {
     in_flight: HashMap<ChunkId, Arc<FetchSlot>>,
+    workers: usize,
 }
+
+const MAX_SPECULATIVE_WORKERS: usize = 4;
 
 struct Speculative<R> {
     reader: Arc<R>,
     cache: Arc<Mutex<LruCache>>,
     state: Mutex<SpeculativeState>,
+    drained: Condvar,
+    memory_available: Condvar,
     generation: AtomicU64,
     telemetry: TelemetryCounters,
     closed: AtomicBool,
@@ -368,6 +414,8 @@ impl<R: ChunkReader> RangeStream<R> {
             reader: Arc::clone(&reader),
             cache: Arc::clone(&cache),
             state: Mutex::new(SpeculativeState::default()),
+            drained: Condvar::new(),
+            memory_available: Condvar::new(),
             generation: AtomicU64::new(0),
             telemetry: TelemetryCounters::default(),
             closed: AtomicBool::new(false),
@@ -779,6 +827,23 @@ impl<R: ChunkReader> RangeStream<R> {
             .unwrap_or_default()
     }
 
+    /// Returns strict decoded-memory accounting for the shared LRU and active fetch reservations.
+    pub fn decoded_memory_snapshot(&self) -> DecodedMemorySnapshot {
+        self.cache
+            .lock()
+            .map(|cache| cache.memory_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Reports whether a speculative worker still retains this stream's reader or decoded state.
+    pub fn has_active_workers(&self) -> bool {
+        self.speculative
+            .state
+            .lock()
+            .map(|state| state.workers != 0)
+            .unwrap_or(true)
+    }
+
     pub fn record_rebuffer(&self) -> Result<(), RangeStreamError<R::Error>> {
         self.ensure_open()?;
         self.metrics
@@ -822,6 +887,15 @@ impl<R: ChunkReader> RangeStream<R> {
         }
         self.cancelled.store(true, Ordering::Release);
         self.speculative.closed.store(true, Ordering::Release);
+        // Give cooperative readers a bounded opportunity to finish. A worker that outlives this wait
+        // retains the shared reader/cache state itself and is fenced from cache admission by `closed`.
+        if let Ok(state) = self.speculative.state.lock() {
+            let _ = self.speculative.drained.wait_timeout_while(
+                state,
+                Duration::from_millis(100),
+                |state| state.workers != 0,
+            );
+        }
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
         }
@@ -877,6 +951,17 @@ impl<R: ChunkReader> RangeStream<R> {
         {
             return Ok(false);
         }
+        // Reserve the declared decoded allocation before starting work. Speculation is optional, so
+        // insufficient budget simply skips this chunk rather than exceeding the stream's hard cap.
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            if !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
+                return Ok(false);
+            }
+        }
         let slot = Arc::new(FetchSlot::new());
         {
             let mut state = self
@@ -885,12 +970,24 @@ impl<R: ChunkReader> RangeStream<R> {
                 .lock()
                 .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
             if state.in_flight.contains_key(&chunk.id) {
+                self.cache
+                    .lock()
+                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                    .release_reservation::<R::Error>(chunk.uncompressed_size)?;
                 self.speculative
                     .telemetry
                     .deduplicated
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             }
+            if state.workers == MAX_SPECULATIVE_WORKERS {
+                self.cache
+                    .lock()
+                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                    .release_reservation::<R::Error>(chunk.uncompressed_size)?;
+                return Ok(false);
+            }
+            state.workers += 1;
             state.in_flight.insert(chunk.id, Arc::clone(&slot));
         }
         self.speculative
@@ -898,21 +995,34 @@ impl<R: ChunkReader> RangeStream<R> {
             .fetch_started
             .fetch_add(1, Ordering::Relaxed);
         let shared = Arc::clone(&self.speculative);
+        let queued = Instant::now();
         std::thread::spawn(move || {
-            let started = Instant::now();
-            let result = shared
-                .reader
-                .read_chunk(&chunk)
-                .ok()
-                .map(Arc::<[u8]>::from)
+            shared
+                .telemetry
+                .queue_micros
+                .fetch_add(elapsed_micros(queued), Ordering::Relaxed);
+            let measured = shared.reader.read_chunk_measured(&chunk).ok();
+            if let Some(read) = measured.as_ref() {
+                shared
+                    .telemetry
+                    .fetch_micros
+                    .fetch_add(read.source_micros, Ordering::Relaxed);
+                shared
+                    .telemetry
+                    .decode_micros
+                    .fetch_add(read.decode_micros, Ordering::Relaxed);
+            }
+            let validation_started = Instant::now();
+            let result = measured
+                .map(|read| Arc::<[u8]>::from(read.payload))
                 .filter(|bytes| {
                     u64::try_from(bytes.len()).ok() == Some(chunk.uncompressed_size)
                         && cache::steam_adler32(bytes) == chunk.checksum
                 });
-            shared.telemetry.fetch_micros.fetch_add(
-                started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            shared
+                .telemetry
+                .decode_micros
+                .fetch_add(elapsed_micros(validation_started), Ordering::Relaxed);
             if result.is_some() {
                 shared
                     .telemetry
@@ -924,24 +1034,56 @@ impl<R: ChunkReader> RangeStream<R> {
                     .fetch_failed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if let Ok(mut state) = shared.state.lock() {
-                state.in_flight.remove(&chunk.id);
-            }
-            if generation == shared.generation.load(Ordering::Acquire)
-                && !shared.closed.load(Ordering::Acquire)
-            {
-                if let Some(bytes) = result.as_ref() {
-                    if let Ok(mut cache) = shared.cache.lock() {
-                        let _ = cache.insert::<R::Error>(chunk.id, Arc::clone(bytes));
+            let current = generation == shared.generation.load(Ordering::Acquire)
+                && !shared.closed.load(Ordering::Acquire);
+            // Reservation release and cache admission happen under the same lock, so no observer can
+            // see a transient total above capacity or an unaccounted decoded worker buffer.
+            let cache_lock_started = Instant::now();
+            let cache_guard = shared.cache.lock();
+            shared
+                .telemetry
+                .lock_micros
+                .fetch_add(elapsed_micros(cache_lock_started), Ordering::Relaxed);
+            if let Ok(mut cache) = cache_guard {
+                if current {
+                    if let Some(bytes) = result.as_ref() {
+                        let _ = cache.commit_reserved::<R::Error>(
+                            chunk.id,
+                            Arc::clone(bytes),
+                            chunk.uncompressed_size,
+                        );
+                    } else {
+                        let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
                     }
+                } else {
+                    let _ = cache.release_reservation::<R::Error>(chunk.uncompressed_size);
                 }
-            } else {
+                shared.memory_available.notify_all();
+            }
+            if !current {
                 shared
                     .telemetry
                     .stale_completions
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if let Ok(mut value) = slot.result.lock() {
+            let state_lock_started = Instant::now();
+            let state_guard = shared.state.lock();
+            shared
+                .telemetry
+                .lock_micros
+                .fetch_add(elapsed_micros(state_lock_started), Ordering::Relaxed);
+            if let Ok(mut state) = state_guard {
+                state.in_flight.remove(&chunk.id);
+                state.workers = state.workers.saturating_sub(1);
+                shared.drained.notify_all();
+            }
+            let slot_lock_started = Instant::now();
+            let slot_guard = slot.result.lock();
+            shared
+                .telemetry
+                .lock_micros
+                .fetch_add(elapsed_micros(slot_lock_started), Ordering::Relaxed);
+            if let Ok(mut value) = slot_guard {
                 *value = Some(result);
                 slot.ready.notify_all();
             }
@@ -999,17 +1141,50 @@ impl<R: ChunkReader> RangeStream<R> {
                 });
             }
         }
-        let bytes: Arc<[u8]> = self
-            .reader
-            .read_chunk(chunk)
-            .map_err(|error| RangeStreamError::ChunkRead {
-                chunk_id: chunk.id,
-                error,
-            })?
-            .into();
+        // Foreground does not consume a speculative-worker permit. It does reserve the declared decoded
+        // allocation, waiting for optional speculation to relinquish budget rather than exceeding the cap.
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+        while !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
+            if chunk.uncompressed_size > cache.capacity_bytes || cache.capacity_bytes == 0 {
+                return Err(RangeStreamError::InvalidPrefetch(
+                    "decoded chunk exceeds the stream memory budget",
+                ));
+            }
+            cache = self
+                .speculative
+                .memory_available
+                .wait_timeout(cache, Duration::from_millis(10))
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                .0;
+            self.ensure_open()?;
+        }
+        drop(cache);
+        let read = self.reader.read_chunk(chunk);
+        let bytes: Arc<[u8]> = match read {
+            Ok(bytes) => bytes.into(),
+            Err(error) => {
+                self.cache
+                    .lock()
+                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                    .release_reservation::<R::Error>(chunk.uncompressed_size)?;
+                self.speculative.memory_available.notify_all();
+                return Err(RangeStreamError::ChunkRead {
+                    chunk_id: chunk.id,
+                    error,
+                });
+            }
+        };
         let actual =
             u64::try_from(bytes.len()).map_err(|_| RangeStreamError::ArithmeticOverflow)?;
         if actual != chunk.uncompressed_size {
+            self.cache
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                .release_reservation::<R::Error>(chunk.uncompressed_size)?;
+            self.speculative.memory_available.notify_all();
             return Err(RangeStreamError::ChunkLengthMismatch {
                 chunk_id: chunk.id,
                 expected: chunk.uncompressed_size,
@@ -1018,6 +1193,11 @@ impl<R: ChunkReader> RangeStream<R> {
         }
         let actual_checksum = cache::steam_adler32(&bytes);
         if actual_checksum != chunk.checksum {
+            self.cache
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                .release_reservation::<R::Error>(chunk.uncompressed_size)?;
+            self.speculative.memory_available.notify_all();
             return Err(RangeStreamError::ChunkChecksumMismatch {
                 chunk_id: chunk.id,
                 expected: chunk.checksum,
@@ -1027,7 +1207,8 @@ impl<R: ChunkReader> RangeStream<R> {
         self.cache
             .lock()
             .map_err(|_| RangeStreamError::ArithmeticOverflow)?
-            .insert(chunk.id, Arc::clone(&bytes))?;
+            .commit_reserved(chunk.id, Arc::clone(&bytes), chunk.uncompressed_size)?;
+        self.speculative.memory_available.notify_all();
         Ok(LoadedChunk {
             bytes,
             cache_hit: false,
@@ -1085,6 +1266,7 @@ struct LruCacheEntry {
 struct LruCache {
     capacity_bytes: u64,
     bytes: u64,
+    reserved_bytes: u64,
     clock: u64,
     entries: HashMap<ChunkId, LruCacheEntry>,
     hits: u64,
@@ -1097,6 +1279,7 @@ impl LruCache {
         Self {
             capacity_bytes,
             bytes: 0,
+            reserved_bytes: 0,
             clock: 0,
             entries: HashMap::new(),
             hits: 0,
@@ -1121,6 +1304,68 @@ impl LruCache {
                 .ok_or(RangeStreamError::ArithmeticOverflow)?;
             Ok(None)
         }
+    }
+
+    fn try_reserve<E>(&mut self, length: u64) -> Result<bool, RangeStreamError<E>> {
+        if self.capacity_bytes == 0 || length > self.capacity_bytes {
+            return Ok(false);
+        }
+        while self
+            .bytes
+            .checked_add(self.reserved_bytes)
+            .and_then(|used| used.checked_add(length))
+            .ok_or(RangeStreamError::ArithmeticOverflow)?
+            > self.capacity_bytes
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                // An Arc held by a foreground copy or completed fetch slot is still decoded memory.
+                // Keep it charged to the LRU until the cache is its sole owner.
+                .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(id, _)| *id)
+            else {
+                return Ok(false);
+            };
+            let removed = self
+                .entries
+                .remove(&oldest)
+                .ok_or(RangeStreamError::ArithmeticOverflow)?;
+            let removed_length = u64::try_from(removed.bytes.len())
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            self.bytes = self
+                .bytes
+                .checked_sub(removed_length)
+                .ok_or(RangeStreamError::ArithmeticOverflow)?;
+            self.evictions = self
+                .evictions
+                .checked_add(1)
+                .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        }
+        self.reserved_bytes = self
+            .reserved_bytes
+            .checked_add(length)
+            .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        Ok(true)
+    }
+
+    fn release_reservation<E>(&mut self, length: u64) -> Result<(), RangeStreamError<E>> {
+        self.reserved_bytes = self
+            .reserved_bytes
+            .checked_sub(length)
+            .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
+    fn commit_reserved<E>(
+        &mut self,
+        id: ChunkId,
+        bytes: Arc<[u8]>,
+        reserved: u64,
+    ) -> Result<(), RangeStreamError<E>> {
+        self.release_reservation::<E>(reserved)?;
+        self.insert(id, bytes)
     }
 
     fn insert<E>(&mut self, id: ChunkId, bytes: Arc<[u8]>) -> Result<(), RangeStreamError<E>> {
@@ -1177,6 +1422,14 @@ impl LruCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+    }
+
+    fn memory_snapshot(&self) -> DecodedMemorySnapshot {
+        DecodedMemorySnapshot {
+            capacity_bytes: self.capacity_bytes,
+            cached_bytes: self.bytes,
+            reserved_bytes: self.reserved_bytes,
+        }
     }
 
     fn next_clock<E>(&mut self) -> Result<u64, RangeStreamError<E>> {
