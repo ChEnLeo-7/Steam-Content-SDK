@@ -912,6 +912,13 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         val cancelled: Boolean,
     )
 
+    data class Telemetry(
+        val fetchStarted: Long, val fetchCompleted: Long, val fetchFailed: Long,
+        val deduplicated: Long, val foregroundWaits: Long, val staleCompletions: Long,
+        val fetchMicros: Long, val queueMicros: Long, val lockMicros: Long, val decodeMicros: Long,
+        val cacheHits: Long, val cacheMisses: Long, val cacheEvictions: Long,
+    )
+
     /** Reads into [destination] and returns the bytes written; zero means EOF. */
     @Synchronized
     @JvmOverloads
@@ -930,7 +937,7 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
 
     /**
      * Updates bounded rolling prefetch using logical byte offsets. Map media time to bytes before calling.
-     * This performs I/O synchronously, so coalesce calls and dispatch them on an I/O coroutine dispatcher.
+     * This only publishes bounded speculative work and returns without waiting for network or decode.
      */
     @Synchronized
     fun updatePlaybackDemand(
@@ -966,6 +973,11 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
             cachedBytes = values[5],
             cancelled = values[6] != 0L,
         )
+    }
+
+    fun telemetry(): Telemetry {
+        val v = NativeBindings.streamTelemetry(requireOpen())
+        return Telemetry(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12])
     }
 
     /** Cancels only current prefetch demand; later reads and demand updates remain valid. */
@@ -2193,6 +2205,7 @@ internal object NativeBindings {
         rebuffered: Boolean,
     )
     @JvmSynthetic external fun streamBufferSnapshot(handle: Long): LongArray
+    @JvmSynthetic external fun streamTelemetry(handle: Long): LongArray
     @JvmSynthetic external fun streamCancelDemand(handle: Long)
     @JvmSynthetic external fun streamCancel(handle: Long)
     @JvmSynthetic external fun streamRelease(handle: Long)

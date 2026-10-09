@@ -1,0 +1,234 @@
+use sc_stream::{ChunkReader, PlaybackDemand, RangeStream};
+use sc_types::{ChunkCompression, ChunkId, ManifestChunk, ManifestFile, RelativePath};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct BlockingState {
+    started: Vec<u8>,
+    active: usize,
+    peak: usize,
+    released: bool,
+}
+
+#[derive(Clone)]
+struct BlockingReader {
+    payloads: Arc<BTreeMap<ChunkId, Vec<u8>>>,
+    state: Arc<(Mutex<BlockingState>, Condvar)>,
+}
+
+impl ChunkReader for BlockingReader {
+    type Error = &'static str;
+
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+        let marker = chunk.id.as_bytes()[0];
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        state.started.push(marker);
+        state.active += 1;
+        state.peak = state.peak.max(state.active);
+        wake.notify_all();
+        while !state.released {
+            state = wake.wait(state).unwrap();
+        }
+        state.active -= 1;
+        wake.notify_all();
+        self.payloads.get(&chunk.id).cloned().ok_or("missing")
+    }
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    const BASE: u32 = 65_521;
+    let (mut a, mut b) = (0_u32, 0_u32);
+    for byte in bytes {
+        a = (a + u32::from(*byte)) % BASE;
+        b = (b + a) % BASE;
+    }
+    (b << 16) | a
+}
+
+fn fixture(
+    count: u8,
+) -> (
+    ManifestFile,
+    BlockingReader,
+    Arc<(Mutex<BlockingState>, Condvar)>,
+) {
+    let mut chunks = Vec::new();
+    let mut payloads = BTreeMap::new();
+    for index in 0..count {
+        let marker = index + 1;
+        let bytes = vec![marker; 4];
+        let id = ChunkId::from_bytes([marker; 20]);
+        chunks.push(ManifestChunk {
+            id,
+            offset: u64::from(index) * 4,
+            compressed_size: 4,
+            uncompressed_size: 4,
+            checksum: checksum(&bytes),
+            compression: ChunkCompression::Stored,
+        });
+        payloads.insert(id, bytes);
+    }
+    let state = Arc::new((Mutex::new(BlockingState::default()), Condvar::new()));
+    (
+        ManifestFile {
+            path: RelativePath::new("media/preview.bin").unwrap(),
+            size: u64::from(count) * 4,
+            flags: 0,
+            chunks,
+        },
+        BlockingReader {
+            payloads: Arc::new(payloads),
+            state: Arc::clone(&state),
+        },
+        state,
+    )
+}
+
+fn demand(position: u64) -> PlaybackDemand {
+    PlaybackDemand {
+        position,
+        buffered_bytes: 0,
+        throughput_bytes_per_second: 1_000,
+        bitrate_bits_per_second: 8_000,
+        rebuffered: false,
+    }
+}
+
+#[test]
+fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
+    let (file, reader, state) = fixture(12);
+    let stream = RangeStream::new(file, reader, 48).unwrap();
+
+    let before = Instant::now();
+    stream.update_playback_demand(demand(0)).unwrap();
+    assert!(before.elapsed() < Duration::from_millis(100));
+
+    let (lock, wake) = &*state;
+    let mut observed = lock.lock().unwrap();
+    observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 2
+        })
+        .unwrap()
+        .0;
+    assert!((2..=4).contains(&observed.peak), "peak={}", observed.peak);
+    assert!(observed.started.len() <= 4);
+    observed.released = true;
+    wake.notify_all();
+}
+
+#[test]
+fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
+    let (file, reader, state) = fixture(8);
+    let stream = Arc::new(RangeStream::new(file, reader, 32).unwrap());
+    stream.update_playback_demand(demand(0)).unwrap();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let mut observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            !value.started.contains(&1)
+        })
+        .unwrap()
+        .0;
+    drop(observed);
+
+    let foreground = Arc::clone(&stream);
+    let read = std::thread::spawn(move || {
+        let mut byte = [0_u8; 1];
+        foreground.read_at(0, &mut byte).map(|_| byte)
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    observed = lock.lock().unwrap();
+    assert_eq!(
+        observed
+            .started
+            .iter()
+            .filter(|marker| **marker == 1)
+            .count(),
+        1
+    );
+    observed.released = true;
+    wake.notify_all();
+    drop(observed);
+
+    assert_eq!(read.join().unwrap().unwrap(), [1]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.telemetry().fetch_started != stream.telemetry().fetch_completed
+        && Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    let telemetry = stream.telemetry();
+    assert_eq!(telemetry.fetch_started, telemetry.fetch_completed);
+    assert!(telemetry.deduplicated >= 1);
+    assert!(telemetry.foreground_waits <= 1);
+}
+
+#[test]
+fn foreground_and_completed_speculation_share_one_cache_byte_budget() {
+    let (file, reader, state) = fixture(8);
+    let stream = RangeStream::new(file, reader, 8).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let mut observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 2
+        })
+        .unwrap()
+        .0;
+    observed.released = true;
+    wake.notify_all();
+    drop(observed);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.telemetry().fetch_completed < 2 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let mut byte = [0_u8; 1];
+    stream.read_at(20, &mut byte).unwrap();
+    assert!(stream.cache_stats().bytes <= 8);
+    assert!(stream.cache_stats().entries <= 2);
+}
+
+#[test]
+fn a_new_generation_discards_completion_from_old_speculation() {
+    let (file, reader, state) = fixture(12);
+    let stream = RangeStream::new(file, reader, 48).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let mut observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 2
+        })
+        .unwrap()
+        .0;
+    drop(observed);
+
+    // Position advancement is normal playback. The explicit cancellation is the atomic seek boundary.
+    stream.cancel_playback_demand().unwrap();
+    let generation = stream
+        .update_playback_demand(demand(32))
+        .unwrap()
+        .generation;
+    observed = lock.lock().unwrap();
+    observed.released = true;
+    wake.notify_all();
+    drop(observed);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while {
+        let telemetry = stream.telemetry();
+        telemetry.fetch_completed + telemetry.fetch_failed < telemetry.fetch_started
+            && Instant::now() < deadline
+    } {
+        std::thread::yield_now();
+    }
+    assert_eq!(stream.buffer_snapshot().generation, generation);
+    assert!(stream.telemetry().stale_completions >= 1);
+}

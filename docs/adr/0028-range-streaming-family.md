@@ -89,3 +89,18 @@ video Workshop item's play affordance opened a stream over its in-manifest file 
 had to agree with the decoder before that line was reachable: the stream orders a file's chunks by offset
 (a live manifest lists them as a rotation), and the plane opens the **decoding** source for this arm while the
 download arm gets the encoded one. Both are recorded in `progress.md` §CD5g.
+
+## Clarification 2026-10-09: bounded concurrent rolling preview
+
+A player read and speculative playback demand must not serialize network and decode work behind the stream
+registry mutex. Depot stream registry bodies therefore retain an `Arc` and release their state guard before
+calling the range stream. The range stream owns one shared byte-bounded LRU, an in-flight map keyed by chunk,
+and up to four speculative workers. Foreground reads join only a matching in-flight chunk; normal cursor
+advancement preserves the current generation, while explicit demand cancellation/seek advances it and rejects
+stale completion. Playback demand never enters the durable or complete-file publication path.
+
+Hosts can read bounded cumulative `sc_stream_telemetry` through `sc_stream_get_telemetry`: fetch outcomes,
+in-flight deduplication, foreground waits, stale completions, timing counters, and cache hit/miss/eviction
+counts. The fields are counters and durations only and expose no account, host, URL, token, path, or chunk
+identity. This append-only symbol raises the ABI minor to 38; layout, symbol, C-name, runtime, JNI, and Kotlin
+binding conformance are required evidence.

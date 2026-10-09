@@ -447,7 +447,7 @@ mod tests {
             manifest: manifest(),
         };
         let factory = FixedFactory { payloads: data() };
-        let mut stream = open_content_range_stream(
+        let stream = open_content_range_stream(
             &resolver,
             &factory,
             ContentId::new(AppId::new(7), DepotId::new(8), ManifestId::new(9)),
@@ -573,7 +573,7 @@ mod tests {
             }),
             cancellation,
         };
-        let mut reader = SourceChunkReader::new(source, 2);
+        let reader = SourceChunkReader::new(source, 2);
 
         assert!(matches!(
             reader.read_chunk(&payload(4, b"retry").0),

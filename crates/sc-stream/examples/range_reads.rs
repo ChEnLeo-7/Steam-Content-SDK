@@ -12,7 +12,7 @@
 //! ```
 
 use sc_storage::{MemoryFile, RandomAccessSink};
-use sc_stream::RangeStream;
+use sc_stream::{RandomAccessChunkReader, RangeStream};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk, ManifestFile, RelativePath};
 
 /// The Steam depot Adler-32 variant used for decoded chunk bytes.
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     source.write_at(0, logical)?;
 
     // The cache holds at most one chunk, so the example can show a real eviction and reuse pattern.
-    let mut stream = RangeStream::new(file, source, 6)?;
+    let stream = RangeStream::new(file, RandomAccessChunkReader::new(source), 6)?;
 
     // A range that spans the chunk boundary is assembled transparently.
     let mut header = [0_u8; 11];

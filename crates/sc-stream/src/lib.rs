@@ -25,26 +25,38 @@ use sc_types::{ChunkId, ManifestChunk, ManifestFile};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 /// A source of decoded bytes for one manifest chunk.
-pub trait ChunkReader {
+pub trait ChunkReader: Send + Sync + 'static {
     /// The caller-defined failure returned while obtaining a chunk.
-    type Error;
+    type Error: Send + Sync + 'static;
 
     /// Reads the complete decoded payload described by `chunk`.
-    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error>;
+    ///
+    /// Calls may overlap for different chunks. Exclusive sources must serialize internally rather
+    /// than making the range stream hold its coordination lock across network or decode work.
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error>;
 }
 
-/// Adapts an existing random-access source to [`ChunkReader`].
-///
-/// The source is expected to contain the logical file bytes at the offsets recorded in the
-/// manifest.  Short reads are retried, which permits sources backed by files, network buffers, or
-/// deterministic test fixtures to return fewer bytes than requested.
-impl<S: RandomAccessSource> ChunkReader for S {
+/// Serializes a legacy mutable random-access source at the source boundary.
+pub struct RandomAccessChunkReader<S>(Mutex<S>);
+
+impl<S> RandomAccessChunkReader<S> {
+    pub const fn new(source: S) -> Self {
+        Self(Mutex::new(source))
+    }
+}
+
+impl<S: RandomAccessSource + Send + 'static> ChunkReader for RandomAccessChunkReader<S> {
     type Error = StorageError;
 
-    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+        let mut source = self.0.lock().map_err(|_| {
+            StorageError::InvalidCheckpoint("random-access source lock is poisoned")
+        })?;
         let length = usize::try_from(chunk.uncompressed_size)
             .map_err(|_| StorageError::ArithmeticOverflow)?;
         let mut bytes = vec![0_u8; length];
@@ -55,7 +67,7 @@ impl<S: RandomAccessSource> ChunkReader for S {
                 .offset
                 .checked_add(filled_u64)
                 .ok_or(StorageError::ArithmeticOverflow)?;
-            let count = self.read_at(offset, &mut bytes[filled..])?;
+            let count = source.read_at(offset, &mut bytes[filled..])?;
             if count > bytes.len() - filled {
                 return Err(StorageError::InvalidCheckpoint(
                     "random-access source returned too many bytes",
@@ -235,17 +247,78 @@ impl Default for RangeStreamConfig {
     }
 }
 
-/// A synchronous random-access stream over one [`ManifestFile`].
+/// Bounded operational counters for one stream. Durations are accumulated in microseconds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RangeStreamTelemetry {
+    pub fetch_started: u64,
+    pub fetch_completed: u64,
+    pub fetch_failed: u64,
+    pub deduplicated: u64,
+    pub foreground_waits: u64,
+    pub stale_completions: u64,
+    pub fetch_micros: u64,
+    pub queue_micros: u64,
+    pub lock_micros: u64,
+    pub decode_micros: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+}
+
+#[derive(Default)]
+struct TelemetryCounters {
+    fetch_started: AtomicU64,
+    fetch_completed: AtomicU64,
+    fetch_failed: AtomicU64,
+    deduplicated: AtomicU64,
+    foreground_waits: AtomicU64,
+    stale_completions: AtomicU64,
+    fetch_micros: AtomicU64,
+    queue_micros: AtomicU64,
+    lock_micros: AtomicU64,
+    decode_micros: AtomicU64,
+}
+
+struct FetchSlot {
+    result: Mutex<Option<Option<Arc<[u8]>>>>,
+    ready: Condvar,
+}
+
+impl FetchSlot {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpeculativeState {
+    in_flight: HashMap<ChunkId, Arc<FetchSlot>>,
+}
+
+struct Speculative<R> {
+    reader: Arc<R>,
+    cache: Arc<Mutex<LruCache>>,
+    state: Mutex<SpeculativeState>,
+    generation: AtomicU64,
+    telemetry: TelemetryCounters,
+    closed: AtomicBool,
+}
+
+/// A synchronous random-access stream over one [`ManifestFile`] with nonblocking bounded speculation.
 pub struct RangeStream<R> {
     file: ManifestFile,
-    reader: R,
-    cache: LruCache,
-    generation: u64,
-    playback_planner: AdaptiveBufferPlanner,
-    playback_snapshot: PlaybackBufferSnapshot,
-    closed: bool,
-    cancelled: bool,
-    metrics: StreamMetrics,
+    reader: Arc<R>,
+    cache: Arc<Mutex<LruCache>>,
+    speculative: Arc<Speculative<R>>,
+    generation: AtomicU64,
+    playback_planner: Mutex<AdaptiveBufferPlanner>,
+    playback_snapshot: Mutex<PlaybackBufferSnapshot>,
+    closed: AtomicBool,
+    cancelled: AtomicBool,
+    metrics: Mutex<StreamMetrics>,
 }
 
 impl<R: ChunkReader> RangeStream<R> {
@@ -289,16 +362,27 @@ impl<R: ChunkReader> RangeStream<R> {
             target_buffer_millis: 15_000,
         })
         .map_err(|_| RangeStreamError::InvalidPrefetch("invalid playback buffer bounds"))?;
+        let reader = Arc::new(reader);
+        let cache = Arc::new(Mutex::new(LruCache::new(config.cache_capacity_bytes)));
+        let speculative = Arc::new(Speculative {
+            reader: Arc::clone(&reader),
+            cache: Arc::clone(&cache),
+            state: Mutex::new(SpeculativeState::default()),
+            generation: AtomicU64::new(0),
+            telemetry: TelemetryCounters::default(),
+            closed: AtomicBool::new(false),
+        });
         Ok(Self {
             file,
             reader,
-            cache: LruCache::new(config.cache_capacity_bytes),
-            generation: 0,
-            playback_planner,
-            playback_snapshot: PlaybackBufferSnapshot::default(),
-            closed: false,
-            cancelled: false,
-            metrics: StreamMetrics::default(),
+            cache,
+            speculative,
+            generation: AtomicU64::new(0),
+            playback_planner: Mutex::new(playback_planner),
+            playback_snapshot: Mutex::new(PlaybackBufferSnapshot::default()),
+            closed: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            metrics: Mutex::new(StreamMetrics::default()),
         })
     }
 
@@ -312,7 +396,7 @@ impl<R: ChunkReader> RangeStream<R> {
     /// A valid empty destination returns zero.  Non-empty ranges must be wholly within the file;
     /// short reads are represented as errors rather than silently returning a partial range.
     pub fn read_at(
-        &mut self,
+        &self,
         offset: u64,
         destination: &mut [u8],
     ) -> Result<usize, RangeStreamError<R::Error>> {
@@ -405,7 +489,7 @@ impl<R: ChunkReader> RangeStream<R> {
             })
             .collect();
         Ok(PrefetchPlan {
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
             chunks,
         })
     }
@@ -450,7 +534,7 @@ impl<R: ChunkReader> RangeStream<R> {
             }
         }
         Ok(PrefetchPlan {
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
             chunks: chunks.into_values().collect(),
         })
     }
@@ -484,7 +568,7 @@ impl<R: ChunkReader> RangeStream<R> {
             }
         }
         Ok(PrefetchPlan {
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
             chunks,
         })
     }
@@ -509,7 +593,7 @@ impl<R: ChunkReader> RangeStream<R> {
         plan: &PrefetchPlan,
     ) -> Result<PrefetchReport, RangeStreamError<R::Error>> {
         self.ensure_open()?;
-        if plan.generation != self.generation {
+        if plan.generation != self.generation.load(Ordering::Acquire) {
             return Ok(PrefetchReport {
                 generation: plan.generation,
                 requested_chunks: 0,
@@ -522,14 +606,14 @@ impl<R: ChunkReader> RangeStream<R> {
         let mut order: Vec<usize> = (0..plan.chunks.len()).collect();
         order.sort_by_key(|index| (plan.chunks[*index].priority, *index));
         let mut report = PrefetchReport {
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
             requested_chunks: 0,
             loaded_chunks: 0,
             cache_hits: 0,
             stale: false,
         };
         for request_index in order {
-            if plan.generation != self.generation {
+            if plan.generation != self.generation.load(Ordering::Acquire) {
                 report.stale = true;
                 break;
             }
@@ -568,94 +652,98 @@ impl<R: ChunkReader> RangeStream<R> {
         Ok(report)
     }
 
-    /// Updates the player's logical byte demand and synchronously fills only the bounded rolling window.
+    /// Publishes the player's logical byte demand and returns without waiting for network or decode.
     ///
-    /// Each update advances the seek generation, invalidating older plans. The window is capped by this
-    /// stream's cache capacity; this method never enters complete-file cache mode or writes durable state.
+    /// Normal cursor progress stays in the current generation; explicit seek/cancel advances the generation
+    /// atomically. The speculative window and shared LRU are capped by this stream's cache byte capacity, and
+    /// this method never enters complete-file cache mode or writes durable state.
     pub fn update_playback_demand(
-        &mut self,
+        &self,
         demand: PlaybackDemand,
     ) -> Result<PlaybackBufferSnapshot, RangeStreamError<R::Error>> {
         self.ensure_open()?;
-        let generation = self.seek(demand.position)?;
-        let window =
-            self.playback_planner
-                .plan(self.file.size, demand)
-                .map_err(|error| match error {
-                    PlaybackPlanError::OutOfBounds => RangeStreamError::OutOfBounds {
-                        offset: demand.position,
-                        length: 0,
-                        file_size: self.file.size,
-                    },
-                    PlaybackPlanError::ArithmeticOverflow => RangeStreamError::ArithmeticOverflow,
-                    PlaybackPlanError::InvalidBounds => {
-                        RangeStreamError::InvalidPrefetch("invalid playback demand")
-                    }
-                })?;
-        if window.length != 0 {
-            let plan = self.prefetch_plan(window.offset, window.length)?;
-            // One demand observation may fetch at most one missing Depot chunk. The host reports demand
-            // repeatedly, so the rolling window still fills, while a foreground read or a newer seek can be
-            // delayed by at most one speculative network object rather than the entire cache-sized window.
-            if let Some(chunk) = plan
-                .chunks
-                .iter()
-                .find(|chunk| {
-                    !self
-                        .cache
-                        .entries
-                        .contains_key(&self.file.chunks[chunk.chunk_index].id)
-                })
-                .cloned()
-            {
-                let incremental = PrefetchPlan {
-                    generation: plan.generation,
-                    chunks: vec![chunk],
-                };
-                let report = self.prefetch(&incremental)?;
-                if report.stale {
-                    return Err(RangeStreamError::StalePrefetch {
-                        plan_generation: report.generation,
-                        current_generation: self.generation,
-                    });
+        // Normal playback advances this position on every observation. Only an explicit seek/cancel
+        // advances the generation; treating cursor progress as a seek would discard useful lookahead.
+        let generation = self.generation.load(Ordering::Acquire);
+        let window = self
+            .playback_planner
+            .lock()
+            .map_err(|_| RangeStreamError::InvalidPrefetch("playback planner lock is poisoned"))?
+            .plan(self.file.size, demand)
+            .map_err(|error| match error {
+                PlaybackPlanError::OutOfBounds => RangeStreamError::OutOfBounds {
+                    offset: demand.position,
+                    length: 0,
+                    file_size: self.file.size,
+                },
+                PlaybackPlanError::ArithmeticOverflow => RangeStreamError::ArithmeticOverflow,
+                PlaybackPlanError::InvalidBounds => {
+                    RangeStreamError::InvalidPrefetch("invalid playback demand")
                 }
+            })?;
+        let plan = self.prefetch_plan(window.offset, window.length)?;
+        let mut started = 0_usize;
+        for request in plan.chunks {
+            if started == 4 {
+                break;
+            }
+            let chunk = self.file.chunks[request.chunk_index].clone();
+            if self.start_speculative(chunk, generation)? {
+                started += 1;
             }
         }
-        self.playback_snapshot = PlaybackBufferSnapshot {
+        let cached_bytes = self.cache_stats().bytes;
+        let snapshot = PlaybackBufferSnapshot {
             position: demand.position,
             target_bytes: window.target_bytes,
             prefetch_offset: window.offset,
             prefetch_bytes: window.length,
             generation,
-            cached_bytes: self.cache.stats().bytes,
+            cached_bytes,
             cancelled: false,
         };
-        Ok(self.playback_snapshot)
+        *self.playback_snapshot.lock().map_err(|_| {
+            RangeStreamError::InvalidPrefetch("playback snapshot lock is poisoned")
+        })? = snapshot;
+        Ok(snapshot)
     }
 
     /// Cancels the current rolling prefetch generation without closing the readable stream.
-    pub fn cancel_playback_demand(&mut self) -> Result<(), RangeStreamError<R::Error>> {
+    pub fn cancel_playback_demand(&self) -> Result<(), RangeStreamError<R::Error>> {
         self.ensure_open()?;
-        self.generation = self
+        let generation = self
             .generation
+            .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .ok_or(RangeStreamError::ArithmeticOverflow)?;
-        self.playback_snapshot.generation = self.generation;
-        self.playback_snapshot.prefetch_bytes = 0;
-        self.playback_snapshot.cancelled = true;
+        self.speculative
+            .generation
+            .store(generation, Ordering::Release);
+        let mut snapshot = self
+            .playback_snapshot
+            .lock()
+            .map_err(|_| RangeStreamError::InvalidPrefetch("playback snapshot lock is poisoned"))?;
+        snapshot.generation = generation;
+        snapshot.prefetch_bytes = 0;
+        snapshot.cancelled = true;
         Ok(())
     }
 
     /// Returns the last playback-demand observation and current bounded cache occupancy.
     pub fn buffer_snapshot(&self) -> PlaybackBufferSnapshot {
+        let snapshot = self
+            .playback_snapshot
+            .lock()
+            .map(|value| *value)
+            .unwrap_or_default();
         PlaybackBufferSnapshot {
-            cached_bytes: self.cache.stats().bytes,
-            ..self.playback_snapshot
+            cached_bytes: self.cache_stats().bytes,
+            ..snapshot
         }
     }
 
-    /// Advances the seek generation and invalidates plans from earlier generations.
-    pub fn seek(&mut self, offset: u64) -> Result<u64, RangeStreamError<R::Error>> {
+    /// Advances the seek generation and atomically invalidates older speculative work.
+    pub fn seek(&self, offset: u64) -> Result<u64, RangeStreamError<R::Error>> {
         self.ensure_open()?;
         if offset > self.file.size {
             return Err(RangeStreamError::OutOfBounds {
@@ -666,74 +754,91 @@ impl<R: ChunkReader> RangeStream<R> {
         }
         let generation = self
             .generation
+            .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        self.speculative
+            .generation
+            .store(generation, Ordering::Release);
         self.metrics
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
             .add_seek()
             .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
-        self.generation = generation;
-        Ok(self.generation)
+        Ok(generation)
     }
 
-    /// Returns the current seek generation.
-    pub const fn seek_generation(&self) -> u64 {
-        self.generation
+    pub fn seek_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
-    /// Returns cache hit, miss, eviction, and occupancy statistics.
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.cache
+            .lock()
+            .map(|cache| cache.stats())
+            .unwrap_or_default()
     }
 
-    /// Records one player rebuffer observation.
-    pub fn record_rebuffer(&mut self) -> Result<(), RangeStreamError<R::Error>> {
+    pub fn record_rebuffer(&self) -> Result<(), RangeStreamError<R::Error>> {
         self.ensure_open()?;
         self.metrics
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
             .record_rebuffer()
             .map_err(|_| RangeStreamError::ArithmeticOverflow)
     }
 
-    /// Returns checked seek and rebuffer counters owned by this stream.
-    pub const fn metrics(&self) -> StreamMetrics {
-        self.metrics
+    pub fn metrics(&self) -> StreamMetrics {
+        self.metrics.lock().map(|value| *value).unwrap_or_default()
     }
 
-    /// Requests cooperative cancellation.  Only the first request returns `true`.
-    pub fn cancel(&mut self) -> bool {
-        if self.cancelled {
-            false
-        } else {
-            self.cancelled = true;
-            true
+    pub fn telemetry(&self) -> RangeStreamTelemetry {
+        let t = &self.speculative.telemetry;
+        let cache = self.cache_stats();
+        RangeStreamTelemetry {
+            fetch_started: t.fetch_started.load(Ordering::Relaxed),
+            fetch_completed: t.fetch_completed.load(Ordering::Relaxed),
+            fetch_failed: t.fetch_failed.load(Ordering::Relaxed),
+            deduplicated: t.deduplicated.load(Ordering::Relaxed),
+            foreground_waits: t.foreground_waits.load(Ordering::Relaxed),
+            stale_completions: t.stale_completions.load(Ordering::Relaxed),
+            fetch_micros: t.fetch_micros.load(Ordering::Relaxed),
+            queue_micros: t.queue_micros.load(Ordering::Relaxed),
+            lock_micros: t.lock_micros.load(Ordering::Relaxed),
+            decode_micros: t.decode_micros.load(Ordering::Relaxed),
+            cache_hits: cache.hits,
+            cache_misses: cache.misses,
+            cache_evictions: cache.evictions,
         }
     }
 
-    /// Closes the stream and cancels future work.  Repeated calls are harmless.
-    pub fn close(&mut self) -> bool {
-        if self.closed {
-            false
-        } else {
-            self.closed = true;
-            self.cancelled = true;
-            self.cache.clear();
-            true
+    pub fn cancel(&self) -> bool {
+        !self.cancelled.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn close(&self) -> bool {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return false;
         }
+        self.cancelled.store(true, Ordering::Release);
+        self.speculative.closed.store(true, Ordering::Release);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+        true
     }
 
-    /// Returns whether cancellation has been requested.
-    pub const fn is_cancelled(&self) -> bool {
-        self.cancelled
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
-
-    /// Returns whether the stream has been closed.
-    pub const fn is_closed(&self) -> bool {
-        self.closed
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn ensure_open(&self) -> Result<(), RangeStreamError<R::Error>> {
-        if self.closed {
+        if self.is_closed() {
             Err(RangeStreamError::Closed)
-        } else if self.cancelled {
+        } else if self.is_cancelled() {
             Err(RangeStreamError::Cancelled)
         } else {
             Ok(())
@@ -748,38 +853,151 @@ impl<R: ChunkReader> RangeStream<R> {
         if offset == end {
             return Ok(0..0);
         }
-
-        // Construction validates a contiguous, non-empty layout, so the first chunk whose end is
-        // after `offset` is also the chunk containing `offset`. Find it without scanning or
-        // allocating, then stop at the first chunk that starts at or beyond the requested end.
         let first = self.file.chunks.partition_point(|chunk| {
             chunk.offset.saturating_add(chunk.uncompressed_size) <= offset
         });
         let relative_last = self.file.chunks[first..].partition_point(|chunk| chunk.offset < end);
-        let last = first
-            .checked_add(relative_last)
-            .ok_or(RangeStreamError::ArithmeticOverflow)?;
-        Ok(first..last)
+        Ok(first
+            ..first
+                .checked_add(relative_last)
+                .ok_or(RangeStreamError::ArithmeticOverflow)?)
     }
 
-    fn load_chunk(
-        &mut self,
-        chunk: &ManifestChunk,
-    ) -> Result<LoadedChunk, RangeStreamError<R::Error>> {
-        if let Some(bytes) = self.cache.get(&chunk.id)? {
-            let actual =
-                u64::try_from(bytes.len()).map_err(|_| RangeStreamError::ArithmeticOverflow)?;
-            if actual != chunk.uncompressed_size {
-                return Err(RangeStreamError::ChunkLengthMismatch {
-                    chunk_id: chunk.id,
-                    expected: chunk.uncompressed_size,
-                    actual,
-                });
+    fn start_speculative(
+        &self,
+        chunk: ManifestChunk,
+        generation: u64,
+    ) -> Result<bool, RangeStreamError<R::Error>> {
+        if self
+            .cache
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+            .entries
+            .contains_key(&chunk.id)
+        {
+            return Ok(false);
+        }
+        let slot = Arc::new(FetchSlot::new());
+        {
+            let mut state = self
+                .speculative
+                .state
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            if state.in_flight.contains_key(&chunk.id) {
+                self.speculative
+                    .telemetry
+                    .deduplicated
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
             }
+            state.in_flight.insert(chunk.id, Arc::clone(&slot));
+        }
+        self.speculative
+            .telemetry
+            .fetch_started
+            .fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::clone(&self.speculative);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = shared
+                .reader
+                .read_chunk(&chunk)
+                .ok()
+                .map(Arc::<[u8]>::from)
+                .filter(|bytes| {
+                    u64::try_from(bytes.len()).ok() == Some(chunk.uncompressed_size)
+                        && cache::steam_adler32(bytes) == chunk.checksum
+                });
+            shared.telemetry.fetch_micros.fetch_add(
+                started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            if result.is_some() {
+                shared
+                    .telemetry
+                    .fetch_completed
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                shared
+                    .telemetry
+                    .fetch_failed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Ok(mut state) = shared.state.lock() {
+                state.in_flight.remove(&chunk.id);
+            }
+            if generation == shared.generation.load(Ordering::Acquire)
+                && !shared.closed.load(Ordering::Acquire)
+            {
+                if let Some(bytes) = result.as_ref() {
+                    if let Ok(mut cache) = shared.cache.lock() {
+                        let _ = cache.insert::<R::Error>(chunk.id, Arc::clone(bytes));
+                    }
+                }
+            } else {
+                shared
+                    .telemetry
+                    .stale_completions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Ok(mut value) = slot.result.lock() {
+                *value = Some(result);
+                slot.ready.notify_all();
+            }
+        });
+        Ok(true)
+    }
+
+    fn load_chunk(&self, chunk: &ManifestChunk) -> Result<LoadedChunk, RangeStreamError<R::Error>> {
+        if let Some(bytes) = self
+            .cache
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+            .get(&chunk.id)?
+        {
             return Ok(LoadedChunk {
                 bytes,
                 cache_hit: true,
             });
+        }
+        let slot = self
+            .speculative
+            .state
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+            .in_flight
+            .get(&chunk.id)
+            .cloned();
+        if let Some(slot) = slot {
+            self.speculative
+                .telemetry
+                .deduplicated
+                .fetch_add(1, Ordering::Relaxed);
+            self.speculative
+                .telemetry
+                .foreground_waits
+                .fetch_add(1, Ordering::Relaxed);
+            let mut result = slot
+                .result
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            while result.is_none() {
+                result = slot
+                    .ready
+                    .wait(result)
+                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            }
+            if let Some(bytes) = result.as_ref().and_then(|value| value.as_ref()).cloned() {
+                self.cache
+                    .lock()
+                    .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                    .insert(chunk.id, Arc::clone(&bytes))?;
+                return Ok(LoadedChunk {
+                    bytes,
+                    cache_hit: false,
+                });
+            }
         }
         let bytes: Arc<[u8]> = self
             .reader
@@ -798,15 +1016,18 @@ impl<R: ChunkReader> RangeStream<R> {
                 actual,
             });
         }
-        let checksum = cache::steam_adler32(&bytes);
-        if checksum != chunk.checksum {
+        let actual_checksum = cache::steam_adler32(&bytes);
+        if actual_checksum != chunk.checksum {
             return Err(RangeStreamError::ChunkChecksumMismatch {
                 chunk_id: chunk.id,
                 expected: chunk.checksum,
-                actual: checksum,
+                actual: actual_checksum,
             });
         }
-        self.cache.insert(chunk.id, Arc::clone(&bytes))?;
+        self.cache
+            .lock()
+            .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+            .insert(chunk.id, Arc::clone(&bytes))?;
         Ok(LoadedChunk {
             bytes,
             cache_hit: false,
@@ -987,7 +1208,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct FixtureReader {
         chunks: BTreeMap<ChunkId, Vec<u8>>,
-        reads: BTreeMap<ChunkId, u64>,
+        reads: Mutex<BTreeMap<ChunkId, u64>>,
     }
 
     impl FixtureReader {
@@ -996,15 +1217,16 @@ mod tests {
         }
 
         fn reads(&self, id: ChunkId) -> u64 {
-            self.reads.get(&id).copied().unwrap_or(0)
+            self.reads.lock().unwrap().get(&id).copied().unwrap_or(0)
         }
     }
 
     impl ChunkReader for FixtureReader {
         type Error = &'static str;
 
-        fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
-            let count = self.reads.entry(chunk.id).or_insert(0);
+        fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+            let mut reads = self.reads.lock().unwrap();
+            let count = reads.entry(chunk.id).or_insert(0);
             *count += 1;
             self.chunks
                 .get(&chunk.id)
@@ -1062,7 +1284,7 @@ mod tests {
         reader.insert(first.id, b"abc");
         reader.insert(second.id, b"defg");
         reader.insert(third.id, b"hi");
-        let mut stream = RangeStream::new(file, reader, 16).expect("the listing covers the file");
+        let stream = RangeStream::new(file, reader, 16).expect("the listing covers the file");
         let mut output = [0_u8; 9];
         assert_eq!(stream.read_at(0, &mut output).unwrap(), 9);
         assert_eq!(&output, b"abcdefghi");
@@ -1077,7 +1299,7 @@ mod tests {
         let (file, reader) = fixture();
         let first_id = file.chunks[0].id;
         let second_id = file.chunks[1].id;
-        let mut stream = RangeStream::new(file, reader, 16).unwrap();
+        let stream = RangeStream::new(file, reader, 16).unwrap();
         let mut output = [0_u8; 5];
         assert_eq!(stream.read_at(2, &mut output).unwrap(), 5);
         assert_eq!(&output, b"cdefg");
@@ -1094,7 +1316,7 @@ mod tests {
     #[test]
     fn bounds_are_checked_before_any_chunk_read() {
         let (file, reader) = fixture();
-        let mut stream = RangeStream::new(file, reader, 16).unwrap();
+        let stream = RangeStream::new(file, reader, 16).unwrap();
         let mut output = [0_u8; 1];
         assert!(matches!(
             stream.read_at(9, &mut output),
@@ -1135,7 +1357,7 @@ mod tests {
         let first_id = file.chunks[0].id;
         let second_id = file.chunks[1].id;
         let third_id = file.chunks[2].id;
-        let mut stream = RangeStream::new(file, reader, 7).unwrap();
+        let stream = RangeStream::new(file, reader, 7).unwrap();
         let mut first = [0_u8; 3];
         let mut second = [0_u8; 4];
         let mut third = [0_u8; 2];
@@ -1179,7 +1401,7 @@ mod tests {
     #[test]
     fn cancellation_and_close_are_idempotent() {
         let (file, reader) = fixture();
-        let mut stream = RangeStream::new(file, reader, 16).unwrap();
+        let stream = RangeStream::new(file, reader, 16).unwrap();
         assert!(stream.cancel());
         assert!(!stream.cancel());
         assert!(matches!(
@@ -1223,7 +1445,7 @@ mod tests {
         let source = SourceFile {
             bytes: b"abcdefghi".to_vec(),
         };
-        let mut stream = RangeStream::new(file, source, 16).unwrap();
+        let stream = RangeStream::new(file, RandomAccessChunkReader::new(source), 16).unwrap();
         let mut output = [0_u8; 6];
         assert_eq!(stream.read_at(1, &mut output).unwrap(), 6);
         assert_eq!(&output, b"bcdefg");
@@ -1234,7 +1456,7 @@ mod tests {
         let (file, mut reader) = fixture();
         reader.chunks.insert(file.chunks[0].id, b"wrong".to_vec());
         let id = file.chunks[0].id;
-        let mut stream = RangeStream::new(file, reader, 16).unwrap();
+        let stream = RangeStream::new(file, reader, 16).unwrap();
         assert!(matches!(
             stream.read_at(0, &mut [0_u8; 1]),
             Err(RangeStreamError::ChunkLengthMismatch { chunk_id, .. }) if chunk_id == id
@@ -1248,7 +1470,7 @@ mod tests {
         let (file, mut reader) = fixture();
         let id = file.chunks[0].id;
         reader.chunks.insert(id, b"xyz".to_vec());
-        let mut stream = RangeStream::new(file, reader, 16).unwrap();
+        let stream = RangeStream::new(file, reader, 16).unwrap();
         assert!(matches!(
             stream.read_at(0, &mut [0_u8; 1]),
             Err(RangeStreamError::ChunkChecksumMismatch { chunk_id, .. }) if chunk_id == id
@@ -1407,7 +1629,7 @@ mod tests {
     #[test]
     fn seek_cancellation_records_only_abandoned_transfer_waste() {
         let (file, reader) = fixture();
-        let mut stream = RangeStream::new(file.clone(), reader, 16).unwrap();
+        let stream = RangeStream::new(file.clone(), reader, 16).unwrap();
         let mut coordinator = InFlightCoordinator::new(&file).unwrap();
         let stale = coordinator
             .begin(0, 0, 3, PrefetchPriority::Background)
@@ -1495,7 +1717,7 @@ mod tests {
                 bytes: b"abc".to_vec(),
             },
         );
-        let mut reader = CachingChunkReader::new(source, store);
+        let reader = CachingChunkReader::new(source, store);
         assert_eq!(reader.read_chunk(&first).unwrap(), b"abc");
         assert_eq!(reader.corrupt_entries(), 1);
         let (source, store) = reader.into_parts();
@@ -1503,7 +1725,7 @@ mod tests {
         assert_eq!(store.publications, 1);
         assert_eq!(store.entries[&first.id].decoded_size, 3);
 
-        let mut reader = CachingChunkReader::new(source, store);
+        let reader = CachingChunkReader::new(source, store);
         assert_eq!(reader.read_chunk(&first).unwrap(), b"abc");
         let (source, store) = reader.into_parts();
         assert_eq!(source.reads(first.id), 1);

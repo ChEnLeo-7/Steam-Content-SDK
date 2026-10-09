@@ -1039,6 +1039,13 @@ typedef struct sc_stream_buffer_snapshot {
   uint64_t cached_bytes;
 } sc_stream_buffer_snapshot;
 
+typedef struct sc_stream_telemetry {
+  uint32_t struct_size; uint32_t reserved;
+  uint64_t fetch_started, fetch_completed, fetch_failed, deduplicated, foreground_waits, stale_completions;
+  uint64_t fetch_micros, queue_micros, lock_micros, decode_micros;
+  uint64_t cache_hits, cache_misses, cache_evictions;
+} sc_stream_telemetry;
+
 /* Opens a range stream over one manifest file. Resolving and authorizing happen inside the SDK; the handle
    serves any range of that file through the same bounded chunk source and cache the download plane uses. */
 SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request* request,
@@ -1046,9 +1053,10 @@ SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request
 SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
 SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
                                 size_t capacity, size_t* written);
-/* Synchronously fills only the bounded rolling window. Dispatch/coalesce off a latency-sensitive player thread. */
+/* Publishes bounded speculative work without waiting for network or decode. */
 SC_API sc_status sc_stream_update_demand(sc_stream_handle stream, const sc_stream_demand* demand);
 SC_API sc_status sc_stream_get_buffer_snapshot(sc_stream_handle stream, sc_stream_buffer_snapshot* out);
+SC_API sc_status sc_stream_get_telemetry(sc_stream_handle stream, sc_stream_telemetry* out);
 /* Invalidates only the current demand generation; the stream remains readable and accepts later demand. */
 SC_API sc_status sc_stream_cancel_demand(sc_stream_handle stream);
 SC_API sc_status sc_stream_cancel(sc_stream_handle stream);

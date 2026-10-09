@@ -226,7 +226,7 @@ pub(crate) fn download_depot_observed_with_retry<S: SharedChunkSource>(
 ///
 /// The reader is the same bounded, transport-only retry wrapper the streaming plane uses, so a player's read
 /// and a download cannot disagree about how a transient failure is treated.
-pub fn open_range_stream<S: SharedChunkSource>(
+pub fn open_range_stream<S: SharedChunkSource + 'static>(
     file: ManifestFile,
     source: S,
     retry_limit: u32,
@@ -246,7 +246,7 @@ pub fn open_range_stream<S: SharedChunkSource>(
 /// The byte count is what the reader returned and the cache counters are the stream's own totals, so a shell
 /// renders the numbers the reader actually used instead of a second estimate.
 pub fn read_range_into<R: ChunkReader>(
-    stream: &mut RangeStream<R>,
+    stream: &RangeStream<R>,
     offset: u64,
     destination: &mut [u8],
     events: Option<&EventBus<ContentEvent>>,
@@ -539,10 +539,10 @@ mod tests {
         let file = manifest_for(payload).files.remove(0);
         let bus = EventBus::new(8).unwrap();
         let mut receiver = bus.subscribe();
-        let mut stream = open_range_stream(file, source(payload), 1, 4096).unwrap();
+        let stream = open_range_stream(file, source(payload), 1, 4096).unwrap();
         let mut destination = [0_u8; 5];
 
-        let read = read_range_into(&mut stream, 0, &mut destination, Some(&bus)).unwrap();
+        let read = read_range_into(&stream, 0, &mut destination, Some(&bus)).unwrap();
 
         assert_eq!(read, 5);
         assert_eq!(&destination, b"range");

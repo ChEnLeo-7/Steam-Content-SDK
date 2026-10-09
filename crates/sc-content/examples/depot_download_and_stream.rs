@@ -153,9 +153,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The streaming plane over the same kind of source, reading a range that spans two chunks.
     let stream_bus = EventBus::new(8)?;
     let mut stream_receiver = stream_bus.subscribe();
-    let mut stream = open_range_stream(file, SyntheticSource::new(&payloads), 2, 64 * 1024)?;
+    let stream = open_range_stream(file, SyntheticSource::new(&payloads), 2, 64 * 1024)?;
     let mut destination = vec![0_u8; 20];
-    let read = read_range_into(&mut stream, 4, &mut destination, Some(&stream_bus))?;
+    let read = read_range_into(&stream, 4, &mut destination, Some(&stream_bus))?;
     println!(
         "range read: bytes={} text={:?}",
         read,

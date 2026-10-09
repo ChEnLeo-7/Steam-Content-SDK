@@ -1208,6 +1208,22 @@ Java_io_steamcontent_sdk_NativeBindings_streamBufferSnapshot(JNIEnv* env, jobjec
   return result;
 }
 
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamTelemetry(JNIEnv* env, jobject instance, jlong handle) {
+  (void)instance;
+  if (handle <= 0) { throw_argument(env, "stream handle must be positive"); return NULL; }
+  sc_stream_telemetry telemetry = {0}; telemetry.struct_size = (uint32_t)sizeof(telemetry);
+  sc_status status = sc_stream_get_telemetry((sc_stream_handle)handle, &telemetry);
+  if (status != SC_STATUS_OK) { throw_status(env, status); return NULL; }
+  jlong values[13] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
+    (jlong)telemetry.fetch_failed, (jlong)telemetry.deduplicated, (jlong)telemetry.foreground_waits,
+    (jlong)telemetry.stale_completions, (jlong)telemetry.fetch_micros, (jlong)telemetry.queue_micros,
+    (jlong)telemetry.lock_micros, (jlong)telemetry.decode_micros, (jlong)telemetry.cache_hits,
+    (jlong)telemetry.cache_misses, (jlong)telemetry.cache_evictions};
+  jlongArray result = (*env)->NewLongArray(env, 13); if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 13, values); return result;
+}
+
 JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_streamCancelDemand(JNIEnv* env, jobject instance,
                                                            jlong handle) {

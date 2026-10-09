@@ -81,7 +81,7 @@ const ABI_MAJOR: u16 = 0;
 // and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
 // the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
-const ABI_MINOR: u16 = 37;
+const ABI_MINOR: u16 = 38;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -701,7 +701,7 @@ impl TaskEntry {
 /// What one stream serves: an in-memory buffer, or a depot-backed range stream over one manifest file.
 enum StreamBody {
     Preview { bytes: Vec<u8> },
-    Depot(Box<sc_content::ContentRangeStream>),
+    Depot(Arc<sc_content::ContentRangeStream>),
 }
 
 struct StreamState {
@@ -772,6 +772,27 @@ pub struct ScStreamBufferSnapshot {
     pub prefetch_bytes: u64,
     pub generation: u64,
     pub cached_bytes: u64,
+}
+
+/// Bounded cumulative stream outcomes; all duration fields are microseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScStreamTelemetry {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub fetch_started: u64,
+    pub fetch_completed: u64,
+    pub fetch_failed: u64,
+    pub deduplicated: u64,
+    pub foreground_waits: u64,
+    pub stale_completions: u64,
+    pub fetch_micros: u64,
+    pub queue_micros: u64,
+    pub lock_micros: u64,
+    pub decode_micros: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
 }
 
 /// Default read-through cache for a host that does not size one.
@@ -1797,10 +1818,13 @@ pub unsafe extern "C" fn sc_stream_read(
                 ScStatus::Ok
             }
             StreamBody::Depot(stream) => {
+                // Clone the stream owner and release the FFI state lock before any network/decode work.
+                let stream = Arc::clone(stream);
+                drop(state);
                 // A range past the end of the file is a zero-length read, exactly like the preview path: a player
                 // asking for the tail of a file learns the file ended rather than receiving an error.
                 let destination = unsafe { std::slice::from_raw_parts_mut(data, capacity) };
-                match sc_content::read_range_into(stream, position, destination, None) {
+                match sc_content::read_range_into(&stream, position, destination, None) {
                     Ok(count) => {
                         unsafe { *written = usize::try_from(count).unwrap_or(0) };
                         ScStatus::Ok
@@ -1810,14 +1834,10 @@ pub unsafe extern "C" fn sc_stream_read(
                         ScStatus::Ok
                     }
                     Err(sc_content::RangeStreamError::Closed) => ScStatus::Closed,
-                    Err(sc_content::RangeStreamError::Cancelled) => {
-                        state.cancelled = true;
-                        ScStatus::Closed
-                    }
+                    Err(sc_content::RangeStreamError::Cancelled) => ScStatus::Closed,
                     Err(_) if entry.cancelled.is_cancelled() => {
                         // The source stops before its next fetch when the flag is set, so a cancelled in-flight
                         // read surfaces here as a closed stream rather than as an internal failure.
-                        state.cancelled = true;
                         ScStatus::Closed
                     }
                     Err(error) => {
@@ -1976,7 +1996,7 @@ pub unsafe extern "C" fn sc_stream_open(
         let entry = Arc::new(StreamEntry {
             owner: Some(engine),
             state: Mutex::new(StreamState {
-                body: StreamBody::Depot(Box::new(stream)),
+                body: StreamBody::Depot(Arc::new(stream)),
                 closed: false,
                 cancelled: false,
             }),
@@ -1995,8 +2015,8 @@ pub unsafe extern "C" fn sc_stream_open(
 
 /// Updates one depot stream's bounded rolling prefetch from logical playback byte demand.
 ///
-/// This call is synchronous: hosts that do not want to block their player thread should coalesce and dispatch
-/// updates on their I/O executor. It never enables durable or complete-file caching.
+/// This call publishes bounded speculative work and returns without waiting for network or decode. It never
+/// enables durable or complete-file caching.
 ///
 /// # Safety
 /// `demand` must point to a readable full `ScStreamDemand`.
@@ -2043,6 +2063,8 @@ pub unsafe extern "C" fn sc_stream_update_demand(
                 ScStatus::Unsupported
             }
             StreamBody::Depot(stream) => {
+                let stream = Arc::clone(stream);
+                drop(state);
                 match stream.update_playback_demand(sc_content::PlaybackDemand {
                     position: values.position,
                     buffered_bytes: values.buffered_bytes,
@@ -2120,6 +2142,64 @@ pub unsafe extern "C" fn sc_stream_get_buffer_snapshot(
                 },
             )
         };
+        ScStatus::Ok
+    })
+}
+
+/// Reads bounded cumulative queue/fetch/decode/cache coordination telemetry.
+///
+/// # Safety
+/// `out` must point to writable storage whose first field declares at least the full struct size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_get_telemetry(
+    stream: u64,
+    out: *mut ScStreamTelemetry,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if declared < std::mem::size_of::<ScStreamTelemetry>() as u32 {
+            return ScStatus::InvalidStructSize;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        let range = match entry.state.lock() {
+            Ok(state) => match &state.body {
+                StreamBody::Depot(range) => Arc::clone(range),
+                StreamBody::Preview { .. } => return ScStatus::Unsupported,
+            },
+            Err(_) => return ScStatus::Internal,
+        };
+        let t = range.telemetry();
+        unsafe {
+            std::ptr::write(
+                out,
+                ScStreamTelemetry {
+                    struct_size: declared,
+                    reserved: 0,
+                    fetch_started: t.fetch_started,
+                    fetch_completed: t.fetch_completed,
+                    fetch_failed: t.fetch_failed,
+                    deduplicated: t.deduplicated,
+                    foreground_waits: t.foreground_waits,
+                    stale_completions: t.stale_completions,
+                    fetch_micros: t.fetch_micros,
+                    queue_micros: t.queue_micros,
+                    lock_micros: t.lock_micros,
+                    decode_micros: t.decode_micros,
+                    cache_hits: t.cache_hits,
+                    cache_misses: t.cache_misses,
+                    cache_evictions: t.cache_evictions,
+                },
+            );
+        }
         ScStatus::Ok
     })
 }

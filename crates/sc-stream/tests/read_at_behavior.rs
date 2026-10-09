@@ -10,7 +10,7 @@ struct PublicFixtureReader {
 impl ChunkReader for PublicFixtureReader {
     type Error = &'static str;
 
-    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
         self.chunks
             .get(&chunk.id)
             .cloned()
@@ -64,7 +64,7 @@ fn fixture(chunk_count: u8, chunk_size: usize) -> (ManifestFile, PublicFixtureRe
 #[test]
 fn read_at_serves_only_the_overlapping_chunks_and_reports_reuse() {
     let (file, reader) = fixture(64, 4);
-    let mut stream = RangeStream::new(file, reader, 32).unwrap();
+    let stream = RangeStream::new(file, reader, 32).unwrap();
     let mut bytes = [0_u8; 6];
 
     assert_eq!(stream.read_at(125, &mut bytes).unwrap(), bytes.len());
@@ -98,7 +98,7 @@ fn read_at_serves_only_the_overlapping_chunks_and_reports_reuse() {
 #[test]
 fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_file() {
     let (file, reader) = fixture(64, 4);
-    let mut stream = RangeStream::new(file, reader, 32).unwrap();
+    let stream = RangeStream::new(file, reader, 32).unwrap();
 
     let first = stream
         .update_playback_demand(PlaybackDemand {
@@ -114,13 +114,12 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
     assert_eq!(first.target_bytes, 32);
     assert_eq!(first.prefetch_offset, 12);
     assert_eq!(first.prefetch_bytes, 28);
-    assert_eq!(first.generation, 1);
-    assert_eq!(first.cached_bytes, 4);
-    assert_eq!(stream.cache_stats().entries, 1);
+    assert_eq!(first.generation, 0);
+    assert!(first.cached_bytes <= 32);
     assert!(first.cached_bytes < 256);
 
-    // Repeated player observations fill one missing chunk at a time instead of blocking a foreground read
-    // behind the complete rolling window.
+    // Demand publication itself is nonblocking. At most four workers fill the bounded rolling window;
+    // subsequent observations deduplicate those same in-flight chunks rather than launching a file cache.
     for _ in 0..6 {
         stream
             .update_playback_demand(PlaybackDemand {
@@ -132,8 +131,8 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
             })
             .unwrap();
     }
-    assert_eq!(stream.cache_stats().bytes, 28);
-    assert_eq!(stream.cache_stats().entries, 7);
+    assert!(stream.telemetry().fetch_started <= 7);
+    assert!(stream.buffer_snapshot().cached_bytes <= 32);
 
     let second = stream
         .update_playback_demand(PlaybackDemand {
@@ -144,7 +143,7 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
             rebuffered: false,
         })
         .unwrap();
-    assert_eq!(second.generation, 8);
+    assert_eq!(second.generation, 0);
     assert!(second.cached_bytes <= 32);
 
     stream.cancel_playback_demand().unwrap();
@@ -156,7 +155,7 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
 #[test]
 fn read_at_preserves_byte_capacity_and_lru_eviction_telemetry() {
     let (file, reader) = fixture(3, 4);
-    let mut stream = RangeStream::new(file, reader, 8).unwrap();
+    let stream = RangeStream::new(file, reader, 8).unwrap();
     let mut byte = [0_u8; 1];
 
     assert_eq!(stream.read_at(0, &mut byte).unwrap(), 1);

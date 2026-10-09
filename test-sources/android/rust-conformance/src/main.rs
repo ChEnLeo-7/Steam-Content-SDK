@@ -20,7 +20,7 @@ struct Reader {
 impl ChunkReader for Reader {
     type Error = &'static str;
 
-    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
         self.chunks.get(&chunk.id).cloned().ok_or("missing chunk")
     }
 }

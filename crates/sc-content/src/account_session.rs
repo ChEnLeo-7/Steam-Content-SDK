@@ -2451,7 +2451,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                                                     client, depot_key, builder,
                                                 );
                                                 let wanted = file.size.min(PROBE_STREAM_BYTES);
-                                                if let Ok(mut stream) = sc_stream::RangeStream::new(
+                                                if let Ok(stream) = sc_stream::RangeStream::new(
                                                     file,
                                                     crate::SourceChunkReader::new(source, 1),
                                                     PROBE_STREAM_CACHE_BYTES,

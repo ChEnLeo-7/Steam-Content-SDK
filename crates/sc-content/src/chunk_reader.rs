@@ -22,7 +22,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_millis(40);
 pub struct SourceChunkReader<S> {
     source: S,
     retry_limit: u32,
-    retries: u64,
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl<S> SourceChunkReader<S> {
@@ -31,13 +31,13 @@ impl<S> SourceChunkReader<S> {
         Self {
             source,
             retry_limit,
-            retries: 0,
+            retries: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Retries this reader has performed. Counted, never inferred from a successful read.
-    pub const fn retries(&self) -> u64 {
-        self.retries
+    pub fn retries(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns the wrapped source.
@@ -59,17 +59,18 @@ fn retry_delay(retry: u32) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-impl<S: SharedChunkSource> ChunkReader for SourceChunkReader<S> {
+impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
     type Error = DownloadError;
 
-    fn read_chunk(&mut self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
         let mut attempt = 0_u32;
         loop {
             match self.source.fetch(chunk) {
                 Ok(payload) => return Ok(payload),
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {
                     attempt = attempt.saturating_add(1);
-                    self.retries = self.retries.saturating_add(1);
+                    self.retries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Keep retries from hammering a failing transport. The next fetch re-checks the
                     // stream cancellation control before doing any source work.
                     std::thread::sleep(retry_delay(attempt));
@@ -188,7 +189,7 @@ mod tests {
     fn serves_a_chunk_without_retrying() {
         let id = ChunkId::from_bytes([1; 20]);
         let (source, fetches) = FakeSource::new([(id, b"payload".to_vec())]);
-        let mut reader = SourceChunkReader::new(source, 2);
+        let reader = SourceChunkReader::new(source, 2);
         assert_eq!(
             reader.read_chunk(&chunk(1, 0, b"payload")).unwrap(),
             b"payload"
@@ -202,7 +203,7 @@ mod tests {
         let id = ChunkId::from_bytes([2; 20]);
         let (source, fetches) = FakeSource::new([(id, b"payload".to_vec())]);
         source.fail_first(id, 2);
-        let mut reader = SourceChunkReader::new(source, 2);
+        let reader = SourceChunkReader::new(source, 2);
         assert_eq!(
             reader.read_chunk(&chunk(2, 0, b"payload")).unwrap(),
             b"payload"
@@ -216,7 +217,7 @@ mod tests {
         let id = ChunkId::from_bytes([3; 20]);
         let (source, fetches) = FakeSource::new([(id, b"payload".to_vec())]);
         source.fail_first(id, 3);
-        let mut reader = SourceChunkReader::new(source, 1);
+        let reader = SourceChunkReader::new(source, 1);
         assert!(matches!(
             reader.read_chunk(&chunk(3, 0, b"payload")),
             Err(DownloadError::Source(_))
@@ -228,7 +229,7 @@ mod tests {
     #[test]
     fn does_not_retry_a_chunk_the_source_does_not_hold() {
         let (source, fetches) = FakeSource::new([]);
-        let mut reader = SourceChunkReader::new(source, 4);
+        let reader = SourceChunkReader::new(source, 4);
         assert!(matches!(
             reader.read_chunk(&chunk(4, 0, b"payload")),
             Err(DownloadError::MissingChunk(_))
@@ -256,7 +257,7 @@ mod tests {
                 chunk_with_checksum(22, 4, b"0123", sc_depot::chunk_checksum(b"0123")),
             ],
         };
-        let mut stream = RangeStream::new(manifest, SourceChunkReader::new(source, 0), 64).unwrap();
+        let stream = RangeStream::new(manifest, SourceChunkReader::new(source, 0), 64).unwrap();
         let mut bytes = [0_u8; 8];
         assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 8);
         assert_eq!(&bytes, b"wxyz0123");
@@ -272,7 +273,7 @@ mod tests {
         let (source, fetches) = FakeSource::new([(id, b"abcd".to_vec())]);
         source.refuse(id);
         let manifest = file(vec![chunk(7, 0, b"abcd")], 4);
-        let mut reader = SourceChunkReader::new(source, 3);
+        let reader = SourceChunkReader::new(source, 3);
 
         let error = reader.read_chunk(&manifest.chunks[0]).unwrap_err();
 
@@ -295,7 +296,7 @@ mod tests {
         let (source, fetches) =
             FakeSource::new([(first, b"abcd".to_vec()), (second, b"efgh".to_vec())]);
         let manifest = file(vec![chunk(5, 0, b"abcd"), chunk(6, 4, b"efgh")], 8);
-        let mut stream = RangeStream::new(manifest, SourceChunkReader::new(source, 0), 64).unwrap();
+        let stream = RangeStream::new(manifest, SourceChunkReader::new(source, 0), 64).unwrap();
         let mut bytes = [0_u8; 8];
         assert_eq!(stream.read_at(0, &mut bytes).unwrap(), 8);
         assert_eq!(&bytes, b"abcdefgh");
