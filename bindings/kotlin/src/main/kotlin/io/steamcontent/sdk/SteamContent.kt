@@ -2029,6 +2029,8 @@ object SessionFailure {
     const val INTERNAL: Long = 7
     /** The protocol adapter failed; the host may need to rebuild the engine/session route. */
     const val PROTOCOL_ADAPTER: Long = 8
+    /** Steam explicitly rate-limited the operation; the host must preserve stored credentials. */
+    const val RATE_LIMITED: Long = 9
 }
 
 /**

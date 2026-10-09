@@ -81,7 +81,7 @@ const ABI_MAJOR: u16 = 0;
 // and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
 // the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
-const ABI_MINOR: u16 = 38;
+const ABI_MINOR: u16 = 39;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.

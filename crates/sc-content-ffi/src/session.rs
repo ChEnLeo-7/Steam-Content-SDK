@@ -10,10 +10,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sc_content::{
-    AccountPasswordProvider, AuthenticationChallenge, AutoReconnectPolicy, BoxFuture,
-    ChallengeResponse, ConnectionState, ContentError, LoginRequest, ReconnectFailureCause,
-    SecretText, Session, SessionCapability, SessionCapabilityReport, SessionError, SessionEvent,
-    SessionMaintenance, SessionPump, SteamGuardChoice,
+    AccountPasswordProvider, AuthenticationChallenge, AuthenticationFailureCause,
+    AutoReconnectPolicy, BoxFuture, ChallengeResponse, ConnectionState, ContentError, LoginRequest,
+    ReconnectFailureCause, SecretText, Session, SessionCapability, SessionCapabilityReport,
+    SessionError, SessionEvent, SessionMaintenance, SessionPump, SteamGuardChoice,
 };
 use sc_runtime::EventReceiver;
 use sc_types::ErrorCode;
@@ -70,6 +70,8 @@ pub mod session_failure {
     pub const INTERNAL: u64 = 7;
     /// The Steam protocol adapter could not complete the operation; a host may rebuild the engine/session route.
     pub const PROTOCOL_ADAPTER: u64 = 8;
+    /// Steam explicitly rate-limited the session operation; credentials remain valid and must not be cleared.
+    pub const RATE_LIMITED: u64 = 9;
 }
 
 /// What one host-scheduled maintenance step did. Appended, never renumbered.
@@ -374,6 +376,11 @@ fn challenge_ordinal(challenge: &AuthenticationChallenge) -> u32 {
 
 fn session_error_ordinal(error: &SessionError) -> u64 {
     match error {
+        SessionError::AuthenticationFailure {
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(84),
+            ..
+        } => session_failure::RATE_LIMITED,
         SessionError::AuthenticationFailure { cause, .. } if cause.is_transport() => {
             session_failure::NETWORK
         }
@@ -1689,6 +1696,15 @@ mod tests {
         assert_eq!(
             failure_ordinal(&refused),
             session_failure::AUTHENTICATION_FAILED
+        );
+        let rate_limited = ContentError::Session(SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::RemoteResult,
+            result: Some(84),
+        });
+        assert_eq!(
+            failure_ordinal(&rate_limited),
+            session_failure::RATE_LIMITED
         );
         assert_eq!(
             failure_ordinal(&ContentError::Session(SessionError::AdapterFailure)),
