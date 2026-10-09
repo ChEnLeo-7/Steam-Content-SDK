@@ -105,7 +105,9 @@ impl AdaptiveBufferPlanner {
             .ok_or(PlaybackPlanError::ArithmeticOverflow)?;
         let adjusted = if demand.rebuffered {
             self.target_bytes.saturating_add(step).max(baseline)
-        } else if throughput_bits < demand.bitrate_bits_per_second {
+        } else if demand.throughput_bytes_per_second != 0
+            && throughput_bits < demand.bitrate_bits_per_second
+        {
             self.target_bytes.saturating_sub(step).max(baseline)
         } else if throughput_bits >= twice_bitrate {
             self.target_bytes.saturating_add(step).max(baseline)

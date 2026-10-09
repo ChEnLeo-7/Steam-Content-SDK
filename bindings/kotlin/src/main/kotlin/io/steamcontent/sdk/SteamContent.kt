@@ -974,7 +974,7 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         NativeBindings.streamCancelDemand(requireOpen())
     }
 
-    @Synchronized
+    /** Cancels an in-flight transport without waiting for the synchronized read or speculative demand call. */
     fun cancel() {
         NativeBindings.streamCancel(requireOpen())
     }
