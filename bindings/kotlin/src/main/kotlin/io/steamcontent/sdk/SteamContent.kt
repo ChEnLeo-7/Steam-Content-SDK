@@ -902,6 +902,16 @@ class PreviewStream private constructor(private var nativeHandle: Long) : Closea
  * difference is where the bytes come from - the SDK's own authorized chunk source and read-through cache.
  */
 class DepotRangeStream internal constructor(@Volatile private var nativeHandle: Long) : Closeable {
+    data class BufferSnapshot(
+        val position: Long,
+        val targetBytes: Long,
+        val prefetchOffset: Long,
+        val prefetchBytes: Long,
+        val generation: Long,
+        val cachedBytes: Long,
+        val cancelled: Boolean,
+    )
+
     /** Reads into [destination] and returns the bytes written; zero means EOF. */
     @Synchronized
     @JvmOverloads
@@ -916,6 +926,52 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
             "offset and length must describe a valid destination range"
         }
         return NativeBindings.streamRead(requireOpen(), position, destination, offset, length)
+    }
+
+    /**
+     * Updates bounded rolling prefetch using logical byte offsets. Map media time to bytes before calling.
+     * This performs I/O synchronously, so coalesce calls and dispatch them on an I/O coroutine dispatcher.
+     */
+    @Synchronized
+    fun updatePlaybackDemand(
+        position: Long,
+        bufferedBytes: Long,
+        throughputBytesPerSecond: Long,
+        bitrateBitsPerSecond: Long,
+        rebuffered: Boolean = false,
+    ) {
+        require(position >= 0 && bufferedBytes >= 0 && throughputBytesPerSecond >= 0) {
+            "stream demand byte values must not be negative"
+        }
+        require(bitrateBitsPerSecond > 0) { "stream demand bitrate must be positive" }
+        NativeBindings.streamUpdateDemand(
+            requireOpen(),
+            position,
+            bufferedBytes,
+            throughputBytesPerSecond,
+            bitrateBitsPerSecond,
+            rebuffered,
+        )
+    }
+
+    @Synchronized
+    fun bufferSnapshot(): BufferSnapshot {
+        val values = NativeBindings.streamBufferSnapshot(requireOpen())
+        return BufferSnapshot(
+            position = values[0],
+            targetBytes = values[1],
+            prefetchOffset = values[2],
+            prefetchBytes = values[3],
+            generation = values[4],
+            cachedBytes = values[5],
+            cancelled = values[6] != 0L,
+        )
+    }
+
+    /** Cancels only current prefetch demand; later reads and demand updates remain valid. */
+    @Synchronized
+    fun cancelPlaybackDemand() {
+        NativeBindings.streamCancelDemand(requireOpen())
     }
 
     @Synchronized
@@ -2128,6 +2184,16 @@ internal object NativeBindings {
         retryLimit: Int,
     ): Long
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
+    @JvmSynthetic external fun streamUpdateDemand(
+        handle: Long,
+        position: Long,
+        bufferedBytes: Long,
+        throughputBytesPerSecond: Long,
+        bitrateBitsPerSecond: Long,
+        rebuffered: Boolean,
+    )
+    @JvmSynthetic external fun streamBufferSnapshot(handle: Long): LongArray
+    @JvmSynthetic external fun streamCancelDemand(handle: Long)
     @JvmSynthetic external fun streamCancel(handle: Long)
     @JvmSynthetic external fun streamRelease(handle: Long)
     @JvmSynthetic external fun manifestFilesOpen(

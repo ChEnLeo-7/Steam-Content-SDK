@@ -1161,6 +1161,66 @@ Java_io_steamcontent_sdk_NativeBindings_streamOpen(JNIEnv* env, jobject instance
 }
 
 JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamUpdateDemand(JNIEnv* env, jobject instance, jlong handle,
+                                                           jlong position, jlong buffered_bytes,
+                                                           jlong throughput_bytes_per_second,
+                                                           jlong bitrate_bits_per_second,
+                                                           jboolean rebuffered) {
+  (void)instance;
+  if (handle <= 0 || position < 0 || buffered_bytes < 0 || throughput_bytes_per_second < 0 ||
+      bitrate_bits_per_second <= 0) {
+    throw_argument(env, "stream demand byte values must be non-negative and bitrate positive");
+    return;
+  }
+  sc_stream_demand demand = {0};
+  demand.struct_size = (uint32_t)sizeof(demand);
+  demand.position = (uint64_t)position;
+  demand.buffered_bytes = (uint64_t)buffered_bytes;
+  demand.throughput_bytes_per_second = (uint64_t)throughput_bytes_per_second;
+  demand.bitrate_bits_per_second = (uint64_t)bitrate_bits_per_second;
+  demand.rebuffered = rebuffered ? 1U : 0U;
+  sc_status status = sc_stream_update_demand((sc_stream_handle)handle, &demand);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamBufferSnapshot(JNIEnv* env, jobject instance,
+                                                             jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "stream handle must be positive");
+    return NULL;
+  }
+  sc_stream_buffer_snapshot snapshot = {0};
+  snapshot.struct_size = (uint32_t)sizeof(snapshot);
+  sc_status status = sc_stream_get_buffer_snapshot((sc_stream_handle)handle, &snapshot);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[7] = {(jlong)snapshot.position,       (jlong)snapshot.target_bytes,
+                     (jlong)snapshot.prefetch_offset, (jlong)snapshot.prefetch_bytes,
+                     (jlong)snapshot.generation,     (jlong)snapshot.cached_bytes,
+                     (jlong)snapshot.cancelled};
+  jlongArray result = (*env)->NewLongArray(env, 7);
+  if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 7, values);
+  return result;
+}
+
+JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamCancelDemand(JNIEnv* env, jobject instance,
+                                                           jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "stream handle must be positive");
+    return;
+  }
+  sc_status status = sc_stream_cancel_demand((sc_stream_handle)handle);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_streamCancel(JNIEnv* env, jobject instance, jlong handle) {
   (void)instance;
   if (handle <= 0) {

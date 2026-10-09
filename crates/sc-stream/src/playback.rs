@@ -26,6 +26,18 @@ pub struct BufferWindow {
     pub length: u64,
 }
 
+/// Observable state of the bounded rolling playback buffer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlaybackBufferSnapshot {
+    pub position: u64,
+    pub target_bytes: u64,
+    pub prefetch_offset: u64,
+    pub prefetch_bytes: u64,
+    pub generation: u64,
+    pub cached_bytes: u64,
+    pub cancelled: bool,
+}
+
 /// Failures from invalid or overflowing playback feedback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackPlanError {

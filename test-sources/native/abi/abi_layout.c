@@ -362,6 +362,16 @@ _Static_assert(offsetof(sc_stream_request, cache_capacity_bytes) == 48,
                "sc_stream_request.cache_capacity_bytes offset changed");
 _Static_assert(offsetof(sc_stream_request, retry_limit) == 56,
                "sc_stream_request.retry_limit offset changed");
+_Static_assert(sizeof(sc_stream_demand) == 48, "sc_stream_demand layout changed");
+_Static_assert(offsetof(sc_stream_demand, position) == 8, "sc_stream_demand.position offset changed");
+_Static_assert(offsetof(sc_stream_demand, rebuffered) == 40,
+               "sc_stream_demand.rebuffered offset changed");
+_Static_assert(sizeof(sc_stream_buffer_snapshot) == 56,
+               "sc_stream_buffer_snapshot layout changed");
+_Static_assert(offsetof(sc_stream_buffer_snapshot, position) == 8,
+               "sc_stream_buffer_snapshot.position offset changed");
+_Static_assert(offsetof(sc_stream_buffer_snapshot, cached_bytes) == 48,
+               "sc_stream_buffer_snapshot.cached_bytes offset changed");
 
 _Static_assert(sizeof(sc_download_request) == 48, "sc_download_request layout changed");
 _Static_assert(offsetof(sc_download_request, chunk_concurrency) == 4,

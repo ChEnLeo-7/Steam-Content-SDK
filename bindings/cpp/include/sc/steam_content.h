@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 36,
+  SC_ABI_MINOR = 37,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -1015,6 +1015,30 @@ typedef struct sc_stream_request {
   uint32_t reserved2;
 } sc_stream_request;
 
+/* Logical byte demand from a player. Android may map media time to position/buffered bytes before calling. */
+typedef struct sc_stream_demand {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t position;
+  uint64_t buffered_bytes;
+  uint64_t throughput_bytes_per_second;
+  uint64_t bitrate_bits_per_second;
+  uint32_t rebuffered;
+  uint32_t reserved2;
+} sc_stream_demand;
+
+/* Observable bounded rolling buffer state. No field represents durable or complete-file cache progress. */
+typedef struct sc_stream_buffer_snapshot {
+  uint32_t struct_size;
+  uint32_t cancelled;
+  uint64_t position;
+  uint64_t target_bytes;
+  uint64_t prefetch_offset;
+  uint64_t prefetch_bytes;
+  uint64_t generation;
+  uint64_t cached_bytes;
+} sc_stream_buffer_snapshot;
+
 /* Opens a range stream over one manifest file. Resolving and authorizing happen inside the SDK; the handle
    serves any range of that file through the same bounded chunk source and cache the download plane uses. */
 SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request* request,
@@ -1022,6 +1046,11 @@ SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request
 SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
 SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
                                 size_t capacity, size_t* written);
+/* Synchronously fills only the bounded rolling window. Dispatch/coalesce off a latency-sensitive player thread. */
+SC_API sc_status sc_stream_update_demand(sc_stream_handle stream, const sc_stream_demand* demand);
+SC_API sc_status sc_stream_get_buffer_snapshot(sc_stream_handle stream, sc_stream_buffer_snapshot* out);
+/* Invalidates only the current demand generation; the stream remains readable and accepts later demand. */
+SC_API sc_status sc_stream_cancel_demand(sc_stream_handle stream);
 SC_API sc_status sc_stream_cancel(sc_stream_handle stream);
 SC_API sc_status sc_stream_close(sc_stream_handle stream);
 SC_API sc_status sc_stream_release(sc_stream_handle stream);

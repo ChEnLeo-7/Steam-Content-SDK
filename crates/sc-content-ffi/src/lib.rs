@@ -81,7 +81,7 @@ const ABI_MAJOR: u16 = 0;
 // and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
 // the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
-const ABI_MINOR: u16 = 36;
+const ABI_MINOR: u16 = 37;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -744,6 +744,34 @@ pub struct ScStreamRequest {
     /// Transport retry ceiling per chunk. Zero uses the library default.
     pub retry_limit: u32,
     pub reserved2: u32,
+}
+
+/// Logical byte demand supplied by a player. Android may map media time to these byte values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScStreamDemand {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub position: u64,
+    pub buffered_bytes: u64,
+    pub throughput_bytes_per_second: u64,
+    pub bitrate_bits_per_second: u64,
+    pub rebuffered: u32,
+    pub reserved2: u32,
+}
+
+/// Snapshot of the bounded rolling playback buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScStreamBufferSnapshot {
+    pub struct_size: u32,
+    pub cancelled: u32,
+    pub position: u64,
+    pub target_bytes: u64,
+    pub prefetch_offset: u64,
+    pub prefetch_bytes: u64,
+    pub generation: u64,
+    pub cached_bytes: u64,
 }
 
 /// Default read-through cache for a host that does not size one.
@@ -1962,6 +1990,174 @@ pub unsafe extern "C" fn sc_stream_open(
         };
         unsafe { *out_stream = token };
         ScStatus::Ok
+    })
+}
+
+/// Updates one depot stream's bounded rolling prefetch from logical playback byte demand.
+///
+/// This call is synchronous: hosts that do not want to block their player thread should coalesce and dispatch
+/// updates on their I/O executor. It never enables durable or complete-file caching.
+///
+/// # Safety
+/// `demand` must point to a readable full `ScStreamDemand`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_update_demand(
+    stream: u64,
+    demand: *const ScStreamDemand,
+) -> ScStatus {
+    catch_abi(|| {
+        if demand.is_null() {
+            set_error("stream demand is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(demand.cast::<u32>()) };
+        if declared < std::mem::size_of::<ScStreamDemand>() as u32 {
+            set_error("stream demand struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let values = unsafe { std::ptr::read_unaligned(demand) };
+        if values.bitrate_bits_per_second == 0 || values.rebuffered > 1 {
+            set_error("stream demand needs a bitrate and a boolean rebuffered value");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        if entry.cancelled.is_cancelled() || entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
+        let mut state = match entry.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        match &mut state.body {
+            StreamBody::Preview { .. } => {
+                set_error("preview streams do not support playback demand");
+                ScStatus::Unsupported
+            }
+            StreamBody::Depot(stream) => {
+                match stream.update_playback_demand(sc_content::PlaybackDemand {
+                    position: values.position,
+                    buffered_bytes: values.buffered_bytes,
+                    throughput_bytes_per_second: values.throughput_bytes_per_second,
+                    bitrate_bits_per_second: values.bitrate_bits_per_second,
+                    rebuffered: values.rebuffered != 0,
+                }) {
+                    Ok(_) => ScStatus::Ok,
+                    Err(sc_content::RangeStreamError::OutOfBounds { .. })
+                    | Err(sc_content::RangeStreamError::InvalidPrefetch(_)) => {
+                        ScStatus::InvalidArgument
+                    }
+                    Err(sc_content::RangeStreamError::Closed)
+                    | Err(sc_content::RangeStreamError::Cancelled) => ScStatus::Closed,
+                    Err(error) => {
+                        set_error(format!("stream demand failed: {error}"));
+                        ScStatus::Internal
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Reads one stream's bounded playback-buffer snapshot.
+///
+/// # Safety
+/// `out` must point to writable storage whose first field declares at least the full struct size.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_get_buffer_snapshot(
+    stream: u64,
+    out: *mut ScStreamBufferSnapshot,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("stream buffer snapshot output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if declared < std::mem::size_of::<ScStreamBufferSnapshot>() as u32 {
+            set_error("stream buffer snapshot struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        let state = match entry.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        let StreamBody::Depot(stream) = &state.body else {
+            set_error("preview streams do not have a playback buffer");
+            return ScStatus::Unsupported;
+        };
+        let snapshot = stream.buffer_snapshot();
+        unsafe {
+            std::ptr::write(
+                out,
+                ScStreamBufferSnapshot {
+                    struct_size: declared,
+                    cancelled: u32::from(snapshot.cancelled),
+                    position: snapshot.position,
+                    target_bytes: snapshot.target_bytes,
+                    prefetch_offset: snapshot.prefetch_offset,
+                    prefetch_bytes: snapshot.prefetch_bytes,
+                    generation: snapshot.generation,
+                    cached_bytes: snapshot.cached_bytes,
+                },
+            )
+        };
+        ScStatus::Ok
+    })
+}
+
+/// Cancels only the current rolling playback-demand generation; later reads and demands remain valid.
+///
+/// # Safety
+/// `stream` must be an open range-stream handle returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_cancel_demand(stream: u64) -> ScStatus {
+    catch_abi(|| {
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        let mut state = match entry.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        let StreamBody::Depot(stream) = &mut state.body else {
+            set_error("preview streams do not support playback demand");
+            return ScStatus::Unsupported;
+        };
+        match stream.cancel_playback_demand() {
+            Ok(()) => ScStatus::Ok,
+            Err(sc_content::RangeStreamError::Closed)
+            | Err(sc_content::RangeStreamError::Cancelled) => ScStatus::Closed,
+            Err(error) => {
+                set_error(format!("stream demand cancellation failed: {error}"));
+                ScStatus::Internal
+            }
+        }
     })
 }
 

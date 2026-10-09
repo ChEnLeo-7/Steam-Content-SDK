@@ -105,7 +105,10 @@ pub use sc_protocol::CmClientCounters;
 /// The CM route vocabulary a host supplies when it owns the path to Steam.
 pub use sc_protocol::{ProxyEndpoint, ProxyEndpointError, ProxyTunnelError};
 /// The streaming plane's own vocabulary, re-exported for the same reason.
-pub use sc_stream::{ChunkReader, RangeStream, RangeStreamConfig, RangeStreamError};
+pub use sc_stream::{
+    ChunkReader, PlaybackBufferSnapshot, PlaybackDemand, RangeStream, RangeStreamConfig,
+    RangeStreamError,
+};
 pub use session_bootstrap::{
     PreparedSession, SessionBootstrap, SessionBootstrapFailure, SessionTransport,
     DEFAULT_PROTOCOL_VERSION,

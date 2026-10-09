@@ -1,4 +1,4 @@
-use sc_stream::{CacheStats, ChunkReader, RangeStream};
+use sc_stream::{CacheStats, ChunkReader, PlaybackDemand, RangeStream};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk, ManifestFile, RelativePath};
 use std::collections::BTreeMap;
 
@@ -93,6 +93,48 @@ fn read_at_serves_only_the_overlapping_chunks_and_reports_reuse() {
             entries: 2,
         }
     );
+}
+
+#[test]
+fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_file() {
+    let (file, reader) = fixture(64, 4);
+    let mut stream = RangeStream::new(file, reader, 32).unwrap();
+
+    let first = stream
+        .update_playback_demand(PlaybackDemand {
+            position: 8,
+            buffered_bytes: 4,
+            throughput_bytes_per_second: 64,
+            bitrate_bits_per_second: 64,
+            rebuffered: false,
+        })
+        .unwrap();
+
+    assert_eq!(first.position, 8);
+    assert_eq!(first.target_bytes, 32);
+    assert_eq!(first.prefetch_offset, 12);
+    assert_eq!(first.prefetch_bytes, 28);
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.cached_bytes, 28);
+    assert_eq!(stream.cache_stats().entries, 7);
+    assert!(first.cached_bytes < 256);
+
+    let second = stream
+        .update_playback_demand(PlaybackDemand {
+            position: 200,
+            buffered_bytes: 0,
+            throughput_bytes_per_second: 64,
+            bitrate_bits_per_second: 64,
+            rebuffered: false,
+        })
+        .unwrap();
+    assert_eq!(second.generation, 2);
+    assert!(second.cached_bytes <= 32);
+
+    stream.cancel_playback_demand().unwrap();
+    let cancelled = stream.buffer_snapshot();
+    assert_eq!(cancelled.prefetch_bytes, 0);
+    assert!(cancelled.cancelled);
 }
 
 #[test]

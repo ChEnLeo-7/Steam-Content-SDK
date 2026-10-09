@@ -18,7 +18,7 @@ pub use coordination::{
 };
 pub use playback::{
     AdaptiveBufferPlanner, BufferPlannerConfig, BufferWindow, CompleteFileCacheState,
-    InitialPrefetch, PlaybackDemand, PlaybackPlanError, StreamMetrics,
+    InitialPrefetch, PlaybackBufferSnapshot, PlaybackDemand, PlaybackPlanError, StreamMetrics,
 };
 pub use sc_storage::{RandomAccessSource, StorageError};
 use sc_types::{ChunkId, ManifestChunk, ManifestFile};
@@ -241,6 +241,8 @@ pub struct RangeStream<R> {
     reader: R,
     cache: LruCache,
     generation: u64,
+    playback_planner: AdaptiveBufferPlanner,
+    playback_snapshot: PlaybackBufferSnapshot,
     closed: bool,
     cancelled: bool,
     metrics: StreamMetrics,
@@ -276,11 +278,20 @@ impl<R: ChunkReader> RangeStream<R> {
         // and it is also what makes the coverage check below mean what it says.
         file.chunks.sort_by_key(|chunk| chunk.offset);
         validate_file(&file)?;
+        let playback_window_bytes = config.cache_capacity_bytes.max(1);
+        let playback_planner = AdaptiveBufferPlanner::new(BufferPlannerConfig {
+            min_window_bytes: playback_window_bytes,
+            max_window_bytes: playback_window_bytes,
+            target_buffer_millis: 1_000,
+        })
+        .map_err(|_| RangeStreamError::InvalidPrefetch("invalid playback buffer bounds"))?;
         Ok(Self {
             file,
             reader,
             cache: LruCache::new(config.cache_capacity_bytes),
             generation: 0,
+            playback_planner,
+            playback_snapshot: PlaybackBufferSnapshot::default(),
             closed: false,
             cancelled: false,
             metrics: StreamMetrics::default(),
@@ -551,6 +562,73 @@ impl<R: ChunkReader> RangeStream<R> {
             }
         }
         Ok(report)
+    }
+
+    /// Updates the player's logical byte demand and synchronously fills only the bounded rolling window.
+    ///
+    /// Each update advances the seek generation, invalidating older plans. The window is capped by this
+    /// stream's cache capacity; this method never enters complete-file cache mode or writes durable state.
+    pub fn update_playback_demand(
+        &mut self,
+        demand: PlaybackDemand,
+    ) -> Result<PlaybackBufferSnapshot, RangeStreamError<R::Error>> {
+        self.ensure_open()?;
+        let generation = self.seek(demand.position)?;
+        let window =
+            self.playback_planner
+                .plan(self.file.size, demand)
+                .map_err(|error| match error {
+                    PlaybackPlanError::OutOfBounds => RangeStreamError::OutOfBounds {
+                        offset: demand.position,
+                        length: 0,
+                        file_size: self.file.size,
+                    },
+                    PlaybackPlanError::ArithmeticOverflow => RangeStreamError::ArithmeticOverflow,
+                    PlaybackPlanError::InvalidBounds => {
+                        RangeStreamError::InvalidPrefetch("invalid playback demand")
+                    }
+                })?;
+        if window.length != 0 {
+            let plan = self.prefetch_plan(window.offset, window.length)?;
+            let report = self.prefetch(&plan)?;
+            if report.stale {
+                return Err(RangeStreamError::StalePrefetch {
+                    plan_generation: report.generation,
+                    current_generation: self.generation,
+                });
+            }
+        }
+        self.playback_snapshot = PlaybackBufferSnapshot {
+            position: demand.position,
+            target_bytes: window.target_bytes,
+            prefetch_offset: window.offset,
+            prefetch_bytes: window.length,
+            generation,
+            cached_bytes: self.cache.stats().bytes,
+            cancelled: false,
+        };
+        Ok(self.playback_snapshot)
+    }
+
+    /// Cancels the current rolling prefetch generation without closing the readable stream.
+    pub fn cancel_playback_demand(&mut self) -> Result<(), RangeStreamError<R::Error>> {
+        self.ensure_open()?;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        self.playback_snapshot.generation = self.generation;
+        self.playback_snapshot.prefetch_bytes = 0;
+        self.playback_snapshot.cancelled = true;
+        Ok(())
+    }
+
+    /// Returns the last playback-demand observation and current bounded cache occupancy.
+    pub fn buffer_snapshot(&self) -> PlaybackBufferSnapshot {
+        PlaybackBufferSnapshot {
+            cached_bytes: self.cache.stats().bytes,
+            ..self.playback_snapshot
+        }
     }
 
     /// Advances the seek generation and invalidates plans from earlier generations.
