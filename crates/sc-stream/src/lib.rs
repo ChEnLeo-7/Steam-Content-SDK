@@ -278,15 +278,15 @@ impl<R: ChunkReader> RangeStream<R> {
         // and it is also what makes the coverage check below mean what it says.
         file.chunks.sort_by_key(|chunk| chunk.offset);
         validate_file(&file)?;
-        let min_playback_window = config.cache_capacity_bytes.clamp(1, 4 * 1024 * 1024);
+        let min_playback_window = config.cache_capacity_bytes.clamp(1, 8 * 1024 * 1024);
         let max_playback_window = config
             .cache_capacity_bytes
-            .min(16 * 1024 * 1024)
+            .min(24 * 1024 * 1024)
             .max(min_playback_window);
         let playback_planner = AdaptiveBufferPlanner::new(BufferPlannerConfig {
             min_window_bytes: min_playback_window,
             max_window_bytes: max_playback_window,
-            target_buffer_millis: 8_000,
+            target_buffer_millis: 15_000,
         })
         .map_err(|_| RangeStreamError::InvalidPrefetch("invalid playback buffer bounds"))?;
         Ok(Self {
