@@ -278,11 +278,15 @@ impl<R: ChunkReader> RangeStream<R> {
         // and it is also what makes the coverage check below mean what it says.
         file.chunks.sort_by_key(|chunk| chunk.offset);
         validate_file(&file)?;
-        let playback_window_bytes = config.cache_capacity_bytes.max(1);
+        let min_playback_window = config.cache_capacity_bytes.clamp(1, 4 * 1024 * 1024);
+        let max_playback_window = config
+            .cache_capacity_bytes
+            .min(16 * 1024 * 1024)
+            .max(min_playback_window);
         let playback_planner = AdaptiveBufferPlanner::new(BufferPlannerConfig {
-            min_window_bytes: playback_window_bytes,
-            max_window_bytes: playback_window_bytes,
-            target_buffer_millis: 1_000,
+            min_window_bytes: min_playback_window,
+            max_window_bytes: max_playback_window,
+            target_buffer_millis: 8_000,
         })
         .map_err(|_| RangeStreamError::InvalidPrefetch("invalid playback buffer bounds"))?;
         Ok(Self {
@@ -590,12 +594,31 @@ impl<R: ChunkReader> RangeStream<R> {
                 })?;
         if window.length != 0 {
             let plan = self.prefetch_plan(window.offset, window.length)?;
-            let report = self.prefetch(&plan)?;
-            if report.stale {
-                return Err(RangeStreamError::StalePrefetch {
-                    plan_generation: report.generation,
-                    current_generation: self.generation,
-                });
+            // One demand observation may fetch at most one missing Depot chunk. The host reports demand
+            // repeatedly, so the rolling window still fills, while a foreground read or a newer seek can be
+            // delayed by at most one speculative network object rather than the entire cache-sized window.
+            if let Some(chunk) = plan
+                .chunks
+                .iter()
+                .find(|chunk| {
+                    !self
+                        .cache
+                        .entries
+                        .contains_key(&self.file.chunks[chunk.chunk_index].id)
+                })
+                .cloned()
+            {
+                let incremental = PrefetchPlan {
+                    generation: plan.generation,
+                    chunks: vec![chunk],
+                };
+                let report = self.prefetch(&incremental)?;
+                if report.stale {
+                    return Err(RangeStreamError::StalePrefetch {
+                        plan_generation: report.generation,
+                        current_generation: self.generation,
+                    });
+                }
             }
         }
         self.playback_snapshot = PlaybackBufferSnapshot {

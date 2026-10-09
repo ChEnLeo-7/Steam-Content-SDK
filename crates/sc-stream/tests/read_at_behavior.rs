@@ -115,9 +115,25 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
     assert_eq!(first.prefetch_offset, 12);
     assert_eq!(first.prefetch_bytes, 28);
     assert_eq!(first.generation, 1);
-    assert_eq!(first.cached_bytes, 28);
-    assert_eq!(stream.cache_stats().entries, 7);
+    assert_eq!(first.cached_bytes, 4);
+    assert_eq!(stream.cache_stats().entries, 1);
     assert!(first.cached_bytes < 256);
+
+    // Repeated player observations fill one missing chunk at a time instead of blocking a foreground read
+    // behind the complete rolling window.
+    for _ in 0..6 {
+        stream
+            .update_playback_demand(PlaybackDemand {
+                position: 8,
+                buffered_bytes: 4,
+                throughput_bytes_per_second: 64,
+                bitrate_bits_per_second: 64,
+                rebuffered: false,
+            })
+            .unwrap();
+    }
+    assert_eq!(stream.cache_stats().bytes, 28);
+    assert_eq!(stream.cache_stats().entries, 7);
 
     let second = stream
         .update_playback_demand(PlaybackDemand {
@@ -128,7 +144,7 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
             rebuffered: false,
         })
         .unwrap();
-    assert_eq!(second.generation, 2);
+    assert_eq!(second.generation, 8);
     assert!(second.cached_bytes <= 32);
 
     stream.cancel_playback_demand().unwrap();
