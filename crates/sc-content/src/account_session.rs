@@ -5045,6 +5045,13 @@ fn is_retryable_token_logon_failure(error: &SessionError) -> bool {
             result: Some(48),
             ..
         }
+    ) || matches!(
+        error,
+        SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+            ..
+        }
     )
 }
 
@@ -8171,7 +8178,16 @@ mod tests {
             result: Some(5),
         };
 
+        let malformed_candidate_response = SessionError::AuthenticationFailure {
+            stage: AuthenticationFailureStage::AccessTokenLogon,
+            cause: AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+            result: None,
+        };
+
         assert!(is_retryable_token_logon_failure(&retryable));
+        assert!(is_retryable_token_logon_failure(
+            &malformed_candidate_response
+        ));
         assert!(!is_retryable_token_logon_failure(&refused));
     }
 

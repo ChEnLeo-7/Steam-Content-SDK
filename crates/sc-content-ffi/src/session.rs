@@ -386,6 +386,10 @@ fn session_error_ordinal(error: &SessionError) -> u64 {
             result: Some(48),
             ..
         } => session_failure::NETWORK,
+        SessionError::AuthenticationFailure {
+            cause: AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+            ..
+        } => session_failure::PROTOCOL_ADAPTER,
         SessionError::AuthenticationFailure { cause, .. } if cause.is_transport() => {
             session_failure::NETWORK
         }
@@ -1717,6 +1721,16 @@ mod tests {
             result: Some(48),
         });
         assert_eq!(failure_ordinal(&try_another_cm), session_failure::NETWORK);
+        let malformed_candidate_response =
+            ContentError::Session(SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::AccessTokenLogon,
+                cause: AuthenticationFailureCause::CmTypedMessageNonProtobuf,
+                result: None,
+            });
+        assert_eq!(
+            failure_ordinal(&malformed_candidate_response),
+            session_failure::PROTOCOL_ADAPTER
+        );
         assert_eq!(
             failure_ordinal(&ContentError::Session(SessionError::AdapterFailure)),
             session_failure::PROTOCOL_ADAPTER
