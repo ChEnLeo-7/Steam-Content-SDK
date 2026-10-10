@@ -48,7 +48,13 @@ impl<S> SourceChunkReader<S> {
 
 /// Whether a failed read may be attempted again under the caller's ceiling.
 fn is_retryable(error: &DownloadError) -> bool {
-    matches!(error, DownloadError::Source(_))
+    matches!(
+        error,
+        DownloadError::Source(_)
+            | DownloadError::TransportConnect
+            | DownloadError::TransportTls
+            | DownloadError::TransportBody
+    )
 }
 
 fn retry_delay(retry: u32) -> Duration {
@@ -79,6 +85,7 @@ impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
                         payload: fetch.payload,
                         source_micros,
                         decode_micros,
+                        cdn_provider: fetch.cdn_provider,
                     });
                 }
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {

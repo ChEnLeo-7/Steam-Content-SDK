@@ -366,12 +366,32 @@ _Static_assert(sizeof(sc_stream_demand) == 48, "sc_stream_demand layout changed"
 _Static_assert(offsetof(sc_stream_demand, position) == 8, "sc_stream_demand.position offset changed");
 _Static_assert(offsetof(sc_stream_demand, rebuffered) == 40,
                "sc_stream_demand.rebuffered offset changed");
-_Static_assert(sizeof(sc_stream_buffer_snapshot) == 56,
-               "sc_stream_buffer_snapshot layout changed");
+_Static_assert(sizeof(sc_stream_buffer_snapshot) == 64,
+               "sc_stream_buffer_snapshot append-only layout changed");
 _Static_assert(offsetof(sc_stream_buffer_snapshot, position) == 8,
                "sc_stream_buffer_snapshot.position offset changed");
 _Static_assert(offsetof(sc_stream_buffer_snapshot, cached_bytes) == 48,
                "sc_stream_buffer_snapshot.cached_bytes offset changed");
+_Static_assert(offsetof(sc_stream_buffer_snapshot, contiguous_cached_bytes) == 56,
+               "sc_stream_buffer_snapshot.contiguous_cached_bytes must append");
+_Static_assert(sizeof(sc_stream_telemetry) == 152, "sc_stream_telemetry append-only layout changed");
+_Static_assert(offsetof(sc_stream_telemetry, cache_evictions) == 104,
+               "sc_stream_telemetry original prefix changed");
+_Static_assert(offsetof(sc_stream_telemetry, foreground_fetch_started) == 112,
+               "sc_stream_telemetry foreground counters must append");
+_Static_assert(sizeof(sc_stream_read_result) == 32, "sc_stream_read_result layout changed");
+_Static_assert(offsetof(sc_stream_read_result, failure) == 4,
+               "sc_stream_read_result.failure offset changed");
+_Static_assert(offsetof(sc_stream_read_result, written) == 8,
+               "sc_stream_read_result.written offset changed");
+_Static_assert(offsetof(sc_stream_read_result, generation) == 16,
+               "sc_stream_read_result.generation offset changed");
+_Static_assert(offsetof(sc_stream_read_result, cdn_provider) == 24,
+               "sc_stream_read_result.cdn_provider offset changed");
+_Static_assert(SC_STREAM_FAILURE_CLOSED == 1 && SC_STREAM_FAILURE_INTERNAL == 10,
+               "stream failure ordinals changed");
+_Static_assert(SC_CDN_PROVIDER_UNKNOWN == 0 && SC_CDN_PROVIDER_OTHER == 11,
+               "CDN provider ordinals changed");
 
 _Static_assert(sizeof(sc_download_request) == 48, "sc_download_request layout changed");
 _Static_assert(offsetof(sc_download_request, chunk_concurrency) == 4,

@@ -1055,6 +1055,7 @@ impl DownloadProvider for SessionDownloadProvider {
             // provider's own bus, and every progress event is published from this thread while the run is
             // inside `spawn_blocking`, so none of them can ever follow the terminal events published below.
             let progress_events = events.clone();
+            let milestone_events = events.clone();
             let committed_transport = transport_cancellation.clone();
             let run_control = control.clone();
             let run_timing = timing_observer.clone();
@@ -1079,7 +1080,18 @@ impl DownloadProvider for SessionDownloadProvider {
                 let milestone_timing = run_timing;
                 let mut milestones = move |milestone| {
                     let stage = match milestone {
-                        DownloadMilestone::ResumeScanCompleted => {
+                        DownloadMilestone::ResumeScanCompleted(progress) => {
+                            // The scan has validated these staged bytes before the provider can fetch. Surface
+                            // that durable baseline through status/events without pretending an old chunk was
+                            // newly committed (which would fire the host's first-chunk behavior).
+                            if progress.committed_bytes != 0 {
+                                publish(
+                                    &milestone_events,
+                                    TaskEvent::CheckpointCommitted {
+                                        committed_bytes: progress.committed_bytes,
+                                    },
+                                );
+                            }
                             preparation_stage::RESUME_SCAN_COMPLETED
                         }
                         DownloadMilestone::FirstNetworkReceived => {

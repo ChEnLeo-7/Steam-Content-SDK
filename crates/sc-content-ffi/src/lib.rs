@@ -81,7 +81,8 @@ const ABI_MAJOR: u16 = 0;
 // and its per-item result record; every earlier single-item entry point and handle remains unchanged. 35 appends
 // the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
-const ABI_MINOR: u16 = 39;
+// 40 adds sc_stream_read_ex and append-only foreground/buffer telemetry (ADR 0028).
+const ABI_MINOR: u16 = 40;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -772,6 +773,7 @@ pub struct ScStreamBufferSnapshot {
     pub prefetch_bytes: u64,
     pub generation: u64,
     pub cached_bytes: u64,
+    pub contiguous_cached_bytes: u64,
 }
 
 /// Bounded cumulative stream outcomes; all duration fields are microseconds.
@@ -793,6 +795,53 @@ pub struct ScStreamTelemetry {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_evictions: u64,
+    pub foreground_fetch_started: u64,
+    pub foreground_fetch_completed: u64,
+    pub foreground_fetch_failed: u64,
+    pub foreground_fetch_micros: u64,
+    pub foreground_decode_micros: u64,
+}
+
+/// One coherent extended stream-read result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScStreamReadResult {
+    pub struct_size: u32,
+    pub failure: u32,
+    pub written: u64,
+    pub generation: u64,
+    pub cdn_provider: u32,
+    pub reserved: u32,
+}
+
+pub mod stream_failure {
+    pub const NONE: u32 = 0;
+    pub const CLOSED: u32 = 1;
+    pub const CANCELLED: u32 = 2;
+    pub const SESSION_GENERATION_LOST: u32 = 3;
+    pub const CDN_CANDIDATES_EXHAUSTED: u32 = 4;
+    pub const TRANSPORT_CONNECT: u32 = 5;
+    pub const TRANSPORT_TLS: u32 = 6;
+    pub const TRANSPORT_BODY: u32 = 7;
+    pub const CONTENT_CORRUPTED: u32 = 8;
+    pub const INVALID_RANGE: u32 = 9;
+    pub const INTERNAL: u32 = 10;
+}
+
+pub mod cdn_provider {
+    pub const UNKNOWN: u32 = 0;
+    pub const VALVE: u32 = 1;
+    pub const STEAMCHINA: u32 = 2;
+    pub const HUAWEI_CLOUD: u32 = 3;
+    pub const BAISHAN_CLOUD: u32 = 4;
+    pub const TENCENT_CLOUD: u32 = 5;
+    pub const ALIBABA_CLOUD: u32 = 6;
+    pub const NETEASE_CLOUD: u32 = 7;
+    pub const CHINANETCENTER: u32 = 8;
+    pub const FASTLY: u32 = 9;
+    pub const EDGECAST: u32 = 10;
+    pub const OTHER: u32 = 11;
+    pub const SINA_CLOUD: u32 = 12;
 }
 
 /// Default read-through cache for a host that does not size one.
@@ -1764,6 +1813,164 @@ pub unsafe extern "C" fn sc_stream_preview_create(
     })
 }
 
+fn stream_read_failure(error: &sc_content::RangeStreamError<sc_content::DownloadError>) -> u32 {
+    use sc_content::{DownloadError, RangeStreamError};
+    match error {
+        RangeStreamError::Closed => stream_failure::CLOSED,
+        RangeStreamError::Cancelled
+        | RangeStreamError::ChunkRead {
+            error: DownloadError::Cancelled,
+            ..
+        } => stream_failure::CANCELLED,
+        RangeStreamError::OutOfBounds { .. } => stream_failure::INVALID_RANGE,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::SessionGenerationLost,
+            ..
+        } => stream_failure::SESSION_GENERATION_LOST,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::CandidateSetExhausted(_),
+            ..
+        }
+        | RangeStreamError::ChunkRead {
+            error: DownloadError::AuthorizationExhausted,
+            ..
+        } => stream_failure::CDN_CANDIDATES_EXHAUSTED,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::TransportConnect,
+            ..
+        } => stream_failure::TRANSPORT_CONNECT,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::TransportTls,
+            ..
+        } => stream_failure::TRANSPORT_TLS,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::TransportBody,
+            ..
+        } => stream_failure::TRANSPORT_BODY,
+        RangeStreamError::ChunkRead {
+            error: DownloadError::Decode(_),
+            ..
+        }
+        | RangeStreamError::ChunkLengthMismatch { .. }
+        | RangeStreamError::ChunkChecksumMismatch { .. } => stream_failure::CONTENT_CORRUPTED,
+        _ => stream_failure::INTERNAL,
+    }
+}
+
+/// Versioned additive read that atomically returns written bytes, typed failure, and generation.
+///
+/// Operational read failures are reported in `out.failure` with `SC_STATUS_OK`; ABI misuse still returns a
+/// non-OK status. `sc_stream_read` remains unchanged for existing callers.
+///
+/// # Safety
+/// `out` must point to writable storage whose first field declares a supported result prefix. `data` must
+/// point to `capacity` writable bytes when `capacity` is non-zero; the handle is treated as an opaque token.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_read_ex(
+    stream: u64,
+    position: u64,
+    data: *mut u8,
+    capacity: usize,
+    out: *mut ScStreamReadResult,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() {
+            set_error("extended stream read output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
+        if declared < std::mem::size_of::<ScStreamReadResult>() as u32 {
+            set_error("extended stream read result struct size is below the supported size");
+            return ScStatus::InvalidStructSize;
+        }
+        if capacity != 0 && data.is_null() {
+            set_error("stream data is null for non-empty extended read");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        let body = match entry.state.lock() {
+            Ok(state) => match &state.body {
+                StreamBody::Preview { bytes } => {
+                    let Ok(position) = usize::try_from(position) else {
+                        return ScStatus::InvalidArgument;
+                    };
+                    let count = capacity.min(bytes.len().saturating_sub(position));
+                    if count != 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(position), data, count)
+                        };
+                    }
+                    let failure = if entry.closed.load(Ordering::Acquire) {
+                        stream_failure::CLOSED
+                    } else if entry.cancelled.is_cancelled() {
+                        stream_failure::CANCELLED
+                    } else {
+                        stream_failure::NONE
+                    };
+                    unsafe {
+                        std::ptr::write(
+                            out,
+                            ScStreamReadResult {
+                                struct_size: declared,
+                                failure,
+                                written: if failure == stream_failure::NONE {
+                                    count as u64
+                                } else {
+                                    0
+                                },
+                                generation: 0,
+                                cdn_provider: cdn_provider::UNKNOWN,
+                                reserved: 0,
+                            },
+                        );
+                    }
+                    return ScStatus::Ok;
+                }
+                StreamBody::Depot(stream) => Arc::clone(stream),
+            },
+            Err(_) => return ScStatus::Internal,
+        };
+        let destination: &mut [u8] = if capacity == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(data, capacity) }
+        };
+        let result = body.read_at_ex(position, destination);
+        let mut failure = result
+            .failure
+            .as_ref()
+            .map_or(stream_failure::NONE, stream_read_failure);
+        let mut written = result.written as u64;
+        if entry.closed.load(Ordering::Acquire) {
+            failure = stream_failure::CLOSED;
+            written = 0;
+        } else if entry.cancelled.is_cancelled() {
+            failure = stream_failure::CANCELLED;
+            written = 0;
+        }
+        unsafe {
+            std::ptr::write(
+                out,
+                ScStreamReadResult {
+                    struct_size: declared,
+                    failure,
+                    written,
+                    generation: result.generation,
+                    cdn_provider: result.cdn_provider,
+                    reserved: 0,
+                },
+            );
+        }
+        ScStatus::Ok
+    })
+}
+
 /// Reads up to `capacity` bytes at `position` into caller-owned memory.
 ///
 /// Reads at or beyond EOF succeed with zero bytes written. A null `data` pointer is valid only
@@ -2120,8 +2327,9 @@ pub unsafe extern "C" fn sc_stream_get_buffer_snapshot(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
-        if declared < std::mem::size_of::<ScStreamBufferSnapshot>() as u32 {
-            set_error("stream buffer snapshot struct size is below the supported size");
+        const ORIGINAL_SIZE: u32 = 56;
+        if declared < ORIGINAL_SIZE {
+            set_error("stream buffer snapshot struct size is below the supported prefix");
             return ScStatus::InvalidStructSize;
         }
         let entry = match lock(streams(), "stream") {
@@ -2143,19 +2351,23 @@ pub unsafe extern "C" fn sc_stream_get_buffer_snapshot(
             return ScStatus::Unsupported;
         };
         let snapshot = stream.buffer_snapshot();
+        let value = ScStreamBufferSnapshot {
+            struct_size: declared,
+            cancelled: u32::from(snapshot.cancelled),
+            position: snapshot.position,
+            target_bytes: snapshot.target_bytes,
+            prefetch_offset: snapshot.prefetch_offset,
+            prefetch_bytes: snapshot.prefetch_bytes,
+            generation: snapshot.generation,
+            cached_bytes: snapshot.cached_bytes,
+            contiguous_cached_bytes: snapshot.contiguous_cached_bytes,
+        };
         unsafe {
-            std::ptr::write(
-                out,
-                ScStreamBufferSnapshot {
-                    struct_size: declared,
-                    cancelled: u32::from(snapshot.cancelled),
-                    position: snapshot.position,
-                    target_bytes: snapshot.target_bytes,
-                    prefetch_offset: snapshot.prefetch_offset,
-                    prefetch_bytes: snapshot.prefetch_bytes,
-                    generation: snapshot.generation,
-                    cached_bytes: snapshot.cached_bytes,
-                },
+            std::ptr::copy_nonoverlapping(
+                (&value as *const ScStreamBufferSnapshot).cast::<u8>(),
+                out.cast::<u8>(),
+                usize::try_from(declared.min(std::mem::size_of::<ScStreamBufferSnapshot>() as u32))
+                    .unwrap_or(std::mem::size_of::<ScStreamBufferSnapshot>()),
             )
         };
         ScStatus::Ok
@@ -2176,7 +2388,8 @@ pub unsafe extern "C" fn sc_stream_get_telemetry(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(out.cast::<u32>()) };
-        if declared < std::mem::size_of::<ScStreamTelemetry>() as u32 {
+        const ORIGINAL_SIZE: u32 = 112;
+        if declared < ORIGINAL_SIZE {
             return ScStatus::InvalidStructSize;
         }
         let entry = match lock(streams(), "stream") {
@@ -2194,26 +2407,34 @@ pub unsafe extern "C" fn sc_stream_get_telemetry(
             Err(_) => return ScStatus::Internal,
         };
         let t = range.telemetry();
+        let value = ScStreamTelemetry {
+            struct_size: declared,
+            reserved: 0,
+            fetch_started: t.fetch_started,
+            fetch_completed: t.fetch_completed,
+            fetch_failed: t.fetch_failed,
+            deduplicated: t.deduplicated,
+            foreground_waits: t.foreground_waits,
+            stale_completions: t.stale_completions,
+            fetch_micros: t.fetch_micros,
+            queue_micros: t.queue_micros,
+            lock_micros: t.lock_micros,
+            decode_micros: t.decode_micros,
+            cache_hits: t.cache_hits,
+            cache_misses: t.cache_misses,
+            cache_evictions: t.cache_evictions,
+            foreground_fetch_started: t.foreground_fetch_started,
+            foreground_fetch_completed: t.foreground_fetch_completed,
+            foreground_fetch_failed: t.foreground_fetch_failed,
+            foreground_fetch_micros: t.foreground_fetch_micros,
+            foreground_decode_micros: t.foreground_decode_micros,
+        };
         unsafe {
-            std::ptr::write(
-                out,
-                ScStreamTelemetry {
-                    struct_size: declared,
-                    reserved: 0,
-                    fetch_started: t.fetch_started,
-                    fetch_completed: t.fetch_completed,
-                    fetch_failed: t.fetch_failed,
-                    deduplicated: t.deduplicated,
-                    foreground_waits: t.foreground_waits,
-                    stale_completions: t.stale_completions,
-                    fetch_micros: t.fetch_micros,
-                    queue_micros: t.queue_micros,
-                    lock_micros: t.lock_micros,
-                    decode_micros: t.decode_micros,
-                    cache_hits: t.cache_hits,
-                    cache_misses: t.cache_misses,
-                    cache_evictions: t.cache_evictions,
-                },
+            std::ptr::copy_nonoverlapping(
+                (&value as *const ScStreamTelemetry).cast::<u8>(),
+                out.cast::<u8>(),
+                usize::try_from(declared.min(std::mem::size_of::<ScStreamTelemetry>() as u32))
+                    .unwrap_or(std::mem::size_of::<ScStreamTelemetry>()),
             );
         }
         ScStatus::Ok

@@ -1,12 +1,22 @@
 use sc_stream::{ChunkReader, PlaybackDemand, RangeStream};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk, ManifestFile, RelativePath};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+fn executor_test_guard() -> MutexGuard<'static, ()> {
+    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+    GUARD
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Default)]
 struct BlockingState {
     started: Vec<u8>,
+    threads: HashSet<ThreadId>,
     active: usize,
     peak: usize,
     released: bool,
@@ -26,6 +36,7 @@ impl ChunkReader for BlockingReader {
         let (lock, wake) = &*self.state;
         let mut state = lock.lock().unwrap();
         state.started.push(marker);
+        state.threads.insert(std::thread::current().id());
         state.active += 1;
         state.peak = state.peak.max(state.active);
         wake.notify_all();
@@ -99,6 +110,7 @@ fn demand(position: u64) -> PlaybackDemand {
 
 #[test]
 fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(12);
     let stream = RangeStream::new(file, reader, 48).unwrap();
 
@@ -122,6 +134,7 @@ fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
 
 #[test]
 fn repeated_demands_share_one_stream_wide_four_worker_limit() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(24);
     let stream = RangeStream::new(file, reader, 96).unwrap();
 
@@ -144,7 +157,102 @@ fn repeated_demands_share_one_stream_wide_four_worker_limit() {
 }
 
 #[test]
+fn speculative_jobs_reuse_a_fixed_process_executor() {
+    let _guard = executor_test_guard();
+    let mut observed_threads = HashSet::new();
+
+    for _ in 0..6 {
+        let (file, reader, state) = fixture(8);
+        state.0.lock().unwrap().released = true;
+        let stream = RangeStream::new(file, reader, 16).unwrap();
+        stream.update_playback_demand(demand(0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stream.telemetry().fetch_completed < stream.telemetry().fetch_started
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        observed_threads.extend(state.0.lock().unwrap().threads.iter().copied());
+    }
+
+    assert!(
+        observed_threads.len() <= 8,
+        "speculation created {} distinct worker threads",
+        observed_threads.len()
+    );
+}
+
+#[test]
+fn two_streams_both_make_progress_under_speculative_load() {
+    let _guard = executor_test_guard();
+    let (first_file, first_reader, first_state) = fixture(12);
+    let (second_file, second_reader, second_state) = fixture(12);
+    let first = RangeStream::new(first_file, first_reader, 48).unwrap();
+    let second = RangeStream::new(second_file, second_reader, 48).unwrap();
+
+    first.update_playback_demand(demand(0)).unwrap();
+    second.update_playback_demand(demand(0)).unwrap();
+
+    for state in [&first_state, &second_state] {
+        let (lock, wake) = &**state;
+        let observed = lock.lock().unwrap();
+        let observed = wake
+            .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+                value.started.is_empty()
+            })
+            .unwrap()
+            .0;
+        assert!(!observed.started.is_empty());
+    }
+    for state in [first_state, second_state] {
+        let (lock, wake) = &*state;
+        let mut observed = lock.lock().unwrap();
+        observed.released = true;
+        wake.notify_all();
+    }
+}
+
+#[test]
+fn closing_a_stream_releases_queued_decoded_reservations() {
+    let _guard = executor_test_guard();
+    let (first_file, first_reader, first_state) = fixture(12);
+    let (second_file, second_reader, second_state) = fixture(12);
+    let first = RangeStream::new(first_file, first_reader, 48).unwrap();
+    let second = RangeStream::new(second_file, second_reader, 48).unwrap();
+    first.update_playback_demand(demand(0)).unwrap();
+    second.update_playback_demand(demand(0)).unwrap();
+
+    for state in [&first_state, &second_state] {
+        let (lock, wake) = &**state;
+        let observed = lock.lock().unwrap();
+        drop(
+            wake.wait_timeout_while(observed, Duration::from_secs(2), |value| {
+                value.started.len() < 4
+            })
+            .unwrap()
+            .0,
+        );
+    }
+
+    let (queued_file, queued_reader, queued_state) = fixture(8);
+    let queued = RangeStream::new(queued_file, queued_reader, 16).unwrap();
+    queued.update_playback_demand(demand(0)).unwrap();
+    assert_eq!(queued.decoded_memory_snapshot().reserved_bytes, 16);
+    assert!(queued.close());
+    assert_eq!(queued.decoded_memory_snapshot().reserved_bytes, 0);
+    assert!(queued_state.0.lock().unwrap().started.is_empty());
+
+    for state in [first_state, second_state] {
+        let (lock, wake) = &*state;
+        let mut observed = lock.lock().unwrap();
+        observed.released = true;
+        wake.notify_all();
+    }
+}
+
+#[test]
 fn inflight_decoded_reservations_and_cache_never_exceed_capacity() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = RangeStream::new(file, reader, 12).unwrap();
     stream.update_playback_demand(demand(0)).unwrap();
@@ -176,6 +284,7 @@ fn inflight_decoded_reservations_and_cache_never_exceed_capacity() {
 
 #[test]
 fn close_is_bounded_and_fences_late_workers_from_cache_admission() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = RangeStream::new(file, reader, 16).unwrap();
     stream.update_playback_demand(demand(0)).unwrap();
@@ -208,6 +317,7 @@ fn close_is_bounded_and_fences_late_workers_from_cache_admission() {
 
 #[test]
 fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = Arc::new(RangeStream::new(file, reader, 32).unwrap());
     stream.update_playback_demand(demand(0)).unwrap();
@@ -256,6 +366,7 @@ fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
 
 #[test]
 fn foreground_and_completed_speculation_share_one_cache_byte_budget() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = RangeStream::new(file, reader, 8).unwrap();
     stream.update_playback_demand(demand(0)).unwrap();
@@ -282,6 +393,7 @@ fn foreground_and_completed_speculation_share_one_cache_byte_budget() {
 
 #[test]
 fn a_new_generation_discards_completion_from_old_speculation() {
+    let _guard = executor_test_guard();
     let (file, reader, state) = fixture(12);
     let stream = RangeStream::new(file, reader, 48).unwrap();
     stream.update_playback_demand(demand(0)).unwrap();

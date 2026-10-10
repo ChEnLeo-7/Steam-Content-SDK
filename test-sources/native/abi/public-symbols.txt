@@ -91,3 +91,4 @@ sc_session_pump
 sc_session_reconnect
 sc_session_guard_choices
 sc_session_choose_guard
+sc_stream_read_ex

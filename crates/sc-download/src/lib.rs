@@ -421,6 +421,7 @@ pub trait ChunkSource {
             duplicate_bytes: 0,
             source_micros: elapsed_micros(started),
             decode_micros: 0,
+            cdn_provider: 0,
         })
     }
 }
@@ -438,6 +439,8 @@ pub struct ChunkFetch {
     pub duplicate_bytes: u64,
     pub source_micros: u64,
     pub decode_micros: u64,
+    /// Sanitized provider ordinal; zero means unknown. No hostname crosses this seam.
+    pub cdn_provider: u32,
 }
 
 fn elapsed_micros(started: std::time::Instant) -> u64 {
@@ -464,6 +467,7 @@ pub trait SharedChunkSource: Send + Sync {
             duplicate_bytes: 0,
             source_micros: elapsed_micros(started),
             decode_micros: 0,
+            cdn_provider: 0,
         })
     }
 }
@@ -731,7 +735,8 @@ pub struct DownloadResult {
 /// One-shot boundaries in preparation and the first durable chunk commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadMilestone {
-    ResumeScanCompleted,
+    /// The durable progress established by validating staged chunks, before any new fetch starts.
+    ResumeScanCompleted(TaskProgress),
     FirstNetworkReceived,
     FirstWriteCompleted,
     FirstCheckpointCompleted,
@@ -1107,18 +1112,32 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                     .as_mut()
                     .ok_or(DownloadError::PlanInvalid("missing staging sink"))?,
             )?;
-            if !is_valid {
+            if is_valid {
+                // A validated journal record is already durable progress for this run. Account for the whole
+                // resume baseline during the scan, before the provider is allowed to fetch anything; it is
+                // cache reuse, not a new chunk or network traffic, so no `ChunkProgress` callback is emitted.
+                add_progress(&mut task.progress.committed_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut task.progress.decoded_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut task.progress.cache_bytes, chunk.uncompressed_size)?;
+                add_progress(&mut telemetry.committed_bytes, chunk.uncompressed_size)?;
+                telemetry.cache_hits = checked_add(telemetry.cache_hits, 1)?;
+            } else {
                 pending.push(*key);
             }
             valid.insert(*key, is_valid);
         }
-        provider.plan_pending(&pending);
         if let Some(observer) = milestones.as_mut() {
-            observer(DownloadMilestone::ResumeScanCompleted);
+            observer(DownloadMilestone::ResumeScanCompleted(task.progress));
         }
+        // Planning a concurrent provider can start its first fetch immediately, so it must happen only after
+        // the observer has made the validated durable baseline visible to the public task snapshot.
+        provider.plan_pending(&pending);
 
         phase(&mut task, TaskState::Downloading);
         if task.progress.committed_bytes != 0 {
+            task.events.push(TaskEvent::CheckpointCommitted {
+                committed_bytes: task.progress.committed_bytes,
+            });
             task.events.push(TaskEvent::Resumed);
         }
         let throughput_started = self.clock.now_micros();
@@ -1137,11 +1156,6 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             }
             let chunk = &file.chunks[key.chunk_index as usize];
             if valid.get(key).copied().unwrap_or(false) {
-                add_progress(&mut task.progress.committed_bytes, chunk.uncompressed_size)?;
-                add_progress(&mut task.progress.decoded_bytes, chunk.uncompressed_size)?;
-                add_progress(&mut task.progress.cache_bytes, chunk.uncompressed_size)?;
-                add_progress(&mut telemetry.committed_bytes, chunk.uncompressed_size)?;
-                telemetry.cache_hits = checked_add(telemetry.cache_hits, 1)?;
                 continue;
             }
             telemetry.cache_misses = checked_add(telemetry.cache_misses, 1)?;
@@ -2278,6 +2292,14 @@ pub enum DownloadError {
     /// The engine must not repeat that same set within this run, but the stable host-facing family remains
     /// retryable so a later run can try against changed network conditions.
     CandidateSetExhausted(String),
+    /// The authenticated source belongs to an older session generation.
+    SessionGenerationLost,
+    /// Candidate traversal ended at transport connection establishment.
+    TransportConnect,
+    /// Candidate traversal ended during TLS establishment.
+    TransportTls,
+    /// Candidate traversal ended while receiving or validating the response body.
+    TransportBody,
     /// The operation was cancelled: the caller asked to stop and a read stopped before its next step.
     ///
     /// A synchronous read cannot be interrupted inside one request, so cancellation is observed between steps;
@@ -2360,6 +2382,10 @@ impl fmt::Display for DownloadError {
             Self::CandidateSetExhausted(summary) => {
                 write!(formatter, "CDN candidate set exhausted: {summary}")
             }
+            Self::SessionGenerationLost => formatter.write_str("CDN session generation changed"),
+            Self::TransportConnect => formatter.write_str("CDN transport connect failed"),
+            Self::TransportTls => formatter.write_str("CDN TLS transport failed"),
+            Self::TransportBody => formatter.write_str("CDN response body transport failed"),
             Self::Cancelled => formatter.write_str("operation was cancelled"),
             Self::Paused => formatter.write_str("operation paused before transfer admission"),
             Self::MissingChunk(id) => write!(formatter, "chunk source has no payload for {id}"),
@@ -2427,7 +2453,11 @@ impl DownloadError {
     /// Source text remains diagnostic-only; retry policy never parses or matches it.
     pub const fn retry_disposition(&self) -> RetryDisposition {
         match self {
-            Self::Source(_) | Self::MissingChunk(_) => RetryDisposition::Retry,
+            Self::Source(_)
+            | Self::MissingChunk(_)
+            | Self::TransportConnect
+            | Self::TransportTls
+            | Self::TransportBody => RetryDisposition::Retry,
             Self::Cancelled | Self::Paused => RetryDisposition::Cancelled,
             _ => RetryDisposition::Permanent,
         }
@@ -2453,9 +2483,13 @@ impl DownloadError {
             // A source failure that can clear keeps the network family and its retry advice; a refusal that
             // repeats gets its own family, because telling a host to retry in a second what the service has
             // already refused is advice it can only follow forever.
-            Self::Source(_) | Self::CandidateSetExhausted(_) | Self::MissingChunk(_) => {
-                ErrorCode::CdnUnavailable
-            }
+            Self::Source(_)
+            | Self::CandidateSetExhausted(_)
+            | Self::MissingChunk(_)
+            | Self::SessionGenerationLost
+            | Self::TransportConnect
+            | Self::TransportTls
+            | Self::TransportBody => ErrorCode::CdnUnavailable,
             Self::SourcePermanent(_) | Self::AuthorizationExhausted => ErrorCode::CdnRefused,
             Self::Cancelled | Self::Paused => ErrorCode::Cancelled,
         }
@@ -4428,6 +4462,7 @@ mod tests {
                 duplicate_bytes: 3,
                 source_micros: 0,
                 decode_micros: 0,
+                cdn_provider: 0,
             })
         }
     }
@@ -4534,6 +4569,7 @@ mod tests {
                     duplicate_bytes: u64::MAX,
                     source_micros: 0,
                     decode_micros: 0,
+                    cdn_provider: 0,
                 })
             }
         }
@@ -4645,8 +4681,48 @@ mod tests {
             1
         );
         control.resume();
-        let completed = engine.run(&request, &mut controlled, &control).unwrap();
+        let mut resumed_progress = Vec::new();
+        let mut milestones = Vec::new();
+        let mut observe_progress = |_, progress| resumed_progress.push(progress);
+        let mut observe_milestone = |milestone| milestones.push(milestone);
+        let completed = engine
+            .run_observed(
+                &request,
+                &mut controlled,
+                &control,
+                Some(&mut observe_progress),
+                Some(&mut observe_milestone),
+            )
+            .unwrap();
         assert_eq!(completed.outcome, DownloadOutcome::Completed);
+        assert_eq!(completed.task.progress.committed_bytes, 18);
+        assert_eq!(completed.telemetry.committed_bytes, 18);
+        assert!(matches!(
+            milestones.first(),
+            Some(DownloadMilestone::ResumeScanCompleted(progress))
+                if progress.committed_bytes == 5
+                    && progress.network_bytes == 0
+                    && progress.cache_bytes == 5
+        ));
+        assert_eq!(
+            completed
+                .task
+                .events()
+                .iter()
+                .find_map(|event| match event {
+                    TaskEvent::CheckpointCommitted { committed_bytes } => Some(*committed_bytes),
+                    _ => None,
+                }),
+            Some(5),
+            "the validated journal prefix is observable before a new chunk commits",
+        );
+        assert_eq!(
+            resumed_progress
+                .first()
+                .map(|progress| progress.committed_bytes),
+            Some(11),
+            "the durable baseline is included in the first newly fetched chunk report",
+        );
         assert_eq!(
             controlled.source.fetch_count(ChunkId::from_bytes([1; 20])),
             1

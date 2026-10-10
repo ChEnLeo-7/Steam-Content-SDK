@@ -35,6 +35,8 @@ pub struct PlaybackBufferSnapshot {
     pub prefetch_bytes: u64,
     pub generation: u64,
     pub cached_bytes: u64,
+    /// Bytes cached without a gap from the current demand cursor.
+    pub contiguous_cached_bytes: u64,
     pub cancelled: bool,
 }
 

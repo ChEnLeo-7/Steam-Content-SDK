@@ -16,6 +16,47 @@ static void throw_argument(JNIEnv* env, const char* message) {
   throw_exception(env, "java/lang/IllegalArgumentException", message);
 }
 
+/* A volatile byte loop keeps the wipe observable to an optimizing compiler. Every caller supplies the exact
+   allocation length, so the write is bounded even on an error path. */
+static void secure_wipe(void* memory, size_t length) {
+  volatile uint8_t* bytes = (volatile uint8_t*)memory;
+  while (length > 0) {
+    *bytes++ = 0;
+    length--;
+  }
+}
+
+static void secure_free(void* memory, size_t length) {
+  if (memory != NULL) {
+    secure_wipe(memory, length);
+    free(memory);
+  }
+}
+
+/* Secret inputs use an owned native copy rather than GetByteArrayElements: JNI is allowed to return direct
+   caller-array storage, which must never be wiped by native cleanup. */
+static int copy_secret_bytes(JNIEnv* env, jbyteArray source, jbyte** out_bytes, size_t* out_length,
+                             const char* label) {
+  *out_bytes = NULL;
+  *out_length = 0;
+  if (source == NULL) return 1;
+  jsize length = (*env)->GetArrayLength(env, source);
+  if (length <= 0) return 1;
+  jbyte* copy = malloc((size_t)length);
+  if (copy == NULL) {
+    throw_exception(env, "java/lang/OutOfMemoryError", label);
+    return 0;
+  }
+  (*env)->GetByteArrayRegion(env, source, 0, length, copy);
+  if ((*env)->ExceptionCheck(env)) {
+    secure_free(copy, (size_t)length);
+    return 0;
+  }
+  *out_bytes = copy;
+  *out_length = (size_t)length;
+  return 1;
+}
+
 static void throw_status(JNIEnv* env, sc_status status) {
   size_t length = 0;
   (void)sc_last_error_message(NULL, 0, &length);
@@ -191,6 +232,40 @@ Java_io_steamcontent_sdk_NativeBindings_streamRead(JNIEnv* env, jobject instance
     return 0;
   }
   return (jint)written;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamReadEx(JNIEnv* env, jobject instance, jlong handle,
+                                                       jlong position, jbyteArray destination,
+                                                       jint offset, jint length) {
+  (void)instance;
+  if (handle <= 0 || position < 0 || destination == NULL || offset < 0 || length < 0) {
+    throw_argument(env, "invalid extended stream read arguments");
+    return NULL;
+  }
+  jsize capacity = (*env)->GetArrayLength(env, destination);
+  if (offset > capacity - length) {
+    throw_argument(env, "extended stream read range exceeds destination");
+    return NULL;
+  }
+  jbyte* data = length == 0 ? NULL : (*env)->GetByteArrayElements(env, destination, NULL);
+  if (length != 0 && data == NULL) return NULL;
+  sc_stream_read_result result = {0};
+  result.struct_size = (uint32_t)sizeof(result);
+  sc_status status = sc_stream_read_ex((sc_stream_handle)handle, (uint64_t)position,
+                                       data == NULL ? NULL : (uint8_t*)data + offset,
+                                       (size_t)length, &result);
+  if (data != NULL) (*env)->ReleaseByteArrayElements(env, destination, data, 0);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  jlong values[4] = {(jlong)result.written, (jlong)result.failure,
+                     (jlong)result.generation, (jlong)result.cdn_provider};
+  jlongArray output = (*env)->NewLongArray(env, 4);
+  if (output == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, output, 0, 4, values);
+  return output;
 }
 
 JNIEXPORT jlongArray JNICALL
@@ -1198,13 +1273,13 @@ Java_io_steamcontent_sdk_NativeBindings_streamBufferSnapshot(JNIEnv* env, jobjec
     throw_status(env, status);
     return NULL;
   }
-  jlong values[7] = {(jlong)snapshot.position,       (jlong)snapshot.target_bytes,
+  jlong values[8] = {(jlong)snapshot.position,       (jlong)snapshot.target_bytes,
                      (jlong)snapshot.prefetch_offset, (jlong)snapshot.prefetch_bytes,
                      (jlong)snapshot.generation,     (jlong)snapshot.cached_bytes,
-                     (jlong)snapshot.cancelled};
-  jlongArray result = (*env)->NewLongArray(env, 7);
+                     (jlong)snapshot.cancelled,      (jlong)snapshot.contiguous_cached_bytes};
+  jlongArray result = (*env)->NewLongArray(env, 8);
   if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 7, values);
+  (*env)->SetLongArrayRegion(env, result, 0, 8, values);
   return result;
 }
 
@@ -1215,13 +1290,16 @@ Java_io_steamcontent_sdk_NativeBindings_streamTelemetry(JNIEnv* env, jobject ins
   sc_stream_telemetry telemetry = {0}; telemetry.struct_size = (uint32_t)sizeof(telemetry);
   sc_status status = sc_stream_get_telemetry((sc_stream_handle)handle, &telemetry);
   if (status != SC_STATUS_OK) { throw_status(env, status); return NULL; }
-  jlong values[13] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
+  jlong values[18] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
     (jlong)telemetry.fetch_failed, (jlong)telemetry.deduplicated, (jlong)telemetry.foreground_waits,
     (jlong)telemetry.stale_completions, (jlong)telemetry.fetch_micros, (jlong)telemetry.queue_micros,
     (jlong)telemetry.lock_micros, (jlong)telemetry.decode_micros, (jlong)telemetry.cache_hits,
-    (jlong)telemetry.cache_misses, (jlong)telemetry.cache_evictions};
-  jlongArray result = (*env)->NewLongArray(env, 13); if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 13, values); return result;
+    (jlong)telemetry.cache_misses, (jlong)telemetry.cache_evictions,
+    (jlong)telemetry.foreground_fetch_started, (jlong)telemetry.foreground_fetch_completed,
+    (jlong)telemetry.foreground_fetch_failed, (jlong)telemetry.foreground_fetch_micros,
+    (jlong)telemetry.foreground_decode_micros};
+  jlongArray result = (*env)->NewLongArray(env, 18); if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 18, values); return result;
 }
 
 JNIEXPORT void JNICALL
@@ -1450,21 +1528,22 @@ Java_io_steamcontent_sdk_NativeBindings_chunkDecode(JNIEnv* env, jobject instanc
   jsize length = (*env)->GetArrayLength(env, encrypted);
   jbyte* data = length == 0 ? NULL : (*env)->GetByteArrayElements(env, encrypted, NULL);
   if (length != 0 && data == NULL) return NULL;
-  jbyte* key_bytes = key_length == 0 ? NULL : (*env)->GetByteArrayElements(env, key, NULL);
-  if (key_length != 0 && key_bytes == NULL) {
+  jbyte* key_bytes = NULL;
+  size_t key_copy_length = 0;
+  if (!copy_secret_bytes(env, key, &key_bytes, &key_copy_length, "chunk key")) {
     if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
     return NULL;
   }
 
   jbyteArray destination = (*env)->NewByteArray(env, uncompressed_length);
   if (destination == NULL) {
-    if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+    secure_free(key_bytes, key_copy_length);
     if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
     return NULL;
   }
   jbyte* output = uncompressed_length == 0 ? NULL : (*env)->GetByteArrayElements(env, destination, NULL);
   if (uncompressed_length != 0 && output == NULL) {
-    if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+    secure_free(key_bytes, key_copy_length);
     if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
     return NULL;
   }
@@ -1476,7 +1555,7 @@ Java_io_steamcontent_sdk_NativeBindings_chunkDecode(JNIEnv* env, jobject instanc
                       (uint32_t)uncompressed_length, (uint8_t*)output,
                       (size_t)uncompressed_length, &written);
 
-  if (key_bytes != NULL) (*env)->ReleaseByteArrayElements(env, key, key_bytes, JNI_ABORT);
+  secure_free(key_bytes, key_copy_length);
   if (data != NULL) (*env)->ReleaseByteArrayElements(env, encrypted, data, JNI_ABORT);
   if (output != NULL) {
     (*env)->ReleaseByteArrayElements(env, destination, output,
@@ -1669,27 +1748,20 @@ Java_io_steamcontent_sdk_NativeBindings_sessionBeginAccountLogon(JNIEnv* env, jo
     throw_argument(env, "session handle, account, and password must be present");
     return;
   }
-  jsize account_length = (*env)->GetArrayLength(env, account);
-  jsize password_length = (*env)->GetArrayLength(env, password);
-  jbyte* account_bytes =
-      account_length == 0 ? NULL : (*env)->GetByteArrayElements(env, account, NULL);
-  jbyte* password_bytes =
-      password_length == 0 ? NULL : (*env)->GetByteArrayElements(env, password, NULL);
-  if ((account_length != 0 && account_bytes == NULL) ||
-      (password_length != 0 && password_bytes == NULL)) {
-    if (account_bytes != NULL) (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
-    if (password_bytes != NULL)
-      (*env)->ReleaseByteArrayElements(env, password, password_bytes, JNI_ABORT);
+  jbyte* account_bytes = NULL;
+  jbyte* password_bytes = NULL;
+  size_t account_length = 0;
+  size_t password_length = 0;
+  if (!copy_secret_bytes(env, account, &account_bytes, &account_length, "account logon name")) return;
+  if (!copy_secret_bytes(env, password, &password_bytes, &password_length, "account logon password")) {
+    secure_free(account_bytes, account_length);
     return;
   }
   sc_status status = sc_session_begin_account_logon(
-      (sc_session_handle)session, (const uint8_t*)account_bytes, (size_t)account_length,
-      (const uint8_t*)password_bytes, (size_t)password_length);
-  /* The password copy is dropped here; it is never retained by the host layer either. */
-  if (account_bytes != NULL)
-    (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
-  if (password_bytes != NULL)
-    (*env)->ReleaseByteArrayElements(env, password, password_bytes, JNI_ABORT);
+      (sc_session_handle)session, (const uint8_t*)account_bytes, account_length,
+      (const uint8_t*)password_bytes, password_length);
+  secure_free(password_bytes, password_length);
+  secure_free(account_bytes, account_length);
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
@@ -1703,23 +1775,20 @@ Java_io_steamcontent_sdk_NativeBindings_sessionRespondToChallenge(JNIEnv* env, j
     throw_argument(env, "session handle, challenge id, and answer must be present");
     return;
   }
-  jsize id_length = (*env)->GetArrayLength(env, challenge_id);
-  jsize answer_length = (*env)->GetArrayLength(env, answer);
-  jbyte* id_bytes = id_length == 0 ? NULL : (*env)->GetByteArrayElements(env, challenge_id, NULL);
-  jbyte* answer_bytes =
-      answer_length == 0 ? NULL : (*env)->GetByteArrayElements(env, answer, NULL);
-  if ((id_length != 0 && id_bytes == NULL) || (answer_length != 0 && answer_bytes == NULL)) {
-    if (id_bytes != NULL) (*env)->ReleaseByteArrayElements(env, challenge_id, id_bytes, JNI_ABORT);
-    if (answer_bytes != NULL)
-      (*env)->ReleaseByteArrayElements(env, answer, answer_bytes, JNI_ABORT);
+  jbyte* id_bytes = NULL;
+  jbyte* answer_bytes = NULL;
+  size_t id_length = 0;
+  size_t answer_length = 0;
+  if (!copy_secret_bytes(env, challenge_id, &id_bytes, &id_length, "challenge id")) return;
+  if (!copy_secret_bytes(env, answer, &answer_bytes, &answer_length, "challenge answer")) {
+    secure_free(id_bytes, id_length);
     return;
   }
   sc_status status = sc_session_respond_to_challenge(
-      (sc_session_handle)session, (const uint8_t*)id_bytes, (size_t)id_length,
-      (const uint8_t*)answer_bytes, (size_t)answer_length);
-  if (id_bytes != NULL) (*env)->ReleaseByteArrayElements(env, challenge_id, id_bytes, JNI_ABORT);
-  if (answer_bytes != NULL)
-    (*env)->ReleaseByteArrayElements(env, answer, answer_bytes, JNI_ABORT);
+      (sc_session_handle)session, (const uint8_t*)id_bytes, id_length,
+      (const uint8_t*)answer_bytes, answer_length);
+  secure_free(answer_bytes, answer_length);
+  secure_free(id_bytes, id_length);
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
@@ -1731,23 +1800,20 @@ Java_io_steamcontent_sdk_NativeBindings_sessionRestore(JNIEnv* env, jobject inst
     throw_argument(env, "session handle, account, and token must be present");
     return;
   }
-  jsize account_length = (*env)->GetArrayLength(env, account);
-  jsize token_length = (*env)->GetArrayLength(env, token);
-  jbyte* account_bytes =
-      account_length == 0 ? NULL : (*env)->GetByteArrayElements(env, account, NULL);
-  jbyte* token_bytes = token_length == 0 ? NULL : (*env)->GetByteArrayElements(env, token, NULL);
-  if ((account_length != 0 && account_bytes == NULL) ||
-      (token_length != 0 && token_bytes == NULL)) {
-    if (account_bytes != NULL) (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
-    if (token_bytes != NULL) (*env)->ReleaseByteArrayElements(env, token, token_bytes, JNI_ABORT);
+  jbyte* account_bytes = NULL;
+  jbyte* token_bytes = NULL;
+  size_t account_length = 0;
+  size_t token_length = 0;
+  if (!copy_secret_bytes(env, account, &account_bytes, &account_length, "restore account name")) return;
+  if (!copy_secret_bytes(env, token, &token_bytes, &token_length, "refresh token")) {
+    secure_free(account_bytes, account_length);
     return;
   }
   sc_status status = sc_session_restore((sc_session_handle)session, (const uint8_t*)account_bytes,
-                                        (size_t)account_length, (const uint8_t*)token_bytes,
-                                        (size_t)token_length);
-  if (account_bytes != NULL)
-    (*env)->ReleaseByteArrayElements(env, account, account_bytes, JNI_ABORT);
-  if (token_bytes != NULL) (*env)->ReleaseByteArrayElements(env, token, token_bytes, JNI_ABORT);
+                                        account_length, (const uint8_t*)token_bytes,
+                                        token_length);
+  secure_free(token_bytes, token_length);
+  secure_free(account_bytes, account_length);
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
@@ -1767,18 +1833,34 @@ Java_io_steamcontent_sdk_NativeBindings_sessionRefreshToken(JNIEnv* env, jobject
     throw_status(env, status);
     return NULL;
   }
-  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
-  if (result == NULL) return NULL;
-  jbyte* bytes = (*env)->GetByteArrayElements(env, result, NULL);
-  if (bytes == NULL) return NULL;
-  status = sc_session_refresh_token((sc_session_handle)session, (uint8_t*)bytes, length, &length);
-  if (status != SC_STATUS_OK) {
-    (*env)->ReleaseByteArrayElements(env, result, bytes, JNI_ABORT);
-    throw_status(env, status);
+  if (length > (size_t)INT32_MAX) {
+    throw_exception(env, "java/lang/IllegalStateException", "refresh token is too large");
     return NULL;
   }
-  /* The token is copied into the caller's array and never logged by this bridge. */
-  (*env)->ReleaseByteArrayElements(env, result, bytes, 0);
+  const size_t capacity = length;
+  uint8_t* bytes = malloc(capacity);
+  if (bytes == NULL) {
+    throw_exception(env, "java/lang/OutOfMemoryError", "refresh token copy");
+    return NULL;
+  }
+  status = sc_session_refresh_token((sc_session_handle)session, bytes, capacity, &length);
+  if (status != SC_STATUS_OK || length > capacity) {
+    secure_free(bytes, capacity);
+    if (status == SC_STATUS_OK) {
+      throw_exception(env, "java/lang/IllegalStateException", "refresh token length changed while copying");
+    } else {
+      throw_status(env, status);
+    }
+    return NULL;
+  }
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
+  if (result == NULL) {
+    secure_free(bytes, capacity);
+    return NULL;
+  }
+  (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (const jbyte*)bytes);
+  secure_free(bytes, capacity);
+  if ((*env)->ExceptionCheck(env)) return NULL;
   return result;
 }
 
@@ -1955,24 +2037,17 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
     throw_argument(env, "eventCapacity must be positive");
     return 0;
   }
-  /* Every optional input is a byte array the SDK copies out of, so each is pinned once, released with
-     JNI_ABORT, and never observed by the caller after this call returns. The proxy authorization and the
-     device seed are pinned like any other host input: they cross into native memory and stop there. */
+  /* Native-owned copies prevent JNI from exposing caller-array storage for proxy credentials or the device
+     seed. One bounded wipe/free loop covers successful creation and every partial-copy failure. */
   jbyteArray buffers[8] = {trust_roots_pem, cm_candidates, storage_root, cdn_proxy, cm_proxy,
                            cm_proxy_authorization, device_seed, cdn_proxy_authorization};
+  const char* labels[8] = {"trust roots", "CM candidates", "storage root", "CDN proxy", "CM proxy",
+                           "CM proxy authorization", "device seed", "CDN proxy authorization"};
   jbyte* pinned[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-  jsize lengths[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  size_t lengths[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int index = 0; index < 8; index++) {
-    if (buffers[index] == NULL) continue;
-    lengths[index] = (*env)->GetArrayLength(env, buffers[index]);
-    if (lengths[index] == 0) continue;
-    pinned[index] = (*env)->GetByteArrayElements(env, buffers[index], NULL);
-    if (pinned[index] == NULL) {
-      for (int release = 0; release < index; release++) {
-        if (pinned[release] != NULL) {
-          (*env)->ReleaseByteArrayElements(env, buffers[release], pinned[release], JNI_ABORT);
-        }
-      }
+    if (!copy_secret_bytes(env, buffers[index], &pinned[index], &lengths[index], labels[index])) {
+      for (int release = 0; release < index; release++) secure_free(pinned[release], lengths[release]);
       return 0;
     }
   }
@@ -2005,11 +2080,7 @@ Java_io_steamcontent_sdk_NativeBindings_engineCreateWithSettings(
   settings.cdn_proxy_authorization_length = (size_t)lengths[7];
   sc_engine_handle engine = 0;
   sc_status status = sc_engine_create_with_settings(&settings, &engine);
-  for (int index = 0; index < 8; index++) {
-    if (pinned[index] != NULL) {
-      (*env)->ReleaseByteArrayElements(env, buffers[index], pinned[index], JNI_ABORT);
-    }
-  }
+  for (int index = 0; index < 8; index++) secure_free(pinned[index], lengths[index]);
   if (status != SC_STATUS_OK) {
     throw_status(env, status);
     return 0;

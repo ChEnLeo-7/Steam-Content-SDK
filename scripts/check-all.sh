@@ -35,6 +35,7 @@ checks=(
   check-http-fault.sh
   check-process-resume.sh
   check-auth-live.sh
+  check-android-jni.sh
   check-android.sh
   check-android-aar.sh
   check-bindings.sh

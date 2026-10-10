@@ -307,6 +307,7 @@ where
             .saturating_sub(1)
             .max(telemetry.failovers);
         let received_bytes = telemetry.received_bytes;
+        let cdn_provider = telemetry.last_successful_provider as u32;
         if matches!(&outcome, Err(DownloadError::AuthorizationExhausted)) {
             self.authorization_exhausted.store(true, Ordering::Release);
             self.ready.notify_all();
@@ -320,6 +321,7 @@ where
                 duplicate_bytes: received_bytes.saturating_sub(payload_bytes),
                 source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
                 decode_micros: 0,
+                cdn_provider,
             }
         })
     }
@@ -342,10 +344,7 @@ where
             let (pool, generation) = self.current()?;
             match pool.fetch_with_telemetry(chunk) {
                 Ok(fetch) => return Ok(fetch),
-                Err(
-                    error @ (DownloadError::CandidateSetExhausted(_)
-                    | DownloadError::AuthorizationExhausted),
-                ) => {
+                Err(error) if should_advance_window(&error) => {
                     if !self.advance(generation)? {
                         return Err(error);
                     }
@@ -469,15 +468,48 @@ where
 /// an invalid range, or a refused authorization is the service's own answer. Keeping the two apart is what stops
 /// a permanent failure being repeated once per outer attempt - and, for a range reader, what stops a playback
 /// failure costing four full passes over the candidate set.
+fn should_advance_window(error: &DownloadError) -> bool {
+    matches!(
+        error,
+        DownloadError::AuthorizationExhausted | DownloadError::SessionGenerationLost
+    ) || matches!(
+        error,
+        DownloadError::CandidateSetExhausted(_)
+            | DownloadError::TransportConnect
+            | DownloadError::TransportTls
+            | DownloadError::TransportBody
+    ) && error.retry_disposition() == RetryDisposition::Retry
+}
+
 fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
     let summary = describe_source_failure(&error, candidates);
+    let disposition = error.retry_disposition();
     match error {
         sc_cdn::CdnError::Unauthorized { .. } => DownloadError::AuthorizationExhausted,
-        // A session-generation fence means only this client's transport is stale. The continuing source can
-        // rebuild from the resolver's current authenticated generation, so surface it as candidate exhaustion
-        // instead of turning a long-lived preview into a permanent Media3 read failure.
-        sc_cdn::CdnError::StaleSession => DownloadError::CandidateSetExhausted(summary),
-        error => match error.retry_disposition() {
+        sc_cdn::CdnError::StaleSession => DownloadError::SessionGenerationLost,
+        sc_cdn::CdnError::Transport { stage, .. } => match (stage, disposition) {
+            (_, RetryDisposition::Permanent) => DownloadError::SourcePermanent(summary),
+            (_, RetryDisposition::Cancelled) => DownloadError::Cancelled,
+            (
+                sc_cdn::TransportStage::Connect
+                | sc_cdn::TransportStage::Dns
+                | sc_cdn::TransportStage::AddressPolicy,
+                RetryDisposition::Retry,
+            ) => DownloadError::TransportConnect,
+            (
+                sc_cdn::TransportStage::Tls
+                | sc_cdn::TransportStage::TlsTrust
+                | sc_cdn::TransportStage::TlsAlert,
+                RetryDisposition::Retry,
+            ) => DownloadError::TransportTls,
+            (_, RetryDisposition::Retry) => DownloadError::TransportBody,
+        },
+        sc_cdn::CdnError::InvalidResponse { .. } => match disposition {
+            RetryDisposition::Retry => DownloadError::TransportBody,
+            RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
+            RetryDisposition::Cancelled => DownloadError::Cancelled,
+        },
+        _ => match disposition {
             RetryDisposition::Retry => DownloadError::CandidateSetExhausted(summary),
             RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
             RetryDisposition::Cancelled => DownloadError::Cancelled,
@@ -701,16 +733,62 @@ mod tests {
             3,
         );
 
-        assert!(matches!(error, DownloadError::CandidateSetExhausted(_)));
-        assert_eq!(error.retry_disposition(), RetryDisposition::Permanent);
+        assert!(matches!(error, DownloadError::TransportConnect));
+        assert_eq!(error.retry_disposition(), RetryDisposition::Retry);
         assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
         assert!(error.sdk_error().is_retryable());
     }
 
     #[test]
+    fn permanent_transport_and_response_failures_keep_their_retry_disposition() {
+        let cases = [
+            sc_cdn::CdnError::Transport {
+                candidate: "cdn-0".to_owned(),
+                failure: sc_cdn::RetryFailure::InvalidResponse,
+                stage: sc_cdn::TransportStage::AddressPolicy,
+            },
+            sc_cdn::CdnError::Transport {
+                candidate: "cdn-0".to_owned(),
+                failure: sc_cdn::RetryFailure::InvalidResponse,
+                stage: sc_cdn::TransportStage::TlsTrust,
+            },
+            sc_cdn::CdnError::Transport {
+                candidate: "cdn-0".to_owned(),
+                failure: sc_cdn::RetryFailure::InvalidResponse,
+                stage: sc_cdn::TransportStage::TlsAlert,
+            },
+        ];
+        for error in cases {
+            let mapped = source_failure(error, 1);
+            assert!(
+                matches!(mapped, DownloadError::SourcePermanent(_)),
+                "{mapped:?}"
+            );
+            assert_eq!(mapped.retry_disposition(), RetryDisposition::Permanent);
+            assert!(!should_advance_window(&mapped));
+        }
+    }
+
+    #[test]
+    fn typed_exhaustion_advances_but_preserves_the_final_cause() {
+        for error in [
+            DownloadError::SessionGenerationLost,
+            DownloadError::TransportConnect,
+            DownloadError::TransportTls,
+            DownloadError::TransportBody,
+            DownloadError::AuthorizationExhausted,
+        ] {
+            assert!(should_advance_window(&error), "{error:?}");
+        }
+        assert!(!should_advance_window(&DownloadError::SourcePermanent(
+            "refused".to_owned()
+        )));
+    }
+
+    #[test]
     fn a_stale_session_rebuilds_from_the_current_continuation_generation() {
         let error = source_failure(sc_cdn::CdnError::StaleSession, 1);
-        assert!(matches!(error, DownloadError::CandidateSetExhausted(_)));
+        assert!(matches!(error, DownloadError::SessionGenerationLost));
         assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
     }
 

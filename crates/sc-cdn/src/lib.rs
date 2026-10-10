@@ -900,6 +900,95 @@ impl AuthorizationRefresher for NoAuthorizationRefresh {
     }
 }
 
+/// Sanitized provider family derived from a validated successful candidate hostname.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CdnProvider {
+    #[default]
+    Unknown = 0,
+    Valve = 1,
+    SteamChina = 2,
+    HuaweiCloud = 3,
+    BaishanCloud = 4,
+    TencentCloud = 5,
+    AlibabaCloud = 6,
+    NeteaseCloud = 7,
+    ChinaNetCenter = 8,
+    Fastly = 9,
+    Edgecast = 10,
+    Other = 11,
+    SinaCloud = 12,
+}
+
+fn is_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn has_exact_label(host: &str, label: &str) -> bool {
+    host.split('.').any(|candidate| candidate == label)
+}
+
+fn provider_from_hostname(host: &str) -> CdnProvider {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    // Provider-specific aliases must precede generic Steam/Steam China suffixes. Every match is either an
+    // exact DNS label or a domain boundary: substring/suffix impostors must remain Other.
+    if is_domain_or_subdomain(&host, "steamcontent.tukjkmec.com") {
+        CdnProvider::HuaweiCloud
+    } else if is_domain_or_subdomain(&host, "eccdnx.com")
+        || is_domain_or_subdomain(&host, "bscstorage.net")
+        || is_domain_or_subdomain(&host, "pinyuncloud.com")
+    {
+        CdnProvider::BaishanCloud
+    } else if is_domain_or_subdomain(&host, "steam.clngaa.com") {
+        CdnProvider::SinaCloud
+    } else if is_domain_or_subdomain(&host, "cdn-qc.content.steamchina.com") {
+        CdnProvider::TencentCloud
+    } else if is_domain_or_subdomain(&host, "cdn-ali.content.steamchina.com")
+        || is_domain_or_subdomain(&host, "pphimalayanrt.com")
+        || is_domain_or_subdomain(&host, "quenlujq.cn")
+        || is_domain_or_subdomain(&host, "alibaba.cdn.steampipe.steamcontent.com")
+        || has_exact_label(&host, "alibabacloud")
+        || has_exact_label(&host, "aliyuncs")
+    {
+        CdnProvider::AlibabaCloud
+    } else if is_domain_or_subdomain(&host, "cdn-ws.content.steamchina.com")
+        || has_exact_label(&host, "chinacache")
+        || has_exact_label(&host, "chinanetcenter")
+        || has_exact_label(&host, "mileweb")
+    {
+        CdnProvider::ChinaNetCenter
+    } else if has_exact_label(&host, "huaweicloud") || has_exact_label(&host, "hwcdn") {
+        CdnProvider::HuaweiCloud
+    } else if has_exact_label(&host, "baishan") || is_domain_or_subdomain(&host, "bscstorage.net") {
+        CdnProvider::BaishanCloud
+    } else if has_exact_label(&host, "tencent") || has_exact_label(&host, "myqcloud") {
+        CdnProvider::TencentCloud
+    } else if has_exact_label(&host, "netease") || is_domain_or_subdomain(&host, "163.com") {
+        CdnProvider::NeteaseCloud
+    } else if has_exact_label(&host, "fastly") || is_domain_or_subdomain(&host, "fastly.net") {
+        CdnProvider::Fastly
+    } else if has_exact_label(&host, "edgecast")
+        || is_domain_or_subdomain(&host, "systemcdn.net")
+        || is_domain_or_subdomain(&host, "comcast.net")
+    {
+        CdnProvider::Edgecast
+    } else if is_domain_or_subdomain(&host, "steamchina.com")
+        || is_domain_or_subdomain(&host, "steamcontent.com.cn")
+    {
+        CdnProvider::SteamChina
+    } else if is_domain_or_subdomain(&host, "steamcontent.com")
+        || is_domain_or_subdomain(&host, "valve.net")
+        || is_domain_or_subdomain(&host, "steamserver.net")
+    {
+        CdnProvider::Valve
+    } else {
+        CdnProvider::Other
+    }
+}
+
 /// Sanitized telemetry for completed and failed requests.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CdnTelemetry {
@@ -917,8 +1006,10 @@ pub struct CdnTelemetry {
     pub active_requests: u64,
     /// Highest concurrent active request count observed.
     pub peak_active_requests: u64,
-    /// Sanitized candidate identifier used by the latest successful operation.
+    /// Sanitized candidate identifier used internally by current diagnostic consumers.
     pub last_successful_candidate: Option<String>,
+    /// Provider ordinal safe for public bindings; never a hostname.
+    pub last_successful_provider: CdnProvider,
 }
 
 impl CdnTelemetry {
@@ -940,6 +1031,7 @@ impl CdnTelemetry {
         self.peak_active_requests = self.peak_active_requests.max(other.peak_active_requests);
         if other.last_successful_candidate.is_some() {
             self.last_successful_candidate = other.last_successful_candidate.clone();
+            self.last_successful_provider = other.last_successful_provider;
         }
     }
 }
@@ -1166,6 +1258,8 @@ impl<H, T, A> CdnClient<H, T, A> {
                     )?;
                     self.telemetry.last_successful_candidate =
                         Some(self.candidates[index].candidate.id.clone());
+                    self.telemetry.last_successful_provider =
+                        provider_from_hostname(self.candidates[index].candidate.host());
                     return Ok(bytes);
                 }
                 Err(CdnError::Unauthorized { status, .. }) if !refreshed[index] => {
@@ -3377,5 +3471,54 @@ mod tests {
             b"raw"
         );
         assert_eq!(client.http.requests[0].range, ByteRange::new(0, 2).ok());
+    }
+
+    #[test]
+    fn provider_classification_rejects_substring_and_suffix_impostors() {
+        let hosts = [
+            "steamcontent.tukjkmec.com.evil.example",
+            "notsteamcontent.tukjkmec.com",
+            "fakeeccdnx.com",
+            "eccdnx.com.evil.example",
+            "cdn-qc.content.steamchina.com.evil.example",
+            "cdn-qc.content.steamchina.com.attacker",
+            "notalibabacloud.example",
+            "steamcontent.com.evil.example",
+            "notsteamcontent.com",
+            "fake163.com",
+            "notfastly.example",
+        ];
+        for host in hosts {
+            assert_eq!(provider_from_hostname(host), CdnProvider::Other, "{host}");
+        }
+    }
+
+    #[test]
+    fn provider_classification_prefers_specific_routes_over_generic_steam_suffixes() {
+        let cases = [
+            (
+                "steampipe.steamcontent.tukjkmec.com",
+                CdnProvider::HuaweiCloud,
+            ),
+            ("st.dl.eccdnx.com", CdnProvider::BaishanCloud),
+            ("st.dl.bscstorage.net", CdnProvider::BaishanCloud),
+            ("st.dl.pinyuncloud.com", CdnProvider::BaishanCloud),
+            ("dl.steam.clngaa.com", CdnProvider::SinaCloud),
+            ("cdn-ws.content.steamchina.com", CdnProvider::ChinaNetCenter),
+            ("cdn-qc.content.steamchina.com", CdnProvider::TencentCloud),
+            ("cdn-ali.content.steamchina.com", CdnProvider::AlibabaCloud),
+            ("xz.pphimalayanrt.com", CdnProvider::AlibabaCloud),
+            ("lv.quenlujq.cn", CdnProvider::AlibabaCloud),
+            (
+                "alibaba.cdn.steampipe.steamcontent.com",
+                CdnProvider::AlibabaCloud,
+            ),
+            ("fastly.cdn.steampipe.steamcontent.com", CdnProvider::Fastly),
+            ("edge.steam-dns.top.comcast.net", CdnProvider::Edgecast),
+            ("cache17-hkg1.steamcontent.com", CdnProvider::Valve),
+        ];
+        for (host, expected) in cases {
+            assert_eq!(provider_from_hostname(host), expected, "{host}");
+        }
     }
 }

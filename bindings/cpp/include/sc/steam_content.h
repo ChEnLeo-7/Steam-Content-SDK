@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 37,
+  SC_ABI_MINOR = 40,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -1037,6 +1037,8 @@ typedef struct sc_stream_buffer_snapshot {
   uint64_t prefetch_bytes;
   uint64_t generation;
   uint64_t cached_bytes;
+  /* Bytes resident without a gap from position. Appended in ABI minor 40. */
+  uint64_t contiguous_cached_bytes;
 } sc_stream_buffer_snapshot;
 
 typedef struct sc_stream_telemetry {
@@ -1044,7 +1046,52 @@ typedef struct sc_stream_telemetry {
   uint64_t fetch_started, fetch_completed, fetch_failed, deduplicated, foreground_waits, stale_completions;
   uint64_t fetch_micros, queue_micros, lock_micros, decode_micros;
   uint64_t cache_hits, cache_misses, cache_evictions;
+  /* Foreground-only fetch accounting, appended in ABI minor 40. */
+  uint64_t foreground_fetch_started, foreground_fetch_completed, foreground_fetch_failed;
+  uint64_t foreground_fetch_micros, foreground_decode_micros;
 } sc_stream_telemetry;
+
+/* Typed read failures. Append-only: existing ordinals must never be renumbered. */
+enum {
+  SC_STREAM_FAILURE_NONE = 0,
+  SC_STREAM_FAILURE_CLOSED = 1,
+  SC_STREAM_FAILURE_CANCELLED = 2,
+  SC_STREAM_FAILURE_SESSION_GENERATION_LOST = 3,
+  SC_STREAM_FAILURE_CDN_CANDIDATES_EXHAUSTED = 4,
+  SC_STREAM_FAILURE_TRANSPORT_CONNECT = 5,
+  SC_STREAM_FAILURE_TRANSPORT_TLS = 6,
+  SC_STREAM_FAILURE_TRANSPORT_BODY = 7,
+  SC_STREAM_FAILURE_CONTENT_CORRUPTED = 8,
+  SC_STREAM_FAILURE_INVALID_RANGE = 9,
+  SC_STREAM_FAILURE_INTERNAL = 10,
+};
+
+/* Sanitized provider family derived inside the SDK from a successful candidate hostname. */
+enum {
+  SC_CDN_PROVIDER_UNKNOWN = 0,
+  SC_CDN_PROVIDER_VALVE = 1,
+  SC_CDN_PROVIDER_STEAMCHINA = 2,
+  SC_CDN_PROVIDER_HUAWEI_CLOUD = 3,
+  SC_CDN_PROVIDER_BAISHAN_CLOUD = 4,
+  SC_CDN_PROVIDER_TENCENT_CLOUD = 5,
+  SC_CDN_PROVIDER_ALIBABA_CLOUD = 6,
+  SC_CDN_PROVIDER_NETEASE_CLOUD = 7,
+  SC_CDN_PROVIDER_CHINANETCENTER = 8,
+  SC_CDN_PROVIDER_FASTLY = 9,
+  SC_CDN_PROVIDER_EDGECAST = 10,
+  SC_CDN_PROVIDER_OTHER = 11,
+  SC_CDN_PROVIDER_SINA_CLOUD = 12,
+};
+
+/* One coherent read result: all fields describe the same call. */
+typedef struct sc_stream_read_result {
+  uint32_t struct_size;
+  uint32_t failure;
+  uint64_t written;
+  uint64_t generation;
+  uint32_t cdn_provider;
+  uint32_t reserved;
+} sc_stream_read_result;
 
 /* Opens a range stream over one manifest file. Resolving and authorizing happen inside the SDK; the handle
    serves any range of that file through the same bounded chunk source and cache the download plane uses. */
@@ -1053,6 +1100,9 @@ SC_API sc_status sc_stream_open(sc_engine_handle engine, const sc_stream_request
 SC_API sc_status sc_stream_preview_create(const uint8_t* data, size_t length, sc_stream_handle* out);
 SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint8_t* data,
                                 size_t capacity, size_t* written);
+/* Versioned additive read. The legacy call above retains its exact signature and status behavior. */
+SC_API sc_status sc_stream_read_ex(sc_stream_handle stream, uint64_t position, uint8_t* data,
+                                   size_t capacity, sc_stream_read_result* out);
 /* Publishes bounded speculative work without waiting for network or decode. */
 SC_API sc_status sc_stream_update_demand(sc_stream_handle stream, const sc_stream_demand* demand);
 SC_API sc_status sc_stream_get_buffer_snapshot(sc_stream_handle stream, sc_stream_buffer_snapshot* out);

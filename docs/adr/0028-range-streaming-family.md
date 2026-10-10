@@ -104,3 +104,22 @@ in-flight deduplication, foreground waits, stale completions, timing counters, a
 counts. The fields are counters and durations only and expose no account, host, URL, token, path, or chunk
 identity. This append-only symbol raises the ABI minor to 38; layout, symbol, C-name, runtime, JNI, and Kotlin
 binding conformance are required evidence.
+
+## Clarification 2026-10-10: atomic typed reads and privacy-safe provider families
+
+A host must not parse diagnostic prose to decide whether playback may replace a stream. ABI minor 40 therefore
+adds `sc_stream_read_ex` alongside the unchanged legacy read. Its versioned result atomically binds written
+bytes, one append-only failure ordinal, the stream generation, and a CDN provider-family ordinal to the same
+read. Detailed text remains bounded human diagnostics; it is not a retry contract. Existing snapshot and
+telemetry prefixes remain accepted, while their appended tails add contiguous cached bytes from the demand
+cursor and separate foreground-fetch counts/timings.
+
+The provider family is classified inside the validated CDN candidate boundary only after a successful fetch.
+No hostname, authority, IP address, URL, path, query, token, header, certificate detail, or proxy address crosses
+the public boundary. Provider-specific aliases are matched before generic Steam suffixes and the host receives
+only a stable family ordinal suitable for localized UI such as `Huawei Cloud`, `Alibaba Cloud`, `Valve`, or
+`Fastly`. The ordinal is diagnostic display data and must never be used as an authorization identity.
+
+Speculative reads use a process-wide fixed executor with per-stream admission and fair queues instead of one OS
+thread per chunk. The existing four-job stream ceiling, foreground bypass, decoded-byte reservation, generation
+fence, and bounded close semantics remain mandatory.

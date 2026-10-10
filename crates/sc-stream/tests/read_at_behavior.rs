@@ -153,6 +153,37 @@ fn playback_demand_prefetch_is_bounded_to_a_rolling_window_and_never_fills_the_f
 }
 
 #[test]
+fn foreground_reads_have_separate_fetch_telemetry_and_atomic_generation() {
+    let (file, reader) = fixture(3, 4);
+    let stream = RangeStream::new(file, reader, 12).unwrap();
+    let mut bytes = [0_u8; 5];
+
+    let result = stream.read_at_ex(2, &mut bytes);
+
+    assert_eq!(result.written, 5);
+    assert!(result.failure.is_none());
+    assert_eq!(result.generation, 0);
+    assert_eq!(bytes, [0, 0, 1, 1, 1]);
+    let telemetry = stream.telemetry();
+    assert_eq!(telemetry.foreground_fetch_started, 2);
+    assert_eq!(telemetry.foreground_fetch_completed, 2);
+    assert_eq!(telemetry.foreground_fetch_failed, 0);
+}
+
+#[test]
+fn snapshot_reports_only_contiguous_cached_bytes_from_the_demand_cursor() {
+    let (file, reader) = fixture(4, 4);
+    let stream = RangeStream::new(file, reader, 16).unwrap();
+    let mut byte = [0_u8; 1];
+    stream.read_at(0, &mut byte).unwrap();
+    stream.read_at(8, &mut byte).unwrap();
+
+    let snapshot = stream.buffer_snapshot();
+    assert_eq!(snapshot.cached_bytes, 8);
+    assert_eq!(snapshot.contiguous_cached_bytes, 4);
+}
+
+#[test]
 fn read_at_preserves_byte_capacity_and_lru_eviction_telemetry() {
     let (file, reader) = fixture(3, 4);
     let stream = RangeStream::new(file, reader, 8).unwrap();

@@ -895,6 +895,30 @@ class PreviewStream private constructor(private var nativeHandle: Long) : Closea
         ?: throw IllegalStateException("stream is closed")
 }
 
+/** Stable append-only failure family returned by [DepotRangeStream.readAtEx]. */
+enum class StreamReadFailure(val ordinalValue: Int) {
+    NONE(0), CLOSED(1), CANCELLED(2), SESSION_GENERATION_LOST(3),
+    CDN_CANDIDATES_EXHAUSTED(4), TRANSPORT_CONNECT(5), TRANSPORT_TLS(6),
+    TRANSPORT_BODY(7), CONTENT_CORRUPTED(8), INVALID_RANGE(9), INTERNAL(10);
+
+    companion object {
+        internal fun fromOrdinal(value: Int): StreamReadFailure =
+            entries.firstOrNull { it.ordinalValue == value } ?: INTERNAL
+    }
+}
+
+/** Sanitized CDN provider family. Candidate hostnames never cross the native boundary. */
+enum class CdnProvider(val ordinalValue: Int) {
+    UNKNOWN(0), VALVE(1), STEAMCHINA(2), HUAWEI_CLOUD(3), BAISHAN_CLOUD(4),
+    TENCENT_CLOUD(5), ALIBABA_CLOUD(6), NETEASE_CLOUD(7), CHINANETCENTER(8),
+    FASTLY(9), EDGECAST(10), OTHER(11), SINA_CLOUD(12);
+
+    companion object {
+        internal fun fromOrdinal(value: Int): CdnProvider =
+            entries.firstOrNull { it.ordinalValue == value } ?: UNKNOWN
+    }
+}
+
 /**
  * A depot-backed range stream over one manifest file (ADR 0028).
  *
@@ -910,6 +934,7 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         val generation: Long,
         val cachedBytes: Long,
         val cancelled: Boolean,
+        val contiguousCachedBytes: Long = 0,
     )
 
     data class Telemetry(
@@ -917,6 +942,16 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         val deduplicated: Long, val foregroundWaits: Long, val staleCompletions: Long,
         val fetchMicros: Long, val queueMicros: Long, val lockMicros: Long, val decodeMicros: Long,
         val cacheHits: Long, val cacheMisses: Long, val cacheEvictions: Long,
+        val foregroundFetchStarted: Long = 0, val foregroundFetchCompleted: Long = 0,
+        val foregroundFetchFailed: Long = 0, val foregroundFetchMicros: Long = 0,
+        val foregroundDecodeMicros: Long = 0,
+    )
+
+    data class ReadResult(
+        val written: Int,
+        val failure: StreamReadFailure,
+        val generation: Long,
+        val cdnProvider: CdnProvider,
     )
 
     /** Reads into [destination] and returns the bytes written; zero means EOF. */
@@ -933,6 +968,28 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
             "offset and length must describe a valid destination range"
         }
         return NativeBindings.streamRead(requireOpen(), position, destination, offset, length)
+    }
+
+    /** Atomically returns bytes written, typed failure, seek generation, and sanitized CDN provider. */
+    @Synchronized
+    @JvmOverloads
+    fun readAtEx(
+        position: Long,
+        destination: ByteArray,
+        offset: Int = 0,
+        length: Int = destination.size - offset,
+    ): ReadResult {
+        require(position >= 0) { "position must not be negative" }
+        require(offset >= 0 && length >= 0 && offset <= destination.size - length) {
+            "offset and length must describe a valid destination range"
+        }
+        val values = NativeBindings.streamReadEx(requireOpen(), position, destination, offset, length)
+        return ReadResult(
+            written = values[0].toInt(),
+            failure = StreamReadFailure.fromOrdinal(values[1].toInt()),
+            generation = values[2],
+            cdnProvider = CdnProvider.fromOrdinal(values[3].toInt()),
+        )
     }
 
     /**
@@ -972,12 +1029,16 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
             generation = values[4],
             cachedBytes = values[5],
             cancelled = values[6] != 0L,
+            contiguousCachedBytes = values[7],
         )
     }
 
     fun telemetry(): Telemetry {
         val v = NativeBindings.streamTelemetry(requireOpen())
-        return Telemetry(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12])
+        return Telemetry(
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
+            v[13], v[14], v[15], v[16], v[17],
+        )
     }
 
     /** Cancels only current prefetch demand; later reads and demand updates remain valid. */
@@ -2198,6 +2259,7 @@ internal object NativeBindings {
         retryLimit: Int,
     ): Long
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
+    @JvmSynthetic external fun streamReadEx(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): LongArray
     @JvmSynthetic external fun streamUpdateDemand(
         handle: Long,
         position: Long,
