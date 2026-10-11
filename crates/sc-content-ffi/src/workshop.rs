@@ -754,11 +754,13 @@ pub mod workshop_item_field {
     pub const FAVOURITED: u32 = 16;
     /// The item's view count, readable on a page row as well as on a details result (ADR 0033).
     pub const VIEWS: u32 = 17;
+    /// The item's own published-content manifest identity, available only on a details result.
+    pub const CONTENT_MANIFEST: u32 = 18;
 }
 
 /// Every field ordinal this release defines, for the module's own contiguity test.
 #[cfg(test)]
-const ITEM_FIELD_ORDINALS: [u32; 17] = [
+const ITEM_FIELD_ORDINALS: [u32; 18] = [
     workshop_item_field::ITEM,
     workshop_item_field::APP,
     workshop_item_field::CONTENT_TYPE,
@@ -776,6 +778,7 @@ const ITEM_FIELD_ORDINALS: [u32; 17] = [
     workshop_item_field::SUBSCRIBED,
     workshop_item_field::FAVOURITED,
     workshop_item_field::VIEWS,
+    workshop_item_field::CONTENT_MANIFEST,
 ];
 
 /// One comment's fields, in the order [`WorkshopComment`] declares them and ADR 0029 fixes them.
@@ -950,14 +953,15 @@ mod tests {
     }
 
     /// The `details` field ordinals are published before the first read uses them, so they are data rather
-    /// than a later decision: seventeen rows, one-based and contiguous, with `VIEWS` the one row past
-    /// `UPDATED_AT` a page item can also answer.
+    /// than a later decision: eighteen rows, one-based and contiguous, with the details-only content manifest
+    /// appended after `VIEWS` so every earlier ordinal keeps its meaning.
     #[test]
     fn the_item_field_ordinals_are_the_adr_table_in_order() {
         for (index, field) in ITEM_FIELD_ORDINALS.iter().enumerate() {
             assert_eq!(*field, u32::try_from(index + 1).unwrap());
         }
         assert_eq!(workshop_item_field::VIEWS, 17);
+        assert_eq!(workshop_item_field::CONTENT_MANIFEST, 18);
         // The copy ordinals are a second, independent numbering the ADR fixes alongside this one: the item
         // table's text entries are ordinals 4, 11, and 6, while the copy ordinal is 1, 2, or 3.
         assert_eq!(workshop_item_field::TITLE, 4);
@@ -2013,6 +2017,13 @@ fn field_of(
             let mut reading = FieldReading::new();
             reading.set(&detail.interaction.favorited, response_source, |value| {
                 Some(u64::from(*value))
+            });
+            Ok(reading.into_value())
+        }
+        workshop_item_field::CONTENT_MANIFEST => {
+            let mut reading = FieldReading::new();
+            reading.set(&detail.content_manifest, response_source, |manifest| {
+                Some(manifest.get())
             });
             Ok(reading.into_value())
         }
@@ -4444,6 +4455,31 @@ mod read_tests {
             unsafe { sc_workshop_result_release(result) },
             ScStatus::InvalidHandle
         );
+    }
+
+    /// The item's own published-content identity is exposed on the resolved item that carried it. A missing
+    /// identity keeps the core field's unavailable state rather than becoming zero, and no caller input is
+    /// involved in either reading.
+    #[test]
+    fn an_item_content_manifest_maps_to_the_appended_field_and_missing_stays_unavailable() {
+        let mut stated = detail();
+        stated.content_manifest = Field::Value {
+            value: ManifestId::new(18_000_000_000_000_000_001),
+            source: sc_content::DataSource::UnifiedMessages,
+        };
+        let result = register_result_for_test(stated, workshop_source::SYNTHETIC);
+        let value = read(result, workshop_item_field::CONTENT_MANIFEST);
+        assert_eq!(value.state, workshop_field::VALUE);
+        assert_eq!(value.source, workshop_source::UNIFIED_MESSAGES);
+        assert_eq!(value.value, 18_000_000_000_000_000_001);
+        assert_eq!(unsafe { sc_workshop_result_release(result) }, ScStatus::Ok);
+
+        let missing = register_result_for_test(detail(), workshop_source::SYNTHETIC);
+        let value = read(missing, workshop_item_field::CONTENT_MANIFEST);
+        assert_eq!(value.state, workshop_field::UNKNOWN);
+        assert_eq!(value.source, workshop_source::WEB_API);
+        assert_eq!(value.value, 0);
+        assert_eq!(unsafe { sc_workshop_result_release(missing) }, ScStatus::Ok);
     }
 
     /// A field ordinal this release does not define is a caller error, in both the field read and the text

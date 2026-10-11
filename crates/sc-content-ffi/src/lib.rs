@@ -82,7 +82,8 @@ const ABI_MAJOR: u16 = 0;
 // the App-scoped form of that multi-ID call without changing the unscoped call. 36 appends the optional CDN
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
 // 40 adds sc_stream_read_ex and append-only foreground/buffer telemetry (ADR 0028).
-const ABI_MINOR: u16 = 40;
+// 41 appends the Workshop item's SDK-produced content-manifest field ordinal (ADR 0029).
+const ABI_MINOR: u16 = 41;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.

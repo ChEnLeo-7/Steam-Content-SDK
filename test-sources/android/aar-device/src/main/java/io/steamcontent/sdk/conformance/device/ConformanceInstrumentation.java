@@ -614,7 +614,7 @@ public final class ConformanceInstrumentation extends Instrumentation {
                     int fields = 0;
                     for (
                         int ordinal = WorkshopItemField.ITEM;
-                        ordinal <= WorkshopItemField.FAVOURITED;
+                        ordinal <= WorkshopItemField.CONTENT_MANIFEST;
                         ordinal++
                     ) {
                         item.field(ordinal);

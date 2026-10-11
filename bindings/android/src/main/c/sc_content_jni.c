@@ -5,6 +5,11 @@
 
 #include "sc/steam_content.h"
 
+/* Keep the additive Kotlin/JNI field vocabulary mechanically tied to the public C ordinal. The generic field
+   bridge below carries the SDK-produced uint64 value without narrowing it through a signed native type. */
+_Static_assert(SC_WORKSHOP_ITEM_CONTENT_MANIFEST == 18,
+               "Workshop content-manifest ordinal must remain append-only");
+
 static void throw_exception(JNIEnv* env, const char* class_name, const char* message) {
   jclass exception_class = (*env)->FindClass(env, class_name);
   if (exception_class != NULL) {

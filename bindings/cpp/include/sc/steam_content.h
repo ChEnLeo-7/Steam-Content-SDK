@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 40,
+  SC_ABI_MINOR = 41,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -500,11 +500,15 @@ enum {
   /* The item's view count (ADR 0033), the one row past SC_WORKSHOP_ITEM_UPDATED_AT that a page item can also
      answer. */
   SC_WORKSHOP_ITEM_VIEWS = 17,
+  /* The item's own published-content manifest identity. Detail-only: it is produced by the details response,
+     never supplied by the caller. */
+  SC_WORKSHOP_ITEM_CONTENT_MANIFEST = 18,
 };
 
 /* One resolved item's summary rows, which are also a page item's field space: `sc_workshop_page_field_read`
-   reads SC_WORKSHOP_ITEM_ITEM through SC_WORKSHOP_ITEM_UPDATED_AT on a page item, and the same four-state
-   SC_WORKSHOP_FIELD_* mapping. The detail-only rows (11 through 16) have no meaning for a summary. */
+   reads the summary-backed SC_WORKSHOP_ITEM_* values, including VIEWS, with the same four-state
+   SC_WORKSHOP_FIELD_* mapping. DESCRIPTION, CREATED_AT, VISIBILITY, SUBSCRIBED, FAVOURITED, and
+   CONTENT_MANIFEST are detail-only and have no meaning for a summary. */
 
 /* How a browse or search response is ordered, append-only. A host sends one of these in a search request. */
 enum {

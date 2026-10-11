@@ -97,12 +97,16 @@ core's own model is richer than a bare struct and the ABI must not flatten it:
   them, so the module is data rather than a later decision: `1` item, `2` app, `3` content type,
   `4` title, `5` author, `6` preview URL, `7` tag count, `8` subscriptions, `9` favourites,
   `10` updated at, `11` description, `12` created at, `13` file size, `14` visibility,
-  `15` subscribed, `16` favourited. `TITLE`, `DESCRIPTION`, and `PREVIEW_URL` are the ordinals that also
-  support text copy, in the same numbering.
+  `15` subscribed, `16` favourited. Later additive rows keep all of those meanings: `17` views (ADR 0033)
+  and `18` content manifest, the item's own `WorkshopDetail::content_manifest` identity. The latter is
+  detail-only, SDK-produced from the resolved details response, and never caller-supplied. A missing manifest
+  keeps the field's unavailable state rather than becoming zero. `TITLE`, `DESCRIPTION`, and `PREVIEW_URL`
+  are the ordinals that also support text copy, in the same numbering.
   A page item is a `WorkshopSummary`, so the rows `1` through `10` are also the **page summary field**
   space: `sc_workshop_page_field_read` and `sc_workshop_page_text_copy` reuse those numbers rather than
-  opening a parallel numbering, and the detail-only rows `11` through `16` have no meaning for a page item
-  and are refused as a caller error. The page copy ordinals are `TITLE` and `PREVIEW_URL`; `DESCRIPTION` is
+  opening a parallel numbering. The detail-only rows (`11`, `12`, `14` through `16`, and appended `18`) have
+  no meaning for a page item and are refused as a caller error. The page copy ordinals are `TITLE` and
+  `PREVIEW_URL`; `DESCRIPTION` is
   one of the detail-only rows.
   The fields are read through an **accessor**, not through one wide struct:
   `sc_workshop_details(engine, item_id, out_result)` resolves the item once and returns a result handle;

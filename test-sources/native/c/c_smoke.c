@@ -1,5 +1,10 @@
 #include "sc/steam_content.h"
 
+_Static_assert(SC_WORKSHOP_ITEM_FAVOURITED == 16, "old Workshop ordinals must not move");
+_Static_assert(SC_WORKSHOP_ITEM_VIEWS == 17, "old Workshop ordinals must not move");
+_Static_assert(SC_WORKSHOP_ITEM_CONTENT_MANIFEST == 18,
+               "the content-manifest identity must use the appended ordinal");
+
 int main(void) {
   sc_version version = {0};
   if (sc_abi_version(&version) != SC_STATUS_OK || version.major != 0) return 1;

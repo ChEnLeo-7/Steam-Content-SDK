@@ -1856,6 +1856,9 @@ object WorkshopItemField {
 
     /** The item's view count (ADR 0033), readable on a page row as well as on a result. */
     const val VIEWS: Int = 17
+
+    /** The item's own published-content manifest identity, available only on a [WorkshopResult]. */
+    const val CONTENT_MANIFEST: Int = 18
 }
 
 /** The text-copy ordinals, a second numbering the ADR fixes alongside [WorkshopItemField]. */

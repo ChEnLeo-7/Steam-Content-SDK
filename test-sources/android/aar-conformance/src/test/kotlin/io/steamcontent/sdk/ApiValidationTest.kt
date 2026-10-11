@@ -119,6 +119,8 @@ class ApiValidationTest {
         assertEquals(16, WorkshopItemField.FAVOURITED)
         // The one row past FAVOURITED a page row can also answer (ADR 0033).
         assertEquals(17, WorkshopItemField.VIEWS)
+        // Detail-only and appended, so every earlier stored ordinal keeps its meaning.
+        assertEquals(18, WorkshopItemField.CONTENT_MANIFEST)
         assertEquals(4, WorkshopItemField.TITLE)
         assertEquals(1, WorkshopTextField.TITLE)
         assertEquals(11, WorkshopItemField.DESCRIPTION)
