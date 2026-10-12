@@ -4434,6 +4434,9 @@ fn describe_cdn_error(error: &sc_cdn::CdnError) -> (&'static str, Option<u16>, O
         CdnError::HttpStatus {
             status, failure, ..
         } => ("http_status", Some(*status), Some(format!("{failure:?}"))),
+        CdnError::RedirectRefused { failure, .. } => {
+            ("redirect_refused", None, Some(format!("{failure:?}")))
+        }
         CdnError::Transport { failure, .. } => match error.transport_stage_word() {
             // The host client placed the failure at a named network layer - name resolution, the
             // connection, or the TLS handshake - so the redacted word says which one instead of the

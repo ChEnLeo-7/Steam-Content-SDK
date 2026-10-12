@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 sc-cdn = { path = "../../../../crates/sc-cdn" }
 sc-transport = { path = "../../../../crates/sc-transport" }
+sc-types = { path = "../../../../crates/sc-types" }
 
 [workspace]
 resolver = "2"

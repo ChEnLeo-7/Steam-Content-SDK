@@ -65,6 +65,19 @@ test('HTTP fault harness serves every deterministic case', { timeout: 5_000 }, a
   assert.equal(success.body, BODIES.success);
   assert.equal(Number(success.headers['content-length']), Buffer.byteLength(BODIES.success));
 
+  for (const [path, location] of [
+    ['/redirect-to-success', 'https://redirect.test/success'],
+    ['/relative-redirect', '../success'],
+    ['/redirect-loop-a', '/redirect-loop-b'],
+    ['/redirect-loop-b', '/redirect-loop-a'],
+    ['/redirect-http-downgrade', 'http://redirect.test/success'],
+    ['/redirect-unbound-host', 'https://unbound.test/success'],
+  ]) {
+    const redirect = await request(origin, path);
+    assert.equal(redirect.statusCode, 302);
+    assert.equal(redirect.headers.location, location);
+  }
+
   const delayedHeaders = await request(origin, '/delayed-headers');
   assert.equal(delayedHeaders.body, BODIES.delayedHeaders);
   assert.ok(

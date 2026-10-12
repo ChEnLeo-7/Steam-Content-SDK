@@ -25,9 +25,12 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Maximum bytes accepted for one host-supplied proxy authorization value.
 pub const MAX_PROXY_AUTHORIZATION_BYTES: usize = 16 * 1024;
+/// Maximum redirect responses one manifest or chunk request may follow.
+pub const MAX_CDN_REDIRECTS: usize = 3;
 
 /// An owned secret whose formatting implementations never expose its value.
 #[derive(Clone, Eq, PartialEq)]
@@ -1262,16 +1265,26 @@ impl<H, T, A> CdnClient<H, T, A> {
                         provider_from_hostname(self.candidates[index].candidate.host());
                     return Ok(bytes);
                 }
-                Err(CdnError::Unauthorized { status, .. }) if !refreshed[index] => {
-                    refreshed[index] = true;
+                Err(CdnError::Unauthorized { status, candidate }) => {
+                    let refresh_index = self
+                        .candidates
+                        .iter()
+                        .position(|state| state.candidate.id == candidate)
+                        .unwrap_or(index);
+                    if refreshed[refresh_index] {
+                        self.record_candidate_failure(refresh_index, &mut attempted)?;
+                        last_failure = Some(CdnError::Unauthorized { status, candidate });
+                        continue;
+                    }
+                    refreshed[refresh_index] = true;
                     self.telemetry.authorization_refreshes =
                         checked_add(self.telemetry.authorization_refreshes, 1)?;
-                    let candidate_id = self.candidates[index].candidate.id.clone();
+                    let candidate_id = self.candidates[refresh_index].candidate.id.clone();
                     match self.refresher.refresh(&self.access, &candidate_id)? {
                         Some(authorization) => {
                             self.access
                                 .replace_authorization(&candidate_id, authorization)?;
-                            attempted[index] = false;
+                            attempted[refresh_index] = false;
                         }
                         // A rejection with no replacement authorization is still a candidate failure -
                         // `Unauthorized` declares itself a failover class - so the remaining candidates are
@@ -1279,7 +1292,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                         // on the first node that refuses. A client built with `NoAuthorizationRefresh`, which
                         // is what the operational resolution uses, is exactly this case.
                         None => {
-                            self.record_candidate_failure(index, &mut attempted)?;
+                            self.record_candidate_failure(refresh_index, &mut attempted)?;
                             last_failure = Some(CdnError::Unauthorized {
                                 status,
                                 candidate: candidate_id,
@@ -1498,40 +1511,168 @@ impl<H, T, A> CdnClient<H, T, A> {
     where
         H: HttpClient,
     {
-        let result = self.http.get(request);
-        let response = result.map_err(|error| self.map_http_error(index, error))?;
-        let status = response.status();
-        if status == 401 || status == 403 {
-            return Err(CdnError::Unauthorized {
-                status,
-                candidate: self.candidates[index].candidate.id.clone(),
-            });
-        }
-        if !(200..=299).contains(&status) {
-            let failure =
-                RetryFailure::from_status(status).unwrap_or(RetryFailure::InvalidResponse);
-            return Err(CdnError::HttpStatus {
-                candidate: self.candidates[index].candidate.id.clone(),
-                status,
-                failure,
-            });
-        }
-        if let Some(range) = request.range {
-            // Some CDN nodes ignore a whole-object range and return the complete chunk as 200. It is safe
-            // only because collection below still requires the exact expected chunk size. A 206 remains
-            // strict: its Content-Range must describe precisely the requested interval.
-            if status != 200 && (status != 206 || !valid_content_range(response.headers(), range)) {
-                return Err(CdnError::InvalidRangeResponse {
-                    candidate: self.candidates[index].candidate.id.clone(),
+        let mut current_index = index;
+        let mut current_request = request.clone();
+        let operation_started = Instant::now();
+        let operation_total = request.deadlines.total;
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(current_request.url.clone());
+        let mut redirects = 0_usize;
+        loop {
+            if redirects > 0 {
+                let Some(remaining) = operation_total.checked_sub(operation_started.elapsed())
+                else {
+                    return Err(
+                        self.map_http_error(current_index, HttpError::TotalDeadlineExceeded)
+                    );
+                };
+                if remaining.is_zero() {
+                    return Err(
+                        self.map_http_error(current_index, HttpError::TotalDeadlineExceeded)
+                    );
+                }
+                current_request.deadlines.connect =
+                    current_request.deadlines.connect.min(remaining);
+                current_request.deadlines.headers =
+                    current_request.deadlines.headers.min(remaining);
+                current_request.deadlines.first_byte =
+                    current_request.deadlines.first_byte.min(remaining);
+                current_request.deadlines.no_progress =
+                    current_request.deadlines.no_progress.min(remaining);
+                current_request.deadlines.total = remaining;
+            }
+            if current_request
+                .cancellation
+                .as_ref()
+                .is_some_and(HttpCancellation::is_cancelled)
+            {
+                return Err(self.map_http_error(current_index, HttpError::Cancelled));
+            }
+            let result = self.http.get(&current_request);
+            let response = result.map_err(|error| self.map_http_error(current_index, error))?;
+            let status = response.status();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if redirects >= MAX_CDN_REDIRECTS {
+                    return Err(self.redirect_refused(current_index, RedirectFailure::Limit));
+                }
+                let location = redirect_location(response.headers()).ok_or_else(|| {
+                    self.redirect_refused(current_index, RedirectFailure::InvalidLocation)
+                })?;
+                let current = ParsedRedirectUrl::parse(&current_request.url).ok_or_else(|| {
+                    self.redirect_refused(current_index, RedirectFailure::InvalidLocation)
+                })?;
+                let target = current.resolve(location).ok_or_else(|| {
+                    self.redirect_refused(current_index, RedirectFailure::InvalidLocation)
+                })?;
+                let target_index = self
+                    .redirect_candidate(current_index, &current, &target)
+                    .ok_or_else(|| {
+                        self.redirect_refused(current_index, RedirectFailure::UnboundCandidate)
+                    })?;
+                let target_url = target.render();
+                if !visited.insert(target_url.clone()) {
+                    return Err(self.redirect_refused(current_index, RedirectFailure::Loop));
+                }
+                current_request = self.redirect_request(&current_request, target_index, target_url);
+                current_index = target_index;
+                redirects += 1;
+                continue;
+            }
+            if status == 401 || status == 403 {
+                return Err(CdnError::Unauthorized {
+                    status,
+                    candidate: self.candidates[current_index].candidate.id.clone(),
                 });
             }
-        }
-        collect_response(response, expected, self.config.body_limits).map_err(|error| {
-            CdnError::InvalidResponse {
-                candidate: self.candidates[index].candidate.id.clone(),
-                error,
+            if !(200..=299).contains(&status) {
+                let failure =
+                    RetryFailure::from_status(status).unwrap_or(RetryFailure::InvalidResponse);
+                return Err(CdnError::HttpStatus {
+                    candidate: self.candidates[current_index].candidate.id.clone(),
+                    status,
+                    failure,
+                });
             }
+            if let Some(range) = current_request.range {
+                // Some CDN nodes ignore a whole-object range and return the complete chunk as 200. It is safe
+                // only because collection below still requires the exact expected chunk size. A 206 remains
+                // strict: its Content-Range must describe precisely the requested interval.
+                if status != 200
+                    && (status != 206 || !valid_content_range(response.headers(), range))
+                {
+                    return Err(CdnError::InvalidRangeResponse {
+                        candidate: self.candidates[current_index].candidate.id.clone(),
+                    });
+                }
+            }
+            return collect_response(response, expected, self.config.body_limits).map_err(
+                |error| CdnError::InvalidResponse {
+                    candidate: self.candidates[current_index].candidate.id.clone(),
+                    error,
+                },
+            );
+        }
+    }
+
+    fn redirect_candidate(
+        &self,
+        current_index: usize,
+        current: &ParsedRedirectUrl,
+        target: &ParsedRedirectUrl,
+    ) -> Option<usize> {
+        if current.host == target.host {
+            return Some(current_index);
+        }
+        // A cross-authority Location is usable only when discovery already approved that exact HTTPS host and
+        // bound an authorization record to its candidate. Never reinterpret the source candidate's token as
+        // authority for a host learned from an HTTP response.
+        self.candidates.iter().position(|state| {
+            state.candidate.scheme == CandidateScheme::Https
+                && state.candidate.host == target.host
+                && self.access.authorization_for(&state.candidate.id).is_some()
         })
+    }
+
+    fn redirect_request(
+        &self,
+        previous: &HttpRequest,
+        target_index: usize,
+        target_url: String,
+    ) -> HttpRequest {
+        let mut next = previous.clone();
+        next.url = target_url;
+        next.authorization = self
+            .access
+            .authorization_for(&self.candidates[target_index].candidate.id)
+            .and_then(|authorization| authorization.authorization().cloned());
+        match self.config.auth_placement {
+            AuthPlacement::Header => {}
+            AuthPlacement::Query => {
+                if let Some(token) = next.authorization.take() {
+                    append_query_fragment(&mut next.url, query_fragment(token.expose()));
+                }
+            }
+            AuthPlacement::QueryToken | AuthPlacement::HeaderAndQueryToken => {
+                if let Some(token) = next.authorization.as_ref().map(|secret| secret.expose()) {
+                    append_query_pair(
+                        &mut next.url,
+                        "t",
+                        &encode_query_value(query_fragment(token)),
+                    );
+                }
+                if matches!(self.config.auth_placement, AuthPlacement::QueryToken) {
+                    next.authorization = None;
+                }
+            }
+        }
+        next
+    }
+
+    fn redirect_refused(&self, index: usize, failure: RedirectFailure) -> CdnError {
+        CdnError::RedirectRefused {
+            candidate: self.candidates[index].candidate.id.clone(),
+            failure,
+        }
     }
 
     fn begin_request(&mut self, index: usize) -> Result<(), CdnError> {
@@ -1638,6 +1779,136 @@ impl<H, T, A> CdnClient<H, T, A> {
 
 fn checked_add(left: u64, right: u64) -> Result<u64, CdnError> {
     left.checked_add(right).ok_or(CdnError::ArithmeticOverflow)
+}
+
+fn append_query_fragment(url: &mut String, fragment: &str) {
+    url.push(if url.contains('?') { '&' } else { '?' });
+    url.push_str(fragment);
+}
+
+fn append_query_pair(url: &mut String, name: &str, value: &str) {
+    url.push(if url.contains('?') { '&' } else { '?' });
+    url.push_str(name);
+    url.push('=');
+    url.push_str(value);
+}
+
+fn redirect_location(headers: &[sc_transport::Header]) -> Option<&str> {
+    let mut locations = headers
+        .iter()
+        .filter(|header| header.name().eq_ignore_ascii_case("location"));
+    let location = locations.next()?.value();
+    if locations.next().is_some() || location.is_empty() {
+        return None;
+    }
+    Some(location)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ParsedRedirectUrl {
+    host: String,
+    path_and_query: String,
+}
+
+impl ParsedRedirectUrl {
+    fn parse(url: &str) -> Option<Self> {
+        let remainder = url.strip_prefix("https://")?;
+        let slash = remainder.find('/')?;
+        let authority = &remainder[..slash];
+        // Redirects deliberately accept no explicit port, userinfo, IP literal, private pseudo-domain, or
+        // alternative spelling. Operational candidates are validated DNS hosts without ports, and keeping the
+        // exact same authority model prevents a Location from creating a new transport identity beside them.
+        if !valid_host(authority) {
+            return None;
+        }
+        let path_and_query = &remainder[slash..];
+        if !valid_redirect_path(path_and_query) {
+            return None;
+        }
+        Some(Self {
+            host: authority.to_ascii_lowercase(),
+            path_and_query: path_and_query.to_owned(),
+        })
+    }
+
+    fn resolve(&self, location: &str) -> Option<Self> {
+        if location.starts_with("https://") {
+            return Self::parse(location);
+        }
+        // Any other URI scheme and a scheme-relative authority are refused. A relative Location can change
+        // only the path/query on the already authorized HTTPS candidate.
+        if location.contains("://") || location.starts_with("//") {
+            return None;
+        }
+        if !valid_redirect_path(location) {
+            return None;
+        }
+        let path_and_query = if location.starts_with('/') {
+            normalize_redirect_path(location)?
+        } else if location.starts_with('?') {
+            let path = self.path_and_query.split('?').next()?;
+            format!("{path}{location}")
+        } else {
+            let current_path = self.path_and_query.split('?').next()?;
+            let directory = current_path.rsplit_once('/').map_or("/", |(directory, _)| {
+                if directory.is_empty() {
+                    "/"
+                } else {
+                    directory
+                }
+            });
+            let joined = if directory == "/" {
+                format!("/{location}")
+            } else {
+                format!("{directory}/{location}")
+            };
+            normalize_redirect_path(&joined)?
+        };
+        Some(Self {
+            host: self.host.clone(),
+            path_and_query,
+        })
+    }
+
+    fn render(&self) -> String {
+        format!("https://{}{}", self.host, self.path_and_query)
+    }
+}
+
+fn valid_redirect_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.is_ascii()
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ' || matches!(byte, b'#' | b'\\'))
+}
+
+fn normalize_redirect_path(value: &str) -> Option<String> {
+    let (path, query) = value
+        .split_once('?')
+        .map_or((value, None), |(path, query)| (path, Some(query)));
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut normalized = format!("/{}", segments.join("/"));
+    if path.ends_with('/') && normalized != "/" {
+        normalized.push('/');
+    }
+    if let Some(query) = query {
+        normalized.push('?');
+        normalized.push_str(query);
+    }
+    Some(normalized)
 }
 
 fn build_url(
@@ -1800,6 +2071,19 @@ fn valid_content_range(headers: &[sc_transport::Header], expected: ByteRange) ->
     start == expected.start && end == expected.end && total > end
 }
 
+/// Fixed, redacted reason a redirect was not followed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedirectFailure {
+    /// The Location was missing, ambiguous, malformed, non-HTTPS, or named an invalid host.
+    InvalidLocation,
+    /// The Location named a different host not present in the approved candidate set.
+    UnboundCandidate,
+    /// The Location repeated a URL already visited by this fetch.
+    Loop,
+    /// The operation reached its fixed redirect ceiling.
+    Limit,
+}
+
 /// Sanitized CDN failures. Variants contain only typed values and candidate identifiers.
 #[derive(Debug, Eq, PartialEq)]
 pub enum CdnError {
@@ -1819,6 +2103,11 @@ pub enum CdnError {
     Malformed {
         candidate: String,
         reason: &'static str,
+    },
+    /// A redirect violated the bounded, HTTPS, host-bound policy.
+    RedirectRefused {
+        candidate: String,
+        failure: RedirectFailure,
     },
     /// A non-success status was returned.
     HttpStatus {
@@ -1869,9 +2158,7 @@ impl CdnError {
             // the first node whose socket or handshake failed end the whole fetch before any other
             // candidate - or the same record's other scheme - was tried.
             Self::Transport { .. } => Some(RetryClass::FailoverCandidate),
-            Self::HttpStatus {
-                status, failure, ..
-            } if (300..=399).contains(status) => Some(RetryClass::FailoverCandidate),
+            Self::RedirectRefused { .. } => Some(RetryClass::FailoverCandidate),
             Self::HttpStatus { failure, .. } => Some(failure.class()),
             Self::Proxy { .. } => Some(RetryClass::FailoverCandidate),
             Self::Malformed { .. } => Some(RetryClass::FailoverCandidate),
@@ -2007,6 +2294,10 @@ impl fmt::Display for CdnError {
                     "CDN candidate {candidate} rejected authorization"
                 )
             }
+            Self::RedirectRefused { candidate, failure } => write!(
+                formatter,
+                "CDN candidate {candidate} redirect was refused: {failure:?}"
+            ),
             Self::HttpStatus {
                 candidate, status, ..
             } => write!(
@@ -2140,6 +2431,43 @@ mod tests {
             )
             .map_err(|_| HttpError::Other)
         }
+    }
+
+    #[derive(Debug)]
+    struct RedirectClient {
+        responses: VecDeque<(u16, Vec<Header>, Vec<u8>)>,
+        requests: Vec<HttpRequest>,
+    }
+
+    impl RedirectClient {
+        fn new(responses: impl IntoIterator<Item = (u16, Vec<Header>, Vec<u8>)>) -> Self {
+            Self {
+                responses: responses.into_iter().collect(),
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    impl HttpClient for RedirectClient {
+        type Body = InMemoryByteSource;
+
+        fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
+            self.requests.push(request.clone());
+            let (status, headers, body) = self.responses.pop_front().expect("redirect response");
+            let length = u64::try_from(body.len()).unwrap();
+            Response::new(
+                status,
+                headers,
+                InMemoryByteSource::new(vec![body]),
+                Some(length),
+                request.body_limits,
+            )
+            .map_err(|_| HttpError::Other)
+        }
+    }
+
+    fn location(value: &str) -> Header {
+        Header::new("Location", value).unwrap()
     }
 
     #[derive(Debug, Default)]
@@ -2391,6 +2719,178 @@ mod tests {
             format!("https://cdn.example/cache/root/depot/20/chunk/{id}")
         );
         assert!(!client.http.requests[0].url.contains("AB"));
+    }
+
+    #[test]
+    fn an_https_redirect_to_the_same_candidate_fetches_the_chunk() {
+        let http = RedirectClient::new([
+            (
+                302,
+                vec![location("https://cdn.example/redirected/chunk")],
+                Vec::new(),
+            ),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(client.http.requests.len(), 2);
+        assert_eq!(
+            client.http.requests[1].url,
+            "https://cdn.example/redirected/chunk"
+        );
+        assert_eq!(
+            client.http.requests[1]
+                .authorization
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "initial-token"
+        );
+    }
+
+    #[test]
+    fn a_relative_redirect_stays_on_the_authorized_candidate() {
+        let http = RedirectClient::new([
+            (302, vec![location("../redirected/chunk")], Vec::new()),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(
+            client.http.requests[1].url,
+            "https://cdn.example/cache/root/depot/20/redirected/chunk"
+        );
+    }
+
+    #[test]
+    fn redirect_loops_are_bounded_and_redacted() {
+        let secret = "redirect-secret-must-not-leak";
+        let first = format!("https://cdn.example/loop-a?{secret}");
+        let second = format!("https://cdn.example/loop-b?{secret}");
+        let http = RedirectClient::new([
+            (302, vec![location(&first)], Vec::new()),
+            (302, vec![location(&second)], Vec::new()),
+            (302, vec![location(&first)], Vec::new()),
+        ]);
+        let mut material = access(vec![candidate("edge", "cdn.example", 0)]);
+        material.candidate_authorizations[0] =
+            CandidateAuthorization::new("edge", Some(Secret::new(secret).unwrap()), Some(1_000))
+                .unwrap();
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+
+        let error = client
+            .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+            .unwrap_err();
+        assert!(matches!(error, CdnError::RedirectRefused { .. }));
+        assert_eq!(client.http.requests.len(), 3);
+        assert!(!error.to_string().contains(secret));
+        assert!(!format!("{error:?}").contains(secret));
+    }
+
+    #[test]
+    fn an_http_downgrade_redirect_is_refused_without_a_second_request() {
+        let http = RedirectClient::new([(
+            302,
+            vec![location("http://cdn.example/redirected/chunk")],
+            Vec::new(),
+        )]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            client.fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2),
+            Err(CdnError::RedirectRefused { .. })
+        ));
+        assert_eq!(client.http.requests.len(), 1);
+    }
+
+    #[test]
+    fn a_cross_host_redirect_requires_an_authorized_candidate_and_uses_its_auth() {
+        let http = RedirectClient::new([(
+            302,
+            vec![location("https://unbound.example/redirected/chunk")],
+            Vec::new(),
+        )]);
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate("edge", "cdn.example", 0)]),
+            config(8),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2),
+            Err(CdnError::RedirectRefused { .. })
+        ));
+        assert_eq!(client.http.requests.len(), 1);
+
+        let first = candidate("edge", "cdn.example", 0);
+        let second = candidate("bound", "bound.example", 1);
+        let mut material = access(vec![first, second]);
+        material.candidate_authorizations[1] = CandidateAuthorization::new(
+            "bound",
+            Some(Secret::new("bound-token").unwrap()),
+            Some(1_000),
+        )
+        .unwrap();
+        let http = RedirectClient::new([
+            (
+                302,
+                vec![location("https://bound.example/redirected/chunk")],
+                Vec::new(),
+            ),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(
+            client.http.requests[1]
+                .authorization
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "bound-token"
+        );
     }
 
     #[test]
@@ -2914,9 +3414,9 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_on_every_candidate_stays_retryable() {
-        // A 302 is the node pointing this client elsewhere, not a verdict on the content, so the run may
-        // spend its retry ceiling on it - and every candidate must still be tried inside one pass.
+    fn a_redirect_without_a_usable_location_fails_over_but_is_not_retried() {
+        // Every candidate is tried inside one pass, but a malformed redirect is deterministic and must not
+        // spend an outer retry ceiling repeating the same refused Location.
         let http = FakeClient::new([
             Ok((302, Some(0), Vec::new())),
             Ok((302, Some(0), Vec::new())),
@@ -2935,7 +3435,8 @@ mod tests {
 
         let error = client.fetch_manifest().unwrap_err();
 
-        assert!(error.is_transient(), "{error:?}");
+        assert!(!error.is_transient(), "{error:?}");
+        assert!(matches!(error, CdnError::RedirectRefused { .. }));
         assert_eq!(client.http.requests.len(), 2);
     }
 

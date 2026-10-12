@@ -536,6 +536,7 @@ version = "0.1.0"
 dependencies = [
  "sc-cdn",
  "sc-transport",
+ "sc-types",
 ]
 
 [[package]]
@@ -553,6 +554,7 @@ dependencies = [
 name = "sc-storage"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sc-types",
  "sha1",
 ]

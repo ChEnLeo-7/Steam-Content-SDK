@@ -67,6 +67,30 @@ function createFaultServer(options = {}) {
         writeText(response, 200, BODIES.success);
         break;
 
+      case '/redirect-to-success':
+        writeText(response, 302, '', { Location: 'https://redirect.test/success' });
+        break;
+
+      case '/relative-redirect':
+        writeText(response, 302, '', { Location: '../success' });
+        break;
+
+      case '/redirect-loop-a':
+        writeText(response, 302, '', { Location: '/redirect-loop-b' });
+        break;
+
+      case '/redirect-loop-b':
+        writeText(response, 302, '', { Location: '/redirect-loop-a' });
+        break;
+
+      case '/redirect-http-downgrade':
+        writeText(response, 302, '', { Location: 'http://redirect.test/success' });
+        break;
+
+      case '/redirect-unbound-host':
+        writeText(response, 302, '', { Location: 'https://unbound.test/success' });
+        break;
+
       case '/delayed-headers':
         schedule(() => writeText(response, 200, BODIES.delayedHeaders), delays.headers);
         break;

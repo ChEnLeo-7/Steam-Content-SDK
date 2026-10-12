@@ -1,4 +1,8 @@
-use sc_cdn::{HttpClient, HttpError, HttpRequest, HttpResponse, ProxyPolicy};
+use sc_cdn::{
+    AddressPolicy, AuthPlacement, CandidateAuthorization, CdnCandidate, CdnClient, CdnConfig,
+    CdnError, DepotAccess, HttpClient, HttpError, HttpRequest, HttpResponse,
+    NoAuthorizationRefresh, ProxyPolicy, Secret, TimeoutPolicy, TrustProvider,
+};
 use sc_transport::{
     BodyLimits, ByteSource, CandidateSelector, ChunkCandidate, Header, RequestDeadlines, Response,
     ResponseError, RetryClass, RetryFailure,
@@ -9,6 +13,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
+use sc_types::{AppId, ChunkId, DepotId, ManifestId};
 
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const READ_BUFFER_BYTES: usize = 1024;
@@ -24,6 +29,8 @@ const ALLOWED_REQUEST_HOSTS: &[&str] = &[
     "first-byte.test",
     "body-stall.test",
     "range.test",
+    "redirect.test",
+    "unbound.test",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +94,38 @@ struct TcpHttpClient {
 impl TcpHttpClient {
     fn new(origin: LoopbackOrigin) -> Self {
         Self { origin }
+    }
+}
+
+struct FaultRouteClient {
+    inner: TcpHttpClient,
+    initial_path: &'static str,
+    requests: usize,
+}
+
+impl FaultRouteClient {
+    fn new(origin: LoopbackOrigin, initial_path: &'static str) -> Self {
+        Self {
+            inner: TcpHttpClient::new(origin),
+            initial_path,
+            requests: 0,
+        }
+    }
+}
+
+impl HttpClient for FaultRouteClient {
+    type Body = TcpBody;
+
+    fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse<Self::Body>, HttpError> {
+        self.requests += 1;
+        let mut routed = request.clone();
+        if request.url.contains("/depot/") {
+            routed.url = format!("https://redirect.test{}", self.initial_path);
+        }
+        // The loopback fault transport proves redirect sequencing; candidate-token rebinding is asserted in
+        // sc-cdn's unit seam and secrets are never forwarded to this plain local fixture.
+        routed.authorization = None;
+        self.inner.get(&routed)
     }
 }
 
@@ -484,7 +523,105 @@ fn expect(condition: bool, message: &str) -> Result<(), String> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
 }
 
+#[derive(Debug)]
+struct FaultTrust;
+
+impl TrustProvider for FaultTrust {
+    fn profile_id(&self) -> &str {
+        "http-fault-loopback"
+    }
+}
+
+fn redirect_access() -> DepotAccess {
+    let candidate = CdnCandidate::new("redirect", "redirect.test", "", 0).unwrap();
+    DepotAccess {
+        app_id: AppId::new(10),
+        depot_id: DepotId::new(20),
+        manifest_id: ManifestId::new(30),
+        depot_key: [7; 32],
+        manifest_request_code: 40,
+        candidates: vec![candidate],
+        candidate_authorizations: vec![CandidateAuthorization::new(
+            "redirect",
+            Some(Secret::new("synthetic-loopback-token").unwrap()),
+            Some(1_000),
+        )
+        .unwrap()],
+    }
+}
+
+fn redirect_config() -> CdnConfig {
+    CdnConfig {
+        address_policy: AddressPolicy::Any,
+        body_limits: BodyLimits {
+            max_body_bytes: 4096,
+            max_chunk_bytes: 4096,
+            ..BodyLimits::default()
+        },
+        timeouts: TimeoutPolicy {
+            connect: Duration::from_millis(300),
+            headers: Duration::from_millis(500),
+            first_byte: Duration::from_millis(700),
+            no_progress: Duration::from_millis(300),
+            total_base: Duration::from_secs(1),
+            minimum_throughput_bytes_per_second: 1,
+            total_slack: Duration::from_secs(1),
+        },
+        proxy: ProxyPolicy::Direct,
+        observed_throughput_bytes_per_second: 1,
+        use_chunk_ranges: false,
+        auth_placement: AuthPlacement::Header,
+        omit_connection_close: false,
+        user_agent_override: None,
+        prefer_ipv4: false,
+        address_override: None,
+        cancellation: None,
+    }
+}
+
+fn redirect_client(origin: LoopbackOrigin, path: &'static str) -> CdnClient<FaultRouteClient, FaultTrust, NoAuthorizationRefresh> {
+    CdnClient::new(
+        FaultRouteClient::new(origin, path),
+        FaultTrust,
+        NoAuthorizationRefresh,
+        redirect_access(),
+        redirect_config(),
+    )
+    .unwrap()
+}
+
 fn run(origin: LoopbackOrigin) -> Result<(), String> {
+    let redirect_body = b"fault-harness-success\n";
+    for path in ["/redirect-to-success", "/relative-redirect"] {
+        let body = redirect_client(origin, path)
+            .fetch_chunk(
+                ChunkId::from_bytes([1; 20]),
+                u64::try_from(redirect_body.len()).unwrap(),
+            )
+            .map_err(|error| format!("redirect {path} failed: {error}"))?;
+        expect(body == redirect_body, "redirect body differed")?;
+    }
+    for path in [
+        "/redirect-loop-a",
+        "/redirect-http-downgrade",
+        "/redirect-unbound-host",
+    ] {
+        let error = redirect_client(origin, path)
+            .fetch_chunk(
+                ChunkId::from_bytes([1; 20]),
+                u64::try_from(redirect_body.len()).unwrap(),
+            )
+            .expect_err("unsafe redirect unexpectedly succeeded");
+        expect(
+            matches!(error, CdnError::RedirectRefused { .. }),
+            "unsafe redirect was not classified as refused",
+        )?;
+        expect(
+            !error.to_string().contains("synthetic-loopback-token"),
+            "redirect diagnostic exposed authorization",
+        )?;
+    }
+
     let mut client = TcpHttpClient::new(origin);
     let success = client
         .get(&request(
