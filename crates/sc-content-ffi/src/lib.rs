@@ -83,10 +83,9 @@ const ABI_MAJOR: u16 = 0;
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
 // 40 adds sc_stream_read_ex and append-only foreground/buffer telemetry (ADR 0028).
 // 41 appends the Workshop item's SDK-produced content-manifest field ordinal (ADR 0029).
-// 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes. No symbol,
-// signature, layout, or ownership rule changes; caller-owned download handles now survive engine close until
-// explicit task release (ADR 0044).
-const ABI_MINOR: u16 = 42;
+// 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes.
+// 43 adds explicit retained-task opt-in; legacy engine-owned task retirement remains the default (ADR 0044).
+const ABI_MINOR: u16 = 43;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -631,6 +630,8 @@ pub(crate) struct EngineEntry {
     events: Mutex<EventReceiver<RuntimeEvent>>,
     pub(crate) gate: Mutex<()>,
     pub(crate) closed: std::sync::atomic::AtomicBool,
+    /// Append-only opt-in: preserve typed download tokens across generation close for bindings that poll them.
+    retain_download_tasks_after_close: std::sync::atomic::AtomicBool,
     in_flight: Mutex<usize>,
     in_flight_drained: Condvar,
 }
@@ -991,6 +992,50 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
     };
     entry.closed.store(true, Ordering::Release);
+    let retain_download_tasks = entry
+        .retain_download_tasks_after_close
+        .load(Ordering::Acquire);
+    let task_status = match lock(tasks(), "task") {
+        Ok(mut registry) => {
+            let owned: Vec<u64> = registry
+                .iter()
+                .filter_map(|(handle, task)| (task.owner == owner).then_some(*handle))
+                .collect();
+            if retain_download_tasks {
+                // Fence the binding-visible result before engine.close cancels runtime children. Otherwise the
+                // provider's cooperative cancellation can win the race and erase SESSION_GENERATION_LOST.
+                for handle in owned {
+                    let Some(task) = registry.get(&handle) else {
+                        continue;
+                    };
+                    if let Some(download) = &task.download {
+                        match download.lock() {
+                            Ok(mut download) => download.fail_session_generation_lost(),
+                            Err(_) => {
+                                set_error("task state is poisoned");
+                                return ScStatus::Internal;
+                            }
+                        }
+                    } else if let Some(task) = registry.remove(&handle) {
+                        task.cancel_and_close();
+                    }
+                }
+            } else {
+                // Legacy ABI ownership: child task tokens die with their engine unless the caller explicitly
+                // opted into retained terminal-result handles.
+                for handle in owned {
+                    if let Some(task) = registry.remove(&handle) {
+                        task.cancel_and_close();
+                    }
+                }
+            }
+            ScStatus::Ok
+        }
+        Err(status) => status,
+    };
+    if task_status != ScStatus::Ok {
+        return task_status;
+    }
     let close_error = entry.engine.close().err();
     let mut in_flight = match entry.in_flight.lock() {
         Ok(count) => count,
@@ -1044,48 +1089,11 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         }
         retain_stream_admission_until_workers_finish(Arc::clone(&stream));
     }
-    let task_status = match lock(tasks(), "task") {
-        Ok(registry) => {
-            // A task token is caller-owned until `sc_task_release`. Closing its session generation cancels the
-            // provider and terminalizes downloads, but does not silently invalidate the only handle through
-            // which the host can observe that typed outcome. Explicit release remains the sole registry removal.
-            let mut registry = registry;
-            let placeholders: Vec<u64> = registry
-                .iter()
-                .filter_map(|(handle, task)| {
-                    (task.owner == owner && task.download.is_none()).then_some(*handle)
-                })
-                .collect();
-            for task in registry
-                .values()
-                .filter(|task| task.owner == owner && task.download.is_some())
-            {
-                if let Some(download) = &task.download {
-                    match download.lock() {
-                        Ok(mut download) => download.fail_session_generation_lost(),
-                        Err(_) => {
-                            set_error("task state is poisoned");
-                            return ScStatus::Internal;
-                        }
-                    }
-                }
-                task.cancel_and_close();
-            }
-            // Legacy placeholder runtime handles have no typed download result to preserve.
-            for handle in placeholders {
-                if let Some(task) = registry.remove(&handle) {
-                    task.cancel_and_close();
-                }
-            }
-            ScStatus::Ok
-        }
-        Err(status) => status,
-    };
     if let Some(error) = close_error {
         set_error(error.to_string());
         ScStatus::Internal
     } else {
-        task_status
+        ScStatus::Ok
     }
 }
 
@@ -1101,6 +1109,7 @@ pub(crate) fn register_engine_for_test(
         events: Mutex::new(engine.events()),
         gate: Mutex::new(()),
         closed: std::sync::atomic::AtomicBool::new(false),
+        retain_download_tasks_after_close: std::sync::atomic::AtomicBool::new(false),
         in_flight: Mutex::new(0),
         in_flight_drained: Condvar::new(),
         engine,
@@ -1225,6 +1234,7 @@ fn create_engine(
         events: Mutex::new(engine.events()),
         gate: Mutex::new(()),
         closed: std::sync::atomic::AtomicBool::new(false),
+        retain_download_tasks_after_close: std::sync::atomic::AtomicBool::new(false),
         in_flight: Mutex::new(0),
         in_flight_drained: Condvar::new(),
         engine,
@@ -2618,6 +2628,45 @@ pub unsafe extern "C" fn sc_stream_release(stream: u64) -> ScStatus {
         // The registry token is gone now, but an uninterruptible worker may still own decoded memory.
         // Transfer the entry (and therefore its process admission permit) to a lifetime fence in that case.
         retain_stream_admission_until_workers_finish(Arc::clone(&entry));
+        ScStatus::Ok
+    })
+}
+
+/// Retains typed download task handles after their owning engine closes.
+///
+/// This append-only opt-in exists for bindings that must poll `SESSION_GENERATION_LOST` after closing a session
+/// generation. Legacy callers that never invoke it keep owner-scoped lifetime: engine close/release retires tasks.
+/// The only currently defined flag is bit 0 (`SC_ENGINE_TASK_RETENTION_AFTER_CLOSE`).
+///
+/// # Safety
+/// The numeric handle is treated as an opaque token and is validated before use.
+#[no_mangle]
+pub unsafe extern "C" fn sc_engine_set_task_retention(engine: u64, flags: u32) -> ScStatus {
+    catch_abi(|| {
+        if flags & !1 != 0 {
+            set_error("unknown engine task-retention flag");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let _gate = match entry.gate.lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                set_error("engine lifecycle gate is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        if entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
+        entry
+            .retain_download_tasks_after_close
+            .store(flags & 1 != 0, Ordering::Release);
         ScStatus::Ok
     })
 }

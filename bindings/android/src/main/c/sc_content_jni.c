@@ -180,6 +180,19 @@ Java_io_steamcontent_sdk_NativeBindings_enginePoll(JNIEnv* env, jobject instance
 }
 
 JNIEXPORT void JNICALL
+Java_io_steamcontent_sdk_NativeBindings_engineRetainDownloadTasks(JNIEnv* env, jobject instance,
+                                                                  jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "engine handle must be positive");
+    return;
+  }
+  sc_status status = sc_engine_set_task_retention(
+      (sc_engine_handle)handle, SC_ENGINE_TASK_RETENTION_AFTER_CLOSE);
+  if (status != SC_STATUS_OK) throw_status(env, status);
+}
+
+JNIEXPORT void JNICALL
 Java_io_steamcontent_sdk_NativeBindings_engineRelease(JNIEnv* env, jobject instance, jlong handle) {
   (void)instance;
   if (handle <= 0) {

@@ -6,6 +6,7 @@ sc_engine_start
 sc_engine_state
 sc_engine_close
 sc_engine_release
+sc_engine_set_task_retention
 sc_task_create
 sc_task_cancel
 sc_task_pause

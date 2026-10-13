@@ -1142,6 +1142,7 @@ impl DownloadManager {
             tokio::pin!(run);
             let first_progress = tokio::time::sleep(terminal_policy.first_progress());
             tokio::pin!(first_progress);
+            let mut pause_deadline = None;
             let result = loop {
                 tokio::select! {
                     result = &mut run => break result,
@@ -1177,13 +1178,20 @@ impl DownloadManager {
                                     }
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
                                         if task_control.as_ref().is_some_and(TaskControl::is_paused) {
-                                            break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
-                                                Ok(result) => result,
-                                                Err(_) => Err(SdkError::new(
+                                            let deadline = pause_deadline.get_or_insert_with(|| {
+                                                tokio::time::Instant::now() + terminal_policy.abort_grace()
+                                            });
+                                            if tokio::time::Instant::now() >= *deadline {
+                                                break Err(SdkError::new(
                                                     ErrorCode::AbortTimeout,
                                                     "download provider did not settle after pause",
-                                                )),
-                                            };
+                                                ));
+                                            }
+                                        } else {
+                                            // Pause is cooperative and reversible until the provider settles.
+                                            // Resuming must return this run to ordinary monitoring rather than
+                                            // leave the abort-grace deadline armed in an awaited timeout.
+                                            pause_deadline = None;
                                         }
                                     }
                                 }
@@ -1203,13 +1211,17 @@ impl DownloadManager {
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
                         if task_control.as_ref().is_some_and(TaskControl::is_paused) {
-                            break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
-                                Ok(result) => result,
-                                Err(_) => Err(SdkError::new(
+                            let deadline = pause_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + terminal_policy.abort_grace()
+                            });
+                            if tokio::time::Instant::now() >= *deadline {
+                                break Err(SdkError::new(
                                     ErrorCode::AbortTimeout,
                                     "download provider did not settle after pause",
-                                )),
-                            };
+                                ));
+                            }
+                        } else {
+                            pause_deadline = None;
                         }
                     }
                 }
@@ -5904,6 +5916,55 @@ mod tests {
                 stream.read_at(0, &mut destination).await,
                 Err(ContentError::Closed)
             );
+        });
+    }
+
+    struct SlowPauseObservingProvider;
+
+    impl DownloadProvider for SlowPauseObservingProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                let _ = events.publish(TaskEvent::NetworkProgress { network_bytes: 1 });
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(DownloadResult {
+                    committed_bytes: 1,
+                    outcome: DownloadOutcome::Completed,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn resume_before_pause_settlement_disarms_the_abort_grace_watchdog() {
+        runtime().block_on(async {
+            let control = TaskControl::default();
+            let mut options = ContentEngineOptions::default()
+                .with_download_provider(Arc::new(SlowPauseObservingProvider));
+            options.download_terminal_policy =
+                DownloadTerminalPolicy::new(Duration::from_secs(1), Duration::from_millis(40))
+                    .unwrap();
+            let engine = ContentEngine::new(options).unwrap();
+            engine.start().unwrap();
+            let task = engine
+                .downloads()
+                .start(request().with_control(control.clone()))
+                .await
+                .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            control.pause();
+            // The manager samples cooperative pause every 25 ms. Keep it asserted long enough to be observed,
+            // then resume before the provider reaches a durable pause boundary or the grace period expires.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            control.clear_pause();
+
+            let result = task.wait().await.unwrap();
+            assert_eq!(result.outcome, DownloadOutcome::Completed);
         });
     }
 

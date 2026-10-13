@@ -15,10 +15,12 @@ Download management owns a distinct outer terminal policy:
 - `first_progress` bounds the interval from provider admission to the first positive network, chunk, or durable-checkpoint progress;
 - after first progress, the existing concrete HTTP request deadlines remain authoritative and are not duplicated by another inactivity timer;
 - `abort_grace` bounds settlement after an accepted pause or cancel; a provider that does not settle reports a typed abort-timeout failure;
-- closing the owning engine/session generation terminalizes a live download with a typed session-generation-loss failure, cancels its provider, and keeps the task token queryable until the caller explicitly releases it;
+- by default, closing the owning engine retains the legacy ABI ownership rule and retires its task tokens;
+- a binding that needs to observe generation loss after engine close explicitly calls the append-only `sc_engine_set_task_retention` with `SC_ENGINE_TASK_RETENTION_AFTER_CLOSE`; opted-in live downloads are fenced as a typed session-generation-loss failure **before** runtime cancellation begins and remain queryable until explicitly released;
+- a pause observed by the watchdog arms `abort_grace`, but resume before provider settlement disarms that deadline and returns the same run to normal monitoring;
 - terminal task state is monotonic, so later cooperative cancellation cannot overwrite a generation-loss or timeout failure.
 
-The append-only task failure vocabulary adds `NO_PROGRESS = 9`, `ABORT_TIMEOUT = 10`, and `SESSION_GENERATION_LOST = 11`. ABI minor 42 publishes those values. No function signature, structure layout, event kind, or symbol changes.
+The append-only task failure vocabulary added `NO_PROGRESS = 9`, `ABORT_TIMEOUT = 10`, and `SESSION_GENERATION_LOST = 11` in ABI minor 42. ABI minor 43 adds the task-retention flag and `sc_engine_set_task_retention` symbol without changing an existing signature or structure layout.
 
 ## Consequences
 

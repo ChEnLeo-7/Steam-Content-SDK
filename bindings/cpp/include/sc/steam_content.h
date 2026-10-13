@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 42,
+  SC_ABI_MINOR = 43,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -392,6 +392,9 @@ SC_API sc_status sc_engine_create_with_settings(const sc_engine_settings* settin
 SC_API sc_status sc_engine_start(sc_engine_handle engine);
 SC_API sc_status sc_engine_state(sc_engine_handle engine, uint32_t* out_state);
 SC_API sc_status sc_engine_close(sc_engine_handle engine);
+/* Append-only opt-in. Without this flag, engine close/release retains legacy owner-scoped task lifetime. */
+enum { SC_ENGINE_TASK_RETENTION_AFTER_CLOSE = 1u << 0 };
+SC_API sc_status sc_engine_set_task_retention(sc_engine_handle engine, uint32_t flags);
 SC_API sc_status sc_engine_release(sc_engine_handle engine);
 SC_API sc_status sc_task_create(sc_engine_handle engine, sc_task_handle* out);
 SC_API sc_status sc_task_cancel(sc_task_handle task);

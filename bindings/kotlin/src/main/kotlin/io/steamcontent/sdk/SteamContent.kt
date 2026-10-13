@@ -828,9 +828,13 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         require(appId > 0 && depotId > 0) { "a download needs a positive app and depot" }
         require(chunkConcurrency >= 0) { "a download needs a non-negative chunk concurrency" }
         val relative = destination?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+        val engine = requireOpen()
+        // Kotlin tasks remain independently closeable and must report generation loss after this engine closes.
+        // Native callers preserve legacy owner-scoped task lifetime unless they explicitly make the same opt-in.
+        NativeBindings.engineRetainDownloadTasks(engine)
         return SteamDownloadTask(
             NativeBindings.downloadStart(
-                requireOpen(),
+                engine,
                 appId,
                 depotId,
                 manifestId,
@@ -2169,6 +2173,7 @@ internal object NativeBindings {
     @JvmSynthetic external fun engineCreate(eventCapacity: Int): Long
     @JvmSynthetic external fun engineStart(handle: Long)
     @JvmSynthetic external fun enginePoll(handle: Long, timeoutMs: Int): SteamContentEngine.Event?
+    @JvmSynthetic external fun engineRetainDownloadTasks(handle: Long)
     @JvmSynthetic external fun engineRelease(handle: Long)
     @JvmSynthetic external fun workshopCapabilities(engine: Long): LongArray
     @JvmSynthetic external fun workshopSetSubscribed(

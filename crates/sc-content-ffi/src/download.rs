@@ -992,7 +992,10 @@ pub unsafe extern "C" fn sc_task_last_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{register_engine_for_test, sc_engine_release, sc_task_cancel, sc_task_release};
+    use crate::{
+        register_engine_for_test, sc_engine_release, sc_engine_set_task_retention, sc_task_cancel,
+        sc_task_release,
+    };
     use sc_content::{
         BoxFuture, ContentEngine, ContentEngineOptions, DownloadProvider, DownloadResult,
     };
@@ -1680,11 +1683,34 @@ mod tests {
     }
 
     #[test]
+    fn engine_release_retires_download_tasks_without_explicit_retention_opt_in() {
+        let engine = engine_with_download_provider(Arc::new(NeverProgressProvider));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::InvalidHandle
+        );
+    }
+
+    #[test]
     fn session_generation_loss_keeps_the_task_queryable_until_explicit_release() {
         let engine = engine_with_download_provider(Arc::new(NeverProgressProvider));
         let mut task = 0_u64;
         assert_eq!(
             unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(
+            unsafe { sc_engine_set_task_retention(engine, 1) },
             ScStatus::Ok
         );
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
