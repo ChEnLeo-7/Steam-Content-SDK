@@ -83,7 +83,10 @@ const ABI_MAJOR: u16 = 0;
 // proxy authorization byte span to engine settings; older declared struct sizes remain accepted.
 // 40 adds sc_stream_read_ex and append-only foreground/buffer telemetry (ADR 0028).
 // 41 appends the Workshop item's SDK-produced content-manifest field ordinal (ADR 0029).
-const ABI_MINOR: u16 = 41;
+// 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes. No symbol,
+// signature, layout, or ownership rule changes; caller-owned download handles now survive engine close until
+// explicit task release (ADR 0044).
+const ABI_MINOR: u16 = 42;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -1042,15 +1045,38 @@ fn close_entry(owner: u64, entry: &Arc<EngineEntry>) -> ScStatus {
         retain_stream_admission_until_workers_finish(Arc::clone(&stream));
     }
     let task_status = match lock(tasks(), "task") {
-        Ok(mut registry) => {
-            registry.retain(|_, task| {
-                if task.owner == owner {
-                    task.cancel_and_close();
-                    false
-                } else {
-                    true
+        Ok(registry) => {
+            // A task token is caller-owned until `sc_task_release`. Closing its session generation cancels the
+            // provider and terminalizes downloads, but does not silently invalidate the only handle through
+            // which the host can observe that typed outcome. Explicit release remains the sole registry removal.
+            let mut registry = registry;
+            let placeholders: Vec<u64> = registry
+                .iter()
+                .filter_map(|(handle, task)| {
+                    (task.owner == owner && task.download.is_none()).then_some(*handle)
+                })
+                .collect();
+            for task in registry
+                .values()
+                .filter(|task| task.owner == owner && task.download.is_some())
+            {
+                if let Some(download) = &task.download {
+                    match download.lock() {
+                        Ok(mut download) => download.fail_session_generation_lost(),
+                        Err(_) => {
+                            set_error("task state is poisoned");
+                            return ScStatus::Internal;
+                        }
+                    }
                 }
-            });
+                task.cancel_and_close();
+            }
+            // Legacy placeholder runtime handles have no typed download result to preserve.
+            for handle in placeholders {
+                if let Some(task) = registry.remove(&handle) {
+                    task.cancel_and_close();
+                }
+            }
             ScStatus::Ok
         }
         Err(status) => status,

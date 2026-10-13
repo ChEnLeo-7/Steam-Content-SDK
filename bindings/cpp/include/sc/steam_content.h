@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 41,
+  SC_ABI_MINOR = 42,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -190,6 +190,10 @@ enum {
   SC_TASK_FAILURE_AUTHORIZATION = 5,
   SC_TASK_FAILURE_INVALID_INPUT = 6,
   SC_TASK_FAILURE_INTERNAL = 7,
+  SC_TASK_FAILURE_CDN_REFUSED = 8,
+  SC_TASK_FAILURE_NO_PROGRESS = 9,
+  SC_TASK_FAILURE_ABORT_TIMEOUT = 10,
+  SC_TASK_FAILURE_SESSION_GENERATION_LOST = 11,
 };
 
 /* Session lifecycle states. */

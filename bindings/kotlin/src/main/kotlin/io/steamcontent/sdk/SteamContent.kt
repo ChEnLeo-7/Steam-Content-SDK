@@ -2079,6 +2079,12 @@ object TaskFailure {
     const val INVALID_INPUT: Long = 6
     const val INTERNAL: Long = 7
     const val CDN_REFUSED: Long = 8
+    /** No manifest/network/chunk progress arrived before the SDK's outer task deadline. */
+    const val NO_PROGRESS: Long = 9
+    /** A cooperative pause/cancel was accepted but the provider did not settle within its grace. */
+    const val ABORT_TIMEOUT: Long = 10
+    /** The session generation that admitted the task was closed or replaced. */
+    const val SESSION_GENERATION_LOST: Long = 11
 }
 
 /** Stable failure ordinals carried by [SessionEventKind.COMMAND_FAILED]. */

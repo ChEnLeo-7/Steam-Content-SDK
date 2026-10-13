@@ -360,6 +360,12 @@ pub enum ErrorCode {
     /// Appended, never renumbered, and deliberately distinct from [`Self::CdnUnavailable`]: one is "try
     /// again", the other is "this will not work until something about the content or the account changes".
     CdnRefused,
+    /// An admitted operation reached no observable progress before its outer policy deadline.
+    NoProgress,
+    /// A cooperative pause/cancel request was accepted but the provider did not settle before its grace ended.
+    AbortTimeout,
+    /// The authenticated session generation that admitted the operation no longer exists.
+    SessionGenerationLost,
 }
 
 impl ErrorCode {
@@ -390,6 +396,9 @@ impl ErrorCode {
             Self::LimitExceeded => "limit_exceeded",
             Self::InternalError => "internal_error",
             Self::CdnRefused => "cdn_refused",
+            Self::NoProgress => "no_progress",
+            Self::AbortTimeout => "abort_timeout",
+            Self::SessionGenerationLost => "session_generation_lost",
         }
     }
 
@@ -421,7 +430,10 @@ impl ErrorCode {
             | Self::ManifestUnavailable
             // A refusal that repeats is not retried on a timer: the host is told, and whether anything can
             // change the answer is the host's decision.
-            | Self::CdnRefused => RetryAdvice::Never,
+            | Self::CdnRefused
+            | Self::NoProgress
+            | Self::AbortTimeout
+            | Self::SessionGenerationLost => RetryAdvice::Never,
         }
     }
 

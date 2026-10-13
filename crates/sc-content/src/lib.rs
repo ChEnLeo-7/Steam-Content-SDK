@@ -294,6 +294,53 @@ impl PlatformPortReport {
     }
 }
 
+/// Task-level liveness policy for a provider run.
+///
+/// `first_progress` is intentionally outside the HTTP stack: it covers admitted work that never reaches a
+/// request, body byte, content event, or durable chunk. `abort_grace` bounds cooperative pause/cancel settlement
+/// after acceptance. Concrete HTTP first-byte and no-progress deadlines continue to govern individual requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DownloadTerminalPolicy {
+    first_progress: std::time::Duration,
+    abort_grace: std::time::Duration,
+}
+
+impl DownloadTerminalPolicy {
+    pub fn new(
+        first_progress: std::time::Duration,
+        abort_grace: std::time::Duration,
+    ) -> Result<Self, SdkError> {
+        if first_progress.is_zero() || abort_grace.is_zero() {
+            return Err(SdkError::new(
+                ErrorCode::InvalidInput,
+                "download terminal deadlines must be non-zero",
+            ));
+        }
+        Ok(Self {
+            first_progress,
+            abort_grace,
+        })
+    }
+
+    pub const fn first_progress(self) -> std::time::Duration {
+        self.first_progress
+    }
+
+    pub const fn abort_grace(self) -> std::time::Duration {
+        self.abort_grace
+    }
+}
+
+impl Default for DownloadTerminalPolicy {
+    fn default() -> Self {
+        Self {
+            // Resolution and queueing are broader than one HTTP request, while still bounded for a host task.
+            first_progress: std::time::Duration::from_secs(90),
+            abort_grace: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
 /// Low-level engine wiring for Rust tests and custom embedding adapters.
 ///
 /// Product composition must use [`build_session_content_engine`], which installs one Session/Workshop/Player/
@@ -305,6 +352,9 @@ pub struct ContentEngineOptions {
     pub runtime: EngineOptions,
     /// Optional data-plane download implementation supplied by the host application.
     pub download_provider: Option<Arc<dyn DownloadProvider>>,
+    /// Outer task-liveness bound. This starts after admission and complements, rather than duplicates, each
+    /// concrete HTTP request's first-byte/no-progress deadlines.
+    pub download_terminal_policy: DownloadTerminalPolicy,
     /// Optional random-access stream implementation supplied by the host application.
     pub stream_provider: Option<Arc<dyn StreamProvider>>,
     /// Optional session implementation supplied by the host application.
@@ -360,6 +410,7 @@ impl fmt::Debug for ContentEngineOptions {
             .debug_struct("ContentEngineOptions")
             .field("runtime", &self.runtime)
             .field("download_provider", &self.download_provider.is_some())
+            .field("download_terminal_policy", &self.download_terminal_policy)
             .field("stream_provider", &self.stream_provider.is_some())
             .field("session_provider", &self.session_provider.is_some())
             .field("content_resolver", &self.content_resolver.is_some())
@@ -1060,6 +1111,7 @@ pub struct DownloadManager {
     engine: Engine,
     provider: Option<Arc<dyn DownloadProvider>>,
     event_capacity: usize,
+    terminal_policy: DownloadTerminalPolicy,
 }
 
 impl DownloadManager {
@@ -1082,9 +1134,100 @@ impl DownloadManager {
         let _ = events.publish(TaskEvent::TaskCreated { task_id });
         let completion_events = events.clone();
         let completion_handle = handle.clone();
+        let terminal_policy = self.terminal_policy;
+        let mut liveness_events = events.subscribe();
+        let task_control = request.control.clone();
         let completion = tokio::spawn(async move {
-            let result = provider.start(request, cancellation, events.clone()).await;
-            if completion_handle.is_cancelled() {
+            let run = provider.start(request, cancellation.clone(), events.clone());
+            tokio::pin!(run);
+            let first_progress = tokio::time::sleep(terminal_policy.first_progress());
+            tokio::pin!(first_progress);
+            let result = loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    _ = &mut first_progress => {
+                        // A terminal watchdog is also an active abort: signal both async provider work and the
+                        // synchronous data plane before dropping its future and publishing failure.
+                        completion_handle.cancel();
+                        if let Some(control) = &task_control {
+                            control.cancel();
+                        }
+                        break Err(SdkError::new(
+                            ErrorCode::NoProgress,
+                            "download reached no observable progress before its task deadline",
+                        ));
+                    }
+                    event = liveness_events.recv() => match event {
+                        Ok(TaskEvent::NetworkProgress { network_bytes: 1.. })
+                        | Ok(TaskEvent::ChunkProgress { .. })
+                        | Ok(TaskEvent::CheckpointCommitted { committed_bytes: 1.. }) => {
+                            // Individual requests now remain governed by their existing HTTP first-byte,
+                            // no-progress, and total deadlines. The outer deadline has done its distinct job.
+                            break loop {
+                                tokio::select! {
+                                    result = &mut run => break result,
+                                    _ = cancellation.cancelled() => {
+                                        break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
+                                            Ok(result) => result,
+                                            Err(_) => Err(SdkError::new(
+                                                ErrorCode::AbortTimeout,
+                                                "download provider did not settle after cancellation",
+                                            )),
+                                        };
+                                    }
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                                        if task_control.as_ref().is_some_and(TaskControl::is_paused) {
+                                            break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
+                                                Ok(result) => result,
+                                                Err(_) => Err(SdkError::new(
+                                                    ErrorCode::AbortTimeout,
+                                                    "download provider did not settle after pause",
+                                                )),
+                                            };
+                                        }
+                                    }
+                                }
+                            };
+                        }
+                        Ok(_) | Err(EventBusError::Overflow { .. }) => {}
+                        Err(EventBusError::Empty | EventBusError::Closed) => {}
+                    },
+                    _ = cancellation.cancelled() => {
+                        break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
+                            Ok(result) => result,
+                            Err(_) => Err(SdkError::new(
+                                ErrorCode::AbortTimeout,
+                                "download provider did not settle after cancellation",
+                            )),
+                        };
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                        if task_control.as_ref().is_some_and(TaskControl::is_paused) {
+                            break match tokio::time::timeout(terminal_policy.abort_grace(), &mut run).await {
+                                Ok(result) => result,
+                                Err(_) => Err(SdkError::new(
+                                    ErrorCode::AbortTimeout,
+                                    "download provider did not settle after pause",
+                                )),
+                            };
+                        }
+                    }
+                }
+            };
+            let forced_failure = matches!(
+                &result,
+                Err(error)
+                    if matches!(error.code, ErrorCode::NoProgress | ErrorCode::AbortTimeout)
+            );
+            if forced_failure {
+                // Timeout drops the provider future only after both cancellation seams are latched. Concrete
+                // session downloads propagate these to active HTTP transport and synchronous chunk control.
+                completion_handle.cancel();
+                if let Some(control) = &task_control {
+                    control.cancel();
+                }
+            }
+            if completion_handle.is_cancelled() && !forced_failure {
                 let _ = completion_events.publish(TaskEvent::Cancelled);
                 completion_events.close();
                 completion_handle.finish();
@@ -2344,6 +2487,7 @@ type WorkshopResolutionCache =
 pub struct ContentEngine {
     runtime: Engine,
     download_provider: Option<Arc<dyn DownloadProvider>>,
+    download_terminal_policy: DownloadTerminalPolicy,
     stream_provider: Option<Arc<dyn StreamProvider>>,
     session_provider: Option<Arc<dyn SessionProvider>>,
     workshop_provider: Option<Arc<dyn WorkshopProvider>>,
@@ -2427,6 +2571,7 @@ impl ContentEngine {
         Ok(Self {
             runtime,
             download_provider: options.download_provider,
+            download_terminal_policy: options.download_terminal_policy,
             stream_provider: options.stream_provider,
             session_provider: options.session_provider,
             workshop_provider,
@@ -2731,6 +2876,7 @@ impl ContentEngine {
             engine: self.runtime.clone(),
             provider: self.download_provider.clone(),
             event_capacity: self.event_capacity,
+            terminal_policy: self.download_terminal_policy,
         }
     }
 

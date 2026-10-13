@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use sc_content::{ContentError, ContentId, DownloadRequest, DownloadTask, MAX_CHUNK_CONCURRENCY};
 use sc_runtime::EventBusError;
-use sc_types::{ErrorCode, TaskEvent, TaskProgress, TaskState};
+use sc_types::{ErrorCode, SdkError, TaskEvent, TaskProgress, TaskState};
 
 use crate::{catch_abi, engines, invalid_handle, lock, next_handle, set_error, tasks, ScStatus};
 
@@ -75,6 +75,12 @@ pub mod task_failure {
     pub const INTERNAL: u64 = 7;
     /// The source refused the request and will keep refusing it. Appended: the seven above keep their values.
     pub const CDN_REFUSED: u64 = 8;
+    /// The task reached no observable progress before its outer liveness deadline.
+    pub const NO_PROGRESS: u64 = 9;
+    /// An accepted cooperative abort request did not settle within its grace period.
+    pub const ABORT_TIMEOUT: u64 = 10;
+    /// The session/engine generation that admitted the task was closed or replaced.
+    pub const SESSION_GENERATION_LOST: u64 = 11;
 }
 
 /// Task states, mirroring `TaskState`. Appended, never renumbered.
@@ -194,6 +200,8 @@ pub(crate) struct DownloadState {
     first_content_received: bool,
     error_ordinal: u64,
     error: Option<String>,
+    /// Binding-owned terminal fences may not be overwritten by late cooperative provider events.
+    forced_terminal: bool,
     /// Mapped events the host has not polled yet, oldest first.
     pending: std::collections::VecDeque<(u32, u64)>,
 }
@@ -213,6 +221,7 @@ impl DownloadState {
             first_content_received: false,
             error_ordinal: task_failure::NONE,
             error: None,
+            forced_terminal: false,
             pending: std::collections::VecDeque::new(),
         }
     }
@@ -225,8 +234,33 @@ impl DownloadState {
         self.control.cancel();
     }
 
+    /// Fences a task whose owning session generation disappeared while preserving its queryable token.
+    pub(crate) fn fail_session_generation_lost(&mut self) {
+        self.drain();
+        if matches!(
+            self.state,
+            task_state::COMPLETED | task_state::FAILED | task_state::CANCELLED
+        ) {
+            return;
+        }
+        self.control.cancel();
+        let error = SdkError::new(
+            ErrorCode::SessionGenerationLost,
+            "the session generation that admitted this download is no longer available",
+        );
+        if let Some(mapped) = self.apply(TaskEvent::Failed { error }) {
+            self.enqueue(mapped);
+        }
+        self.forced_terminal = true;
+    }
+
     /// Applies one event to the snapshot. Returns the ABI event to surface, when there is one.
     fn apply(&mut self, event: TaskEvent) -> Option<(u32, u64)> {
+        // A binding-owned fence is stronger than the cooperative shutdown it initiates. Ordinary provider
+        // terminal events remain accepted because each resumed run intentionally transitions from PAUSED.
+        if self.forced_terminal {
+            return None;
+        }
         let before = (
             self.state,
             self.progress,
@@ -412,6 +446,9 @@ fn failure_ordinal(code: ErrorCode) -> u64 {
         | ErrorCode::DepotAccessDenied
         | ErrorCode::ManifestUnavailable => task_failure::AUTHORIZATION,
         ErrorCode::InvalidInput | ErrorCode::LimitExceeded => task_failure::INVALID_INPUT,
+        ErrorCode::NoProgress => task_failure::NO_PROGRESS,
+        ErrorCode::AbortTimeout => task_failure::ABORT_TIMEOUT,
+        ErrorCode::SessionGenerationLost => task_failure::SESSION_GENERATION_LOST,
         _ => task_failure::INTERNAL,
     }
 }
@@ -1003,6 +1040,52 @@ mod tests {
 
     struct DelayedDownloadProvider;
 
+    /// An admitted provider that never publishes progress and never returns. The manager must turn this into a
+    /// typed terminal failure instead of leaving the ABI handle in DOWNLOADING forever.
+    struct NeverProgressProvider;
+
+    struct CancellationOnDrop(Arc<std::sync::atomic::AtomicBool>, CancellationToken);
+
+    impl Drop for CancellationOnDrop {
+        fn drop(&mut self) {
+            self.0
+                .store(self.1.is_cancelled(), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    struct NeverProgressObservingCancellation(Arc<std::sync::atomic::AtomicBool>);
+
+    impl DownloadProvider for NeverProgressObservingCancellation {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            cancellation: CancellationToken,
+            _events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            let observed = Arc::clone(&self.0);
+            Box::pin(async move {
+                let _guard = CancellationOnDrop(observed, cancellation);
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl DownloadProvider for NeverProgressProvider {
+        fn start<'a>(
+            &'a self,
+            _request: DownloadRequest,
+            _cancellation: CancellationToken,
+            events: EventBus<TaskEvent>,
+        ) -> BoxFuture<'a, Result<DownloadResult, SdkError>> {
+            Box::pin(async move {
+                let _ = events.publish(TaskEvent::PhaseChanged {
+                    state: TaskState::Downloading,
+                });
+                std::future::pending().await
+            })
+        }
+    }
+
     impl DownloadProvider for DelayedDownloadProvider {
         fn start<'a>(
             &'a self,
@@ -1517,6 +1600,111 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_cancel_that_never_settles_has_a_bounded_terminal_path() {
+        let options = ContentEngineOptions {
+            download_provider: Some(Arc::new(NeverProgressProvider)),
+            download_terminal_policy: sc_content::DownloadTerminalPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(60),
+            )
+            .expect("test terminal policy"),
+            ..ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        let engine = register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_task_cancel(task) }, ScStatus::Ok);
+        assert!(wait_for_task_event(task, task_event_kind::FAILED));
+
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok
+        );
+        assert_eq!(status.state, task_state::FAILED);
+        assert_eq!(status.error_ordinal, task_failure::ABORT_TIMEOUT);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn an_accepted_pause_that_never_settles_has_a_bounded_terminal_path() {
+        let options = ContentEngineOptions {
+            download_provider: Some(Arc::new(NeverProgressProvider)),
+            download_terminal_policy: sc_content::DownloadTerminalPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(60),
+            )
+            .expect("test terminal policy"),
+            ..ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        let engine = register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert!(wait_for_task_event(task, task_event_kind::PHASE_CHANGED));
+        assert_eq!(unsafe { sc_task_pause(task) }, ScStatus::Ok);
+        assert!(wait_for_task_event(task, task_event_kind::FAILED));
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok
+        );
+        assert_eq!(status.state, task_state::FAILED);
+        assert_eq!(status.error_ordinal, task_failure::ABORT_TIMEOUT);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn session_generation_loss_keeps_the_task_queryable_until_explicit_release() {
+        let engine = engine_with_download_provider(Arc::new(NeverProgressProvider));
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok,
+            "generation loss must not invalidate a caller-owned task token"
+        );
+        assert_eq!(status.state, task_state::FAILED);
+        assert_eq!(status.error_ordinal, task_failure::SESSION_GENERATION_LOST);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::InvalidHandle);
+    }
+
+    #[test]
     fn a_progress_burst_is_coalesced_without_losing_phase_or_terminal_events() {
         let engine = engine_with_download_provider(Arc::new(BurstDownloadProvider));
         let mut task = 0_u64;
@@ -1552,6 +1740,55 @@ mod tests {
         );
         assert!(kinds.contains(&task_event_kind::PHASE_CHANGED));
         assert!(kinds.contains(&task_event_kind::COMPLETED));
+        assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
+        assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
+    }
+
+    #[test]
+    fn an_admitted_download_without_any_progress_fails_within_policy() {
+        let observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let options = ContentEngineOptions {
+            download_provider: Some(Arc::new(NeverProgressObservingCancellation(Arc::clone(
+                &observed_cancel,
+            )))),
+            download_terminal_policy: sc_content::DownloadTerminalPolicy::new(
+                Duration::from_millis(80),
+                Duration::from_millis(40),
+            )
+            .expect("test terminal policy"),
+            ..ContentEngineOptions::default()
+        };
+        let engine = ContentEngine::new(options).expect("engine");
+        engine.start().expect("engine start");
+        let engine = register_engine_for_test(
+            engine,
+            Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut task = 0_u64;
+        assert_eq!(
+            unsafe { sc_download_start(engine, &request(), &mut task) },
+            ScStatus::Ok
+        );
+
+        assert!(
+            wait_for_task_event(task, task_event_kind::FAILED),
+            "the bounded first-progress policy must terminally fail the task"
+        );
+        let mut status = ScTaskStatus {
+            struct_size: STATUS_SIZE,
+            ..ScTaskStatus::default()
+        };
+        assert_eq!(
+            unsafe { sc_task_get_status(task, &mut status) },
+            ScStatus::Ok
+        );
+        assert_eq!(status.state, task_state::FAILED);
+        assert_eq!(status.error_ordinal, task_failure::NO_PROGRESS);
+        assert!(
+            observed_cancel.load(std::sync::atomic::Ordering::Acquire),
+            "the forced terminal path must cancel provider work before dropping it"
+        );
         assert_eq!(unsafe { sc_task_release(task) }, ScStatus::Ok);
         assert_eq!(unsafe { sc_engine_release(engine) }, ScStatus::Ok);
     }
