@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
-  "abi": { "major": 0, "minor": 43, "publicSymbolCount": 94 },
+  "abi": {
+    "major": 0,
+    "minor": 43,
+    "publicSymbolCount": 94
+  },
   "ordinalModules": {
     "capability": "SC_CAPABILITY_",
     "cdn_provider": "SC_CDN_PROVIDER_",
@@ -39,15 +43,206 @@
     "workshop_trend_window": "SC_WORKSHOP_TREND_",
     "workshop_visibility": "SC_WORKSHOP_VISIBILITY_"
   },
+  "handles": {
+    "sc_engine_handle": {
+      "acquire": [
+        "sc_engine_create",
+        "sc_engine_create_with_settings"
+      ],
+      "release": "sc_engine_release",
+      "ownership": "owned"
+    },
+    "sc_session_handle": {
+      "acquire": [
+        "sc_session_create"
+      ],
+      "release": "sc_session_release",
+      "ownership": "owned"
+    },
+    "sc_task_handle": {
+      "acquire": [
+        "sc_task_create",
+        "sc_download_start"
+      ],
+      "release": "sc_task_release",
+      "ownership": "owned"
+    },
+    "sc_stream_handle": {
+      "acquire": [
+        "sc_stream_open",
+        "sc_stream_preview_create"
+      ],
+      "release": "sc_stream_release",
+      "ownership": "owned"
+    },
+    "sc_manifest_list_handle": {
+      "acquire": [
+        "sc_manifest_files_open"
+      ],
+      "release": "sc_manifest_files_release",
+      "ownership": "owned"
+    },
+    "sc_player_profiles_handle": {
+      "acquire": [
+        "sc_player_profiles_open"
+      ],
+      "release": "sc_player_profiles_release",
+      "ownership": "owned"
+    }
+  },
   "families": {
-    "engine-lifecycle": { "kotlinJni": "partial", "node": "partial", "cpp": "partial", "csharp": "partial", "java": "partial", "owner": "1.1-1.3" },
-    "session": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "partial", "java": "partial", "owner": "1.1-1.3" },
-    "workshop": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "not exposed", "java": "partial", "owner": "1.1-1.3" },
-    "player-library": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "not exposed", "java": "partial", "owner": "1.1-2.5" },
-    "content-resolution": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "not exposed", "java": "partial", "owner": "1.1-2.7" },
-    "manifest-files": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "not exposed", "java": "partial", "owner": "1.1-1.3" },
-    "download": { "kotlinJni": "partial", "node": "partial", "cpp": "not exposed", "csharp": "not exposed", "java": "partial", "owner": "1.1-1.3" },
-    "range-stream": { "kotlinJni": "partial", "node": "partial", "cpp": "partial", "csharp": "partial", "java": "partial", "owner": "1.1-1.3" },
-    "protocol-low-level": { "kotlinJni": "not exposed", "node": "not exposed", "cpp": "not exposed", "csharp": "not exposed", "java": "not exposed", "owner": "1.3" }
+    "engine-lifecycle": {
+      "symbols": [
+        "sc_engine_create",
+        "sc_engine_create_with_settings",
+        "sc_engine_start",
+        "sc_engine_get_info",
+        "sc_event_poll",
+        "sc_engine_close",
+        "sc_engine_release"
+      ],
+      "kotlinJni": "partial",
+      "node": "complete",
+      "cpp": "complete",
+      "csharp": "partial",
+      "java": "partial",
+      "owner": "1.1-1.3"
+    },
+    "session": {
+      "symbols": [
+        "sc_session_create",
+        "sc_session_get_capabilities",
+        "sc_session_get_state",
+        "sc_session_poll_event",
+        "sc_session_get_challenge",
+        "sc_session_begin_anonymous_logon",
+        "sc_session_begin_account_logon",
+        "sc_session_respond_to_challenge",
+        "sc_session_restore",
+        "sc_session_logout",
+        "sc_session_maintain",
+        "sc_session_pump",
+        "sc_session_reconnect",
+        "sc_session_release"
+      ],
+      "kotlinJni": "complete",
+      "node": "partial",
+      "cpp": "complete",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-1.3"
+    },
+    "workshop": {
+      "symbols": [
+        "sc_workshop_capabilities",
+        "sc_workshop_details",
+        "sc_workshop_details_many",
+        "sc_workshop_search",
+        "sc_workshop_author_items",
+        "sc_workshop_personal_items",
+        "sc_workshop_comments",
+        "sc_workshop_set_subscribed",
+        "sc_workshop_set_favorited",
+        "sc_workshop_post_comment"
+      ],
+      "kotlinJni": "complete",
+      "node": "partial",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-1.3"
+    },
+    "player-library": {
+      "symbols": [
+        "sc_player_profiles_open",
+        "sc_player_profiles_count",
+        "sc_player_profile_field_read",
+        "sc_player_profile_text_copy",
+        "sc_player_profiles_release",
+        "sc_player_playtime_read"
+      ],
+      "kotlinJni": "complete",
+      "node": "complete",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-2.5"
+    },
+    "content-resolution": {
+      "symbols": [
+        "sc_workshop_resolve",
+        "sc_workshop_field_read",
+        "sc_workshop_text_copy",
+        "sc_workshop_result_release"
+      ],
+      "kotlinJni": "complete",
+      "node": "complete",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-2.7"
+    },
+    "manifest-files": {
+      "symbols": [
+        "sc_manifest_files_open",
+        "sc_manifest_files_count",
+        "sc_manifest_file_read",
+        "sc_manifest_file_path_copy",
+        "sc_manifest_files_release"
+      ],
+      "kotlinJni": "complete",
+      "node": "complete",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-1.3"
+    },
+    "download": {
+      "symbols": [
+        "sc_download_start",
+        "sc_task_get_status",
+        "sc_task_poll_event",
+        "sc_task_last_error",
+        "sc_task_cancel",
+        "sc_task_pause",
+        "sc_task_resume",
+        "sc_task_release"
+      ],
+      "kotlinJni": "complete",
+      "node": "complete",
+      "cpp": "partial",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-1.3"
+    },
+    "range-stream": {
+      "symbols": [
+        "sc_stream_open",
+        "sc_stream_preview_create",
+        "sc_stream_read",
+        "sc_stream_read_ex",
+        "sc_stream_update_demand",
+        "sc_stream_get_buffer_snapshot",
+        "sc_stream_get_telemetry",
+        "sc_stream_cancel",
+        "sc_stream_close",
+        "sc_stream_release"
+      ],
+      "kotlinJni": "partial",
+      "node": "partial",
+      "cpp": "partial",
+      "csharp": "partial",
+      "java": "partial",
+      "owner": "1.1-1.3"
+    },
+    "protocol-low-level": {
+      "symbols": [],
+      "kotlinJni": "not exposed",
+      "node": "not exposed",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "not exposed",
+      "owner": "1.3"
+    }
   }
 }

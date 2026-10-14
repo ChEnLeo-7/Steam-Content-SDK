@@ -10,7 +10,7 @@ Run:
 
 The check builds the native producer and available binding artifacts, then tests clean C, C++, .NET, Node, and conditional Java consumers under `target/bindings-clean/`. A skipped Java/AAR toolchain is a skip, not a pass. Clean local consumption does not establish registry installation, complete family parity, live Steam behavior, or supported status.
 
-The source-controlled mechanical ledger is [`../test-sources/native/abi/interface-ledger.json`](../test-sources/native/abi/interface-ledger.json). `check-interface-ledger.py`, invoked by `check-abi.sh`, verifies ABI version, the 94-symbol declaration/export ledger, every versioned C struct and `struct_size` prefix, all mapped Rust/C constants and ordinals, handle widths/ownership documentation, and the per-family binding status/owner matrix.
+The source-controlled mechanical ledger is [`../test-sources/native/abi/interface-ledger.json`](../test-sources/native/abi/interface-ledger.json). `check-interface-ledger.py`, invoked by `check-abi.sh`, verifies ABI version, the 94-symbol declaration/export ledger, every versioned C struct and `struct_size` prefix, all 272 public constants, explicit acquire/release ownership for all six handle types, and the per-family binding status/owner matrix derived from each binding's referenced native entry points. A mechanically `complete` row means those family entry points are represented in source; it is not runtime, live, package, or support evidence.
 
 Current baseline summary:
 
