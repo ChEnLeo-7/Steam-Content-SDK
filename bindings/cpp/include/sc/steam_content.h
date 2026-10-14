@@ -117,6 +117,7 @@ enum {
   SC_SESSION_FAILURE_CANCELLED = 6,
   SC_SESSION_FAILURE_INTERNAL = 7,
   SC_SESSION_FAILURE_PROTOCOL_ADAPTER = 8,
+  SC_SESSION_FAILURE_RATE_LIMITED = 9,
 };
 /* What one host-scheduled maintenance step did. Appended, never renumbered. */
 enum {
