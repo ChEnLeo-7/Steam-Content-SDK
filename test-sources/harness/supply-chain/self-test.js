@@ -16,7 +16,8 @@ const POLICY = {
   allowedLockSources: ['registry+https://github.com/rust-lang/crates.io-index'],
   allowedDuplicateVersions: {},
   workspaceLicenseIntent: 'Apache-2.0',
-  workspaceLicenseIntentReference: 'docs/adr/0002-license-and-reference-policy.md',
+  workspaceLicenseIntentReference: 'LICENSE-INTENT.md',
+  requireWorkspacePublishFalse: true,
 };
 
 function cargoPackage(overrides) {
@@ -28,6 +29,7 @@ function cargoPackage(overrides) {
     license: 'MIT',
     license_file: null,
     manifest_path: '/cargo/registry/src/index/example-1.0.0/Cargo.toml',
+    publish: null,
     ...overrides,
   };
 }
@@ -40,6 +42,7 @@ test('creates deterministic inventory and applies workspace license intent', () 
     source: null,
     license: null,
     manifest_path: '/workspace/sdk/crates/sc-local/Cargo.toml',
+    publish: [],
   });
   const external = cargoPackage({});
   const result = inspect(
@@ -86,6 +89,27 @@ test('flags missing licenses, unsafe package sources, and lock sources', () => {
   assert.ok(result.findings.some((finding) => finding.startsWith('git source is not allowed')));
   assert.ok(result.findings.some((finding) => finding.startsWith('path package is outside workspace')));
   assert.ok(result.findings.some((finding) => finding.startsWith('Cargo.lock contains disallowed git source')));
+});
+
+test('requires workspace packages to remain unpublished before release approval', () => {
+  const publishable = cargoPackage({
+    name: 'sc-publishable',
+    id: 'path+file:///workspace/sdk/crates/sc-publishable#0.1.0',
+    version: '0.1.0',
+    source: null,
+    manifest_path: '/workspace/sdk/crates/sc-publishable/Cargo.toml',
+    publish: null,
+  });
+  const result = inspect(
+    { packages: [publishable], workspace_members: [publishable.id] },
+    '',
+    POLICY,
+    ROOT,
+  );
+
+  assert.deepEqual(result.findings, [
+    'workspace package is publishable before release approval: sc-publishable 0.1.0',
+  ]);
 });
 
 test('accepts and normalizes a Cargo license-file declaration', () => {

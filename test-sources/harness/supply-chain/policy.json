@@ -32,6 +32,7 @@
   },
   "workspaceLicenseIntent": "Apache-2.0",
   "workspaceLicenseIntentReference": "LICENSE-INTENT.md",
+  "requireWorkspacePublishFalse": true,
   "duplicateVersionReview": {
     "reviewedAt": "owner-approved",
     "getrandom": [

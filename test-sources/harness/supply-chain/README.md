@@ -30,11 +30,12 @@ relative. Registry manifest paths use a stable `<cargo-registry>/` prefix.
 - allowed registry source identifiers in resolved Cargo metadata;
 - allowed source identifiers in `Cargo.lock`;
 - exact allowed version sets for package names that intentionally resolve more than once;
-- the license intent used only when a local workspace member omits a package license.
+- the license intent used only when a local workspace member omits a package license;
+- the mandatory `publish = false` policy for every unreleased workspace crate.
 
 The check fails when an external package has no declared license, a git dependency is present, a
 path package is outside the workspace, a non-member path package is resolved, a source is not
-allowlisted, or a package has multiple versions without an exact policy exception. Adding an
+allowlisted, a workspace crate remains publishable before release approval, or a package has multiple versions without an exact policy exception. Adding an
 exception requires editing `policy.json`, making the decision reviewable.
 
 The lockfile scan examines every `source = "..."` declaration independently of Cargo metadata so a

@@ -97,6 +97,10 @@ function inspect(metadata, lockText, policy, workspaceRoot) {
     if (!license) {
       findings.push(`missing license for ${cargoPackage.name} ${cargoPackage.version}`);
     }
+    if (workspaceMember && policy.requireWorkspacePublishFalse
+      && (!Array.isArray(cargoPackage.publish) || cargoPackage.publish.length !== 0)) {
+      findings.push(`workspace package is publishable before release approval: ${cargoPackage.name} ${cargoPackage.version}`);
+    }
 
     if (cargoPackage.source && cargoPackage.source.startsWith('git+')) {
       findings.push(`git source is not allowed for ${cargoPackage.name} ${cargoPackage.version}: ${cargoPackage.source}`);
