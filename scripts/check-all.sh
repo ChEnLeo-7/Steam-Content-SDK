@@ -23,6 +23,7 @@ mkdir -p "${log_dir}"
 checks=(
   check-secrets.sh
   check-docs.sh
+  check-harness.sh
   check.sh
   check-msrv.sh
   check-protocol.sh
@@ -43,8 +44,9 @@ checks=(
   check-bindings.sh
 )
 
-# Markers that mean "this environment cannot run the check", reported as SKIP rather than as a failure.
-skip_markers='SC_MSRV_TOOLCHAIN_MISSING|SC_ANDROID_GRADLE_MISSING|SC_ANDROID_TOOLCHAIN_MISSING|SC_ANDROID_AAR_DEVICE_RUNTIME_NOT_RUN|SC_BINDINGS_ANDROID_AAR_UNAVAILABLE'
+# Classification is script-aware: an incidental skip marker must never hide a later real failure.
+# shellcheck source=scripts/check-result.sh
+source "${root_dir}/scripts/check-result.sh"
 
 failed=0
 skipped=0
@@ -56,18 +58,26 @@ for check in "${checks[@]}"; do
   ./scripts/"${check}" >"${log}" 2>&1
   code=$?
   elapsed=$(( $(date +%s) - started ))
-  if [ "${code}" -eq 0 ] && grep -qE "${skip_markers}" "${log}"; then
-    result="PASS (with skip)"
-    partial=$(( partial + 1 ))
-  elif [ "${code}" -eq 0 ]; then
-    result="PASS"
-  elif grep -qE "${skip_markers}" "${log}"; then
-    result="SKIP (env)"
-    skipped=$(( skipped + 1 ))
-  else
-    result="FAIL (${code})"
-    failed=$(( failed + 1 ))
-  fi
+  classification="$(classify_check_result "${check}" "${code}" "${log}")"
+  case "${classification}" in
+    PASS) result="PASS" ;;
+    PARTIAL)
+      result="PASS (with skip)"
+      partial=$(( partial + 1 ))
+      ;;
+    SKIP)
+      result="SKIP (env)"
+      skipped=$(( skipped + 1 ))
+      ;;
+    FAIL)
+      result="FAIL (${code})"
+      failed=$(( failed + 1 ))
+      ;;
+    *)
+      printf 'unknown check classification %s for %s\n' "${classification}" "${check}" >&2
+      exit 2
+      ;;
+  esac
   printf '%-24s %-16s %ss  %s\n' "${check}" "${result}" "${elapsed}" "${log}"
 done
 
