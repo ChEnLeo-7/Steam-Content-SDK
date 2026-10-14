@@ -31,7 +31,7 @@ This repository is unreleased. Apache-2.0 is an intent for self-authored code, n
 | Rust edition | 2021 | All workspace crates inherit this from the root workspace. |
 | MSRV | **Rust 1.85** | Public Rust source must compile with this minimum unless an explicit reviewed change raises it. `package.rust-version` is the machine-readable declaration. |
 | CI toolchain | **Rust 1.98.0**, exact | Linux, Windows x64, and Android ARM64 CI use `dtolnay/rust-toolchain@1.98.0`. This is the reproducible CI compiler, formatter, and Clippy baseline. |
-| Developer default | `stable` | `rust-toolchain.toml` follows the locally installed stable channel and installs `rustfmt`, `clippy`, `aarch64-linux-android`, and `armv7-linux-androideabi`. This convenience selector does not replace the exact CI baseline or the MSRV. |
+| Developer default | **Rust 1.98.0**, exact | `rust-toolchain.toml` matches CI and installs `rustfmt`, `clippy`, `aarch64-linux-android`, and `armv7-linux-androideabi`. The separate MSRV gate verifies Rust 1.85.0. |
 | Cargo resolution | resolver 2, locked/offline for canonical checks | `Cargo.lock` is required. Canonical checks use `--locked --offline`. |
 
 The three version concepts must remain distinct. A change may pass current stable and Rust 1.98.0 while accidentally breaking MSRV 1.85. Raising MSRV is a public compatibility decision and requires migration notes and an update to the root manifest, this document, CI/MSRV evidence, and release notes.
@@ -168,6 +168,8 @@ It runs every non-device specialized check and writes logs under `target/full-ch
 
 | Area | Command | Evidence |
 | --- | --- | --- |
+| Agent knowledge base | `./scripts/check-docs.sh` | six tracked specifications, Agent rules, lessons, active execution pointer, and local Markdown links |
+| Rust MSRV | `./scripts/check-msrv.sh` | locked offline compile of all workspace targets/features on Rust 1.85.0 |
 | C ABI, layout, symbols and linkage | `./scripts/check-c.sh` | Rust FFI build, exact public-symbol allowlist, layout/runtime, shared/static linkage, C smoke test |
 | C++ | `./scripts/check-cpp.sh` | C++20 syntax/runtime and shared linkage |
 | Bindings | `./scripts/check-bindings.sh` | producer checks plus clean C, C++, .NET, Node and conditional Java consumers |
@@ -197,6 +199,7 @@ A release candidate must record command, environment, commit, result, skips, art
 - declared dependency licenses and workspace license intent;
 - no unexplained external path or Git sources;
 - reviewed duplicate-version exceptions;
+- `publish = false` for every unreleased workspace crate;
 - deterministic inventory/SBOM-like output under `artifacts/supply-chain/`.
 
 It is **not** a vulnerability audit or legal approval. A public release also needs vulnerability review, dependency/license approval, schema/fixture provenance approval, Steam terms/privacy/trademark review, generated-output review, checksums, source binding, and platform runtime evidence.

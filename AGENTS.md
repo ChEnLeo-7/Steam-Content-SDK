@@ -18,8 +18,9 @@ This is an independent, unreleased Rust workspace for an unofficial embeddable S
 
 ## Canonical checks
 
-- `./scripts/check.sh`: secret scan, formatting, locked offline tests, Clippy with warnings denied.
+- `./scripts/check.sh`: secret scan, Agent knowledge-base/link integrity, formatting, locked offline tests, and Clippy with warnings denied.
 - `./scripts/check-all.sh`: all available non-device specialized checks; a missing toolchain is a skip, never a pass. Logs go under ignored `target/full-check/`.
+- `./scripts/check-msrv.sh`: workspace compile check on the declared Rust 1.85.0 MSRV; a missing toolchain is an environment skip only in the full sweep.
 - `./scripts/check-c.sh`: C ABI, layout, symbols, C names, shared/static linkage, and C smoke test.
 - `./scripts/check-bindings.sh`: clean C, C++, .NET, Node, and conditional Java consumers. This proves only the tested preview surface.
 - `./scripts/check-protocol.sh`, `check-services.sh`, `check-http-fault.sh`, `check-process-resume.sh`, `check-schema.sh`, and `check-supply-chain.sh`: focused protocol, data-plane, recovery, provenance, and inventory gates.

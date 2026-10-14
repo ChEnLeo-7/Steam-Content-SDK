@@ -4,6 +4,7 @@ set -euo pipefail
 export PATH="/root/.cargo/bin:${PATH}"
 
 ./scripts/check-secrets.sh
+./scripts/check-docs.sh
 cargo fmt --all -- --check
 # sc-download deliberately owns one process-wide governor. Its tests share that authority, so run this crate
 # serially instead of letting the Rust test harness make independent fixtures consume each other's capacity.

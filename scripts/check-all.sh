@@ -22,7 +22,9 @@ mkdir -p "${log_dir}"
 
 checks=(
   check-secrets.sh
+  check-docs.sh
   check.sh
+  check-msrv.sh
   check-protocol.sh
   check-services.sh
   check-schema.sh
@@ -42,7 +44,7 @@ checks=(
 )
 
 # Markers that mean "this environment cannot run the check", reported as SKIP rather than as a failure.
-skip_markers='SC_ANDROID_GRADLE_MISSING|SC_ANDROID_TOOLCHAIN_MISSING|SC_ANDROID_AAR_DEVICE_RUNTIME_NOT_RUN|SC_BINDINGS_ANDROID_AAR_UNAVAILABLE'
+skip_markers='SC_MSRV_TOOLCHAIN_MISSING|SC_ANDROID_GRADLE_MISSING|SC_ANDROID_TOOLCHAIN_MISSING|SC_ANDROID_AAR_DEVICE_RUNTIME_NOT_RUN|SC_BINDINGS_ANDROID_AAR_UNAVAILABLE'
 
 failed=0
 skipped=0
