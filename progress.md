@@ -1,26 +1,93 @@
 # Steam Content SDK Progress
 
-> **换 session / 换 Agent 先读 [`docs/AGENT_HANDOVER.md`](docs/AGENT_HANDOVER.md)**: current state, the
-> latest campaign's changes, and the next steps in one place. This file is the evidence log.
-
-The complete dependency-ordered unattended queue is
-[`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md). This file records current evidence and
-the next executable slice; the TODO document records every remaining phase and exit gate, and
-[`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md) is the convergence board with the critical path and the
-register of external inputs the remaining work depends on.
+> **Historical evidence log.** This file is append-only and is not the current status, architecture, or work queue.
+> Start with [`README.md`](README.md) and the six authoritative specifications it links. The current
+> dependency-ordered queue is [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md). References
+> below to removed ADRs, roadmaps, handovers, context notes, or design notes name historical files that
+> remain available through Git history; they are not active specifications.
 
 Every row in the verification section below names a command that was actually run in this environment.
 Rows that could not be run say so with the reason, and no check is reported as passing unless it was
 observed to pass here.
 
-Last updated: 2026-09-22
+Last updated: **2026-10-14 14:53 UTC** (**2026-10-14 22:53 UTC+8**)
 
-## Current Status
+## 2026-10-14 — Formal Agent Development Baseline
 
-The confirmed development contract is ADR 0020: deliver one Rust WallHub Steam/content core, validate
+The owner approved small local commits, a local-only repository with verified offline bundles instead of a remote, a dedicated `LESSONS.md`, and closure of all P0/P1 readiness findings. `docs/IMPLEMENTATION_PLAN.md` now owns the sole current execution pointer (`0.R`), while `LESSONS.md` records reusable corrected failure patterns. The canonical documentation gate and secret scan pass; source/check/CI remediations are recorded in the commits and evidence that follow.
+
+## 2026-10-14 — Six-Specification Documentation Consolidation
+
+The owner and agent reviewed current SDK/Android/Webview source plus every active design document, then replaced the stale, overlapping design stack with six English normative specifications:
+
+- product requirements;
+- SDK use cases;
+- technical stack;
+- public interface and binding guidelines;
+- architecture and data flow;
+- dependency-ordered implementation plan.
+
+The review corrected obsolete claims including Android migration still being open, ABI 30/93-symbol snapshots, incomplete Workshop availability, and old protocol/data-plane blockers. Current source at the documentation baseline is SDK commit `75b2cdb99aa24b0d4dac2398262fba709bbd90bd`, preview ABI `0.43`, and a 94-symbol native baseline. Android's old backend deletion is source-confirmed; Webview parity and physical removal of its SteamKit2/DepotDownloader/.NET child-process backend is the current product hard gate on the path to public v1.0.
+
+Owner-confirmed v1.0 decisions include the Linux x86_64 / Windows x86_64 / Android ARM64 support matrix, Rust/AAR/npm/NuGet/C/C++ publication set, complete Workshop family, five authentication classes, content-oriented owned-library view, trusted direct-content route, incremental updates, Rust/.NET low-level protocol interface, SteamKit-style minor-breaking source policy, latest-plus-previous-minor support, platform default adapters, clean-install/live E2E support evidence, and manual registry upload from CI-built artifacts.
+
+Historical ADRs, roadmaps, gap/TODO boards, handover/context files, feature adapter specs, protocol comparisons, research notes, and translated specification copies were removed after their still-valid decisions were integrated. Git history remains the historical record. Only the six English specifications are authoritative and required Agent context. `progress.md` remains append-only evidence and is no longer a current-status source.
+
+Observed verification for this documentation-only change:
+
+```text
+six authoritative English specifications           PASS
+local Markdown link validation                     PASS (0 broken)
+./scripts/check.sh                                  PASS
+./scripts/check-all.sh                              14 pass, 1 pass-with-skip, 1 environment skip, 2 fail
+```
+
+The full sweep's two failures are pre-existing environment/lock inputs, not documentation failures: `check-supply-chain.sh` cannot fetch uncached `r-efi 6.0.0` under `--offline`, and the isolated process-resume `Cargo.lock` needs regeneration but the check uses `--locked`. `check-android-aar.sh` skipped because Gradle 8.12.1 is absent; the unified binding check passed with the corresponding Java/AAR skip. Exact logs are under ignored `target/full-check/`.
+
+## 2026-10-13 — Controlled CDN Redirect Remediation
+
+Current commit:
+
+```text
+3f715d2661cbd7b5aa0d970b34b02adad537e766
+fix(cdn): follow authorized HTTPS redirects
+```
+
+Implemented in `sc-cdn`:
+
+- controlled 301/302/303/307/308 following with a three-hop limit;
+- HTTPS-only targets, loop detection, downgrade/malformed/unbound-host rejection;
+- relative and root-level redirect resolution;
+- target-candidate authorization rebinding instead of forwarding source credentials;
+- target-candidate 401/403 refresh;
+- one total request deadline across all redirect hops and cancellation checks between hops;
+- redacted redirect diagnostics and deterministic loopback fault cases.
+
+Observed checks:
+
+```text
+./scripts/check.sh                         PASS
+./scripts/check-http-fault.sh              PASS
+Windows SDK check                          PASS
+Windows C ABI conformance                  PASS
+SC_WIN_ABI_SYMBOLS                         OK count=93
+Windows Android preview AAR build          PASS
+```
+
+WallHub consumes preview AAR `0.1.108` (SHA-256
+`ca0f8213383d1c8b59cbdfbb22793864092c93f0f7f32d3b49b04f0d28055eba`). On device, Workshop
+`3800728730` no longer terminates immediately on HTTP 302 and reaches `DOWNLOADING`; the long-running transfer
+was manually paused, so completion is not claimed. WallHub also implements one bounded retry for the exact
+`AUTHORIZATION + session_unavailable` task failure; this has Windows JVM evidence but no new natural live
+occurrence after implementation.
+
+Full conversation and continuation context: `docs/CURRENT_CONTEXT.md` (historical; available in Git history).
+
+## Historical status snapshot (superseded)
+
+At that point, ADR 0020 recorded the development contract: deliver one Rust WallHub Steam/content core, validate
 the first permitted real vertical slice on Linux x64, then Android ARM64, preserve existing WallHub
-contracts during migration, and request missing live-test inputs explicitly. Credentials and raw live
-materials stay local; no password or token belongs in chat, source, logs, or fixtures.
+contracts during migration, and request missing live-test inputs explicitly. The current contract is in the six specifications. Credentials and raw live materials stay local; no password or token belongs in chat, source, logs, or fixtures.
 
 The directory is now an independent Git repository with a stable Rust toolchain declaration,
 offline lockfile, workspace checks, ADRs, isolated test sources, synthetic fixture policy, and an
@@ -30,9 +97,8 @@ do not block local work.
 
 The temporary internal prefix is `sc-`; it is not a public package or trademark commitment.
 
-The authoritative product target is now ADR 0016: two graphical frontends, one Rust application
-service core, one stable business API, and small platform adapters. The topology and migration/deletion
-gates are documented; the live composition root and product migrations are not yet complete.
+The historical product target in ADR 0016 was two graphical frontends, one Rust application
+service core, one stable business interface, and small platform adapters. That direction is now integrated and superseded by the six current specifications.
 
 ## Implemented And Verified
 
@@ -610,7 +676,7 @@ link, not a second finding.
 That is the decisive negative: an empty body and a populated body are both answered with silence, so
 request-body semantics cannot be the sole cause. The finding, the hypotheses it excludes, and the
 resulting gate are recorded in
-[`ADR 0021`](docs/adr/0021-pics-product-info-live-interoperability-gate.md); the PICS product-info
+`docs/adr/0021-pics-product-info-live-interoperability-gate.md` (historical; available in Git history); the PICS product-info
 path is frozen pending the schema-closure decision described there.
 
 **Snapshot audit that corrected the ADR (fetched, verified, not committed).** The owner approved
@@ -1140,19 +1206,11 @@ do not yet prove process-death recovery or a platform support claim.
 - Dependency/license audit tools are not installed locally; publication cannot proceed on the current
   evidence, but local development can continue.
 
-## Next Safe Milestone
+## Historical next-milestone snapshot (superseded)
 
-Do not claim v1.0 or migrate WallHub yet. Continue with the first unchecked dependency-ready item in
-[`docs/IMPLEMENTATION_TODO.md`](docs/IMPLEMENTATION_TODO.md), currently real Manifest envelope/CDN
-integration after the bounded Manifest intermediate model. Then proceed through typed login, account
-services, full content authorization, and the Rust composition root. Formal legal, credential,
-Windows, device, and release gates remain separate; only after all gates pass should preview bindings
-become supported packages.
+At that time, the next dependency-ready item was the real Manifest envelope/CDN integration in the now-removed `docs/IMPLEMENTATION_TODO.md`; the following paragraphs record the evidence produced by that historical campaign. They are not current instructions. The active queue is `docs/IMPLEMENTATION_PLAN.md`.
 
-The complete convergence target is recorded in
-[`docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md`](docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md): both WallHub
-products retain their graphical shells and platform lifecycle integrations but share one Rust-owned
-Steam session, Workshop, authorization, Depot, download, recovery, cache, and Range-stream engine.
+The now-removed `docs/UNIFIED_WALLHUB_BACKEND_ROADMAP.md` historically described both WallHub products retaining their graphical shells and platform lifecycle integrations while sharing one Rust-owned Steam session, Workshop, authorization, Depot, download, recovery, cache, and Range-stream engine. The six specifications now own that target.
 
 ### W2 data plane: the closing run
 

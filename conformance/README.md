@@ -1,19 +1,18 @@
 # Conformance
 
-The first conformance boundary is the Rust fixture suite:
+The canonical gate is:
 
 ```bash
 ./scripts/check.sh
 ```
 
-It verifies deterministic Manifest models, path rejection, decoded chunk checksums, encryption and
-compression limits, durable checkpoints, recovery, Range reads, cache behavior, runtime events,
-and C ABI handle ownership. The ABI is preview and covers lifecycle/task/event polling and the
-caller-owned preview stream read; raw Rust providers do not cross the boundary.
+The complete current command/evidence matrix is maintained in [`../docs/TECH_STACK.md`](../docs/TECH_STACK.md). Native ABI and clean binding consumers are checked with:
 
-Cross-language wrappers are `preview` until clean sample package installation and runtime tests run
-against a built ABI library on each target. The Android AAR/APK harness proves host/build/linkage
-properties only when no physical device is connected.
+```bash
+./scripts/check-c.sh
+./scripts/check-bindings.sh
+```
 
-Executable conformance source projects live under `test-sources/`, separated by platform and
-language so tests never write into either WallHub source repository.
+Conformance covers the interfaces implemented by the tested artifact: protocol/data invariants, durability/recovery, lifecycle, handles, structs, ordinals, symbols, caller buffers, redaction, binding ownership, and selected runtime behavior. It does not turn a Preview surface into a supported package, and a build/host check does not substitute for live Steam or physical-device evidence.
+
+Executable conformance source stays under `test-sources/`, separated by platform/language. Tests may write only to temporary directories, this SDK's `target/`, or ignored `artifacts/`; they must never modify either WallHub source repository.

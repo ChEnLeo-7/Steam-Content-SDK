@@ -1,107 +1,53 @@
 # Steam Content SDK Repository Guidelines
 
-## Current state
+## Start here
 
-Read [`docs/AGENT_HANDOVER.md`](docs/AGENT_HANDOVER.md) first when starting a new session: it is the snapshot
-of both repositories, the latest campaign's device-verified changes, the exact build/install/read commands,
-the traps, and the prioritized remaining work. `progress.md` stays the evidence log.
+Read, in order:
+
+1. [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — dependency-ordered current work and exit gates;
+2. [`docs/ARCHITECTURE_AND_DATA_FLOW.md`](docs/ARCHITECTURE_AND_DATA_FLOW.md) — module responsibilities and invariants;
+3. the other four English specifications linked from [`README.md`](README.md) as required by the task;
+4. [`LESSONS.md`](LESSONS.md) for relevant known failure patterns and prevention rules;
+5. [`progress.md`](progress.md) only when historical evidence is needed.
+
+The six English specifications are normative and are the required pre-change context for coding agents. `progress.md` is an append-only historical evidence log, not current status or the work queue. Source, lock files, generated baselines, and executable tests remain authoritative for exact implementation facts.
 
 ## Scope
 
-This is an independent, unreleased Rust workspace for an unofficial embeddable Steam content
-framework. The `sc-` prefix is temporary and does not make a package-name or trademark promise.
+This is an independent, unreleased Rust workspace for an unofficial embeddable Steam content framework. The `sc-`/`sc_` prefix and product name are temporary and make no publication or trademark promise. Do not publish packages from the current repository state.
 
-## Required checks
+## Canonical checks
 
-Run `./scripts/check.sh` from the repository root. It runs formatting, locked offline tests, and
-Clippy with warnings denied. Run `./scripts/check-all.sh` for the full sweep of every specialized check in
-the repository; it reports a check whose toolchain is absent as a skip rather than as a pass, and writes
-each check's output under ignored `target/full-check/`. Run `./scripts/check-c.sh` for the linked C ABI smoke test; it also runs the ABI layout, public-symbol,
-C-name, and shared/static-linkage conformance check. Android
-cross-builds use `./scripts/check-android.sh` and are build checks only until a device conformance
-harness exists.
+- `./scripts/check.sh`: secret scan, formatting, locked offline tests, Clippy with warnings denied.
+- `./scripts/check-all.sh`: all available non-device specialized checks; a missing toolchain is a skip, never a pass. Logs go under ignored `target/full-check/`.
+- `./scripts/check-c.sh`: C ABI, layout, symbols, C names, shared/static linkage, and C smoke test.
+- `./scripts/check-bindings.sh`: clean C, C++, .NET, Node, and conditional Java consumers. This proves only the tested preview surface.
+- `./scripts/check-protocol.sh`, `check-services.sh`, `check-http-fault.sh`, `check-process-resume.sh`, `check-schema.sh`, and `check-supply-chain.sh`: focused protocol, data-plane, recovery, provenance, and inventory gates.
+- `./scripts/check-android.sh`: Android cross-build only.
+- `./scripts/check-android-device.sh`: native runtime only when exactly one authorized device is connected; uses `/data/local/tmp`.
+- `./scripts/check-android-aar.sh`: isolated ARM64 AAR build/host conformance, not device runtime.
+- `./scripts/check-android-aar-device.sh`: always builds/inspects; runs only with exactly one compatible device and otherwise reports a runtime skip.
 
-Run `./scripts/check-android-device.sh` only when exactly one Android device is connected. It builds
-the isolated source under `test-sources/android/`, writes build output under this SDK's `target/`,
-and uses only `/data/local/tmp` on the device.
-
-Run `./scripts/check-android-aar.sh` for the isolated ARM64 Kotlin/JNI AAR preview. It uses JDK 17
-and cached local Gradle artifacts, writes all generated files under `target/build/android-aar/`, and
-provides build/host conformance only; it is not Android device runtime evidence.
-
-Run `./scripts/check-android-aar-device.sh` for the isolated AAR application/instrumentation harness.
-It always builds and inspects the ARM64 APK offline under `target/build/android-aar-device/`; with
-exactly one connected ARM64 device it also installs, runs, and uninstalls the conformance package.
-With no connected device it reports `SC_ANDROID_AAR_DEVICE_RUNTIME_NOT_RUN` and exits successfully.
-
-Run `./scripts/check-bindings.sh` for the unified binding verification. It runs the existing producer
-and binding checks first, then clean C, C++, .NET, Node, and Java consumers against copied artifacts
-under `target/bindings-clean/`. The consumer phase hides Rust and native compiler names from `PATH`
-where feasible; C/C++ compiler paths are captured before the phase to compile the clean link samples.
-This is local preview evidence only and does not establish published packages or supported bindings.
-
-Run `./scripts/check-services.sh` for the schema-free content-access orchestration and validated CDN
-handoff tests. It does not contact Steam or approve any schema.
-
-Run `./scripts/check-http-fault.sh` for the loopback-only HTTP fault harness. It must not contact
-Steam or write into either sibling WallHub repository.
-
-Run `./scripts/check-schema.sh` for the offline schema-provenance policy and harness self-tests.
-The owner-approved development route may use exact, individually reviewed SteamTracking schema paths,
-but the release/legal status remains blocked until formal review. Network retrieval is a separate,
-explicit `node tools/schema/fetch.js fetch` operation that writes only to ignored
-`target/schema-inputs/`.
-
-Run `./scripts/check-supply-chain.sh` for the locked offline dependency/license inventory and
-CycloneDX-like SBOM foundation. Its policy is explicit in
-`test-sources/harness/supply-chain/policy.json`, and its ignored output belongs under
-`artifacts/supply-chain/`. This inventory is not a vulnerability audit or legal approval.
-
-Run `./scripts/check-bindings.sh` for the unified binding verification. It runs the existing producer
-and binding checks first, then clean C, C++, .NET, Node, and Java consumers against copied artifacts
-under `target/bindings-clean/`. The consumer phase hides Rust and native compiler names from `PATH`
-where feasible; C/C++ compiler paths are captured before the phase to compile the clean link samples.
-
-Run `./scripts/check-supply-chain.sh` for the locked offline dependency/license inventory and
-CycloneDX-like SBOM foundation. Its policy is explicit in
-`test-sources/harness/supply-chain/policy.json`, and its ignored output belongs under
-`artifacts/supply-chain/`. This inventory is not a vulnerability audit or legal approval.
-
-Run `./scripts/check-schema.sh` for the offline schema-provenance policy and harness self-tests. The
-candidate upstream lock records an owner-approved public-development route and a narrow exact schema
-closure; formal release review remains blocked. Network retrieval is a separate, explicit
-`node tools/schema/fetch.js fetch` operation that writes only to ignored `target/schema-inputs/`.
-Passing either check is not schema publication or legal approval.
+See [`docs/TECH_STACK.md`](docs/TECH_STACK.md) for evidence meanings and the complete command matrix. Android product Gradle builds use the authorized Windows worker, never this SDK LXC.
 
 ## Engineering rules
 
-- Read `README.md`, `progress.md`, this file, and relevant ADRs before changing architecture. ADR 0020
-  (`docs/adr/0020-live-development-and-wallhub-integration-contract.md`) is the binding record for
-  the confirmed live-test, credential, platform, migration, and WallHub integration boundary.
-- Prefer a narrow executable vertical slice over empty module shells.
-- Keep protocol, content, storage, runtime, and bindings behind deep module boundaries.
-- Never copy or mechanically translate implementation code from SteamKit2 or DepotDownloader. SteamKit
-  may be used for behavior, generator-workflow, and black-box comparison; maintain Rust code and
-  generated output independently, with exact schema provenance and sanitized fixtures.
-- Never commit credentials, signed URLs, refresh tokens, raw account captures, or proprietary
-  content. Synthetic fixtures are the default until provenance is approved.
-- When a real account or environment is required, explicitly request the missing non-secret input from
-  the operator. Never request or accept passwords, Guard codes, Refresh Tokens, CDN tokens, signed URLs,
-  or raw captures in chat; use a local echo-disabled prompt or an operator-owned secure store.
-- Keep standalone test source under `test-sources/`, classified by platform or language. Tests must
-  never generate or modify files in the sibling Android or Webview source repositories.
+- Select the first dependency-ready item in `docs/IMPLEMENTATION_PLAN.md`; define its narrow objective and verification before editing.
+- Prefer a narrow executable vertical slice over shells or speculative interfaces.
+- Keep protocol, content, storage, runtime, and bindings behind deep module interfaces. `sc-content` is the sole product composition root.
+- Bindings are adapters, not business implementations.
+- Never copy or mechanically translate SteamKit2 or DepotDownloader implementation code or generated output. Public behavior, independently authored tests, and black-box comparisons are allowed with exact provenance.
+- External schema inputs require exact commit, path, SHA-256, and import closure. Never approve directories/wildcards or commit fetched `target/schema-inputs/` files.
+- Never commit or paste passwords, Guard codes, QR URIs, refresh/session tokens, Depot Keys, CDN tokens, signed URLs, proxy authorization, raw account captures, or proprietary content. Use local echo-disabled input or host-owned secure storage.
+- Use only owned or explicitly authorized accounts/content. Do not bypass entitlement, DRM, access controls, regional restrictions, or Steam authorization decisions.
+- Keep standalone test source under `test-sources/`; tests must not modify either sibling WallHub repository.
 - Use checked 64-bit arithmetic for sizes, offsets, counters, and IDs.
 - Only durable storage state may be reported as committed or resumable.
-- Do not claim platform support from compilation alone.
-- Public ABI changes require an ADR and conformance tests.
-- Dependency source or duplicate-version exceptions require a narrow, reviewed change to the
-  supply-chain policy; do not weaken checks in the inventory implementation.
-- External protocol inputs require exact commit and SHA-256 locks plus individually reviewed paths.
-  Do not add wildcard/directory schema approvals or commit fetched files from `target/schema-inputs/`.
+- Build, synthetic, live, device, parity, and review evidence are distinct. Never claim support from compilation alone.
+- C ABI changes require synchronized implementation/header/symbol/layout/binding conformance and updates to `docs/PUBLIC_API_AND_BINDING_GUIDELINES.md`.
+- Dependency exceptions require a narrow reviewed supply-chain policy entry; do not weaken checks globally.
+- When real behavior contradicts the model, stop the affected path, retain only a redacted observation, update the model/tests, and resume only after review. Never guess wire fields or weaken TLS, limits, authorization, or durability.
 
-## Naming and license status
+## Documentation rule
 
-The current implementation declares Apache-2.0 intent for internal evaluation and owner-approved
-public schema development. Publication remains blocked pending formal review of Steam terms, schemas,
-dependencies, fixtures, references, generated output, and trademark wording. Do not publish packages
-from this repository.
+Do not create new design notes, ADRs, roadmaps, gap boards, handover snapshots, or translated mirrors of the six specifications. Integrate durable decisions directly into the appropriate English specification. Record observed command/device/live evidence in `progress.md`. Record a corrected recurring failure pattern in `LESSONS.md` with its trigger, root cause, prevention rule, and regression check. Keep runbooks operational and free of product/architecture authority.

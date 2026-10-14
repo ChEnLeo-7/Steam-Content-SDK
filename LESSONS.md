@@ -1,0 +1,59 @@
+# Steam Content SDK Lessons
+
+This file is the durable self-correction layer for coding agents. It is not a product specification, architecture source, work queue, or evidence log. Add an entry only after a concrete correction or repeated failure establishes a reusable prevention rule.
+
+Each entry must contain:
+
+- **Trigger:** the observable situation;
+- **Root cause:** why the mistake happened;
+- **Prevention rule:** the rule future agents must apply;
+- **Regression check:** the command, test, or review that catches recurrence;
+- **Promoted rule:** the authoritative specification or `AGENTS.md` rule updated when applicable.
+
+## L-001 — Historical status is not current truth
+
+- **Trigger:** Handover, roadmap, TODO, or evidence prose disagrees with current source, ABI declarations, or executable tests.
+- **Root cause:** volatile status values were copied into several narrative documents and later read as current facts.
+- **Prevention rule:** read `docs/IMPLEMENTATION_PLAN.md` for current/next work, the six specifications for contracts, and source/generated ledgers for machine values. Use `progress.md` only as dated evidence. Do not create another status document.
+- **Regression check:** local Markdown link/status audit plus source comparison of ABI version and public-symbol baseline.
+- **Promoted rule:** `AGENTS.md` Start here and Documentation rule.
+
+## L-002 — Build evidence is not runtime or support evidence
+
+- **Trigger:** a cross-build, clean compile, host inspection, or loopback test is about to be described as platform support or live Steam interoperability.
+- **Root cause:** distinct evidence classes were collapsed into one pass/fail label.
+- **Prevention rule:** label evidence as `source`, `synthetic`, `build`, `live`, `device`, `parity`, or `review`. Close a claim only with its required class.
+- **Regression check:** `docs/IMPLEMENTATION_PLAN.md` exit gate review and the support matrix in `docs/PRODUCT_REQUIREMENTS.md`.
+- **Promoted rule:** `AGENTS.md` Engineering rules.
+
+## L-003 — ABI changes must be mechanically synchronized
+
+- **Trigger:** Rust FFI adds a symbol, struct field, feature bit, status, failure ordinal, or event kind.
+- **Root cause:** implementation, C header, allowlists, and language bindings can be edited independently; ordinary tests may not compare every constant.
+- **Prevention rule:** update implementation, C header, public-symbol/ordinal/layout ledgers, C conformance, and every affected binding in one slice. Unknown future values must remain representable.
+- **Regression check:** `./scripts/check-c.sh`, `./scripts/check-bindings.sh`, and the ABI/binding ledger required by Implementation Plan item 0.3.
+- **Promoted rule:** `AGENTS.md` and `docs/PUBLIC_API_AND_BINDING_GUIDELINES.md`.
+
+## L-004 — A locked offline check needs a complete lock and cache
+
+- **Trigger:** a canonical check uses `--locked --offline` but asks Cargo to update a lockfile or download an uncached package.
+- **Root cause:** isolated harness locks and the dependency cache drifted from the workspace and CI assumptions.
+- **Prevention rule:** commit every isolated lockfile required by a locked check, verify it after dependency changes, and make CI populate the exact locked dependency set before entering the offline phase. Never weaken `--locked` or silently enable network as the fix.
+- **Regression check:** `./scripts/check-process-resume.sh`, `./scripts/check-supply-chain.sh`, and `./scripts/check-all.sh` from the declared clean environment.
+- **Promoted rule:** `docs/TECH_STACK.md` and the Phase 0 baseline gate.
+
+## L-005 — One active pointer prevents duplicated work
+
+- **Trigger:** a new Agent cannot name the current phase, active item, next item, blockers, and required verification without interpreting historical prose.
+- **Root cause:** a detailed plan existed without a persistent execution cursor.
+- **Prevention rule:** maintain the `Current execution state` section at the top of `docs/IMPLEMENTATION_PLAN.md`. Update it whenever an item completes, blocks, or is replaced.
+- **Regression check:** a new-session read must answer those five questions from that section alone.
+- **Promoted rule:** `AGENTS.md` Start here.
+
+## L-006 — Local-only development still needs recoverable Git backups
+
+- **Trigger:** the repository has no remote and accumulated work exists only in a dirty working tree.
+- **Root cause:** “do not push unpublished work” was interpreted as “do not create durable checkpoints or backups.”
+- **Prevention rule:** create small local commits after green gates. Keep no remote by default, but create a dated Git bundle or owner-controlled filesystem mirror after each accepted campaign. Never include ignored secrets or build artifacts.
+- **Regression check:** clean `git status`, readable local commit history, and successful `git bundle verify` for the latest backup when one is created.
+- **Promoted rule:** `docs/TECH_STACK.md` repository policy and the operational runbook.
