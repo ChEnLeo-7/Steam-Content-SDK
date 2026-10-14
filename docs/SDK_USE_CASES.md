@@ -2,7 +2,7 @@
 
 - **Status:** Authoritative behavioral use-case specification for the unreleased SDK. Each use case separates the verified Current baseline from the owner-confirmed v1.0 Target.
 - **Authority:** This document is the normative English source for actor intent, preconditions, normal flow, failure semantics, cancellation, recovery, and observable acceptance behavior. `PRODUCT_REQUIREMENTS.md` governs scope and maturity; `ARCHITECTURE_AND_DATA_FLOW.md` governs architectural decisions; source and executable evidence govern whether a Target flow is Current. A Target flow MUST NOT be reported as Current without the evidence named here.
-- **Current baseline commit:** `75b2cdb99aa24b0d4dac2398262fba709bbd90bd`
+- **Current baseline commit:** `c8dffab`
 - **Security premise:** No use case permits passwords, Guard codes, QR URIs, refresh tokens, Depot Keys, CDN tokens, signed URLs, proxy authorization, or raw captures in chat, logs, fixtures, generic events, or reports.
 
 ## 1. Actors and common concepts

@@ -1,7 +1,7 @@
 # Steam Content SDK Architecture and Data Flow
 
 Status: authoritative architecture source for the current repository and the v1 direction  
-Baseline: `75b2cdb99aa24b0d4dac2398262fba709bbd90bd`  
+Baseline: `c8dffab`
 Scope: Steam Content SDK only; WallHub is described only at the integration seam  
 Language: English is normative  
 

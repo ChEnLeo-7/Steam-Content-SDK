@@ -4,7 +4,7 @@
 |---|---|
 | Status | Authoritative public-interface and binding specification |
 | Language | English (normative source) |
-| Baseline | `75b2cdb99aa24b0d4dac2398262fba709bbd90bd` |
+| Baseline | `c8dffab` |
 | Scope | Rust interfaces, native C ABI, C++, Kotlin/Java, Node/TypeScript, and .NET |
 
 ## 1. Authority
