@@ -10,7 +10,7 @@ Every row in the verification section below names a command that was actually ru
 Rows that could not be run say so with the reason, and no check is reported as passing unless it was
 observed to pass here.
 
-Last updated: **2026-10-14 15:39 UTC** (**2026-10-14 23:39 UTC+8**)
+Last updated: **2026-10-14 15:53 UTC** (**2026-10-14 23:53 UTC+8**)
 
 ## 2026-10-14 — Formal Agent Development Baseline
 
@@ -28,6 +28,7 @@ c8dffab ci: enforce agent development baseline
 124a5ca fix(checks): never hide failures behind skips
 4db814d test(docs): require one complete execution pointer
 3e2c68e test(abi): enforce mechanical binding ledger
+7ef7497 test(abi): make interface ledger exhaustive
 ```
 
 Corrections include tracked six-spec context, one structurally validated active/next pointer, reusable lessons, a local bundle policy, C ordinal 9 conformance, a refreshed process-resume lock, a valid supply-chain policy reference, an exact Rust 1.98 developer/CI toolchain, an executable Rust 1.85 MSRV gate, a real `net8.0` conformance target, `publish = false` on all fifteen crates, documentation integrity checks, and Linux binding/Node-LTS/Android-AAR CI jobs. The hardened full sweep uses script-aware result classification so an incidental environment marker cannot hide a later failure. The mechanical interface ledger checks ABI version, 94 declarations/exports, 34 versioned structs, all 272 public constants, explicit acquire/release ownership for six handle types, and nine binding-family status/owner rows derived from binding source entry-point references.

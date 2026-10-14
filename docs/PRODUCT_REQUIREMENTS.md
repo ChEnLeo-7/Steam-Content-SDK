@@ -2,7 +2,7 @@
 
 - **Status:** Authoritative product requirements for the unreleased SDK; Current facts are verified against the baseline below, while Target requirements define the owner-confirmed v1.0 contract.
 - **Authority:** This document is the normative English source for product scope, user-visible capability, maturity, compatibility, and acceptance requirements. Source code and executable evidence remain authoritative for whether a Target requirement is currently implemented. If another narrative document conflicts with this specification, update that document or this specification explicitly; do not silently choose either statement.
-- **Current baseline commit:** `3e2c68e`
+- **Current baseline commit:** `7ef7497`
 - **Product:** Steam Content SDK (`sc-*` is a temporary internal prefix, not a publication or trademark commitment)
 - **Release state:** Unreleased; publication remains blocked by the recorded legal, provenance, security, privacy, trademark, dependency, fixture, and supply-chain reviews.
 

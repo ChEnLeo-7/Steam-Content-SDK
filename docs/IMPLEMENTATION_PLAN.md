@@ -1,7 +1,7 @@
 # Steam Content SDK Implementation Plan
 
 Status: authoritative dependency-ordered plan  
-Baseline: `3e2c68e`
+Baseline: `7ef7497`
 Scope: current repository plus the explicitly named WallHub integration/deletion gates  
 Language: English is normative  
 

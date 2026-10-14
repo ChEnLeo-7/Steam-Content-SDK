@@ -5,7 +5,7 @@
 | Status | **Authoritative for the current development stack and release tooling** |
 | Language | English (normative source) |
 | Last updated | 2026-10-14 UTC |
-| Verified against | Git commit `3e2c68e` plus the working-tree source read on the date above |
+| Verified against | Git commit `7ef7497` plus the working-tree source read on the date above |
 | Applies to | This repository only; WallHub repositories are consumers, not part of this stack |
 | Supersedes | Stack/version claims duplicated in planning or handover documents when they conflict with this file |
 
