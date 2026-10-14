@@ -735,7 +735,7 @@ struct StreamEntry {
 /// This is the first release of the struct, so the whole size is required: a caller either knows this family or
 /// it does not call it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScStreamRequest {
     pub struct_size: u32,
     pub reserved: u32,
@@ -750,6 +750,23 @@ pub struct ScStreamRequest {
     /// Transport retry ceiling per chunk. Zero uses the library default.
     pub retry_limit: u32,
     pub reserved2: u32,
+}
+
+impl Default for ScStreamRequest {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            reserved: 0,
+            app_id: 0,
+            depot_id: 0,
+            manifest_id: 0,
+            file_path: std::ptr::null(),
+            file_path_length: 0,
+            cache_capacity_bytes: 0,
+            retry_limit: 0,
+            reserved2: 0,
+        }
+    }
 }
 
 /// Logical byte demand supplied by a player. Android may map media time to these byte values.

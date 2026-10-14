@@ -99,7 +99,7 @@ pub mod task_state {
 
 /// A versioned download request.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScDownloadRequest {
     pub struct_size: u32,
     /// How many chunks one run may keep in flight, or zero for the engine's own serial order.
@@ -120,6 +120,20 @@ pub struct ScDownloadRequest {
     /// before any network work starts.
     pub destination: *const u8,
     pub destination_length: usize,
+}
+
+impl Default for ScDownloadRequest {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            chunk_concurrency: 0,
+            app_id: 0,
+            depot_id: 0,
+            manifest_id: 0,
+            destination: std::ptr::null(),
+            destination_length: 0,
+        }
+    }
 }
 
 /// The first release of the download request, kept so its prefix can be read for every accepted size.

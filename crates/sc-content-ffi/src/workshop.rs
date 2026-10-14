@@ -2286,7 +2286,7 @@ pub unsafe extern "C" fn sc_workshop_result_release(result: u64) -> ScStatus {
 /// separately passes them without joining and re-splitting them, and the SDK never has to guess at a
 /// separator that a tag could legitimately contain.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScWorkshopSearchTag {
     pub struct_size: u32,
     /// Zero asks for the tag, one excludes it, and any other value is a caller error.
@@ -2301,19 +2301,41 @@ pub struct ScWorkshopSearchTag {
     pub value_length: usize,
 }
 
+impl Default for ScWorkshopSearchTag {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            exclude: 0,
+            value: std::ptr::null(),
+            value_length: 0,
+        }
+    }
+}
+
 /// One tag group in a search request: an item must carry at least one of these tags.
 ///
 /// A group is a list of alternatives, which is what a discover route states ("one of these genres") rather than
 /// the "all of these" a required tag list means. The words inside a group travel as the same records the tag
 /// array uses, so one vocabulary has one shape.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScWorkshopTagGroup {
     pub struct_size: u32,
     pub reserved: u32,
     /// Array of [`ScWorkshopSearchTag`], or null when `tag_count` is zero. Every entry must ask for its tag.
     pub tags: *const ScWorkshopSearchTag,
     pub tag_count: u32,
+}
+
+impl Default for ScWorkshopTagGroup {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            reserved: 0,
+            tags: std::ptr::null(),
+            tag_count: 0,
+        }
+    }
 }
 
 /// A versioned Workshop browse/search request, carrying only what a host knows.
@@ -2325,7 +2347,7 @@ pub struct ScWorkshopTagGroup {
 /// starts at and the hard ceiling on its item count; the provider may answer with fewer items at the end of a
 /// result set. The whole struct is required, so a caller either knows this family or does not call it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScWorkshopSearchRequest {
     pub struct_size: u32,
     /// Inclusive lower bound on an item's creation time in epoch seconds, or zero for no bound.
@@ -2363,9 +2385,34 @@ pub struct ScWorkshopSearchRequest {
     pub reserved4: u32,
 }
 
+impl Default for ScWorkshopSearchRequest {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            created_after: 0,
+            app_id: 0,
+            sort: 0,
+            trend_window: 0,
+            page_size: 0,
+            page_offset: 0,
+            content_types: std::ptr::null(),
+            content_type_count: 0,
+            created_before: 0,
+            query_text: std::ptr::null(),
+            query_text_length: 0,
+            tags: std::ptr::null(),
+            tag_count: 0,
+            language: 0,
+            tag_groups: std::ptr::null(),
+            tag_group_count: 0,
+            reserved4: 0,
+        }
+    }
+}
+
 /// The search request as the first release declared it, kept so its prefix can be read for every accepted size.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScWorkshopSearchRequestPrefix {
     struct_size: u32,
     created_after: u32,
@@ -2382,6 +2429,28 @@ struct ScWorkshopSearchRequestPrefix {
     tags: *const ScWorkshopSearchTag,
     tag_count: u32,
     language: i32,
+}
+
+impl Default for ScWorkshopSearchRequestPrefix {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            created_after: 0,
+            app_id: 0,
+            sort: 0,
+            trend_window: 0,
+            page_size: 0,
+            page_offset: 0,
+            content_types: std::ptr::null(),
+            content_type_count: 0,
+            created_before: 0,
+            query_text: std::ptr::null(),
+            query_text_length: 0,
+            tags: std::ptr::null(),
+            tag_count: 0,
+            language: 0,
+        }
+    }
 }
 
 /// What one resolved page reports about itself, apart from its items.
@@ -2413,7 +2482,7 @@ pub struct ScWorkshopSearchPage {
 /// order, so the SDK asks the core for its default rather than inventing a ranking the host did not send. The
 /// whole struct is required, so a caller either knows this family or does not call it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScWorkshopAuthorRequest {
     pub struct_size: u32,
     pub reserved: u32,
@@ -2426,6 +2495,21 @@ pub struct ScWorkshopAuthorRequest {
     pub content_types: *const u32,
     pub content_type_count: u32,
     pub reserved2: u32,
+}
+
+impl Default for ScWorkshopAuthorRequest {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            reserved: 0,
+            author_id: 0,
+            page_size: 0,
+            page_offset: 0,
+            content_types: std::ptr::null(),
+            content_type_count: 0,
+            reserved2: 0,
+        }
+    }
 }
 
 /// A versioned request for the signed-in account's own Workshop items.
