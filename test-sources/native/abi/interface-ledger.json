@@ -93,57 +93,82 @@
   "families": {
     "engine-lifecycle": {
       "symbols": [
+        "sc_abi_features",
+        "sc_abi_version",
+        "sc_engine_close",
         "sc_engine_create",
         "sc_engine_create_with_settings",
-        "sc_engine_start",
         "sc_engine_get_info",
+        "sc_engine_release",
+        "sc_engine_set_task_retention",
+        "sc_engine_start",
+        "sc_engine_state",
         "sc_event_poll",
-        "sc_engine_close",
-        "sc_engine_release"
+        "sc_handle_release",
+        "sc_last_error_message"
       ],
       "kotlinJni": "partial",
-      "node": "complete",
-      "cpp": "complete",
+      "node": "partial",
+      "cpp": "partial",
       "csharp": "partial",
       "java": "partial",
       "owner": "1.1-1.3"
     },
     "session": {
       "symbols": [
+        "sc_session_account_id",
+        "sc_session_begin_account_logon",
+        "sc_session_begin_anonymous_logon",
+        "sc_session_challenge_text",
+        "sc_session_choose_guard",
         "sc_session_create",
         "sc_session_get_capabilities",
-        "sc_session_get_state",
-        "sc_session_poll_event",
         "sc_session_get_challenge",
-        "sc_session_begin_anonymous_logon",
-        "sc_session_begin_account_logon",
-        "sc_session_respond_to_challenge",
-        "sc_session_restore",
+        "sc_session_get_state",
+        "sc_session_guard_choices",
+        "sc_session_last_error",
         "sc_session_logout",
         "sc_session_maintain",
+        "sc_session_poll_event",
         "sc_session_pump",
         "sc_session_reconnect",
-        "sc_session_release"
+        "sc_session_refresh_token",
+        "sc_session_release",
+        "sc_session_respond_to_challenge",
+        "sc_session_restore"
       ],
       "kotlinJni": "complete",
       "node": "partial",
-      "cpp": "complete",
+      "cpp": "partial",
       "csharp": "not exposed",
       "java": "complete",
       "owner": "1.1-1.3"
     },
     "workshop": {
       "symbols": [
-        "sc_workshop_capabilities",
-        "sc_workshop_details",
-        "sc_workshop_details_many",
-        "sc_workshop_search",
         "sc_workshop_author_items",
-        "sc_workshop_personal_items",
+        "sc_workshop_capabilities",
         "sc_workshop_comments",
-        "sc_workshop_set_subscribed",
+        "sc_workshop_details",
+        "sc_workshop_details_in_app",
+        "sc_workshop_details_many",
+        "sc_workshop_details_many_in_app",
+        "sc_workshop_page_comment_field_read",
+        "sc_workshop_page_comment_text_copy",
+        "sc_workshop_page_field_read",
+        "sc_workshop_page_release",
+        "sc_workshop_page_size",
+        "sc_workshop_page_state",
+        "sc_workshop_page_tag_text_copy",
+        "sc_workshop_page_text_copy",
+        "sc_workshop_personal_items",
+        "sc_workshop_post_comment",
+        "sc_workshop_result_child_count",
+        "sc_workshop_result_child_read",
+        "sc_workshop_result_tag_text_copy",
+        "sc_workshop_search",
         "sc_workshop_set_favorited",
-        "sc_workshop_post_comment"
+        "sc_workshop_set_subscribed"
       ],
       "kotlinJni": "complete",
       "node": "partial",
@@ -154,12 +179,12 @@
     },
     "player-library": {
       "symbols": [
-        "sc_player_profiles_open",
-        "sc_player_profiles_count",
+        "sc_player_playtime_read",
         "sc_player_profile_field_read",
         "sc_player_profile_text_copy",
-        "sc_player_profiles_release",
-        "sc_player_playtime_read"
+        "sc_player_profiles_count",
+        "sc_player_profiles_open",
+        "sc_player_profiles_release"
       ],
       "kotlinJni": "complete",
       "node": "complete",
@@ -170,10 +195,10 @@
     },
     "content-resolution": {
       "symbols": [
-        "sc_workshop_resolve",
         "sc_workshop_field_read",
-        "sc_workshop_text_copy",
-        "sc_workshop_result_release"
+        "sc_workshop_resolve",
+        "sc_workshop_result_release",
+        "sc_workshop_text_copy"
       ],
       "kotlinJni": "complete",
       "node": "complete",
@@ -184,10 +209,10 @@
     },
     "manifest-files": {
       "symbols": [
-        "sc_manifest_files_open",
-        "sc_manifest_files_count",
-        "sc_manifest_file_read",
         "sc_manifest_file_path_copy",
+        "sc_manifest_file_read",
+        "sc_manifest_files_count",
+        "sc_manifest_files_open",
         "sc_manifest_files_release"
       ],
       "kotlinJni": "complete",
@@ -200,33 +225,35 @@
     "download": {
       "symbols": [
         "sc_download_start",
-        "sc_task_get_status",
-        "sc_task_poll_event",
-        "sc_task_last_error",
         "sc_task_cancel",
+        "sc_task_create",
+        "sc_task_get_status",
+        "sc_task_last_error",
         "sc_task_pause",
-        "sc_task_resume",
-        "sc_task_release"
+        "sc_task_poll_event",
+        "sc_task_release",
+        "sc_task_resume"
       ],
-      "kotlinJni": "complete",
+      "kotlinJni": "partial",
       "node": "complete",
       "cpp": "partial",
       "csharp": "not exposed",
-      "java": "complete",
+      "java": "partial",
       "owner": "1.1-1.3"
     },
     "range-stream": {
       "symbols": [
+        "sc_stream_cancel",
+        "sc_stream_cancel_demand",
+        "sc_stream_close",
+        "sc_stream_get_buffer_snapshot",
+        "sc_stream_get_telemetry",
         "sc_stream_open",
         "sc_stream_preview_create",
         "sc_stream_read",
         "sc_stream_read_ex",
-        "sc_stream_update_demand",
-        "sc_stream_get_buffer_snapshot",
-        "sc_stream_get_telemetry",
-        "sc_stream_cancel",
-        "sc_stream_close",
-        "sc_stream_release"
+        "sc_stream_release",
+        "sc_stream_update_demand"
       ],
       "kotlinJni": "partial",
       "node": "partial",
@@ -243,6 +270,19 @@
       "csharp": "not exposed",
       "java": "not exposed",
       "owner": "1.3"
+    },
+    "chunk-primitives": {
+      "symbols": [
+        "sc_chunk_checksum",
+        "sc_chunk_decode",
+        "sc_chunk_verify"
+      ],
+      "kotlinJni": "complete",
+      "node": "not exposed",
+      "cpp": "not exposed",
+      "csharp": "not exposed",
+      "java": "complete",
+      "owner": "1.1-1.3"
     }
   }
 }

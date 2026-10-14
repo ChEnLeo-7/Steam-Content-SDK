@@ -193,16 +193,18 @@ statuses = {'complete', 'partial', 'not exposed'}
 required_bindings = set(binding_sources)
 required_families = {
     'engine-lifecycle', 'session', 'workshop', 'player-library', 'content-resolution',
-    'manifest-files', 'download', 'range-stream', 'protocol-low-level',
+    'manifest-files', 'download', 'range-stream', 'chunk-primitives', 'protocol-low-level',
 }
 if set(LEDGER['families']) != required_families:
     fail(f'binding-family coverage drift: expected={sorted(required_families)} actual={sorted(LEDGER["families"])}')
+assigned_symbols: list[str] = []
 for family, row in LEDGER['families'].items():
     if not family or set(row) != required_bindings | {'owner', 'symbols'}:
         fail(f'invalid binding-family ledger row: {family}')
     required_symbols = row['symbols']
     if len(required_symbols) != len(set(required_symbols)) or any(symbol not in symbols for symbol in required_symbols):
         fail(f'invalid public symbol set for binding family: {family}')
+    assigned_symbols.extend(required_symbols)
     for binding, source in binding_sources.items():
         if row[binding] not in statuses:
             fail(f'invalid binding status for {family}/{binding}: {row[binding]}')
@@ -223,9 +225,19 @@ for family, row in LEDGER['families'].items():
     if any(row[binding] != 'complete' for binding in required_bindings) and not row['owner'].strip():
         fail(f'partial binding family has no owner/phase: {family}')
 
+if len(assigned_symbols) != len(set(assigned_symbols)):
+    duplicates = sorted({symbol for symbol in assigned_symbols if assigned_symbols.count(symbol) > 1})
+    fail(f'public symbols must have one binding-family owner: {duplicates}')
+if set(assigned_symbols) != set(symbols):
+    fail(
+        'binding-family public symbol coverage drift: '
+        f'unassigned={sorted(set(symbols) - set(assigned_symbols))} '
+        f'unknown={sorted(set(assigned_symbols) - set(symbols))}'
+    )
+
 print(
     'interface ledger passed: '
     f'ABI {major}.{minor}, {len(symbols)} symbols, {len(versioned_structs)} versioned structs, '
     f'{len(covered_constants)} public constants, {len(handle_ledger)} owned handle families, '
-    f'{len(LEDGER["families"])} source-derived binding families'
+    f'{len(LEDGER["families"])} source-derived binding families with every symbol assigned once'
 )
