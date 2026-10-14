@@ -10,7 +10,7 @@ Every row in the verification section below names a command that was actually ru
 Rows that could not be run say so with the reason, and no check is reported as passing unless it was
 observed to pass here.
 
-Last updated: **2026-10-14 15:20 UTC** (**2026-10-14 23:20 UTC+8**)
+Last updated: **2026-10-14 15:39 UTC** (**2026-10-14 23:39 UTC+8**)
 
 ## 2026-10-14 — Formal Agent Development Baseline
 
@@ -25,21 +25,25 @@ fbe3168 fix(abi): publish rate-limit failure ordinal
 d9c535d fix(toolchains): honor Rust and dotnet minimums
 6d74370 build: block premature crate publication
 c8dffab ci: enforce agent development baseline
+124a5ca fix(checks): never hide failures behind skips
+4db814d test(docs): require one complete execution pointer
+3e2c68e test(abi): enforce mechanical binding ledger
 ```
 
-Corrections include tracked six-spec context, an active/next pointer, reusable lessons, a local bundle policy, C ordinal 9 conformance, a refreshed process-resume lock, a valid supply-chain policy reference, an exact Rust 1.98 developer/CI toolchain, an executable Rust 1.85 MSRV gate, a real `net8.0` conformance target, `publish = false` on all fifteen crates, documentation integrity checks, and Linux binding/Node-LTS/Android-AAR CI jobs.
+Corrections include tracked six-spec context, one structurally validated active/next pointer, reusable lessons, a local bundle policy, C ordinal 9 conformance, a refreshed process-resume lock, a valid supply-chain policy reference, an exact Rust 1.98 developer/CI toolchain, an executable Rust 1.85 MSRV gate, a real `net8.0` conformance target, `publish = false` on all fifteen crates, documentation integrity checks, and Linux binding/Node-LTS/Android-AAR CI jobs. The hardened full sweep uses script-aware result classification so an incidental environment marker cannot hide a later failure. The mechanical interface ledger checks ABI version, 94 declarations/exports, 34 versioned structs, 248 Rust/C ordinals, handle coverage, and nine binding-family status/owner rows.
 
 Observed local evidence:
 
 ```text
 ./scripts/check.sh                                  PASS
 ./scripts/check-msrv.sh                             PASS (Rust 1.85.0)
-./scripts/check-c.sh                                PASS
+./scripts/check-harness.sh                          PASS (skip/failure classifier regressions)
+./scripts/check-c.sh                                PASS (mechanical interface ledger + ABI)
 ./scripts/check-dotnet.sh                           PASS (net8.0 runtime)
 ./scripts/check-process-resume.sh                   PASS
 ./scripts/check-supply-chain.sh                     PASS (0 findings)
 ./scripts/check-node-range.sh × 3                   PASS each run
-./scripts/check-all.sh                              18 pass, 2 pass-with-device-runtime skip, 0 environment skip, 0 fail
+./scripts/check-all.sh                              19 pass, 2 pass-with-device-runtime skip, 0 environment skip, 0 fail
 SC_AAR_GRADLE_OFFLINE=0 ./scripts/check-android-aar.sh PASS build/host conformance; device runtime not run
 ```
 
