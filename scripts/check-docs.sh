@@ -31,9 +31,28 @@ if untracked_required:
     raise SystemExit(f"required Agent knowledge files are not tracked by Git: {', '.join(untracked_required)}")
 
 plan = Path('docs/IMPLEMENTATION_PLAN.md').read_text(encoding='utf-8')
-for marker in ('## Current execution state', '**Active item:**', '**Next item after', '**Current blockers:**'):
-    if marker not in plan:
-        raise SystemExit(f'implementation plan is missing execution marker: {marker}')
+heading = '## Current execution state'
+if len(re.findall(r'^## Current execution state$', plan, flags=re.MULTILINE)) != 1:
+    raise SystemExit('implementation plan must contain exactly one Current execution state section')
+section_start = plan.index(heading) + len(heading)
+next_heading = re.search(r'^## ', plan[section_start:], flags=re.MULTILINE)
+section_end = section_start + next_heading.start() if next_heading else len(plan)
+execution = plan[section_start:section_end]
+field_patterns = {
+    'Current phase': r'\*\*Current phase:\*\*',
+    'Active item': r'\*\*Active item:\*\*',
+    'Completed prerequisites': r'\*\*Completed prerequisites:\*\*',
+    'Next item': r'\*\*Next item after [^:]+:\*\*',
+    'Current blockers': r'\*\*Current blockers:\*\*',
+    'Required closure evidence': r'\*\*Required closure evidence:\*\*',
+}
+for name, marker_pattern in field_patterns.items():
+    global_matches = re.findall(marker_pattern, plan)
+    if len(global_matches) != 1:
+        raise SystemExit(f'implementation plan must contain exactly one execution field: {name}')
+    match = re.search(rf'^- {marker_pattern}\s+(.+)$', execution, flags=re.MULTILINE)
+    if not match or not match.group(1).strip():
+        raise SystemExit(f'implementation execution field is missing or empty: {name}')
 if 'English/Chinese specifications' in plan:
     raise SystemExit('implementation plan still references removed Chinese specification mirrors')
 
