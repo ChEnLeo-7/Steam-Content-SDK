@@ -41,9 +41,9 @@ At the baseline:
 - Node lacks parts of later multi-ID, task snapshot/retention, extended stream, and failure surfaces;
 - .NET is an early lifecycle/event/preview-stream subset;
 - Java is currently a compile consumer of the AAR rather than an independently runtime-verified interface;
-- the C header is missing the Rust/Kotlin minor-39 `SC_SESSION_FAILURE_RATE_LIMITED = 9` declaration.
+- the Rust, C, and Kotlin session failure ordinals include `SC_SESSION_FAILURE_RATE_LIMITED = 9`; native C conformance statically verifies the value.
 
-These are tracked defects, not permitted permanent asymmetries. No binding is supported or published at this baseline.
+Remaining gaps are tracked defects, not permitted permanent asymmetries. No binding is supported or published at this baseline.
 
 ## 4. High-level application interface
 

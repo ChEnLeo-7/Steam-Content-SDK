@@ -7,12 +7,12 @@ Language: English is normative
 
 ## Current execution state
 
-- **Current phase:** Phase 0 — documentation and development-baseline closure.
-- **Active item:** `0.R` — commit the six-specification baseline, establish durable lessons/backup policy, restore a green full-check baseline, and add the missing CI/publish guardrails.
-- **Completed prerequisites:** six authoritative specifications, consolidated documentation map, source-aligned architecture and product contracts, and historical evidence separation.
-- **Next item after `0.R`:** Phase 1.1 — Node family completeness audit.
-- **Current blockers:** uncommitted specification baseline; ABI ordinal drift; non-green supply-chain/process-resume checks; incomplete MSRV/binding CI.
-- **Required closure evidence:** local commits for the baseline; `./scripts/check.sh`; `./scripts/check-all.sh` with no non-environment failures; documentation/link checks; CI configuration review.
+- **Current phase:** Phase 1 — binding foundations and parity.
+- **Active item:** `1.1` — Node family completeness audit.
+- **Completed prerequisites:** Phase 0 documentation/interface ledger and item `0.R` development-baseline closure. The six specifications are committed; lessons and local backup policy exist; ABI ordinal conformance, locked offline checks, exact developer/MSRV toolchains, unpublished-crate guards, and CI binding gates are installed.
+- **Next item after `1.1`:** Phase 1.2 — Kotlin/JNI completeness audit.
+- **Current blockers:** none for the audit; implementing a missing family may depend on its Phase 2 core capability.
+- **Required closure evidence:** the family-by-family Node/C ABI matrix, Node tests on every in-policy LTS line, `./scripts/check-node.sh`, `./scripts/check-node-range.sh`, and clean-consumer evidence.
 
 This section is the sole active/next-work pointer. Update it in the same change that completes, blocks, or replaces the active item.
 

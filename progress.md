@@ -10,11 +10,40 @@ Every row in the verification section below names a command that was actually ru
 Rows that could not be run say so with the reason, and no check is reported as passing unless it was
 observed to pass here.
 
-Last updated: **2026-10-14 14:53 UTC** (**2026-10-14 22:53 UTC+8**)
+Last updated: **2026-10-14 15:20 UTC** (**2026-10-14 23:20 UTC+8**)
 
 ## 2026-10-14 — Formal Agent Development Baseline
 
-The owner approved small local commits, a local-only repository with verified offline bundles instead of a remote, a dedicated `LESSONS.md`, and closure of all P0/P1 readiness findings. `docs/IMPLEMENTATION_PLAN.md` now owns the sole current execution pointer (`0.R`), while `LESSONS.md` records reusable corrected failure patterns. The canonical documentation gate and secret scan pass; source/check/CI remediations are recorded in the commits and evidence that follow.
+The owner approved small local commits, a local-only repository with verified offline bundles instead of a remote, a dedicated `LESSONS.md`, and closure of all P0/P1 readiness findings. `docs/IMPLEMENTATION_PLAN.md` owns the sole current execution pointer, while `LESSONS.md` records reusable corrected failure patterns.
+
+The baseline was closed through these local checkpoints:
+
+```text
+5cbc428 docs: establish agent development knowledge base
+fbe3168 fix(abi): publish rate-limit failure ordinal
+13b6491 fix(checks): restore locked offline baseline
+d9c535d fix(toolchains): honor Rust and dotnet minimums
+6d74370 build: block premature crate publication
+c8dffab ci: enforce agent development baseline
+```
+
+Corrections include tracked six-spec context, an active/next pointer, reusable lessons, a local bundle policy, C ordinal 9 conformance, a refreshed process-resume lock, a valid supply-chain policy reference, an exact Rust 1.98 developer/CI toolchain, an executable Rust 1.85 MSRV gate, a real `net8.0` conformance target, `publish = false` on all fifteen crates, documentation integrity checks, and Linux binding/Node-LTS/Android-AAR CI jobs.
+
+Observed local evidence:
+
+```text
+./scripts/check.sh                                  PASS
+./scripts/check-msrv.sh                             PASS (Rust 1.85.0)
+./scripts/check-c.sh                                PASS
+./scripts/check-dotnet.sh                           PASS (net8.0 runtime)
+./scripts/check-process-resume.sh                   PASS
+./scripts/check-supply-chain.sh                     PASS (0 findings)
+./scripts/check-node-range.sh × 3                   PASS each run
+./scripts/check-all.sh                              18 pass, 2 pass-with-device-runtime skip, 0 environment skip, 0 fail
+SC_AAR_GRADLE_OFFLINE=0 ./scripts/check-android-aar.sh PASS build/host conformance; device runtime not run
+```
+
+The AAR environment skip in the first full sweep was closed by installing exact Gradle 8.12.1 and rerunning the full sweep successfully; CI installs that exact Gradle and runs the gate with dependency resolution enabled. No device/support claim follows from host conformance. Phase 0 is complete and the active pointer now names Phase 1.1.
 
 ## 2026-10-14 — Six-Specification Documentation Consolidation
 
