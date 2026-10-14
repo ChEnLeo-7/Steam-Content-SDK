@@ -31,7 +31,7 @@
     ]
   },
   "workspaceLicenseIntent": "Apache-2.0",
-  "workspaceLicenseIntentReference": "docs/adr/0002-license-and-reference-policy.md",
+  "workspaceLicenseIntentReference": "LICENSE-INTENT.md",
   "duplicateVersionReview": {
     "reviewedAt": "owner-approved",
     "getrandom": [
