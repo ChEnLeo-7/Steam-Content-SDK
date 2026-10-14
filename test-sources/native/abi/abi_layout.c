@@ -5,8 +5,11 @@
 
 _Static_assert(sizeof(sc_status) == 4, "sc_status must remain a 32-bit value");
 _Static_assert(sizeof(sc_engine_handle) == 8, "engine handles must remain 64-bit");
+_Static_assert(sizeof(sc_session_handle) == 8, "session handles must remain 64-bit");
 _Static_assert(sizeof(sc_task_handle) == 8, "task handles must remain 64-bit");
 _Static_assert(sizeof(sc_stream_handle) == 8, "stream handles must remain 64-bit");
+_Static_assert(sizeof(sc_manifest_list_handle) == 8, "manifest-list handles must remain 64-bit");
+_Static_assert(sizeof(sc_player_profiles_handle) == 8, "player-profile handles must remain 64-bit");
 _Static_assert(SC_SESSION_FAILURE_PROTOCOL_ADAPTER == 8,
                "session protocol-adapter failure ordinal changed");
 _Static_assert(SC_SESSION_FAILURE_RATE_LIMITED == 9,

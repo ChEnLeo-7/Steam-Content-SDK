@@ -10,10 +10,12 @@ Run:
 
 The check builds the native producer and available binding artifacts, then tests clean C, C++, .NET, Node, and conditional Java consumers under `target/bindings-clean/`. A skipped Java/AAR toolchain is a skip, not a pass. Clean local consumption does not establish registry installation, complete family parity, live Steam behavior, or supported status.
 
+The source-controlled mechanical ledger is [`../test-sources/native/abi/interface-ledger.json`](../test-sources/native/abi/interface-ledger.json). `check-interface-ledger.py`, invoked by `check-abi.sh`, verifies ABI version, the 94-symbol declaration/export ledger, every versioned C struct and `struct_size` prefix, all mapped Rust/C constants and ordinals, handle widths/ownership documentation, and the per-family binding status/owner matrix.
+
 Current baseline summary:
 
 - C is the broadest non-Rust surface; C++ provides a narrower RAII wrapper.
-- Kotlin/JNI is the most complete language adapter but still requires a mechanical ABI ledger.
+- Kotlin/JNI is the most complete language adapter; current family gaps remain explicitly `partial` in the mechanical ledger.
 - Node covers principal WallHub families but misses parts of later ABI additions.
 - .NET is an early lifecycle/event/preview-stream subset; v1.0 requires a complete high-level and SteamKit-style low-level NuGet interface.
 - Java is currently compile-surface evidence from the AAR, not independent runtime support.

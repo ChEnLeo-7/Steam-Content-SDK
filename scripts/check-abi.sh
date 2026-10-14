@@ -6,7 +6,9 @@ export PATH="/root/.cargo/bin:${PATH}"
 command -v cc >/dev/null
 command -v nm >/dev/null
 command -v readelf >/dev/null
+command -v python3 >/dev/null
 
+python3 test-sources/native/abi/check-interface-ledger.py
 cargo build -p sc-content-ffi --offline --locked
 
 temporary_dir="$(mktemp -d)"

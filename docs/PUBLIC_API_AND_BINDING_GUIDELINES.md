@@ -126,7 +126,7 @@ Within an ABI major:
 - unknown future values must be representable and safely rejected or preserved;
 - every ABI addition must update implementation, C header, symbol baseline, layouts, conformance, and affected bindings in one change.
 
-The current mismatch for `SC_SESSION_FAILURE_RATE_LIMITED = 9` violates this rule and must be fixed before the next packaged preview.
+The former `SC_SESSION_FAILURE_RATE_LIMITED = 9` mismatch is closed: Rust, C, Kotlin, and native C conformance now agree. `test-sources/native/abi/interface-ledger.json` and `check-interface-ledger.py` mechanically guard the broader ABI/binding ledger.
 
 ### 7.3 Handles and ownership
 
