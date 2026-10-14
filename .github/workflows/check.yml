@@ -24,6 +24,7 @@ jobs:
           java-version: '17'
       - run: cargo fetch --locked
       - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: ./scripts/check-harness.sh
       - run: ./scripts/check.sh
       - run: ./scripts/check-msrv.sh
       - run: ./scripts/check-c.sh
