@@ -38,14 +38,22 @@ use std::time::{Duration, Instant};
 /// This is deliberately narrower than the generic Unified Service deadline: Workshop resolution can reconnect
 /// and replay this read once, so waiting a full minute on a stale link would only starve session maintenance.
 const PUBLISHED_FILE_GET_DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
+const PUBLISHED_FILE_QUERY_FILES_TIMEOUT: Duration = Duration::from_secs(8);
+const PUBLISHED_FILE_GET_USER_FILES_TIMEOUT: Duration = Duration::from_secs(8);
+const COMMUNITY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(5);
+const PLAYER_PLAYTIME_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Returns the narrower of the host's generic service bound and the Workshop details stale-link bound.
-const fn published_file_get_details_timeout(configured: Duration) -> Duration {
-    if configured.as_millis() < PUBLISHED_FILE_GET_DETAILS_TIMEOUT.as_millis() {
+/// Returns the narrower of the host's generic service bound and an operation-specific interactive bound.
+const fn interactive_service_timeout(configured: Duration, operation: Duration) -> Duration {
+    if configured.as_millis() < operation.as_millis() {
         configured
     } else {
-        PUBLISHED_FILE_GET_DETAILS_TIMEOUT
+        operation
     }
+}
+
+const fn published_file_get_details_timeout(configured: Duration) -> Duration {
+    interactive_service_timeout(configured, PUBLISHED_FILE_GET_DETAILS_TIMEOUT)
 }
 
 /// Whether a caller permits a request to be re-issued after a connection loss.
@@ -2137,10 +2145,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self
-            .service_method_standard(
+            .service_method_standard_with_timeout(
                 "PublishedFile.QueryFiles#1",
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                interactive_service_timeout(
+                    self.config.service_method_timeout,
+                    PUBLISHED_FILE_QUERY_FILES_TIMEOUT,
+                ),
             )
             .await?;
         Ok(ProtoPublishedFileQueryFilesResponse::decode(
@@ -2246,10 +2258,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self
-            .service_method_standard(
+            .service_method_standard_with_timeout(
                 "PublishedFile.GetUserFiles#1",
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                interactive_service_timeout(
+                    self.config.service_method_timeout,
+                    PUBLISHED_FILE_GET_USER_FILES_TIMEOUT,
+                ),
             )
             .await?;
         Ok(ProtoPublishedFileGetUserFilesResponse::decode(
@@ -2334,10 +2350,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self
-            .service_method_standard(
+            .service_method_standard_with_timeout(
                 "Community.GetCommentThread#1",
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                interactive_service_timeout(
+                    self.config.service_method_timeout,
+                    COMMUNITY_COMMENTS_TIMEOUT,
+                ),
             )
             .await?;
         Ok(ProtoCommunityGetCommentThreadResponse::decode(
@@ -2416,10 +2436,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let body = request.encode(self.config.proto_limits)?;
         let response = self
-            .service_method_standard(
+            .service_method_standard_with_timeout(
                 "Player.GetOwnedGames#1",
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                interactive_service_timeout(
+                    self.config.service_method_timeout,
+                    PLAYER_PLAYTIME_TIMEOUT,
+                ),
             )
             .await?;
         Ok(ProtoPlayerGetOwnedGamesResponse::decode(
@@ -5161,14 +5185,30 @@ mod tests {
     }
 
     #[test]
-    fn workshop_details_uses_its_narrow_stale_link_deadline() {
+    fn interactive_reads_use_their_narrow_stale_link_deadlines() {
         assert_eq!(
             published_file_get_details_timeout(Duration::from_secs(60)),
             Duration::from_secs(5)
         );
         assert_eq!(
-            published_file_get_details_timeout(Duration::from_secs(5)),
+            interactive_service_timeout(Duration::from_secs(60), PUBLISHED_FILE_QUERY_FILES_TIMEOUT),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            interactive_service_timeout(Duration::from_secs(60), PUBLISHED_FILE_GET_USER_FILES_TIMEOUT),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            interactive_service_timeout(Duration::from_secs(60), COMMUNITY_COMMENTS_TIMEOUT),
             Duration::from_secs(5)
+        );
+        assert_eq!(
+            interactive_service_timeout(Duration::from_secs(60), PLAYER_PLAYTIME_TIMEOUT),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            interactive_service_timeout(Duration::from_secs(3), PLAYER_PLAYTIME_TIMEOUT),
+            Duration::from_secs(3)
         );
     }
 
