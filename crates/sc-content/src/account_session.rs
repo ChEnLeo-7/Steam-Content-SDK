@@ -873,55 +873,114 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         let interval = bounded_poll_interval(begin.interval);
         let allowed = allowed_choices(&begin.allowed_confirmations);
         let challenge = preferred_confirmation(&begin.allowed_confirmations);
-        if let Some((challenge, code_type)) = challenge {
-            let challenge_id = format!("steam-auth:{client_id}");
+        let (challenge_id, code_type) = challenge
+            .map(|(_, code_type)| (format!("steam-auth:{client_id}"), code_type))
+            .unwrap_or_else(|| (String::new(), AuthSessionGuardType::None));
+        let mut pending = PendingAuthentication {
+            account_name: account_name_for_session,
+            client_id,
+            request_id,
+            steamid,
+            challenge_id,
+            code_type,
+            allowed,
+            interval,
+        };
+
+        // `allowed_confirmations` describes methods the account can use; it is not itself proof that this
+        // attempt still needs one. Ask Steam for the attempt's actual status once before involving the user.
+        // Accounts that can complete directly return their refresh token here and never see a false Guard UI.
+        if self
+            .poll_authentication_once(&mut client, &mut pending)
+            .await?
+        {
+            return Ok(());
+        }
+
+        if let Some((challenge, _)) = challenge {
             let event_challenge = match challenge {
                 ChallengeKind::Email => AuthenticationChallenge::Email {
-                    challenge_id: challenge_id.clone(),
+                    challenge_id: pending.challenge_id.clone(),
                 },
                 ChallengeKind::Mobile => AuthenticationChallenge::Mobile {
-                    challenge_id: challenge_id.clone(),
+                    challenge_id: pending.challenge_id.clone(),
                 },
                 ChallengeKind::DeviceConfirmation => AuthenticationChallenge::DeviceConfirmation {
-                    challenge_id: challenge_id.clone(),
+                    challenge_id: pending.challenge_id.clone(),
                 },
-            };
-            let pending = PendingAuthentication {
-                account_name: account_name_for_session.clone(),
-                client_id,
-                request_id: request_id.clone(),
-                steamid,
-                challenge_id,
-                code_type,
-                allowed,
-                interval,
             };
             *self.pending.lock().await = Some(pending.clone());
             self.events
                 .publish(SessionEvent::AuthenticationChallenge(event_challenge))
                 .map_err(|_| SessionError::Closed)?;
             if matches!(challenge, ChallengeKind::DeviceConfirmation) {
-                // Waiting for an approval the host may replace with a code: this poll stops as soon as the
-                // selection stops being a device confirmation, which is how a manual choice takes over.
                 return self.poll_until_authenticated(&mut client, pending).await;
             }
             return Ok(());
         }
 
-        self.poll_until_authenticated(
-            &mut client,
-            PendingAuthentication {
-                account_name: account_name_for_session,
-                client_id,
-                request_id,
-                steamid,
-                challenge_id: String::new(),
-                code_type: AuthSessionGuardType::None,
-                allowed,
-                interval,
-            },
-        )
-        .await
+        self.poll_until_authenticated(&mut client, pending).await
+    }
+
+    async fn poll_authentication_once(
+        &self,
+        client: &mut AsyncCmClient<C>,
+        pending: &mut PendingAuthentication,
+    ) -> Result<bool, SessionError> {
+        let response = client
+            .poll_auth_session_status(&PollAuthSessionStatusRequest {
+                client_id: Some(pending.client_id),
+                request_id: Some(pending.request_id.clone()),
+                token_to_revoke: None,
+            })
+            .await
+            .map_err(|error| {
+                map_auth_client_error(AuthenticationFailureStage::PollAuthSession, error)
+            })?;
+        if let Some(new_client_id) = response.new_client_id {
+            pending.client_id = new_client_id;
+        }
+        if let Some(refresh_token) = cm_logon_token(&response) {
+            let retained = SecretText::new(refresh_token.expose_secret().to_owned());
+            let result = client
+                .access_token_logon(
+                    &pending.account_name,
+                    refresh_token,
+                    (pending.steamid != 0).then_some(pending.steamid),
+                    self.cell_id,
+                    self.machine_id.clone(),
+                    self.protocol_version,
+                )
+                .await
+                .map_err(|error| {
+                    map_auth_client_error(AuthenticationFailureStage::AccessTokenLogon, error)
+                })?;
+            if !result.is_success() {
+                return Err(SessionError::AuthenticationFailure {
+                    stage: AuthenticationFailureStage::AccessTokenLogon,
+                    cause: AuthenticationFailureCause::RemoteResult,
+                    result: Some(result.eresult),
+                });
+            }
+            let identity = identity_from_logon(&result);
+            self.configure_heartbeat(client, result)?;
+            *self.identity.lock().await = Some(identity);
+            *self.session_token.lock().await = Some(RestorableSession {
+                account_name: pending.account_name.clone(),
+                token: retained,
+            });
+            *self.pending.lock().await = None;
+            self.transition(ConnectionState::Authenticated);
+            return Ok(true);
+        }
+        if response.access_token.is_some() {
+            return Err(SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::PollAuthSession,
+                cause: AuthenticationFailureCause::Protocol,
+                result: None,
+            });
+        }
+        Ok(false)
     }
 
     async fn poll_until_authenticated(
@@ -944,59 +1003,8 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             if attempt != 0 {
                 tokio::time::sleep(pending.interval).await;
             }
-            let response = client
-                .poll_auth_session_status(&PollAuthSessionStatusRequest {
-                    client_id: Some(pending.client_id),
-                    request_id: Some(pending.request_id.clone()),
-                    token_to_revoke: None,
-                })
-                .await
-                .map_err(|error| {
-                    map_auth_client_error(AuthenticationFailureStage::PollAuthSession, error)
-                })?;
-            if let Some(new_client_id) = response.new_client_id {
-                pending.client_id = new_client_id;
-            }
-            if let Some(refresh_token) = cm_logon_token(&response) {
-                // Retain the token for a password-free restore before it is consumed by the logon.
-                let retained = SecretText::new(refresh_token.expose_secret().to_owned());
-                let result = client
-                    .access_token_logon(
-                        &pending.account_name,
-                        refresh_token,
-                        (pending.steamid != 0).then_some(pending.steamid),
-                        self.cell_id,
-                        self.machine_id.clone(),
-                        self.protocol_version,
-                    )
-                    .await
-                    .map_err(|error| {
-                        map_auth_client_error(AuthenticationFailureStage::AccessTokenLogon, error)
-                    })?;
-                if !result.is_success() {
-                    return Err(SessionError::AuthenticationFailure {
-                        stage: AuthenticationFailureStage::AccessTokenLogon,
-                        cause: AuthenticationFailureCause::RemoteResult,
-                        result: Some(result.eresult),
-                    });
-                }
-                let identity = identity_from_logon(&result);
-                self.configure_heartbeat(client, result)?;
-                *self.identity.lock().await = Some(identity);
-                *self.session_token.lock().await = Some(RestorableSession {
-                    account_name: pending.account_name.clone(),
-                    token: retained,
-                });
-                *self.pending.lock().await = None;
-                self.transition(ConnectionState::Authenticated);
+            if self.poll_authentication_once(client, &mut pending).await? {
                 return Ok(());
-            }
-            if response.access_token.is_some() {
-                return Err(SessionError::AuthenticationFailure {
-                    stage: AuthenticationFailureStage::PollAuthSession,
-                    cause: AuthenticationFailureCause::Protocol,
-                    result: None,
-                });
             }
         }
         Err(SessionError::AuthenticationFailure {
