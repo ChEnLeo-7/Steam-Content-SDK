@@ -123,6 +123,21 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
         }
     }
 
+    fn map_public_read_error(error: AsyncCmClientError) -> SessionError {
+        match error {
+            AsyncCmClientError::ServiceMethodFailed { result } => SessionError::UnsupportedSchema {
+                capability: ServiceCapability(format!(
+                    "anonymous_public_service_result_{}",
+                    result.unwrap_or_default()
+                )),
+            },
+            AsyncCmClientError::ServiceJobFailed { .. } => SessionError::UnsupportedSchema {
+                capability: ServiceCapability("anonymous_public_service_job_failed".to_owned()),
+            },
+            other => Self::map_client_error(other),
+        }
+    }
+
     /// Re-establishes the physical CM connection and repeats the anonymous logon.
     ///
     /// The method abandons every pending request first and reports how they were classified. It never
@@ -346,7 +361,7 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
                 .published_file_get_details(&request)
                 .await
                 .map(|response| response.published_file_details)
-                .map_err(Self::map_client_error)
+                .map_err(Self::map_public_read_error)
         })
     }
 
@@ -374,7 +389,7 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             client
                 .published_file_query_files(&request)
                 .await
-                .map_err(Self::map_client_error)
+                .map_err(Self::map_public_read_error)
         })
     }
 
@@ -401,7 +416,7 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             client
                 .published_file_comments(&request)
                 .await
-                .map_err(Self::map_client_error)
+                .map_err(Self::map_public_read_error)
         })
     }
 
