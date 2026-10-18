@@ -352,7 +352,7 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
 
     fn published_file_search<'a>(
         &'a self,
-        request: ProtoPublishedFileQueryFilesRequest,
+        mut request: ProtoPublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, SessionError>> {
         Box::pin(async move {
             if self.state() != ConnectionState::Authenticated {
@@ -366,6 +366,9 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             {
                 return Err(SessionError::AdapterFailure);
             }
+            // Vote data includes caller-relative state on this service. An anonymous session has no account
+            // whose vote could be returned, so keep every public page-row payload and omit only that field.
+            request.result_fields.vote_data = false;
             let _operation = self.operation.lock().await;
             let mut client = self.client.lock().await;
             client
