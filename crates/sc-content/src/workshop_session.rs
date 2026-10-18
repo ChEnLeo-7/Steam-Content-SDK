@@ -250,6 +250,10 @@ pub(crate) fn probe_error(error: crate::SessionError) -> AccountContentProbeErro
 }
 
 impl PublishedFileSource for SessionPublishedFileSource {
+    fn workshop_capabilities(&self) -> crate::SessionWorkshopCapabilities {
+        self.session.workshop_capabilities()
+    }
+
     fn published_file_details<'a>(
         &'a self,
         app_id: Option<u32>,
@@ -414,6 +418,7 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
 
     /// Builds the advertised capability matrix: what this provider implements, and what it does not.
     fn capability_report(&self) -> CapabilityReport {
+        let supported = self.source.workshop_capabilities();
         let descriptor = |capability, available, authorization| CapabilityDescriptor {
             capability,
             available,
@@ -427,50 +432,50 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                     // implemented operations require no caller-supplied authorization.
                     descriptor(
                         WorkshopCapability::Details,
-                        true,
+                        supported.details,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
                     descriptor(
                         WorkshopCapability::Search,
-                        true,
+                        supported.search,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
                     // The author read is addressed by the account named in the query and authorized by the
                     // host-supplied session, so, like details and search, it needs nothing from the caller.
                     descriptor(
                         WorkshopCapability::AuthorItems,
-                        true,
+                        supported.author_items,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
                     // A personal list is read as the signed-in account and for that same account, so the
                     // caller must be signed in; the seam client refuses a query that targets another account.
                     descriptor(
                         WorkshopCapability::PersonalItems,
-                        true,
+                        supported.personal_items,
                         sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                     descriptor(
                         WorkshopCapability::Comments,
-                        true,
+                        supported.comments,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
                     // The comment write rides the same host-supplied authenticated session, so, like the
                     // comments read, it requires no caller-supplied authorization of its own.
                     descriptor(
                         WorkshopCapability::PostComment,
-                        true,
+                        supported.post_comment,
                         sc_workshop::AuthorizationRequirement::None,
                     ),
                     // Both mutations act on the signed-in account the caller names; the session is the
                     // account, so neither needs the caller to prove ownership of a target beyond that id.
                     descriptor(
                         WorkshopCapability::Subscribe,
-                        true,
+                        supported.subscribe,
                         sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                     descriptor(
                         WorkshopCapability::Favorite,
-                        true,
+                        supported.favorite,
                         sc_workshop::AuthorizationRequirement::SignedIn,
                     ),
                 ],

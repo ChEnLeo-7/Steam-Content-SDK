@@ -5080,6 +5080,10 @@ fn is_candidate_cdn_auth_failure(error: &AsyncCmClientError) -> bool {
 impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static> SessionProvider
     for AccountSessionProvider<C, P>
 {
+    fn workshop_capabilities(&self) -> crate::SessionWorkshopCapabilities {
+        crate::SessionWorkshopCapabilities::AUTHENTICATED
+    }
+
     fn retained_refresh_token<'a>(&'a self) -> crate::BoxFuture<'a, Option<SecretText>> {
         // The token is read here only to hand the caller its own copy; this provider never logs, formats, or
         // keeps a second copy of it.
@@ -6546,6 +6550,11 @@ fn player_call_error(error: AsyncCmClientError) -> AccountContentProbeError {
 /// A seam implementation holds this rather than the concrete session type, so a test can drive it with a
 /// synthetic source and the composition root can inject the real one.
 pub trait PublishedFileSource: Send + Sync {
+    /// Reports the exact Workshop operations this source can serve.
+    fn workshop_capabilities(&self) -> crate::SessionWorkshopCapabilities {
+        crate::SessionWorkshopCapabilities::AUTHENTICATED
+    }
+
     /// Reads item details.
     fn published_file_details<'a>(
         &'a self,

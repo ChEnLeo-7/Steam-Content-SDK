@@ -42,6 +42,8 @@ Steam CM / Unified Messages / Content Directory / CDN
 
 A caller asks for session, Workshop, player/library projections, content resolution, download, or a range stream. It must not assemble CM jobs, PICS reads, Depot keys, request codes, CDN tokens, manifest decoders, chunk sources, checkpoint journals, or retry ordering.
 
+An anonymous CM session may serve only public Workshop reads: search, details (including ordered collection children), and comment-thread reads. Account lists, interaction state, mutations, comment writes, player data, and library projections remain account-session capabilities. Capability reports must reflect that split rather than advertising account operations on an anonymous provider.
+
 The deletion test is binding: if `sc-content` were removed, that complexity would otherwise reappear in every host. Therefore it belongs behind the `sc-content` interface and not in Kotlin, Node, C#, C++, UI code, or product repositories.
 
 ## 3. Current system and v1 target

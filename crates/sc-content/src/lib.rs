@@ -1629,12 +1629,64 @@ impl Drop for ChallengeResponse {
     }
 }
 
+/// The Workshop operations one session can truthfully serve through its published-file seam.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionWorkshopCapabilities {
+    pub details: bool,
+    pub search: bool,
+    pub author_items: bool,
+    pub personal_items: bool,
+    pub comments: bool,
+    pub post_comment: bool,
+    pub subscribe: bool,
+    pub favorite: bool,
+}
+
+impl SessionWorkshopCapabilities {
+    pub const NONE: Self = Self {
+        details: false,
+        search: false,
+        author_items: false,
+        personal_items: false,
+        comments: false,
+        post_comment: false,
+        subscribe: false,
+        favorite: false,
+    };
+
+    pub const PUBLIC_READS: Self = Self {
+        details: true,
+        search: true,
+        author_items: false,
+        personal_items: false,
+        comments: true,
+        post_comment: false,
+        subscribe: false,
+        favorite: false,
+    };
+
+    pub const AUTHENTICATED: Self = Self {
+        details: true,
+        search: true,
+        author_items: true,
+        personal_items: true,
+        comments: true,
+        post_comment: true,
+        subscribe: true,
+        favorite: true,
+    };
+}
+
 /// A protocol-independent session implementation owned by the host.
 ///
 /// Providers own credentials, protocol adapters, and the session state machine. The high-level
 /// API only passes a sanitized login intent and exposes typed state/events to callers.
 pub trait SessionProvider: Send + Sync {
     fn capabilities(&self) -> SessionCapabilityReport;
+
+    fn workshop_capabilities(&self) -> SessionWorkshopCapabilities {
+        SessionWorkshopCapabilities::AUTHENTICATED
+    }
     fn state(&self) -> SessionState;
     fn events(&self) -> EventReceiver<SessionEvent>;
     fn login<'a>(&'a self, request: LoginRequest) -> BoxFuture<'a, Result<(), SessionError>>;
@@ -4837,22 +4889,26 @@ mod tests {
                 .expect("a session-backed facade reports capabilities");
             assert!(capabilities.supports(WorkshopCapability::Details));
             assert!(capabilities.supports(WorkshopCapability::Search));
-            assert!(capabilities.supports(WorkshopCapability::Subscribe));
-            // Comments are served by the community service and the session-backed provider implements the
-            // read, so the facade advertises it. The anonymous session below implements no published-file
-            // read, so the call itself still reports the session's refusal rather than a fabricated page.
             assert!(capabilities.supports(WorkshopCapability::Comments));
+            assert!(!capabilities.supports(WorkshopCapability::AuthorItems));
+            assert!(!capabilities.supports(WorkshopCapability::PersonalItems));
+            assert!(!capabilities.supports(WorkshopCapability::PostComment));
+            assert!(!capabilities.supports(WorkshopCapability::Subscribe));
+            assert!(!capabilities.supports(WorkshopCapability::Favorite));
 
-            // The read reaches the session, which does not implement it, so the facade reports the failure
-            // instead of fabricating an item.
-            let refused = engine
+            // The public read reaches the anonymous session. This synthetic provider has not logged on, so it
+            // reports temporary unavailability rather than pretending that the item does not exist.
+            let unavailable = engine
                 .workshop()
                 .details(WorkshopId::new(1))
                 .await
-                .expect_err("this session does not implement the read");
-            match refused {
+                .expect_err("a disconnected anonymous session cannot serve the read");
+            match unavailable {
                 ContentError::Workshop(error) => {
-                    assert_eq!(error.code, sc_workshop::WorkshopErrorCode::InvalidInput);
+                    assert_eq!(
+                        error.code,
+                        sc_workshop::WorkshopErrorCode::TemporarilyUnavailable
+                    );
                 }
                 other => panic!("expected a Workshop error, got {other:?}"),
             }

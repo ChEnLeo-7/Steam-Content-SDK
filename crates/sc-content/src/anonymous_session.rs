@@ -4,7 +4,10 @@ use crate::{
 };
 use sc_protocol::{
     AsyncCmChannel, AsyncCmClient, AsyncCmClientError, AsyncCmDiscoveryError, CmClientConfig,
-    CmDiscovery, DiscoveryConnectPolicy,
+    CmDiscovery, DiscoveryConnectPolicy, ProtoCommunityGetCommentThreadRequest,
+    ProtoCommunityGetCommentThreadResponse, ProtoPublishedFileDetails,
+    ProtoPublishedFileGetDetailsRequest, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileQueryFilesResponse,
 };
 use sc_runtime::{EventBus, EventBusError, EventReceiver};
 use sc_session::{ConnectionState, ServiceCapability, SessionError, SessionEvent};
@@ -12,6 +15,10 @@ use std::fmt;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
+
+const MAX_PUBLISHED_FILE_IDS: usize = 16;
+const MAX_PUBLISHED_FILE_PAGE_SIZE: u32 = 50;
+const MAX_COMMENT_PAGE_SIZE: i32 = 100;
 
 #[derive(Debug)]
 pub enum AnonymousSessionProviderError {
@@ -205,6 +212,10 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
 }
 
 impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C> {
+    fn workshop_capabilities(&self) -> crate::SessionWorkshopCapabilities {
+        crate::SessionWorkshopCapabilities::PUBLIC_READS
+    }
+
     fn capabilities(&self) -> SessionCapabilityReport {
         SessionCapabilityReport {
             capabilities: vec![
@@ -303,6 +314,92 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
 
     fn reconnect<'a>(&'a self) -> BoxFuture<'a, Result<ReconnectOutcome, SessionError>> {
         Box::pin(async move { AnonymousSessionProvider::reconnect(self).await })
+    }
+
+    fn published_file_details<'a>(
+        &'a self,
+        app_id: Option<u32>,
+        published_file_ids: &'a [u64],
+    ) -> BoxFuture<'a, Result<Vec<ProtoPublishedFileDetails>, SessionError>> {
+        Box::pin(async move {
+            if self.state() != ConnectionState::Authenticated {
+                return Err(SessionError::NotConnected {
+                    state: self.state(),
+                });
+            }
+            if published_file_ids.is_empty()
+                || published_file_ids.len() > MAX_PUBLISHED_FILE_IDS
+                || published_file_ids.contains(&0)
+            {
+                return Err(SessionError::AdapterFailure);
+            }
+            let _operation = self.operation.lock().await;
+            let request = ProtoPublishedFileGetDetailsRequest {
+                published_file_ids: published_file_ids.to_vec(),
+                include_tags: true,
+                include_votes: true,
+                include_children: true,
+                app_id,
+            };
+            let mut client = self.client.lock().await;
+            client
+                .published_file_get_details(&request)
+                .await
+                .map(|response| response.published_file_details)
+                .map_err(Self::map_client_error)
+        })
+    }
+
+    fn published_file_search<'a>(
+        &'a self,
+        request: ProtoPublishedFileQueryFilesRequest,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, SessionError>> {
+        Box::pin(async move {
+            if self.state() != ConnectionState::Authenticated {
+                return Err(SessionError::NotConnected {
+                    state: self.state(),
+                });
+            }
+            if request.page == 0
+                || request.num_per_page == 0
+                || request.num_per_page > MAX_PUBLISHED_FILE_PAGE_SIZE
+            {
+                return Err(SessionError::AdapterFailure);
+            }
+            let _operation = self.operation.lock().await;
+            let mut client = self.client.lock().await;
+            client
+                .published_file_query_files(&request)
+                .await
+                .map_err(Self::map_client_error)
+        })
+    }
+
+    fn published_file_comments<'a>(
+        &'a self,
+        request: ProtoCommunityGetCommentThreadRequest,
+    ) -> BoxFuture<'a, Result<ProtoCommunityGetCommentThreadResponse, SessionError>> {
+        Box::pin(async move {
+            if self.state() != ConnectionState::Authenticated {
+                return Err(SessionError::NotConnected {
+                    state: self.state(),
+                });
+            }
+            if request.steam_id == 0
+                || request.feature_id == 0
+                || request.start < 0
+                || request.count <= 0
+                || request.count > MAX_COMMENT_PAGE_SIZE
+            {
+                return Err(SessionError::AdapterFailure);
+            }
+            let _operation = self.operation.lock().await;
+            let mut client = self.client.lock().await;
+            client
+                .published_file_comments(&request)
+                .await
+                .map_err(Self::map_client_error)
+        })
     }
 
     fn respond_to_challenge<'a>(
