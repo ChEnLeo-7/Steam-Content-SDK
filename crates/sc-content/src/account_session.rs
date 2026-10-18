@@ -5710,7 +5710,7 @@ fn begin_auth_session_request(
         account_name: Some(account_name),
         encrypted_password: Some(encrypted_password),
         encryption_timestamp,
-        remember_login: Some(false),
+        remember_login: Some(true),
         platform_type: Some(AuthTokenPlatformType::SteamClient as i32),
         persistence: Some(SessionPersistence::Persistent as i32),
         website_id: Some("Client".to_owned()),
@@ -8157,6 +8157,7 @@ mod tests {
             request.persistence,
             Some(SessionPersistence::Persistent as i32)
         );
+        assert_eq!(request.remember_login, Some(true));
         assert_eq!(request.account_name.as_deref(), Some("account"));
         assert_eq!(
             request.platform_type,
