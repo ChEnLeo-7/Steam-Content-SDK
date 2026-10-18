@@ -1561,20 +1561,22 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             body,
             request_emsg,
             self.config.service_method_timeout,
+            true,
         )
         .await
     }
 
-    /// Sends one standard Unified Service request under an operation-specific idle deadline.
+    /// Sends one standard Unified Service request under an operation-specific deadline.
     ///
-    /// Most methods use the configured service deadline. Calls that are safe to replay may choose a shorter
-    /// bound so a stale session is detected before it can starve host-scheduled maintenance.
+    /// Long-running jobs may let their own heartbeat extend the idle deadline. Interactive reads pass false so
+    /// a service heartbeat cannot turn a short UI bound into a thirty-second head-of-line stall.
     async fn service_method_standard_with_timeout(
         &mut self,
         method_name: &str,
         body: &[u8],
         request_emsg: EMsg,
         service_method_timeout: Duration,
+        heartbeat_extends_deadline: bool,
     ) -> Result<ServiceMethodResponse, AsyncCmClientError> {
         if method_name.is_empty()
             || method_name.len() > 256
@@ -1626,7 +1628,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             .await?;
         publish(true, 0, &[], false);
         loop {
-            let elapsed = last_progress.elapsed();
+            let elapsed = if heartbeat_extends_deadline {
+                last_progress.elapsed()
+            } else {
+                started.elapsed()
+            };
             if elapsed >= service_method_timeout {
                 publish(true, seen_messages, &emsg_samples, true);
                 return Err(AsyncCmClientError::ServiceMethodTimeout {
@@ -1653,16 +1659,14 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     emsg_samples.push(received.typed.emsg.value());
                 }
                 publish(true, seen_messages, &emsg_samples, false);
-                // The service's job life cycle arrives on the same Job ID as the answer. A heartbeat means
-                // the job is still alive, so this request's own deadline rests rather than being spent on a
-                // call the service is actively keeping open; a destination-job failure means no answer is
-                // coming at all, so the request fails now instead of waiting for its deadline.
+                // A long job may opt into heartbeat-extended idle time. Interactive reads use a strict total
+                // bound instead; both still fail immediately when the service says no answer is coming.
                 if let RouteOutcome::JobHeartbeat {
                     request_id: beating,
                     ..
                 } = &received.routed
                 {
-                    if *beating == request_id {
+                    if heartbeat_extends_deadline && *beating == request_id {
                         last_progress = Instant::now();
                     }
                     continue;
@@ -2124,6 +2128,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 &body,
                 EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
                 published_file_get_details_timeout(self.config.service_method_timeout),
+                false,
             )
             .await?;
         Ok(ProtoPublishedFileGetDetailsResponse::decode(
@@ -2153,6 +2158,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     self.config.service_method_timeout,
                     PUBLISHED_FILE_QUERY_FILES_TIMEOUT,
                 ),
+                false,
             )
             .await?;
         Ok(ProtoPublishedFileQueryFilesResponse::decode(
@@ -2266,6 +2272,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     self.config.service_method_timeout,
                     PUBLISHED_FILE_GET_USER_FILES_TIMEOUT,
                 ),
+                false,
             )
             .await?;
         Ok(ProtoPublishedFileGetUserFilesResponse::decode(
@@ -2358,6 +2365,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     self.config.service_method_timeout,
                     COMMUNITY_COMMENTS_TIMEOUT,
                 ),
+                false,
             )
             .await?;
         Ok(ProtoCommunityGetCommentThreadResponse::decode(
@@ -2444,6 +2452,7 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     self.config.service_method_timeout,
                     PLAYER_PLAYTIME_TIMEOUT,
                 ),
+                false,
             )
             .await?;
         Ok(ProtoPlayerGetOwnedGamesResponse::decode(
