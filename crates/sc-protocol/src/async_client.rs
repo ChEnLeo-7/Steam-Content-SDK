@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 ///
 /// This is deliberately narrower than the generic Unified Service deadline: Workshop resolution can reconnect
 /// and replay this read once, so waiting a full minute on a stale link would only starve session maintenance.
-const PUBLISHED_FILE_GET_DETAILS_TIMEOUT: Duration = Duration::from_secs(12);
+const PUBLISHED_FILE_GET_DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns the narrower of the host's generic service bound and the Workshop details stale-link bound.
 const fn published_file_get_details_timeout(configured: Duration) -> Duration {
@@ -5150,7 +5150,7 @@ mod tests {
     fn workshop_details_uses_its_narrow_stale_link_deadline() {
         assert_eq!(
             published_file_get_details_timeout(Duration::from_secs(60)),
-            Duration::from_secs(12)
+            Duration::from_secs(5)
         );
         assert_eq!(
             published_file_get_details_timeout(Duration::from_secs(5)),
