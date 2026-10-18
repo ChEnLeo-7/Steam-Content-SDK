@@ -117,8 +117,8 @@ Controls are requests. A successful pause/resume/cancel call means **accepted**,
 
 **Normal flow:**
 
-1. Engine emits a challenge kind and identifier plus the exact offered completion choices.
-2. Host renders only the appropriate UI.
+1. Engine performs one immediate status read, then emits a challenge kind and identifier plus the exact offered completion choices only if Steam has not already issued a login token. It does not add delayed preflight polls once Steam explicitly names a challenge.
+2. Host renders only the appropriate UI; device confirmation is shown immediately while bounded status polling continues in parallel.
 3. For a code choice, host collects the code locally and submits it with the challenge identity.
 4. For device confirmation, host instructs the user to approve in the Steam mobile app and selects confirmation without fabricating a code.
 5. Core resumes bounded polling; repeated/duplicate completion is handled according to the typed protocol result.

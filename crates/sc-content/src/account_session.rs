@@ -302,8 +302,6 @@ impl std::error::Error for AccountSessionProviderError {
     }
 }
 
-const CHALLENGE_PREFLIGHT_POLLS: u32 = 3;
-
 #[derive(Clone, Debug)]
 struct PendingAuthentication {
     account_name: String,
@@ -890,12 +888,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         };
 
         // `allowed_confirmations` describes methods the account can use; it is not itself proof that this
-        // attempt still needs one. Ask Steam for the attempt's actual status once before involving the user.
-        // Accounts that can complete directly return their refresh token here and never see a false Guard UI.
-        for attempt in 0..CHALLENGE_PREFLIGHT_POLLS {
-            if attempt != 0 {
-                tokio::time::sleep(pending.interval).await;
-            }
+        // attempt still needs one. Perform one immediate status read before involving the user. If Steam already
+        // issued the token, login completes directly; otherwise an explicit challenge is shown without adding
+        // artificial polling delays. A no-challenge attempt keeps polling below until success or timeout.
+        for _ in 0..challenge_preflight_poll_count(challenge) {
             if self
                 .poll_authentication_once(&mut client, &mut pending)
                 .await?
@@ -5591,6 +5587,10 @@ fn preferred_confirmation(
         .copied()
 }
 
+fn challenge_preflight_poll_count(challenge: Option<(ChallengeKind, AuthSessionGuardType)>) -> u32 {
+    u32::from(challenge.is_some())
+}
+
 fn bounded_poll_interval(interval: Option<f32>) -> Duration {
     let seconds = interval
         .filter(|value| value.is_finite() && *value > 0.0)
@@ -5683,6 +5683,32 @@ mod guard_choice_tests {
         ];
         assert_eq!(preferred_confirmation(&confirmations), None);
         assert!(allowed_choices(&confirmations).is_empty());
+    }
+
+    #[test]
+    fn explicit_challenges_get_one_immediate_status_check_without_delay() {
+        assert_eq!(challenge_preflight_poll_count(None), 0);
+        assert_eq!(
+            challenge_preflight_poll_count(Some((
+                ChallengeKind::Email,
+                AuthSessionGuardType::EmailCode,
+            ))),
+            1
+        );
+        assert_eq!(
+            challenge_preflight_poll_count(Some((
+                ChallengeKind::Mobile,
+                AuthSessionGuardType::DeviceCode,
+            ))),
+            1
+        );
+        assert_eq!(
+            challenge_preflight_poll_count(Some((
+                ChallengeKind::DeviceConfirmation,
+                AuthSessionGuardType::DeviceConfirmation,
+            ))),
+            1
+        );
     }
 
     #[test]
