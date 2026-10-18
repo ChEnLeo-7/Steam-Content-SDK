@@ -97,8 +97,9 @@ Controls are requests. A successful pause/resume/cancel call means **accepted**,
 1. Host begins account logon without placing a password in arguments, logs, or environment snapshots.
 2. Core requests password bytes through the host-owned secret seam for the bounded operation.
 3. Core obtains the reviewed RSA key, encrypts the password intent, starts authentication, and polls under explicit limits.
-4. If no challenge is required, core completes CM access-token logon and publishes authenticated identity.
-5. Core returns opaque restore material only through the explicit restore-material interface; host persists it in platform secure storage if policy allows.
+4. The service may list alternate Guard methods beside an explicit `None` confirmation. `None` means this attempt requires no user confirmation: core keeps polling and must not emit a code/device challenge merely because an alternative is listed.
+5. If no challenge is required, core completes CM access-token logon and publishes authenticated identity.
+6. Core returns opaque restore material only through the explicit restore-material interface; host persists it in platform secure storage if policy allows.
 
 **Failures:** Invalid credentials, password-key failure, encryption failure, service refusal, challenge required, timeout, transport loss, and protocol mismatch are typed. A remote close is not reclassified as invalid credentials.
 

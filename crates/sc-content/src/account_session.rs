@@ -5535,6 +5535,11 @@ fn guard_type_for_choice(choice: SteamGuardChoice) -> AuthSessionGuardType {
 fn allowed_choices(
     confirmations: &[sc_protocol::AuthenticationAllowedConfirmation],
 ) -> Vec<SteamGuardChoice> {
+    if confirmations.iter().any(|confirmation| {
+        confirmation.confirmation_type == Some(AuthSessionGuardType::None as i32)
+    }) {
+        return Vec::new();
+    }
     SteamGuardChoice::ALL
         .into_iter()
         .filter(|choice| {
@@ -5555,6 +5560,11 @@ fn allowed_choices(
 fn preferred_confirmation(
     confirmations: &[sc_protocol::AuthenticationAllowedConfirmation],
 ) -> Option<(ChallengeKind, AuthSessionGuardType)> {
+    if confirmations.iter().any(|confirmation| {
+        confirmation.confirmation_type == Some(AuthSessionGuardType::None as i32)
+    }) {
+        return None;
+    }
     let mapped: Vec<(ChallengeKind, AuthSessionGuardType)> = confirmations
         .iter()
         .filter_map(challenge_for_confirmation)
@@ -5607,6 +5617,19 @@ mod guard_choice_tests {
                 SteamGuardChoice::EmailCode
             ]
         );
+    }
+
+    #[test]
+    fn a_no_guard_confirmation_never_becomes_a_code_challenge() {
+        // Steam may describe the account's supported alternatives beside `None`. `None` means this login can
+        // complete by polling without user confirmation, so merely seeing another available method must not
+        // force the host into a Guard prompt.
+        let confirmations = vec![
+            allowed(AuthSessionGuardType::None),
+            allowed(AuthSessionGuardType::DeviceCode),
+        ];
+        assert_eq!(preferred_confirmation(&confirmations), None);
+        assert!(allowed_choices(&confirmations).is_empty());
     }
 
     #[test]
