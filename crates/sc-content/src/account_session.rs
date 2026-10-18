@@ -302,6 +302,8 @@ impl std::error::Error for AccountSessionProviderError {
     }
 }
 
+const CHALLENGE_PREFLIGHT_POLLS: u32 = 3;
+
 #[derive(Clone, Debug)]
 struct PendingAuthentication {
     account_name: String,
@@ -890,11 +892,16 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         // `allowed_confirmations` describes methods the account can use; it is not itself proof that this
         // attempt still needs one. Ask Steam for the attempt's actual status once before involving the user.
         // Accounts that can complete directly return their refresh token here and never see a false Guard UI.
-        if self
-            .poll_authentication_once(&mut client, &mut pending)
-            .await?
-        {
-            return Ok(());
+        for attempt in 0..CHALLENGE_PREFLIGHT_POLLS {
+            if attempt != 0 {
+                tokio::time::sleep(pending.interval).await;
+            }
+            if self
+                .poll_authentication_once(&mut client, &mut pending)
+                .await?
+            {
+                return Ok(());
+            }
         }
 
         if let Some((challenge, _)) = challenge {
