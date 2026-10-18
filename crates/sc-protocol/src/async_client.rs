@@ -1384,7 +1384,10 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                         .clone()
                         .filter(|vanity| !vanity.is_empty()),
                 };
-                self.remember_session_identity(result.steam_id, result.client_session_id);
+                self.remember_session_identity(
+                    anonymous_session_steam_id(result.steam_id, result.client_supplied_steam_id),
+                    result.client_session_id,
+                );
                 return Ok(result);
             }
         }
@@ -3278,6 +3281,17 @@ fn merge_pics_product_info(
     aggregate.http_host = page.http_host.take().or(aggregate.http_host.take());
     aggregate.response_pending = page.response_pending;
     Ok(())
+}
+
+/// The identity later unified-service calls use after anonymous logon.
+///
+/// Live anonymous responses may carry the assigned identity only in `client_supplied_steam_id`, while test and
+/// account-style responses may also put it in the protobuf header. Prefer the header and retain the body value
+/// as the documented fallback rather than sending later calls with the blank pre-logon identity.
+fn anonymous_session_steam_id(header: Option<u64>, supplied: Option<u64>) -> Option<u64> {
+    header
+        .filter(|value| *value != 0)
+        .or_else(|| supplied.filter(|value| *value != 0))
 }
 
 /// The common-header SteamID a logon carries when the account's own id is not known.
@@ -5620,6 +5634,18 @@ mod tests {
             assert_eq!(client.pending_len(), 0);
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn an_anonymous_session_retains_the_assigned_body_identity_when_the_header_has_none() {
+        assert_eq!(
+            anonymous_session_steam_id(None, Some(76_561_198_000_000_002)),
+            Some(76_561_198_000_000_002)
+        );
+        assert_eq!(
+            anonymous_session_steam_id(Some(76_561_198_000_000_001), Some(76_561_198_000_000_002)),
+            Some(76_561_198_000_000_001)
+        );
     }
 
     #[test]

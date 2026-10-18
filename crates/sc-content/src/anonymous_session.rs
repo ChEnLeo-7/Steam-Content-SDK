@@ -125,18 +125,12 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
 
     fn map_public_read_error(error: AsyncCmClientError) -> SessionError {
         match error {
-            AsyncCmClientError::ServiceMethodFailed { result } => {
-                eprintln!(
-                    "[DEBUG-anon-public-result] result={}",
+            AsyncCmClientError::ServiceMethodFailed { result } => SessionError::UnsupportedSchema {
+                capability: ServiceCapability(format!(
+                    "anonymous_public_service_result_{}",
                     result.unwrap_or_default()
-                );
-                SessionError::UnsupportedSchema {
-                    capability: ServiceCapability(format!(
-                        "anonymous_public_service_result_{}",
-                        result.unwrap_or_default()
-                    )),
-                }
-            }
+                )),
+            },
             AsyncCmClientError::ServiceJobFailed { .. } => SessionError::UnsupportedSchema {
                 capability: ServiceCapability("anonymous_public_service_job_failed".to_owned()),
             },
