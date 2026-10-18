@@ -5351,6 +5351,7 @@ mod tests {
                 query_type: super::super::QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
                 page: 1,
                 num_per_page: 8,
+                creator_app_id: 431_960,
                 app_id: 431_960,
                 search_text: Some("synthetic query".to_owned()),
                 required_tags: Vec::new(),
@@ -5360,6 +5361,7 @@ mod tests {
                 created_range: None,
                 tag_groups: Vec::new(),
                 match_all_tags: false,
+                return_details: true,
                 result_fields: Default::default(),
             })
             .await

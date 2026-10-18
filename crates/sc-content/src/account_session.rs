@@ -3883,6 +3883,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             page,
             num_per_page,
+            creator_app_id: app_id,
             app_id,
             search_text: (!search_text.is_empty()).then(|| search_text.to_owned()),
             // The probe searches by text alone, so no tag filter and the service's own default matching. It
@@ -3895,6 +3896,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             created_range: None,
             tag_groups: Vec::new(),
             match_all_tags: false,
+            return_details: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let mut probe = PublishedFileSearchProbe {
@@ -7827,6 +7829,7 @@ mod tests {
                 query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
                 page: 1,
                 num_per_page: 8,
+                creator_app_id: 431_960,
                 app_id: 431_960,
                 search_text: Some("synthetic".to_owned()),
                 required_tags: Vec::new(),
@@ -7836,6 +7839,7 @@ mod tests {
                 created_range: None,
                 tag_groups: Vec::new(),
                 match_all_tags: false,
+                return_details: true,
                 result_fields: PublishedFileResultFields::PAGE_ROWS,
             }
         ))));

@@ -607,6 +607,8 @@ pub struct PublishedFileQueryFilesRequest {
     pub page: u32,
     /// How many items one page may hold.
     pub num_per_page: u32,
+    /// The App that created the Workshop item definitions.
+    pub creator_app_id: u32,
     /// The App whose Workshop is queried.
     pub app_id: u32,
     /// The text to search for, when the caller is searching rather than listing.
@@ -629,6 +631,8 @@ pub struct PublishedFileQueryFilesRequest {
     pub created_range: Option<PublishedFileDateRange>,
     /// Tag groups, of which an item must satisfy at least one tag per group.
     pub tag_groups: Vec<PublishedFileTagGroup>,
+    /// Whether each row should include the service's ordinary detail fields.
+    pub return_details: bool,
     /// The optional result payloads this read asks the service to include.
     pub result_fields: PublishedFileResultFields,
 }
@@ -655,6 +659,14 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 &mut output,
                 query_files_request::NUMPERPAGE,
                 self.num_per_page,
+                limits,
+            )?;
+        }
+        if self.creator_app_id != 0 {
+            push_u32(
+                &mut output,
+                query_files_request::CREATOR_APPID,
+                self.creator_app_id,
                 limits,
             )?;
         }
@@ -694,6 +706,14 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
             push_bool(
                 &mut output,
                 query_files_request::MATCH_ALL_TAGS,
+                true,
+                limits,
+            )?;
+        }
+        if self.return_details {
+            push_bool(
+                &mut output,
+                query_files_request::RETURN_DETAILS,
                 true,
                 limits,
             )?;
@@ -746,6 +766,7 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 query_files_request::QUERY_TYPE => request.query_type = read_i32(field)?,
                 query_files_request::PAGE => request.page = read_u32(field)?,
                 query_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
+                query_files_request::CREATOR_APPID => request.creator_app_id = read_u32(field)?,
                 query_files_request::APPID => request.app_id = read_u32(field)?,
                 query_files_request::SEARCH_TEXT => request.search_text = Some(read_string(field)?),
                 query_files_request::EXCLUDEDTAGS => {
@@ -766,6 +787,7 @@ impl ProtoMessage for PublishedFileQueryFilesRequest {
                 query_files_request::DATE_RANGE_CREATED => {
                     request.created_range = Some(read_nested(field, limits)?)
                 }
+                query_files_request::RETURN_DETAILS => request.return_details = read_bool(field)?,
                 query_files_request::RETURN_VOTE_DATA => {
                     request.result_fields.vote_data = read_bool(field)?
                 }
@@ -1411,6 +1433,7 @@ mod tests {
             query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             page: 1,
             num_per_page: 12,
+            creator_app_id: 431_960,
             app_id: 431_960,
             search_text: Some("synthetic search text".to_owned()),
             required_tags: vec!["Synthetic".to_owned()],
@@ -1425,6 +1448,7 @@ mod tests {
                 tags: vec!["Scene".to_owned(), "Video".to_owned()],
             }],
             match_all_tags: true,
+            return_details: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let encoded = request.encode(limits()).expect("encodes");

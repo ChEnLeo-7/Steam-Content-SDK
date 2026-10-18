@@ -517,6 +517,7 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
             query_type: i32::try_from(query_type).unwrap_or(0),
             page: page_number,
             num_per_page,
+            creator_app_id: u32::try_from(app_id.get()).unwrap_or(0),
             app_id: u32::try_from(app_id.get()).unwrap_or(0),
             search_text: query.text.map(|text| text.into_string()),
             // The seam's tag match mode is carried through, so "any tag" is not silently read as "all tags".
@@ -555,8 +556,9 @@ impl<S: PublishedFileSource + ?Sized> SessionWorkshopProvider<S> {
                 start: query.filter.created_after,
                 end: query.filter.created_before,
             }),
-            // A page row's model is built from these payloads, so a read that skipped them would answer with
-            // item identities and nothing the product can show.
+            // The public service expects the ordinary details payload to be requested explicitly, including
+            // for anonymous sessions. Page-row options then add the display fields the product renders.
+            return_details: true,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         Ok((request, page))
