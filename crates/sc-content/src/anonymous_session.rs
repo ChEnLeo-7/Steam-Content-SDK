@@ -381,9 +381,9 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             {
                 return Err(SessionError::AdapterFailure);
             }
-            // The anonymous query asks only for identities. Optional row payloads can contain caller-relative
-            // state on this service; the public details call below the Workshop seam supplies display fields.
-            request.result_fields = sc_protocol::PublishedFileResultFields::NONE;
+            // Vote data includes caller-relative state on this service. Anonymous rows keep every public
+            // display payload but omit that account-relative field.
+            request.result_fields.vote_data = false;
             let _operation = self.operation.lock().await;
             let mut client = self.client.lock().await;
             client
