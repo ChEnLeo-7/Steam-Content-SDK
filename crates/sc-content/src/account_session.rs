@@ -4836,7 +4836,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// learns the connection died instead of continuing to read a session that claims `Authenticated`.
     pub async fn pump(&self) -> Result<SessionPump, SessionError> {
         let mut client = self.client.lock().await;
-        match client.receive_typed().await {
+        match client
+            .receive_typed_for(Duration::from_millis(MAINTENANCE_PUMP_WAIT_MS))
+            .await
+        {
             Ok(messages) => Ok(SessionPump::Read {
                 messages: u32::try_from(messages.len()).unwrap_or(u32::MAX),
             }),
@@ -6270,6 +6273,8 @@ pub struct PublishedFileSearchProbe {
 
 /// Greatest number of item identities one details read may ask for.
 const MAX_PUBLISHED_FILE_IDS: usize = 16;
+/// A passive host maintenance drain must yield promptly to foreground service reads.
+const MAINTENANCE_PUMP_WAIT_MS: u64 = 250;
 
 /// The typed rejection a published-file call makes before it touches the wire.
 fn published_file_guard_error() -> AccountContentProbeError {

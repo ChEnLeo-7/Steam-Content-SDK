@@ -2744,13 +2744,47 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
     pub async fn receive_typed(
         &mut self,
     ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
+        self.receive_typed_with_wait(None).await
+    }
+
+    /// Reads for at most [max_wait], preserving a quiet connection when that host-owned pump window expires.
+    ///
+    /// This is only for passive maintenance drains. Service operations retain their own deadlines and regular
+    /// receive semantics. Tokio's stream reads are cancellation-safe; no completed bytes are discarded, while
+    /// the link decoder retains bytes returned by earlier reads.
+    pub async fn receive_typed_for(
+        &mut self,
+        max_wait: Duration,
+    ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
+        if max_wait.is_zero() {
+            return Err(super::AsyncTcpLinkError::InvalidConfiguration.into());
+        }
+        self.receive_typed_with_wait(Some(max_wait)).await
+    }
+
+    async fn receive_typed_with_wait(
+        &mut self,
+        max_wait: Option<Duration>,
+    ) -> Result<Vec<AsyncReceivedCmMessage>, AsyncCmClientError> {
         let mut operation = ClientOperationGuard::new(
             &mut self.link,
             &mut self.router,
             &mut self.replayable_ids,
             &mut self.observations,
         );
-        let payloads = match operation.link().receive_payloads().await {
+        let receive = operation.link().receive_payloads();
+        let received = if let Some(max_wait) = max_wait {
+            match tokio::time::timeout(max_wait, receive).await {
+                Ok(result) => result,
+                Err(_) => {
+                    operation.disarm();
+                    return Ok(Vec::new());
+                }
+            }
+        } else {
+            receive.await
+        };
+        let payloads = match received {
             Ok(payloads) => payloads,
             Err(error) => {
                 self.last_failure_stage = Some(match error {
