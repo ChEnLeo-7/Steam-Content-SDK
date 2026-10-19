@@ -39,6 +39,9 @@ enum ContinuationFailure {
     Retryable(String),
     Permanent(String),
     Authorization,
+    SessionGenerationLost,
+    ContentDirectoryUnavailable,
+    ManifestTransportUnavailable,
 }
 
 impl ContinuationFailure {
@@ -49,7 +52,12 @@ impl ContinuationFailure {
                 Self::Retryable(reason.clone())
             }
             DownloadError::AuthorizationExhausted => Self::Authorization,
-            DownloadError::SourcePermanent(reason) => Self::Permanent(reason.clone()),
+            DownloadError::SessionGenerationLost => Self::SessionGenerationLost,
+            DownloadError::ContentDirectoryUnavailable => Self::ContentDirectoryUnavailable,
+            DownloadError::ManifestTransportUnavailable => Self::ManifestTransportUnavailable,
+            DownloadError::SourcePermanent(reason) | DownloadError::CandidateWindowRefused(reason) => {
+                Self::Permanent(reason.clone())
+            }
             other => Self::Permanent(other.to_string()),
         }
     }
@@ -60,6 +68,9 @@ impl ContinuationFailure {
             Self::Retryable(reason) => DownloadError::Source(reason),
             Self::Permanent(reason) => DownloadError::SourcePermanent(reason),
             Self::Authorization => DownloadError::AuthorizationExhausted,
+            Self::SessionGenerationLost => DownloadError::SessionGenerationLost,
+            Self::ContentDirectoryUnavailable => DownloadError::ContentDirectoryUnavailable,
+            Self::ManifestTransportUnavailable => DownloadError::ManifestTransportUnavailable,
         }
     }
 }
@@ -471,7 +482,7 @@ where
 fn should_advance_window(error: &DownloadError) -> bool {
     matches!(
         error,
-        DownloadError::AuthorizationExhausted | DownloadError::SessionGenerationLost
+        DownloadError::AuthorizationExhausted | DownloadError::CandidateWindowRefused(_)
     ) || matches!(
         error,
         DownloadError::CandidateSetExhausted(_)
@@ -481,14 +492,28 @@ fn should_advance_window(error: &DownloadError) -> bool {
     ) && error.retry_disposition() == RetryDisposition::Retry
 }
 
+fn candidate_scoped_failure(error: &sc_cdn::CdnError) -> bool {
+    matches!(
+        error,
+        sc_cdn::CdnError::Malformed { .. }
+            | sc_cdn::CdnError::RedirectRefused { .. }
+            | sc_cdn::CdnError::HttpStatus { .. }
+            | sc_cdn::CdnError::Transport { .. }
+            | sc_cdn::CdnError::Proxy { .. }
+            | sc_cdn::CdnError::InvalidResponse { .. }
+            | sc_cdn::CdnError::InvalidRangeResponse { .. }
+    )
+}
+
 fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
     let summary = describe_source_failure(&error, candidates);
     let disposition = error.retry_disposition();
+    let candidate_scoped = candidate_scoped_failure(&error);
     match error {
         sc_cdn::CdnError::Unauthorized { .. } => DownloadError::AuthorizationExhausted,
         sc_cdn::CdnError::StaleSession => DownloadError::SessionGenerationLost,
         sc_cdn::CdnError::Transport { stage, .. } => match (stage, disposition) {
-            (_, RetryDisposition::Permanent) => DownloadError::SourcePermanent(summary),
+            (_, RetryDisposition::Permanent) => DownloadError::CandidateWindowRefused(summary),
             (_, RetryDisposition::Cancelled) => DownloadError::Cancelled,
             (
                 sc_cdn::TransportStage::Connect
@@ -506,11 +531,14 @@ fn source_failure(error: sc_cdn::CdnError, candidates: usize) -> DownloadError {
         },
         sc_cdn::CdnError::InvalidResponse { .. } => match disposition {
             RetryDisposition::Retry => DownloadError::TransportBody,
-            RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
+            RetryDisposition::Permanent => DownloadError::CandidateWindowRefused(summary),
             RetryDisposition::Cancelled => DownloadError::Cancelled,
         },
         _ => match disposition {
             RetryDisposition::Retry => DownloadError::CandidateSetExhausted(summary),
+            RetryDisposition::Permanent if candidate_scoped => {
+                DownloadError::CandidateWindowRefused(summary)
+            }
             RetryDisposition::Permanent => DownloadError::SourcePermanent(summary),
             RetryDisposition::Cancelled => DownloadError::Cancelled,
         },
@@ -761,18 +789,17 @@ mod tests {
         for error in cases {
             let mapped = source_failure(error, 1);
             assert!(
-                matches!(mapped, DownloadError::SourcePermanent(_)),
+                matches!(mapped, DownloadError::CandidateWindowRefused(_)),
                 "{mapped:?}"
             );
             assert_eq!(mapped.retry_disposition(), RetryDisposition::Permanent);
-            assert!(!should_advance_window(&mapped));
+            assert!(should_advance_window(&mapped));
         }
     }
 
     #[test]
     fn typed_exhaustion_advances_but_preserves_the_final_cause() {
         for error in [
-            DownloadError::SessionGenerationLost,
             DownloadError::TransportConnect,
             DownloadError::TransportTls,
             DownloadError::TransportBody,
@@ -780,16 +807,30 @@ mod tests {
         ] {
             assert!(should_advance_window(&error), "{error:?}");
         }
+        assert!(!should_advance_window(&DownloadError::SessionGenerationLost));
         assert!(!should_advance_window(&DownloadError::SourcePermanent(
             "refused".to_owned()
         )));
     }
 
     #[test]
+    fn continuation_waiters_keep_typed_generation_and_control_plane_failures() {
+        for error in [
+            DownloadError::SessionGenerationLost,
+            DownloadError::ContentDirectoryUnavailable,
+            DownloadError::ManifestTransportUnavailable,
+        ] {
+            let expected = error.code();
+            let replayed = ContinuationFailure::capture(&error).into_error();
+            assert_eq!(replayed.code(), expected);
+        }
+    }
+
+    #[test]
     fn a_stale_session_rebuilds_from_the_current_continuation_generation() {
         let error = source_failure(sc_cdn::CdnError::StaleSession, 1);
         assert!(matches!(error, DownloadError::SessionGenerationLost));
-        assert_eq!(error.code(), sc_types::ErrorCode::CdnUnavailable);
+        assert_eq!(error.code(), sc_types::ErrorCode::SessionGenerationLost);
     }
 
     #[test]

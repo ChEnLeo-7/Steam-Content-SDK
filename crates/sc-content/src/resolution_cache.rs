@@ -133,7 +133,7 @@ impl ContentResolver for CachedResolver {
                 || self.inner.authorization_generation() != authorization_generation
             {
                 return Err(ContentResolutionError {
-                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    stage: crate::ContentResolutionStage::SessionGenerationLost,
                     result: None,
                     cdn: None,
                     manifest: None,
@@ -153,7 +153,7 @@ impl ContentResolver for CachedResolver {
             let next = self.inner.advance_access(exhausted, observer).await?;
             if self.inner.authorization_generation() != authorization_generation {
                 return Err(ContentResolutionError {
-                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    stage: crate::ContentResolutionStage::SessionGenerationLost,
                     result: None,
                     cdn: None,
                     manifest: None,
@@ -193,7 +193,7 @@ impl ContentResolver for CachedResolver {
                 || self.inner.authorization_generation() != authorization_generation
             {
                 return Err(ContentResolutionError {
-                    stage: crate::ContentResolutionStage::SessionUnavailable,
+                    stage: crate::ContentResolutionStage::SessionGenerationLost,
                     result: None,
                     cdn: None,
                     manifest: None,

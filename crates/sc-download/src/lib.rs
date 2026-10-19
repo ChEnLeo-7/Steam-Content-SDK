@@ -2292,6 +2292,15 @@ pub enum DownloadError {
     /// The engine must not repeat that same set within this run, but the stable host-facing family remains
     /// retryable so a later run can try against changed network conditions.
     CandidateSetExhausted(String),
+    /// Every candidate in one authorized window returned a candidate-scoped permanent refusal.
+    ///
+    /// A later bounded authorization window may still serve the content. If none remains, this preserves the
+    /// service-refusal family rather than relabelling the final answer as a transient network failure.
+    CandidateWindowRefused(String),
+    /// The authenticated control plane could not obtain a usable live content-server directory.
+    ContentDirectoryUnavailable,
+    /// Every bounded CDN candidate/window failed while transporting the manifest.
+    ManifestTransportUnavailable,
     /// The authenticated source belongs to an older session generation.
     SessionGenerationLost,
     /// Candidate traversal ended at transport connection establishment.
@@ -2382,6 +2391,15 @@ impl fmt::Display for DownloadError {
             Self::CandidateSetExhausted(summary) => {
                 write!(formatter, "CDN candidate set exhausted: {summary}")
             }
+            Self::CandidateWindowRefused(summary) => {
+                write!(formatter, "CDN candidate window refused the request: {summary}")
+            }
+            Self::ContentDirectoryUnavailable => {
+                formatter.write_str("Steam content-server directory is unavailable")
+            }
+            Self::ManifestTransportUnavailable => {
+                formatter.write_str("Steam manifest transport is unavailable")
+            }
             Self::SessionGenerationLost => formatter.write_str("CDN session generation changed"),
             Self::TransportConnect => formatter.write_str("CDN transport connect failed"),
             Self::TransportTls => formatter.write_str("CDN TLS transport failed"),
@@ -2454,6 +2472,8 @@ impl DownloadError {
     pub const fn retry_disposition(&self) -> RetryDisposition {
         match self {
             Self::Source(_)
+            | Self::ContentDirectoryUnavailable
+            | Self::ManifestTransportUnavailable
             | Self::MissingChunk(_)
             | Self::TransportConnect
             | Self::TransportTls
@@ -2483,14 +2503,18 @@ impl DownloadError {
             // A source failure that can clear keeps the network family and its retry advice; a refusal that
             // repeats gets its own family, because telling a host to retry in a second what the service has
             // already refused is advice it can only follow forever.
+            Self::SessionGenerationLost => ErrorCode::SessionGenerationLost,
+            Self::ContentDirectoryUnavailable => ErrorCode::ContentDirectoryUnavailable,
+            Self::ManifestTransportUnavailable => ErrorCode::ManifestTransportUnavailable,
             Self::Source(_)
             | Self::CandidateSetExhausted(_)
             | Self::MissingChunk(_)
-            | Self::SessionGenerationLost
             | Self::TransportConnect
             | Self::TransportTls
             | Self::TransportBody => ErrorCode::CdnUnavailable,
-            Self::SourcePermanent(_) | Self::AuthorizationExhausted => ErrorCode::CdnRefused,
+            Self::SourcePermanent(_)
+            | Self::CandidateWindowRefused(_)
+            | Self::AuthorizationExhausted => ErrorCode::CdnRefused,
             Self::Cancelled | Self::Paused => ErrorCode::Cancelled,
         }
     }

@@ -366,6 +366,10 @@ pub enum ErrorCode {
     AbortTimeout,
     /// The authenticated session generation that admitted the operation no longer exists.
     SessionGenerationLost,
+    /// The authenticated control plane could not obtain a usable live content-server directory.
+    ContentDirectoryUnavailable,
+    /// Every bounded CDN candidate/window failed while transporting the manifest.
+    ManifestTransportUnavailable,
 }
 
 impl ErrorCode {
@@ -399,6 +403,8 @@ impl ErrorCode {
             Self::NoProgress => "no_progress",
             Self::AbortTimeout => "abort_timeout",
             Self::SessionGenerationLost => "session_generation_lost",
+            Self::ContentDirectoryUnavailable => "content_directory_unavailable",
+            Self::ManifestTransportUnavailable => "manifest_transport_unavailable",
         }
     }
 
@@ -406,6 +412,8 @@ impl ErrorCode {
     pub const fn default_retry_advice(self) -> RetryAdvice {
         match self {
             Self::CdnUnavailable
+            | Self::ContentDirectoryUnavailable
+            | Self::ManifestTransportUnavailable
             | Self::NetworkTimeout
             | Self::NetworkChanged
             | Self::ProxyFailure => RetryAdvice::AfterDelay { delay_ms: 1_000 },

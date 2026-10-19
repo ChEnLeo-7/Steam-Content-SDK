@@ -312,6 +312,15 @@ _Static_assert(SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DEPOT == 10, "resolution stage
 _Static_assert(SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_IDENTITY == 11,
                "resolution stage ordinals changed");
 _Static_assert(SC_WORKSHOP_RESOLVE_STAGE_CLOSED == 12, "resolution stage ordinals changed");
+_Static_assert(SC_WORKSHOP_RESOLVE_STAGE_SESSION_GENERATION_LOST == 13,
+               "resolution stage ordinals changed");
+
+_Static_assert(SC_TASK_FAILURE_SESSION_GENERATION_LOST == 11,
+               "task failure ordinals changed");
+_Static_assert(SC_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE == 12,
+               "task failure ordinals changed");
+_Static_assert(SC_TASK_FAILURE_MANIFEST_TRANSPORT_UNAVAILABLE == 13,
+               "task failure ordinals changed");
 
 /* The identity rows are three numbers in the order the response carries them. */
 _Static_assert(SC_WORKSHOP_IDENTITY_APP == 1 && SC_WORKSHOP_IDENTITY_DEPOT == 2 &&

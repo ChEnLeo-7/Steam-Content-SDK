@@ -81,6 +81,10 @@ pub mod task_failure {
     pub const ABORT_TIMEOUT: u64 = 10;
     /// The session/engine generation that admitted the task was closed or replaced.
     pub const SESSION_GENERATION_LOST: u64 = 11;
+    /// The authenticated control plane could not obtain a usable content-server directory.
+    pub const CONTENT_DIRECTORY_UNAVAILABLE: u64 = 12;
+    /// Every bounded CDN candidate/window failed while transporting the manifest.
+    pub const MANIFEST_TRANSPORT_UNAVAILABLE: u64 = 13;
 }
 
 /// Task states, mirroring `TaskState`. Appended, never renumbered.
@@ -463,6 +467,8 @@ fn failure_ordinal(code: ErrorCode) -> u64 {
         ErrorCode::NoProgress => task_failure::NO_PROGRESS,
         ErrorCode::AbortTimeout => task_failure::ABORT_TIMEOUT,
         ErrorCode::SessionGenerationLost => task_failure::SESSION_GENERATION_LOST,
+        ErrorCode::ContentDirectoryUnavailable => task_failure::CONTENT_DIRECTORY_UNAVAILABLE,
+        ErrorCode::ManifestTransportUnavailable => task_failure::MANIFEST_TRANSPORT_UNAVAILABLE,
         _ => task_failure::INTERNAL,
     }
 }
@@ -1968,6 +1974,14 @@ mod tests {
             failure_ordinal(ErrorCode::AuthenticationRequired),
             task_failure::AUTHORIZATION
         );
+        assert_eq!(
+            failure_ordinal(ErrorCode::ContentDirectoryUnavailable),
+            task_failure::CONTENT_DIRECTORY_UNAVAILABLE
+        );
+        assert_eq!(
+            failure_ordinal(ErrorCode::ManifestTransportUnavailable),
+            task_failure::MANIFEST_TRANSPORT_UNAVAILABLE
+        );
         // The ordinals themselves stay where they were published.
         assert_eq!(task_failure::NETWORK, 2);
         assert_eq!(task_failure::STORAGE, 3);
@@ -1976,5 +1990,8 @@ mod tests {
         assert_eq!(task_failure::INVALID_INPUT, 6);
         assert_eq!(task_failure::INTERNAL, 7);
         assert_eq!(task_failure::CDN_REFUSED, 8);
+        assert_eq!(task_failure::SESSION_GENERATION_LOST, 11);
+        assert_eq!(task_failure::CONTENT_DIRECTORY_UNAVAILABLE, 12);
+        assert_eq!(task_failure::MANIFEST_TRANSPORT_UNAVAILABLE, 13);
     }
 }

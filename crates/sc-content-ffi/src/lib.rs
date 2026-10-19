@@ -85,7 +85,8 @@ const ABI_MAJOR: u16 = 0;
 // 41 appends the Workshop item's SDK-produced content-manifest field ordinal (ADR 0029).
 // 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes.
 // 43 adds explicit retained-task opt-in; legacy engine-owned task retirement remains the default (ADR 0044).
-const ABI_MINOR: u16 = 43;
+// 44 appends the Workshop resolution stage that distinguishes an in-flight session-generation loss.
+const ABI_MINOR: u16 = 44;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.

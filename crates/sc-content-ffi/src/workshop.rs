@@ -447,6 +447,9 @@ fn resolve_stage_ordinal(stage: ContentResolutionStage) -> u32 {
         ContentResolutionStage::WorkshopDepot => workshop_resolve_stage::WORKSHOP_DEPOT,
         ContentResolutionStage::ManifestIdentity => workshop_resolve_stage::MANIFEST_IDENTITY,
         ContentResolutionStage::Closed => workshop_resolve_stage::CLOSED,
+        ContentResolutionStage::SessionGenerationLost => {
+            workshop_resolve_stage::SESSION_GENERATION_LOST
+        }
     }
 }
 
@@ -562,11 +565,12 @@ pub mod workshop_resolve_stage {
     pub const WORKSHOP_DEPOT: u32 = 10;
     pub const MANIFEST_IDENTITY: u32 = 11;
     pub const CLOSED: u32 = 12;
+    pub const SESSION_GENERATION_LOST: u32 = 13;
 }
 
 /// Every stage ordinal this release mirrors, for the module's own contiguity test.
 #[cfg(test)]
-const RESOLVE_STAGE_ORDINALS: [u32; 12] = [
+const RESOLVE_STAGE_ORDINALS: [u32; 13] = [
     workshop_resolve_stage::NOT_AUTHENTICATED,
     workshop_resolve_stage::PRODUCT_INFO,
     workshop_resolve_stage::MANIFEST_REQUEST_CODE,
@@ -579,6 +583,7 @@ const RESOLVE_STAGE_ORDINALS: [u32; 12] = [
     workshop_resolve_stage::WORKSHOP_DEPOT,
     workshop_resolve_stage::MANIFEST_IDENTITY,
     workshop_resolve_stage::CLOSED,
+    workshop_resolve_stage::SESSION_GENERATION_LOST,
 ];
 
 /// The three identity rows a resolution reports, in the order the response carries them.
@@ -938,6 +943,11 @@ mod tests {
                 ContentResolutionStage::Closed,
                 workshop_resolve_stage::CLOSED,
                 "closed",
+            ),
+            (
+                ContentResolutionStage::SessionGenerationLost,
+                workshop_resolve_stage::SESSION_GENERATION_LOST,
+                "session_generation_lost",
             ),
         ] {
             assert_eq!(resolve_stage_ordinal(core), ordinal);

@@ -167,7 +167,9 @@ The composition root owns:
 - the transition from high-level identity to scoped authorization;
 - operation-local CDN clients and authorization;
 - the relationship between downloaded manifests, chunk sources, storage roots, download tasks, and range streams;
-- redacted event/error translation.
+- redacted event/error translation;
+- generation-fenced recovery: an in-flight generation loss terminates that authorization window with a typed session failure, preserves durable download checkpoints, and lets the host retire only the failed account-session epoch before one bounded replacement attempt;
+- bounded CDN recovery: each candidate window is exhausted internally, later authorized windows are tried, and at most one live content-directory refresh admits changed endpoint identities without weakening TLS.
 
 Hosts must not retain a second concrete account provider, assemble another CDN client, or route one product operation through a different Steam backend. Low-level Rust provider setters are seams for deterministic tests and specialized embedding; they do not redefine the product topology.
 

@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 43,
+  SC_ABI_MINOR = 44,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -205,6 +205,8 @@ enum {
   SC_TASK_FAILURE_NO_PROGRESS = 9,
   SC_TASK_FAILURE_ABORT_TIMEOUT = 10,
   SC_TASK_FAILURE_SESSION_GENERATION_LOST = 11,
+  SC_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE = 12,
+  SC_TASK_FAILURE_MANIFEST_TRANSPORT_UNAVAILABLE = 13,
 };
 
 /* Session lifecycle states. */
@@ -455,6 +457,7 @@ enum {
   SC_WORKSHOP_RESOLVE_STAGE_WORKSHOP_DEPOT = 10,
   SC_WORKSHOP_RESOLVE_STAGE_MANIFEST_IDENTITY = 11,
   SC_WORKSHOP_RESOLVE_STAGE_CLOSED = 12,
+  SC_WORKSHOP_RESOLVE_STAGE_SESSION_GENERATION_LOST = 13,
 };
 
 /* The three identity rows every resolution reports, in the order the response carries them: the app field, the

@@ -191,7 +191,7 @@ mod tests {
         let ContentError::Sdk(inner) = &error else {
             panic!("a refused resolution must be an SDK error: {error}");
         };
-        assert_eq!(inner.code, ErrorCode::CdnUnavailable);
+        assert_eq!(inner.code, ErrorCode::ManifestTransportUnavailable);
         assert!(inner.code.default_retry_advice().is_automatic());
         assert!(
             error.to_string().contains("manifest_fetch"),

@@ -152,6 +152,9 @@ Events are bounded observations, not the sole state authority. Hosts recover coh
 - Progress keeps network, decoded, written, committed, cache, duplicate, and total bytes distinct.
 - First-progress/abort-grace deadlines bound admission and control settlement; after first progress, concrete HTTP phase deadlines remain authoritative rather than an invented outer inactivity timer.
 - Errors use stable families and typed retry advice. Applications never parse diagnostic strings for control flow.
+- A content operation whose authenticated session or transport generation changes in flight reports the append-only `session_generation_lost` resolution stage and the `SESSION_GENERATION_LOST` task failure family. It is not a CDN refusal. Hosts may retire that exact session epoch and perform one bounded replacement attempt while preserving durable checkpoints.
+- Candidate failover stays inside the SDK. A candidate-scoped permanent answer advances to the next bounded authorization window, but a TLS trust failure never disables certificate or hostname verification and never falls back to a same-authority cleartext sibling.
+- ABI minor 44 appends Workshop resolution stage `SESSION_GENERATION_LOST = 13` and task failure ordinals `CONTENT_DIRECTORY_UNAVAILABLE = 12` and `MANIFEST_TRANSPORT_UNAVAILABLE = 13`. Existing values are unchanged. These machine-readable families let hosts apply separate bounded Session and CDN recovery budgets without parsing diagnostic text.
 - Unknown future status/event/error values map to an `Unknown` representation rather than a wrong known value.
 
 ## 9. Secrets and authorization

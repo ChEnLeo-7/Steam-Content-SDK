@@ -1400,6 +1400,21 @@ fn build_cdn_client_set(
     Ok((first, builder))
 }
 
+fn map_continuation_failure(error: ContentResolutionError) -> DownloadError {
+    if error.stage == crate::ContentResolutionStage::SessionGenerationLost {
+        return DownloadError::SessionGenerationLost;
+    }
+    match error.error_code() {
+        ErrorCode::ContentDirectoryUnavailable => DownloadError::ContentDirectoryUnavailable,
+        ErrorCode::ManifestTransportUnavailable => DownloadError::ManifestTransportUnavailable,
+        ErrorCode::CdnUnavailable
+        | ErrorCode::NetworkTimeout
+        | ErrorCode::NetworkChanged
+        | ErrorCode::ProxyFailure => DownloadError::Source(error.to_string()),
+        _ => DownloadError::SourcePermanent(error.to_string()),
+    }
+}
+
 impl ContentChunkSourceFactory for CdnContentSourceFactory {
     fn open(
         &self,
@@ -1485,13 +1500,7 @@ impl ContentChunkSourceFactory for CdnContentSourceFactory {
                 if next.is_err() {
                     continuation_task.abort();
                 }
-                let next = next?.map_err(|error| match error.error_code() {
-                    ErrorCode::CdnUnavailable
-                    | ErrorCode::NetworkTimeout
-                    | ErrorCode::NetworkChanged
-                    | ErrorCode::ProxyFailure => DownloadError::Source(error.to_string()),
-                    _ => DownloadError::SourcePermanent(error.to_string()),
-                })?;
+                let next = next?.map_err(map_continuation_failure)?;
                 let Some(next) = next else {
                     return Ok(None);
                 };
@@ -2519,6 +2528,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_lost_session_during_cdn_continuation_keeps_the_generation_failure_family() {
+        let error = map_continuation_failure(ContentResolutionError {
+            stage: crate::ContentResolutionStage::SessionGenerationLost,
+            result: None,
+            cdn: None,
+            manifest: None,
+        });
+        assert!(matches!(error, DownloadError::SessionGenerationLost));
+        assert_eq!(error.code(), ErrorCode::SessionGenerationLost);
+    }
+
     /// A failed resolution carries the failing stage's own family, so a network failure does not tell the host
     /// to re-authenticate; the message still names the stage.
     #[tokio::test]
@@ -2560,7 +2581,7 @@ mod tests {
             .await
             .expect_err("a refused resolution must fail the task");
 
-        assert_eq!(failure.code, ErrorCode::CdnUnavailable);
+        assert_eq!(failure.code, ErrorCode::ManifestTransportUnavailable);
         assert!(failure.retry.is_automatic());
         assert!(
             failure.summary.contains("manifest_fetch"),

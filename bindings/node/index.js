@@ -86,6 +86,12 @@ const TASK_FAILURES = Object.freeze({
   AUTHORIZATION: 5,
   INVALID_INPUT: 6,
   INTERNAL: 7,
+  CDN_REFUSED: 8,
+  NO_PROGRESS: 9,
+  ABORT_TIMEOUT: 10,
+  SESSION_GENERATION_LOST: 11,
+  CONTENT_DIRECTORY_UNAVAILABLE: 12,
+  MANIFEST_TRANSPORT_UNAVAILABLE: 13,
 });
 
 /** Feature bits the library's ABI provides, mirroring `SC_FEATURE_*` (ADR 0024). */
@@ -153,6 +159,7 @@ const WORKSHOP_RESOLVE_STAGES = Object.freeze({
   WORKSHOP_DEPOT: 10,
   MANIFEST_IDENTITY: 11,
   CLOSED: 12,
+  SESSION_GENERATION_LOST: 13,
 });
 
 /** The three identity rows a resolution reports, in the order the response carries them. */

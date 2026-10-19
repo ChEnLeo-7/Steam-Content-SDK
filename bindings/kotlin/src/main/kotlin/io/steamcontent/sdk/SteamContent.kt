@@ -1775,6 +1775,7 @@ object WorkshopResolveStage {
     const val MANIFEST_DECODE: Int = 7
     const val WORKSHOP_DETAILS: Int = 8
     const val SESSION_UNAVAILABLE: Int = 9
+    const val SESSION_GENERATION_LOST: Int = 13
     const val WORKSHOP_DEPOT: Int = 10
     const val MANIFEST_IDENTITY: Int = 11
     const val CLOSED: Int = 12
@@ -2089,6 +2090,8 @@ object TaskFailure {
     const val ABORT_TIMEOUT: Long = 10
     /** The session generation that admitted the task was closed or replaced. */
     const val SESSION_GENERATION_LOST: Long = 11
+    const val CONTENT_DIRECTORY_UNAVAILABLE: Long = 12
+    const val MANIFEST_TRANSPORT_UNAVAILABLE: Long = 13
 }
 
 /** Stable failure ordinals carried by [SessionEventKind.COMMAND_FAILED]. */

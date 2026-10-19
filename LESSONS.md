@@ -57,3 +57,11 @@ Each entry must contain:
 - **Prevention rule:** create small local commits after green gates. Keep no remote by default, but create a dated Git bundle or owner-controlled filesystem mirror after each accepted campaign. Never include ignored secrets or build artifacts.
 - **Regression check:** clean `git status`, readable local commit history, and successful `git bundle verify` for the latest backup when one is created.
 - **Promoted rule:** `docs/TECH_STACK.md` repository policy and the operational runbook.
+
+## L-007 — Session-generation loss is not a CDN refusal
+
+- **Trigger:** a download has fetched its manifest or committed chunks, the account CM connection changes generation, and the task reports `CDN_REFUSED` or another generic network family.
+- **Root cause:** the generation fence was flattened through an authentication-stage error and then a permanent source error; the dedicated task ordinal existed but the core `DownloadError` mapping never emitted it.
+- **Prevention rule:** preserve generation loss as a typed value from content resolution through the download engine and every binding. Retire only the failed account-session epoch, coalesce replacement opening, preserve durable checkpoints, and allow at most one host-level replacement attempt. Never parse diagnostics or broaden all CDN refusals into retries.
+- **Regression check:** the `sc-content` continuation classification test, the `sc-content-ffi` task-failure ordinal test, broker overlapping-lease retirement tests, and an Android device run that resumes from a committed checkpoint after CM loss.
+- **Promoted rule:** `docs/ARCHITECTURE_AND_DATA_FLOW.md` recovery ownership and `docs/PUBLIC_API_AND_BINDING_GUIDELINES.md` typed-error contract.

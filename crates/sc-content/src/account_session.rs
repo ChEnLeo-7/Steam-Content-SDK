@@ -2678,14 +2678,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             || transport_generation != continuation.transport_generation
         {
             return Err(Failure {
-                stage: Stage::SessionUnavailable,
+                stage: Stage::SessionGenerationLost,
                 result: None,
                 cdn: None,
                 manifest: None,
             });
         }
-        if continuation.attempted_hosts >= continuation.max_hosts {
-            return Ok(None);
+        // Exhausting the old directory's bounded host budget still earns exactly one live directory refresh.
+        // The refreshed window has its own hosts-per-window budget below; without this transition the old cap
+        // made the refresh branch unreachable on a full directory.
+        if continuation.attempted_hosts >= continuation.max_hosts
+            && !continuation.directory_refreshed
+        {
+            continuation.next_host = continuation.remaining.len();
         }
         let identity = exhausted.identity();
         let app_id = u32::try_from(u64::from(identity.app_id)).unwrap_or(0);
@@ -2709,43 +2714,86 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                         manifest: None,
                     }
                 })?;
+            if self.content_generation() != continuation.session_generation
+                || self
+                    .cdn_transport
+                    .as_ref()
+                    .map_or(0, |value| value.generation())
+                    != continuation.transport_generation
+            {
+                return Err(Failure {
+                    stage: Stage::SessionGenerationLost,
+                    result: None,
+                    cdn: None,
+                    manifest: None,
+                });
+            }
+            {
+                let mut cache = self
+                    .startup_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.content_generation == continuation.session_generation {
+                    cache.content_servers = Some(TimedValue {
+                        value: servers.clone(),
+                        stored_at: Instant::now(),
+                    });
+                }
+            }
             let (indices, _) = eligible_content_server_indices(&servers, app_id);
             let known = continuation
                 .remaining
                 .iter()
-                .map(|host| host.token_host.clone())
-                .collect::<std::collections::BTreeSet<_>>();
+                .flat_map(|host| {
+                    host.candidates
+                        .iter()
+                        .map(move |(_, authority, scheme, _)| {
+                            (host.token_host.clone(), authority.clone(), *scheme)
+                        })
+                })
+                .collect::<Vec<_>>();
             continuation.remaining.extend(
                 content_server_authorization_plan(&servers, indices)
                     .into_iter()
-                    .filter(|(token_host, _)| !known.contains(token_host))
-                    .map(
-                        |(token_host, records)| crate::content_target::PendingCdnHost {
-                            token_host,
-                            candidates: records
-                                .into_iter()
-                                .flat_map(|(index, target, schemes)| {
-                                    schemes.into_iter().map(move |scheme| {
-                                        let label = match scheme {
-                                            sc_cdn::CandidateScheme::Https => {
-                                                format!("cdn-refresh-{index}-https")
-                                            }
-                                            sc_cdn::CandidateScheme::Http => {
-                                                format!("cdn-refresh-{index}-http")
-                                            }
-                                        };
-                                        (
-                                            label,
-                                            target.authority.clone(),
-                                            scheme,
-                                            u32::try_from(index).unwrap_or(u32::MAX),
-                                        )
-                                    })
+                    .filter_map(|(token_host, records)| {
+                        let candidates = records
+                            .into_iter()
+                            .flat_map(|(index, target, schemes)| {
+                                let token_host = token_host.clone();
+                                let known = known.clone();
+                                schemes.into_iter().filter_map(move |scheme| {
+                                    let identity =
+                                        (token_host.clone(), target.authority.clone(), scheme);
+                                    if known.contains(&identity) {
+                                        return None;
+                                    }
+                                    let label = match scheme {
+                                        sc_cdn::CandidateScheme::Https => {
+                                            format!("cdn-refresh-{index}-https")
+                                        }
+                                        sc_cdn::CandidateScheme::Http => {
+                                            format!("cdn-refresh-{index}-http")
+                                        }
+                                    };
+                                    Some((
+                                        label,
+                                        target.authority.clone(),
+                                        scheme,
+                                        u32::try_from(index).unwrap_or(u32::MAX),
+                                    ))
                                 })
-                                .collect(),
-                        },
-                    ),
+                            })
+                            .collect::<Vec<_>>();
+                        (!candidates.is_empty()).then_some(crate::content_target::PendingCdnHost {
+                            token_host,
+                            candidates,
+                        })
+                    }),
             );
+            continuation.max_hosts = continuation
+                .attempted_hosts
+                .saturating_add(continuation.hosts_per_window)
+                .min(crate::candidate_authorization::CDN_AUTHORIZATION_MAX_DISTINCT_HOSTS);
         }
         if continuation.next_host >= continuation.remaining.len() {
             return Ok(None);
@@ -2857,7 +2905,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 != continuation.transport_generation
         {
             return Err(Failure {
-                stage: Stage::SessionUnavailable,
+                stage: Stage::SessionGenerationLost,
                 result: None,
                 cdn: None,
                 manifest: None,
@@ -3121,10 +3169,14 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         let mut authorized = Vec::new();
         let mut authorized_hosts = 0_usize;
         let mut attempted_hosts = 0_usize;
+        // Reserve the final bounded window for one live directory refresh. The original directory may use the
+        // preceding windows only, and the total never exceeds the global distinct-host ceiling.
         let max_hosts = self
             .operational_policy
             .cdn_eager_host_count
-            .saturating_mul(crate::candidate_authorization::CDN_AUTHORIZATION_MAX_WINDOWS)
+            .saturating_mul(
+                crate::candidate_authorization::CDN_AUTHORIZATION_MAX_WINDOWS.saturating_sub(1),
+            )
             .min(crate::candidate_authorization::CDN_AUTHORIZATION_MAX_DISTINCT_HOSTS);
         let mut next_host = 0_usize;
         let mut first_candidate_auth_failure = None;
@@ -3279,7 +3331,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .belongs_to_content_generation(content_generation);
             if !same_generation {
                 return Err(Failure {
-                    stage: Stage::SessionUnavailable,
+                    stage: Stage::SessionGenerationLost,
                     result: None,
                     cdn: None,
                     manifest: None,
@@ -3445,7 +3497,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .belongs_to_content_generation(content_generation);
         if !same_generation {
             return Err(Failure {
-                stage: Stage::SessionUnavailable,
+                stage: Stage::SessionGenerationLost,
                 result: None,
                 cdn: None,
                 manifest: None,

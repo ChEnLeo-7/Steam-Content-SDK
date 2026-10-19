@@ -45,6 +45,8 @@ pub enum ContentResolutionStage {
     ManifestIdentity,
     /// The engine was closed when resolution started.
     Closed,
+    /// Authorization belonged to a session or transport generation that was replaced while work was active.
+    SessionGenerationLost,
 }
 
 impl ContentResolutionStage {
@@ -63,6 +65,7 @@ impl ContentResolutionStage {
             Self::WorkshopDepot => "workshop_depot",
             Self::ManifestIdentity => "manifest_identity",
             Self::Closed => "closed",
+            Self::SessionGenerationLost => "session_generation_lost",
         }
     }
 
@@ -77,7 +80,9 @@ impl ContentResolutionStage {
     pub const fn error_code(self) -> ErrorCode {
         match self {
             Self::NotAuthenticated | Self::SessionUnavailable => ErrorCode::AuthenticationRequired,
-            Self::ContentServers | Self::ManifestFetch => ErrorCode::CdnUnavailable,
+            Self::SessionGenerationLost => ErrorCode::SessionGenerationLost,
+            Self::ContentServers => ErrorCode::ContentDirectoryUnavailable,
+            Self::ManifestFetch => ErrorCode::ManifestTransportUnavailable,
             Self::DepotKey | Self::ManifestRequestCode => ErrorCode::DepotAccessDenied,
             Self::ManifestDecode => ErrorCode::ContentCorrupted,
             Self::ProductInfo
@@ -137,8 +142,26 @@ pub struct ContentResolutionError {
 
 impl ContentResolutionError {
     /// The stable error family the failing stage reports, so a caller maps a failure without parsing text.
-    pub const fn error_code(self) -> ErrorCode {
-        self.stage.error_code()
+    pub fn error_code(self) -> ErrorCode {
+        match (self.stage, self.cdn) {
+            (
+                ContentResolutionStage::ContentServers,
+                Some(CdnFailure {
+                    kind: "no_eligible_candidate"
+                        | "no_eligible_candidate_proxy"
+                        | "no_eligible_candidate_allowed_app",
+                    ..
+                }),
+            ) => ErrorCode::CdnRefused,
+            (
+                ContentResolutionStage::ManifestFetch,
+                Some(CdnFailure {
+                    kind: "transport_tls_trust" | "transport_tls_alert" | "trust_bundle",
+                    ..
+                }),
+            ) => ErrorCode::CdnRefused,
+            _ => self.stage.error_code(),
+        }
     }
 }
 
@@ -589,11 +612,11 @@ mod tests {
             ),
             (
                 ContentResolutionStage::ContentServers,
-                ErrorCode::CdnUnavailable,
+                ErrorCode::ContentDirectoryUnavailable,
             ),
             (
                 ContentResolutionStage::ManifestFetch,
-                ErrorCode::CdnUnavailable,
+                ErrorCode::ManifestTransportUnavailable,
             ),
             (
                 ContentResolutionStage::DepotKey,
@@ -624,6 +647,10 @@ mod tests {
                 ErrorCode::ManifestUnavailable,
             ),
             (ContentResolutionStage::Closed, ErrorCode::Cancelled),
+            (
+                ContentResolutionStage::SessionGenerationLost,
+                ErrorCode::SessionGenerationLost,
+            ),
         ];
         for (stage, code) in expected {
             assert_eq!(stage.error_code(), code, "stage {}", stage.as_str());
@@ -636,8 +663,38 @@ mod tests {
             cdn: None,
             manifest: None,
         };
-        assert_eq!(network.error_code(), ErrorCode::CdnUnavailable);
+        assert_eq!(
+            network.error_code(),
+            ErrorCode::ManifestTransportUnavailable
+        );
         assert!(network.error_code().default_retry_advice().is_automatic());
+    }
+
+    #[test]
+    fn permanent_directory_and_tls_trust_refusals_are_not_automatic_transport_retries() {
+        for error in [
+            ContentResolutionError {
+                stage: ContentResolutionStage::ContentServers,
+                result: None,
+                cdn: Some(CdnFailure {
+                    kind: "no_eligible_candidate",
+                    http_status: None,
+                }),
+                manifest: None,
+            },
+            ContentResolutionError {
+                stage: ContentResolutionStage::ManifestFetch,
+                result: None,
+                cdn: Some(CdnFailure {
+                    kind: "transport_tls_trust",
+                    http_status: None,
+                }),
+                manifest: None,
+            },
+        ] {
+            assert_eq!(error.error_code(), ErrorCode::CdnRefused);
+            assert!(!error.error_code().default_retry_advice().is_automatic());
+        }
     }
 
     #[test]
@@ -656,6 +713,10 @@ mod tests {
                 "manifest_identity",
             ),
             (ContentResolutionStage::Closed, "closed"),
+            (
+                ContentResolutionStage::SessionGenerationLost,
+                "session_generation_lost",
+            ),
         ] {
             assert_eq!(stage.as_str(), name);
         }
