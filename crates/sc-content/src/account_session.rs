@@ -779,7 +779,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             .session_transition(state);
         if generation_changed {
             if let Some(transport) = &self.cdn_transport {
-                transport.bump_generation();
+                // The control-plane generation fences new resolution and continuation material. Already-authorized
+                // CDN requests remain usable across a transient CM reconnect, matching Steam's split control/data
+                // planes; only reusable idle sockets are discarded at the boundary.
+                transport.clear_idle_connections();
             }
         }
         *current = state;

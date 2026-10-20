@@ -362,6 +362,11 @@ impl HttpTransportContext {
         self.pool.clear();
     }
 
+    /// Drops reusable idle sockets without invalidating already-authorized in-flight requests.
+    pub fn clear_idle_connections(&self) {
+        self.pool.clear();
+    }
+
     #[cfg(test)]
     fn scope(&self) -> u64 {
         self.scope.generation.load(Ordering::Acquire)
