@@ -299,6 +299,8 @@ candidate selected under bounded policy
 
 Authorization is one-to-one with candidates: every usable candidate has exactly one record carrying its candidate identity plus optional authorization and optional expiry. A public/no-token candidate has neither secret nor expiry; an authenticated record has both a non-empty secret and a non-zero expiry. A token is never reused for another candidate. One logical fetch may perform at most one reactive authorization refresh for the rejected candidate, and the replacement record must still name that same candidate before retry. Redirect rebinding selects the target candidate's own record rather than forwarding source authorization.
 
+A ContentServerDirectory record's validated `host` is the candidate's transport identity: DNS resolution, TCP connection, proxy `CONNECT`, and rustls `ServerName` all bind to it. When the same record supplies a distinct validated `vhost`, that value is retained separately as the HTTP request authority used by an absolute-form proxy target and the `Host` header. A `vhost` must never replace the transport/TLS host, disable hostname verification, or permit cleartext downgrade; when absent or invalid, the HTTP authority falls back to `host`.
+
 The current local-development policy records the signature section rather than claiming cryptographic verification. v1 publication must not upgrade that claim without a reviewed trust algorithm/key policy and evidence.
 
 ### 8.6 Download flow

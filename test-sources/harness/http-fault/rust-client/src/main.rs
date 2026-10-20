@@ -7,13 +7,13 @@ use sc_transport::{
     BodyLimits, ByteSource, CandidateSelector, ChunkCandidate, Header, RequestDeadlines, Response,
     ResponseError, RetryClass, RetryFailure,
 };
+use sc_types::{AppId, ChunkId, DepotId, ManifestId};
 use std::collections::VecDeque;
 use std::env;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
-use sc_types::{AppId, ChunkId, DepotId, ManifestId};
 
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const READ_BUFFER_BYTES: usize = 1024;
@@ -476,6 +476,12 @@ fn request_with_range(
 ) -> HttpRequest {
     HttpRequest {
         url: url.to_owned(),
+        request_authority: url
+            .split_once("://")
+            .and_then(|(_, remainder)| remainder.split('/').next())
+            .and_then(|authority| authority.split(':').next())
+            .unwrap_or_default()
+            .to_owned(),
         authorization: None,
         // This harness is the ordinary client: no diagnostic override, the address is the loopback name it
         // was given, and the one-shot request closes its connection.
@@ -579,7 +585,10 @@ fn redirect_config() -> CdnConfig {
     }
 }
 
-fn redirect_client(origin: LoopbackOrigin, path: &'static str) -> CdnClient<FaultRouteClient, FaultTrust, NoAuthorizationRefresh> {
+fn redirect_client(
+    origin: LoopbackOrigin,
+    path: &'static str,
+) -> CdnClient<FaultRouteClient, FaultTrust, NoAuthorizationRefresh> {
     CdnClient::new(
         FaultRouteClient::new(origin, path),
         FaultTrust,

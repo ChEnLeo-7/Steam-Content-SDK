@@ -530,6 +530,16 @@ impl HttpClient for TlsHttpClient {
         check_cancelled(request)?;
         self.require_current_scope()?;
         let target = ParsedUrl::parse(&request.url)?;
+        let request_authority = ParsedUrl::parse(&format!(
+            "{}://{}/",
+            if target.tls { "https" } else { "http" },
+            request.request_authority
+        ))?;
+        // A request authority is a host only. Its scheme and port are inherited from the transport URL, so it
+        // cannot smuggle a different port or protocol into DNS/TCP, CONNECT, or TLS.
+        if request.request_authority.contains(':') {
+            return Err(HttpError::Other);
+        }
         // Only an explicitly configured endpoint is used. Discovery is the host's job: an opaque profile is
         // resolved before a request reaches this client, and this client never reads the environment.
         let proxy = match &request.proxy {
@@ -565,9 +575,10 @@ impl HttpClient for TlsHttpClient {
             .is_none()
             .then_some(request.address_override)
             .flatten();
-        let key = ConnectionKey::new(
+        let key = ConnectionKey::new_with_authority(
             connect_host,
             connect_port,
+            &request_authority.host,
             &target,
             address_override,
             self.tls.trust_generation,
@@ -640,6 +651,7 @@ impl HttpClient for TlsHttpClient {
             total_deadline,
             self.config.max_address_candidates,
             request,
+            &target.host,
             &target,
             proxy.is_some(),
             proxy_authorization,
@@ -690,7 +702,8 @@ impl HttpClient for TlsHttpClient {
 struct ConnectionKey {
     connect_host: String,
     connect_port: u16,
-    target_host: String,
+    transport_host: String,
+    request_authority: String,
     target_port: u16,
     tls: bool,
     address_override: Option<IpAddr>,
@@ -700,6 +713,7 @@ struct ConnectionKey {
 }
 
 impl ConnectionKey {
+    #[cfg(test)]
     fn new(
         connect_host: &str,
         connect_port: u16,
@@ -709,10 +723,34 @@ impl ConnectionKey {
         session_scope: u64,
         must_be_public: bool,
     ) -> Self {
+        Self::new_with_authority(
+            connect_host,
+            connect_port,
+            &target.host,
+            target,
+            address_override,
+            trust_generation,
+            session_scope,
+            must_be_public,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_authority(
+        connect_host: &str,
+        connect_port: u16,
+        request_authority: &str,
+        target: &ParsedUrl,
+        address_override: Option<IpAddr>,
+        trust_generation: u64,
+        session_scope: u64,
+        must_be_public: bool,
+    ) -> Self {
         Self {
             connect_host: connect_host.to_ascii_lowercase(),
             connect_port,
-            target_host: target.host.to_ascii_lowercase(),
+            transport_host: target.host.to_ascii_lowercase(),
+            request_authority: request_authority.to_ascii_lowercase(),
             target_port: target.port,
             tls: target.tls,
             address_override,
@@ -737,8 +775,8 @@ enum Transport {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
-/// Opens one fresh connection to the request's authority, optionally through a proxy tunnel, and drives
-/// the TLS handshake when the target scheme calls for it.
+/// Opens one fresh connection to the request's transport host, optionally through a proxy tunnel, and drives
+/// the TLS handshake against that same transport identity when the target scheme calls for it.
 ///
 /// Everything up to a usable transport - the proxy's tunnel answer and the TLS handshake - runs under
 /// `establish_deadline`, the request's own connect-and-headers budget. It is deliberately not the body-derived
@@ -756,6 +794,7 @@ fn connect_connection(
     total_deadline: Instant,
     max_address_candidates: u32,
     request: &HttpRequest,
+    transport_host: &str,
     target: &ParsedUrl,
     through_proxy: bool,
     proxy_authorization: Option<&super::Secret>,
@@ -825,6 +864,7 @@ fn connect_connection(
         if through_proxy && target.tls {
             if let Err(error) = open_proxy_tunnel(
                 &stream,
+                transport_host,
                 target,
                 request,
                 proxy_authorization,
@@ -839,7 +879,7 @@ fn connect_connection(
             }
         }
         let transport = if target.tls {
-            let server_name = ServerName::try_from(target.host.clone())
+            let server_name = ServerName::try_from(transport_host.to_owned())
                 .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
             let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
                 .map_err(|error| HttpError::TlsFailure(classify_tls_error(&error)))?;
@@ -1110,6 +1150,7 @@ enum TargetForm {
 /// which a host renders as the same resolving stage it shows before the first content byte exists.
 fn open_proxy_tunnel(
     stream: &TcpStream,
+    transport_host: &str,
     target: &ParsedUrl,
     request: &HttpRequest,
     proxy_authorization: Option<&super::Secret>,
@@ -1117,7 +1158,7 @@ fn open_proxy_tunnel(
     total_deadline: Instant,
 ) -> Result<(), HttpError> {
     // A tunnel authority always carries the port, including 443: the proxy routes the tunnel on it.
-    let authority = format!("{}:{}", target.host, target.port);
+    let authority = format!("{transport_host}:{}", target.port);
     let mut connect_request = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
@@ -1158,7 +1199,7 @@ fn build_request(
     target_form: TargetForm,
     proxy_authorization: Option<&super::Secret>,
 ) -> Result<String, HttpError> {
-    let host_header = host_header_for(&target.host, target.port, target.tls);
+    let host_header = host_header_for(&request.request_authority, target.port, target.tls);
     // The pinned reference sends a User-Agent and nothing else beyond Host, and an offline capture of
     // its bytes confirmed that: `Host` and `User-Agent` only. Edge rules that refuse a request with no
     // User-Agent answer 403, which is what every node returned to this client while the reference used
@@ -1170,9 +1211,12 @@ fn build_request(
             let scheme = if target.tls { "https" } else { "http" };
             let default_port = if target.tls { 443 } else { 80 };
             if target.port == default_port {
-                format!("{scheme}://{}{}", target.host, target.path)
+                format!("{scheme}://{}{}", request.request_authority, target.path)
             } else {
-                format!("{scheme}://{}:{}{}", target.host, target.port, target.path)
+                format!(
+                    "{scheme}://{}:{}{}",
+                    request.request_authority, target.port, target.path
+                )
             }
         }
     };
@@ -1963,6 +2007,7 @@ mod tests {
     fn request_to(host: &str, path: String, range: Option<ByteRange>) -> HttpRequest {
         HttpRequest {
             url: format!("https://{host}{path}"),
+            request_authority: host.to_owned(),
             omit_connection_close: false,
             user_agent_override: None,
             prefer_ipv4: false,
@@ -2063,6 +2108,53 @@ mod tests {
         assert!(request
             .windows(b"Range: bytes=0-2".len())
             .any(|window| window == b"Range: bytes=0-2"));
+    }
+
+    #[test]
+    fn tls_uses_transport_host_while_http_uses_request_authority() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (head_sender, head_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = StreamOwned::new(
+                rustls::ServerConnection::new(server_config()).unwrap(),
+                stream,
+            );
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                head.extend_from_slice(&buffer[..count]);
+            }
+            head_sender
+                .send(String::from_utf8_lossy(&head).into_owned())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
+            .unwrap();
+        let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
+        let mut prepared = request(format!(":{port}/chunk"), None);
+        prepared.request_authority = "request.example".to_owned();
+        prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        assert_eq!(client.get(&prepared).unwrap().status(), 200);
+        let head = head_receiver.recv().unwrap();
+        server.join().unwrap();
+        assert!(head.starts_with("GET /chunk HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("Host: request.example:{port}\r\n")),
+            "{head}"
+        );
+        // Success proves rustls verified the fixture certificate against the separate `localhost` transport host;
+        // the certificate does not name the URL's distinct HTTP authority.
     }
 
     #[test]
@@ -2311,6 +2403,7 @@ mod tests {
         // head is the one a live plain-HTTP manifest fetch writes.
         prepared.authorization = None;
         prepared.url = format!("http://127.0.0.1:{port}{path}?TESTTOKEN");
+        prepared.request_authority = "127.0.0.1".to_owned();
         let _ = client.get(&prepared);
         let head = head_receiver.recv().unwrap();
         server.join().unwrap();
@@ -2332,6 +2425,7 @@ mod tests {
     /// join - the same reason `serve_plain_requests` sets a read timeout.
     fn through_proxy(
         url: &str,
+        request_authority: Option<&str>,
         proxy_reply: &[u8],
         must_be_public: bool,
         proxy_authorization: Option<Secret>,
@@ -2391,6 +2485,14 @@ mod tests {
         prepared.authorization = None;
         prepared.must_be_public = must_be_public;
         prepared.url = url.to_owned();
+        prepared.request_authority = request_authority
+            .unwrap_or_else(|| {
+                url.split_once("://")
+                    .and_then(|(_, remainder)| remainder.split('/').next())
+                    .and_then(|authority| authority.split(':').next())
+                    .unwrap_or_default()
+            })
+            .to_owned();
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
             port,
@@ -2409,6 +2511,7 @@ mod tests {
         let path = "/depot/11/chunk/ab";
         let (captured, result) = through_proxy(
             &format!("http://cdn.example{path}"),
+            None,
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             false,
             None,
@@ -2431,6 +2534,7 @@ mod tests {
         let mut client = loopback_client();
         let mut prepared = request(String::new(), None);
         prepared.url = "http://cdn.example/depot/11/chunk/ab".to_owned();
+        prepared.request_authority = "cdn.example".to_owned();
         prepared.must_be_public = true;
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
@@ -2449,6 +2553,7 @@ mod tests {
         let secret = Secret::new("Basic dXNlcjpwYXNz").unwrap();
         let (connect, _) = through_proxy(
             "https://cdn.example/depot/11/chunk/ab",
+            None,
             b"HTTP/1.1 200 Connection Established\r\n\r\n",
             false,
             Some(secret.clone()),
@@ -2458,6 +2563,7 @@ mod tests {
 
         let (absolute, result) = through_proxy(
             "http://cdn.example/depot/11/chunk/ab",
+            None,
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             false,
             Some(secret),
@@ -2472,6 +2578,7 @@ mod tests {
         // reason: reaching that point is what proves the CONNECT happened first.
         let (captured, result) = through_proxy(
             "https://cdn.example/depot/11/chunk/ab",
+            None,
             b"HTTP/1.1 200 Connection Established\r\n\r\n",
             false,
             None,
@@ -2489,9 +2596,31 @@ mod tests {
     }
 
     #[test]
+    fn proxy_connect_targets_transport_host_not_request_authority() {
+        let (captured, result) = through_proxy(
+            "https://transport.example/depot/11/chunk/ab",
+            Some("request.example"),
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            false,
+            None,
+        );
+        assert!(
+            captured.starts_with("CONNECT transport.example:443 HTTP/1.1\r\n"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("Host: transport.example:443\r\n"),
+            "{captured}"
+        );
+        assert!(!captured.contains("request.example"), "{captured}");
+        assert!(result.is_err(), "the synthetic proxy closes before TLS");
+    }
+
+    #[test]
     fn a_proxy_that_refuses_the_tunnel_is_a_proxy_failure() {
         let (captured, result) = through_proxy(
             "https://cdn.example/depot/11/chunk/ab",
+            None,
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             false,
             None,
@@ -2541,6 +2670,7 @@ mod tests {
     fn proxied_manifest_request(port: u16, deadlines: RequestDeadlines) -> HttpRequest {
         let mut prepared = request(String::new(), None);
         prepared.url = "https://cdn.example/depot/11/manifest/22".to_owned();
+        prepared.request_authority = "cdn.example".to_owned();
         prepared.authorization = None;
         prepared.proxy = ProxyPolicy::Http {
             host: "127.0.0.1".to_owned(),
@@ -2638,6 +2768,7 @@ mod tests {
         ] {
             let mut prepared = request(String::new(), None);
             prepared.url = "http://cdn.example/depot/11/chunk/ab".to_owned();
+            prepared.request_authority = "cdn.example".to_owned();
             prepared.proxy = policy;
             assert!(matches!(
                 client.get(&prepared),
@@ -2698,6 +2829,7 @@ mod tests {
     fn plain_request_to(host: &str, port: u16) -> HttpRequest {
         let mut prepared = request(String::new(), None);
         prepared.url = format!("http://{host}:{port}/depot/11/chunk/ab");
+        prepared.request_authority = host.to_owned();
         prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         prepared.omit_connection_close = true;
         prepared
@@ -3108,10 +3240,9 @@ mod tests {
 
     #[test]
     fn a_connection_key_separates_every_authority_component() {
-        // A cached connection is reusable only for the exact authority it was opened to: a different target
-        // host, port, or scheme, a different proxy endpoint, or a different pinned address produces a
-        // different key and forces a reconnect. The host comparison is case-insensitive, matching a
-        // sanitized candidate host.
+        // A cached connection is reusable only for the exact transport and HTTP identities it was opened for:
+        // a different transport host, request host, port, scheme, proxy endpoint, or pinned address produces a
+        // different key and forces a reconnect. Host comparison is case-insensitive.
         let target = ParsedUrl::parse("http://one.example/depot/11/chunk/ab").unwrap();
         let base = ConnectionKey::new("one.example", 80, &target, None, 7, 11, false);
         let other_host = ParsedUrl::parse("http://two.example/depot/11/chunk/ab").unwrap();
@@ -3125,6 +3256,19 @@ mod tests {
         assert_ne!(
             base,
             ConnectionKey::new("one.example", 80, &other_host, None, 7, 11, false)
+        );
+        assert_ne!(
+            base,
+            ConnectionKey::new_with_authority(
+                "one.example",
+                80,
+                "request.example",
+                &target,
+                None,
+                7,
+                11,
+                false,
+            )
         );
         assert_ne!(
             base,
@@ -3170,6 +3314,7 @@ mod tests {
         let mut client = loopback_client();
         let mut prepared = request(String::new(), None);
         prepared.url = format!("http://cdn.example:{port}/depot/11/chunk/ab");
+        prepared.request_authority = "cdn.example".to_owned();
         prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         prepared.proxy = crate::CdnConfig::default().proxy;
         let result = client.get(&prepared);

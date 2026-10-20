@@ -368,10 +368,10 @@ fn map_async_provider_error(
 ///
 /// Every rule a content-server record answers is asked of [`sc_cdn::ContentServerRecord`], the same view the
 /// operational content path uses, and the eligibility selection is the same function: a proxy record is not a
-/// node, a record that names Apps serves only those, the request authority is a usable `vhost` otherwise the
-/// record's host, and a record that does not mandate HTTPS is reachable over both schemes. This path used to
-/// ignore the allowed-App list and to require `https_support` to name port 443, so the same directory produced
-/// different candidates here than in `sc-content`; both now read one implementation.
+/// node, a record that names Apps serves only those, the transport/TLS host remains the record's `host`, and
+/// the HTTP request authority is a usable `vhost` otherwise that host. Authorized content stays HTTPS-only.
+/// This path used to ignore the allowed-App list and to require `https_support` to name port 443, so the same
+/// directory produced different candidates here than in `sc-content`; both now read one implementation.
 ///
 /// Filtering is a preference, exactly as it is there: a directory the rules empty entirely falls back to the
 /// records the service named rather than reporting a directory that yielded nothing.
@@ -393,10 +393,11 @@ fn select_cdn_candidates(
         let id = format!("steam-cdn-{index}");
         let candidate = sc_cdn::CdnCandidate::new(
             id,
-            record.authority(),
+            record.host,
             "",
             u32::try_from(record.load.unwrap_or(0).max(0)).unwrap_or(u32::MAX),
         )
+        .and_then(|candidate| candidate.with_request_authority(record.authority()))
         .map_err(|_| ContentAccessFailure::InvalidResponse)?;
         candidates.push(candidate);
     }
@@ -678,6 +679,7 @@ mod tests {
                 ..ProtoContentServerInfo::default()
             },
             ProtoContentServerInfo {
+                host: Some("transport.example".to_owned()),
                 vhost: Some("edge.example".to_owned()),
                 https_support: Some("80,443".to_owned()),
                 load: Some(2),
@@ -687,7 +689,8 @@ mod tests {
         let candidates = select_cdn_candidates(&servers, 10).unwrap();
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].host(), "cdn.example");
-        assert_eq!(candidates[1].host(), "edge.example");
+        assert_eq!(candidates[1].host(), "transport.example");
+        assert_eq!(candidates[1].request_authority(), "edge.example");
     }
 
     struct AsyncSyntheticProvider(DepotAccess);

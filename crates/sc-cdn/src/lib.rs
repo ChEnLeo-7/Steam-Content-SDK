@@ -76,7 +76,10 @@ impl fmt::Display for Secret {
 pub struct CdnCandidate {
     scheme: CandidateScheme,
     id: String,
+    /// DNS/TCP, proxy CONNECT, and TLS identity supplied by the directory record's `host`.
     host: String,
+    /// HTTP request authority supplied by the directory record's usable `vhost`, otherwise `host`.
+    request_authority: String,
     path_prefix: String,
     rank: u32,
 }
@@ -101,29 +104,49 @@ impl CdnCandidate {
         if !valid_path_prefix(&path_prefix) {
             return Err(CdnError::InvalidCandidate("invalid CDN path prefix"));
         }
+        let host = host.to_ascii_lowercase();
         Ok(Self {
             scheme: CandidateScheme::Https,
             id,
-            host: host.to_ascii_lowercase(),
+            request_authority: host.clone(),
+            host,
             path_prefix: path_prefix.trim_matches('/').to_owned(),
             rank,
         })
     }
 
-    /// Returns the sanitized identifier used in telemetry and errors.
     /// Sets the scheme the candidate is reached over, as reported by its server record.
     pub fn with_scheme(mut self, scheme: CandidateScheme) -> Self {
         self.scheme = scheme;
         self
     }
 
+    /// Sets a distinct HTTP request authority while retaining `host` for transport and TLS.
+    pub fn with_request_authority(
+        mut self,
+        request_authority: impl Into<String>,
+    ) -> Result<Self, CdnError> {
+        let request_authority = request_authority.into();
+        if !valid_host(&request_authority) {
+            return Err(CdnError::InvalidCandidate("invalid CDN request authority"));
+        }
+        self.request_authority = request_authority.to_ascii_lowercase();
+        Ok(self)
+    }
+
+    /// Returns the sanitized identifier used in telemetry and errors.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// Returns the validated host without credentials, scheme, port, or path.
+    /// Returns the validated DNS/TCP and TLS host without credentials, scheme, port, or path.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Returns the validated HTTP request authority without credentials, scheme, port, or path.
+    pub fn request_authority(&self) -> &str {
+        &self.request_authority
     }
 
     /// Returns the validated relative path prefix.
@@ -517,10 +540,10 @@ impl<'a> ContentServerRecord<'a> {
             .is_some_and(|value| value.eq_ignore_ascii_case("mandatory"))
     }
 
-    /// Returns the request authority: a usable `vhost`, otherwise the record's host.
+    /// Returns the HTTP request authority: a usable `vhost`, otherwise the record's host.
     ///
-    /// Usability is exactly the host validation a candidate is built with, so the authority chosen here and the
-    /// candidate built from it cannot disagree about what a usable name is.
+    /// The directory record's `host` remains the transport and TLS identity. A `vhost` changes only the HTTP
+    /// authority used in the request target and `Host` header.
     pub fn authority(&self) -> &'a str {
         self.vhost
             .filter(|value| !value.is_empty())
@@ -731,8 +754,10 @@ impl Eq for HttpCancellation {}
 /// A complete request passed to the host HTTP implementation.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HttpRequest {
-    /// Strictly constructed HTTPS URL. Authorization is never embedded here.
+    /// Strictly constructed URL whose authority is the validated transport and TLS host.
     pub url: String,
+    /// Validated HTTP request authority. This may differ from the URL host when discovery supplied a `vhost`.
+    pub request_authority: String,
     /// Authorization header, if required.
     pub authorization: Option<Secret>,
     /// Sends `Connection: close` with the request. The pinned reference does not send it, and a live
@@ -1442,6 +1467,10 @@ impl<H, T, A> CdnClient<H, T, A> {
             .ok_or(CdnError::ArithmeticOverflow)?;
         let request = HttpRequest {
             url,
+            request_authority: self.candidates[index]
+                .candidate
+                .request_authority()
+                .to_owned(),
             authorization: self
                 .access
                 .authorization_for(&self.candidates[index].candidate.id)
@@ -1620,15 +1649,16 @@ impl<H, T, A> CdnClient<H, T, A> {
         current: &ParsedRedirectUrl,
         target: &ParsedRedirectUrl,
     ) -> Option<usize> {
-        if current.host == target.host {
+        let current_candidate = &self.candidates[current_index].candidate;
+        if current.host == target.host || current_candidate.request_authority == target.host {
             return Some(current_index);
         }
-        // A cross-authority Location is usable only when discovery already approved that exact HTTPS host and
-        // bound an authorization record to its candidate. Never reinterpret the source candidate's token as
-        // authority for a host learned from an HTTP response.
+        // A cross-authority Location is usable only when discovery already approved that exact HTTPS request
+        // authority and bound an authorization record to its candidate. Its separately retained transport host
+        // is installed below; neither name is learned from the redirect itself.
         self.candidates.iter().position(|state| {
             state.candidate.scheme == CandidateScheme::Https
-                && state.candidate.host == target.host
+                && state.candidate.request_authority == target.host
                 && self.access.authorization_for(&state.candidate.id).is_some()
         })
     }
@@ -1640,7 +1670,13 @@ impl<H, T, A> CdnClient<H, T, A> {
         target_url: String,
     ) -> HttpRequest {
         let mut next = previous.clone();
-        next.url = target_url;
+        let candidate = &self.candidates[target_index].candidate;
+        if let Some(target) = ParsedRedirectUrl::parse(&target_url) {
+            next.url = format!("https://{}{}", candidate.host, target.path_and_query);
+        } else {
+            next.url = target_url;
+        }
+        next.request_authority = candidate.request_authority.clone();
         next.authorization = self
             .access
             .authorization_for(&self.candidates[target_index].candidate.id)
@@ -2762,6 +2798,80 @@ mod tests {
     }
 
     #[test]
+    fn redirect_preserves_distinct_transport_host_and_request_authority() {
+        let http = RedirectClient::new([
+            (
+                302,
+                vec![location("https://request.example/redirected/chunk")],
+                Vec::new(),
+            ),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let candidate = candidate("edge", "transport.example", 0)
+            .with_request_authority("request.example")
+            .unwrap();
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![candidate]),
+            config(8),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests.iter().all(|request| {
+            request.request_authority == "request.example"
+                && request.url.starts_with("https://transport.example/")
+        }));
+    }
+
+    #[test]
+    fn redirect_to_a_shared_authority_keeps_the_originating_transport() {
+        let http = RedirectClient::new([
+            (
+                302,
+                vec![location("https://shared.example/redirected/chunk")],
+                Vec::new(),
+            ),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let first = candidate("first", "first-transport.example", 1)
+            .with_request_authority("shared.example")
+            .unwrap();
+        let originating = candidate("originating", "originating-transport.example", 0)
+            .with_request_authority("shared.example")
+            .unwrap();
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![first, originating]),
+            config(8),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert!(client.http.requests.iter().all(|request| {
+            request.request_authority == "shared.example"
+                && request
+                    .url
+                    .starts_with("https://originating-transport.example/")
+        }));
+    }
+
+    #[test]
     fn a_relative_redirect_stays_on_the_authorized_candidate() {
         let http = RedirectClient::new([
             (302, vec![location("../redirected/chunk")], Vec::new()),
@@ -2859,7 +2969,9 @@ mod tests {
         assert_eq!(client.http.requests.len(), 1);
 
         let first = candidate("edge", "cdn.example", 0);
-        let second = candidate("bound", "bound.example", 1);
+        let second = candidate("bound", "bound-transport.example", 1)
+            .with_request_authority("bound.example")
+            .unwrap();
         let mut material = access(vec![first, second]);
         material.candidate_authorizations[1] = CandidateAuthorization::new(
             "bound",
@@ -2890,6 +3002,11 @@ mod tests {
                 .unwrap()
                 .expose(),
             "bound-token"
+        );
+        assert_eq!(client.http.requests[1].request_authority, "bound.example");
+        assert_eq!(
+            client.http.requests[1].url,
+            "https://bound-transport.example/redirected/chunk"
         );
     }
 

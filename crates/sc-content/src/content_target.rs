@@ -147,7 +147,8 @@ impl ContentResolutionError {
             (
                 ContentResolutionStage::ContentServers,
                 Some(CdnFailure {
-                    kind: "no_eligible_candidate"
+                    kind:
+                        "no_eligible_candidate"
                         | "no_eligible_candidate_proxy"
                         | "no_eligible_candidate_allowed_app",
                     ..
@@ -191,7 +192,8 @@ impl std::error::Error for ContentResolutionError {}
 #[derive(Clone)]
 pub(crate) struct PendingCdnHost {
     pub(crate) token_host: String,
-    pub(crate) candidates: Vec<(String, String, CandidateScheme, u32)>,
+    /// Candidate label, transport/TLS host, HTTP request authority, scheme, and rank.
+    pub(crate) candidates: Vec<(String, String, String, CandidateScheme, u32)>,
 }
 
 /// Opaque bounded continuation for one generation-bound content-access operation.
