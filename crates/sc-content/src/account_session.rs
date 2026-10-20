@@ -1041,8 +1041,9 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             return Ok(());
         }
         if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
-            let interval = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
-            let timeout = interval.checked_mul(3).unwrap_or(Duration::MAX);
+            let negotiated = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
+            let interval = negotiated.min(Duration::from_secs(10));
+            let timeout = negotiated.checked_mul(3).unwrap_or(Duration::MAX);
             client
                 .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy { interval, timeout })
                 .map_err(Self::map_client_error)?;
