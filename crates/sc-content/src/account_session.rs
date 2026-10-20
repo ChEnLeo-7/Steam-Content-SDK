@@ -457,13 +457,16 @@ impl StartupCache {
 
 /// Returns whether a CM operation lost the transport/session epoch that authorized it.
 fn is_cm_session_loss(error: &AsyncCmClientError) -> bool {
-    matches!(
-        error,
+    match error {
         AsyncCmClientError::Link(_)
-            | AsyncCmClientError::HeartbeatTimedOut
-            | AsyncCmClientError::ClientLoggedOff { .. }
-            | AsyncCmClientError::ServiceMethodTimeout { .. }
-    )
+        | AsyncCmClientError::HeartbeatTimedOut
+        | AsyncCmClientError::ClientLoggedOff { .. }
+        | AsyncCmClientError::ServiceMethodTimeout { .. } => true,
+        AsyncCmClientError::PicsProductInfoCollectionFailed { source, .. } => {
+            is_cm_session_loss(source)
+        }
+        _ => false,
+    }
 }
 
 /// Returns a fresh directory for direct reuse, or a stale one reserved for a failed live refresh.
@@ -2714,14 +2717,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .get_content_servers(0, crate::candidate_authorization::CDN_DIRECTORY_MAX_RECORDS)
                 .await
                 .map_err(|error| {
-                    let mapped =
-                        map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
-                    Failure {
-                        stage: Stage::ContentServers,
-                        result: mapped.result,
-                        cdn: None,
-                        manifest: None,
-                    }
+                    control_plane_resolution_failure(
+                        Stage::ContentServers,
+                        AccountContentProbeStage::PicsAccessToken,
+                        error,
+                    )
                 })?;
             if self.content_generation() != continuation.session_generation
                 || self
@@ -2868,16 +2868,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                     Err(error) if is_candidate_cdn_auth_failure(&error) => continue,
                     Err(error) => {
-                        let mapped = map_content_probe_error(
+                        return Err(control_plane_resolution_failure(
+                            Stage::ContentServers,
                             AccountContentProbeStage::PicsAccessToken,
                             error,
-                        );
-                        return Err(Failure {
-                            stage: Stage::ContentServers,
-                            result: mapped.result,
-                            cdn: None,
-                            manifest: None,
-                        });
+                        ));
                     }
                 },
             };
@@ -2988,16 +2983,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             match Self::resolve_depot_manifest(&mut client, app_id, depot_id).await {
                 Ok(value) => value,
                 Err(error) => {
-                    return Err(Failure {
-                        stage: Stage::ProductInfo,
-                        result: map_content_probe_error(
-                            AccountContentProbeStage::PicsProductInfo,
-                            error,
-                        )
-                        .result,
-                        cdn: None,
-                        manifest: None,
-                    })
+                    return Err(control_plane_resolution_failure(
+                        Stage::ProductInfo,
+                        AccountContentProbeStage::PicsProductInfo,
+                        error,
+                    ))
                 }
             }
         };
@@ -3038,14 +3028,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     value
                 }
                 Err(error) => {
+                    let session_generation_lost = is_cm_session_loss(&error);
                     let mapped =
                         map_content_probe_error(AccountContentProbeStage::PicsAccessToken, error);
                     let transient = is_transient_content_directory_failure(mapped.cause);
-                    match stale_servers.filter(|_| transient) {
+                    match stale_servers.filter(|_| transient && !session_generation_lost) {
                         Some(value) => value,
                         None => {
                             return Err(Failure {
-                                stage: Stage::ContentServers,
+                                stage: if session_generation_lost {
+                                    Stage::SessionGenerationLost
+                                } else {
+                                    Stage::ContentServers
+                                },
                                 result: mapped.result,
                                 cdn: None,
                                 manifest: None,
@@ -3082,16 +3077,11 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     value
                 }
                 Err(error) => {
-                    return Err(Failure {
-                        stage: Stage::DepotKey,
-                        result: map_content_probe_error(
-                            AccountContentProbeStage::PicsAccessToken,
-                            error,
-                        )
-                        .result,
-                        cdn: None,
-                        manifest: None,
-                    })
+                    return Err(control_plane_resolution_failure(
+                        Stage::DepotKey,
+                        AccountContentProbeStage::PicsAccessToken,
+                        error,
+                    ))
                 }
             },
         };
@@ -3233,20 +3223,19 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                     Err(error) => {
                         let candidate_specific = is_candidate_cdn_auth_failure(&error);
-                        let mapped = map_content_probe_error(
-                            AccountContentProbeStage::PicsAccessToken,
-                            error,
-                        );
                         if candidate_specific {
+                            let mapped = map_content_probe_error(
+                                AccountContentProbeStage::PicsAccessToken,
+                                error,
+                            );
                             first_candidate_auth_failure.get_or_insert(mapped.result);
                             continue;
                         }
-                        return Err(Failure {
-                            stage: Stage::ContentServers,
-                            result: mapped.result,
-                            cdn: None,
-                            manifest: None,
-                        });
+                        return Err(control_plane_resolution_failure(
+                            Stage::ContentServers,
+                            AccountContentProbeStage::PicsAccessToken,
+                            error,
+                        ));
                     }
                 },
             };
@@ -5942,28 +5931,40 @@ fn map_auth_client_error(
     }
 }
 
-/// Classifies a Manifest Request Code failure without flattening a lost CM generation into an access refusal.
+/// Classifies a content control-plane failure without flattening a lost CM generation into a refusal.
 ///
-/// A service answer is still a refusal at the request-code stage. Link loss, CM logoff, and the timeouts that
-/// mean the request's session can no longer be trusted instead invalidate the authorization generation; callers
-/// must retire that epoch rather than ask the user to change depot access.
-fn manifest_request_code_resolution_failure(
+/// A service answer remains at the operation's own stage. Link loss, CM logoff, and timeouts mean the request's
+/// session can no longer be trusted, so callers must retire that authorization epoch rather than interpret the
+/// failure as a product-info, directory, Depot Key, Manifest Request Code, or CDN-token refusal.
+fn control_plane_resolution_failure(
+    stage: crate::content_target::ContentResolutionStage,
+    probe_stage: AccountContentProbeStage,
     error: AsyncCmClientError,
 ) -> crate::content_target::ContentResolutionError {
     use crate::content_target::{ContentResolutionError, ContentResolutionStage};
 
     let session_generation_lost = is_cm_session_loss(&error);
-    let mapped = map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+    let mapped = map_content_probe_error(probe_stage, error);
     ContentResolutionError {
         stage: if session_generation_lost {
             ContentResolutionStage::SessionGenerationLost
         } else {
-            ContentResolutionStage::ManifestRequestCode
+            stage
         },
         result: mapped.result,
         cdn: None,
         manifest: None,
     }
+}
+
+fn manifest_request_code_resolution_failure(
+    error: AsyncCmClientError,
+) -> crate::content_target::ContentResolutionError {
+    control_plane_resolution_failure(
+        crate::content_target::ContentResolutionStage::ManifestRequestCode,
+        AccountContentProbeStage::PicsProductInfo,
+        error,
+    )
 }
 
 /// Builds the resolution failure for a fetched manifest the local decode chain refused.
@@ -8501,6 +8502,110 @@ mod tests {
         );
         assert_eq!(missing.result, None);
         assert_eq!(missing.error_code(), sc_types::ErrorCode::DepotAccessDenied);
+    }
+
+    #[test]
+    fn content_servers_session_loss_is_not_a_directory_refusal() {
+        let lost = control_plane_resolution_failure(
+            crate::ContentResolutionStage::ContentServers,
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof),
+        );
+        assert_eq!(
+            lost.stage,
+            crate::ContentResolutionStage::SessionGenerationLost
+        );
+        assert_eq!(lost.result, None);
+        assert_eq!(
+            lost.error_code(),
+            sc_types::ErrorCode::SessionGenerationLost
+        );
+
+        let refused = control_plane_resolution_failure(
+            crate::ContentResolutionStage::ContentServers,
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::ServiceMethodFailed { result: Some(15) },
+        );
+        assert_eq!(refused.stage, crate::ContentResolutionStage::ContentServers);
+        assert_eq!(refused.result, Some(15));
+        assert_eq!(
+            refused.error_code(),
+            sc_types::ErrorCode::ContentDirectoryUnavailable
+        );
+    }
+
+    #[test]
+    fn depot_key_and_cdn_token_preserve_session_loss_and_remote_refusals() {
+        for stage in [
+            crate::ContentResolutionStage::DepotKey,
+            crate::ContentResolutionStage::ContentServers,
+        ] {
+            let lost = control_plane_resolution_failure(
+                stage,
+                AccountContentProbeStage::PicsAccessToken,
+                AsyncCmClientError::ServiceMethodTimeout {
+                    waited_ms: 30_000,
+                    messages: 0,
+                    emsg_samples: Vec::new(),
+                },
+            );
+            assert_eq!(
+                lost.stage,
+                crate::ContentResolutionStage::SessionGenerationLost
+            );
+            assert_eq!(
+                lost.error_code(),
+                sc_types::ErrorCode::SessionGenerationLost
+            );
+        }
+
+        let depot_refused = control_plane_resolution_failure(
+            crate::ContentResolutionStage::DepotKey,
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::ServiceMethodFailed { result: Some(15) },
+        );
+        assert_eq!(depot_refused.stage, crate::ContentResolutionStage::DepotKey);
+        assert_eq!(depot_refused.result, Some(15));
+        assert_eq!(
+            depot_refused.error_code(),
+            sc_types::ErrorCode::DepotAccessDenied
+        );
+
+        let token_refused = control_plane_resolution_failure(
+            crate::ContentResolutionStage::ContentServers,
+            AccountContentProbeStage::PicsAccessToken,
+            AsyncCmClientError::InvalidCdnAuthToken,
+        );
+        assert_eq!(
+            token_refused.stage,
+            crate::ContentResolutionStage::ContentServers
+        );
+        assert_eq!(token_refused.result, None);
+        assert_eq!(
+            token_refused.error_code(),
+            sc_types::ErrorCode::ContentDirectoryUnavailable
+        );
+    }
+
+    #[test]
+    fn product_info_collection_session_loss_keeps_the_generation_failure() {
+        let lost = control_plane_resolution_failure(
+            crate::ContentResolutionStage::ProductInfo,
+            AccountContentProbeStage::PicsProductInfo,
+            AsyncCmClientError::PicsProductInfoCollectionFailed {
+                diagnostics: Box::new(PicsProductInfoDiagnostics::default()),
+                source: Box::new(AsyncCmClientError::ClientLoggedOff { result: Some(6) }),
+            },
+        );
+        assert_eq!(
+            lost.stage,
+            crate::ContentResolutionStage::SessionGenerationLost
+        );
+        assert_eq!(lost.result, Some(6));
+        assert_eq!(
+            lost.error_code(),
+            sc_types::ErrorCode::SessionGenerationLost
+        );
     }
 
     #[test]
