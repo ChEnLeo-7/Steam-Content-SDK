@@ -1169,6 +1169,12 @@ fn open_proxy_tunnel(
         connect_request.push_str(authorization.expose());
         connect_request.push_str("\r\n");
     }
+    // An authenticated application proxy may hide public SNI while preserving strict verification. CONNECT keeps
+    // routing on `host`; this non-secret validated value tells that proxy which Steam virtual TLS identity the SDK
+    // will verify inside the tunnel. Ordinary proxies may ignore the extension.
+    connect_request.push_str("X-Steam-Content-TLS-Server-Name: ");
+    connect_request.push_str(&request.request_authority);
+    connect_request.push_str("\r\n");
     connect_request.push_str("\r\n");
     // `Write` is implemented for `&TcpStream`, so a shared handle is enough to write through it.
     let mut writer = stream;
@@ -2614,7 +2620,10 @@ mod tests {
             captured.contains("Host: transport.example:443\r\n"),
             "{captured}"
         );
-        assert!(!captured.contains("request.example"), "{captured}");
+        assert!(
+            captured.contains("X-Steam-Content-TLS-Server-Name: request.example\r\n"),
+            "{captured}"
+        );
         assert!(result.is_err(), "the synthetic proxy closes before TLS");
     }
 
