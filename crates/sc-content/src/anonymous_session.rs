@@ -201,7 +201,7 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
             Ok(result) if result.is_success() => {
                 if let Some(seconds) = result.heartbeat_seconds.filter(|value| *value > 0) {
                     let negotiated = Duration::from_secs(u64::try_from(seconds).unwrap_or(30));
-                    let interval = negotiated.min(Duration::from_secs(3));
+                    let interval = negotiated.min(Duration::from_secs(10));
                     let timeout = negotiated.checked_mul(3).unwrap_or(Duration::MAX);
                     client
                         .set_heartbeat_policy(sc_protocol::AsyncHeartbeatPolicy {
