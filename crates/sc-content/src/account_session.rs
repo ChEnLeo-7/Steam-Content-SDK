@@ -455,6 +455,17 @@ impl StartupCache {
     }
 }
 
+/// Returns whether a CM operation lost the transport/session epoch that authorized it.
+fn is_cm_session_loss(error: &AsyncCmClientError) -> bool {
+    matches!(
+        error,
+        AsyncCmClientError::Link(_)
+            | AsyncCmClientError::HeartbeatTimedOut
+            | AsyncCmClientError::ClientLoggedOff { .. }
+            | AsyncCmClientError::ServiceMethodTimeout { .. }
+    )
+}
+
 /// Returns a fresh directory for direct reuse, or a stale one reserved for a failed live refresh.
 fn is_transient_content_directory_failure(cause: AccountContentProbeCause) -> bool {
     matches!(
@@ -774,12 +785,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     }
 
     fn map_client_error(error: AsyncCmClientError) -> SessionError {
-        match error {
-            AsyncCmClientError::Link(_)
-            | AsyncCmClientError::HeartbeatTimedOut
-            | AsyncCmClientError::ClientLoggedOff { .. }
-            | AsyncCmClientError::ServiceMethodTimeout { .. } => SessionError::TransportFailure,
-            _ => SessionError::AdapterFailure,
+        if is_cm_session_loss(&error) {
+            SessionError::TransportFailure
+        } else {
+            SessionError::AdapterFailure
         }
     }
 
@@ -3112,18 +3121,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 .await
             {
                 Ok(value) => value,
-                Err(error) => {
-                    return Err(Failure {
-                        stage: Stage::ManifestRequestCode,
-                        result: map_content_probe_error(
-                            AccountContentProbeStage::PicsProductInfo,
-                            error,
-                        )
-                        .result,
-                        cdn: None,
-                        manifest: None,
-                    })
-                }
+                Err(error) => return Err(manifest_request_code_resolution_failure(error)),
             };
             observer(crate::session_download::preparation_stage::MANIFEST_REQUEST_CODE_READY);
             value
@@ -5944,6 +5942,30 @@ fn map_auth_client_error(
     }
 }
 
+/// Classifies a Manifest Request Code failure without flattening a lost CM generation into an access refusal.
+///
+/// A service answer is still a refusal at the request-code stage. Link loss, CM logoff, and the timeouts that
+/// mean the request's session can no longer be trusted instead invalidate the authorization generation; callers
+/// must retire that epoch rather than ask the user to change depot access.
+fn manifest_request_code_resolution_failure(
+    error: AsyncCmClientError,
+) -> crate::content_target::ContentResolutionError {
+    use crate::content_target::{ContentResolutionError, ContentResolutionStage};
+
+    let session_generation_lost = is_cm_session_loss(&error);
+    let mapped = map_content_probe_error(AccountContentProbeStage::PicsProductInfo, error);
+    ContentResolutionError {
+        stage: if session_generation_lost {
+            ContentResolutionStage::SessionGenerationLost
+        } else {
+            ContentResolutionStage::ManifestRequestCode
+        },
+        result: mapped.result,
+        cdn: None,
+        manifest: None,
+    }
+}
+
 /// Builds the resolution failure for a fetched manifest the local decode chain refused.
 ///
 /// The stage alone said only that decoding failed; which of the container, envelope, name, or structural
@@ -8429,6 +8451,56 @@ mod tests {
                     if cause == expected_cause
             ));
         }
+    }
+
+    #[test]
+    fn manifest_request_code_session_loss_keeps_the_generation_failure() {
+        let failures = [
+            AsyncCmClientError::Link(sc_protocol::AsyncTcpLinkError::Eof),
+            AsyncCmClientError::HeartbeatTimedOut,
+            AsyncCmClientError::ClientLoggedOff { result: Some(6) },
+            AsyncCmClientError::ServiceMethodTimeout {
+                waited_ms: 30_000,
+                messages: 0,
+                emsg_samples: Vec::new(),
+            },
+        ];
+
+        for failure in failures {
+            let error = manifest_request_code_resolution_failure(failure);
+            assert_eq!(
+                error.stage,
+                crate::ContentResolutionStage::SessionGenerationLost
+            );
+            assert_eq!(
+                error.error_code(),
+                sc_types::ErrorCode::SessionGenerationLost
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_request_code_remote_refusal_remains_depot_access_denied() {
+        let refused =
+            manifest_request_code_resolution_failure(AsyncCmClientError::ServiceMethodFailed {
+                result: Some(15),
+            });
+        assert_eq!(
+            refused.stage,
+            crate::ContentResolutionStage::ManifestRequestCode
+        );
+        assert_eq!(refused.result, Some(15));
+        assert_eq!(refused.error_code(), sc_types::ErrorCode::DepotAccessDenied);
+
+        let missing = manifest_request_code_resolution_failure(
+            AsyncCmClientError::InvalidManifestRequestCode,
+        );
+        assert_eq!(
+            missing.stage,
+            crate::ContentResolutionStage::ManifestRequestCode
+        );
+        assert_eq!(missing.result, None);
+        assert_eq!(missing.error_code(), sc_types::ErrorCode::DepotAccessDenied);
     }
 
     #[test]
