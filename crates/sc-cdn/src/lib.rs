@@ -76,9 +76,9 @@ impl fmt::Display for Secret {
 pub struct CdnCandidate {
     scheme: CandidateScheme,
     id: String,
-    /// DNS/TCP, proxy CONNECT, and TLS identity supplied by the directory record's `host`.
+    /// DNS/TCP and proxy CONNECT identity supplied by the directory record's `host`.
     host: String,
-    /// HTTP request authority supplied by the directory record's usable `vhost`, otherwise `host`.
+    /// TLS SNI/certificate and HTTP authority supplied by a usable `vhost`, otherwise `host`.
     request_authority: String,
     path_prefix: String,
     rank: u32,
@@ -542,8 +542,8 @@ impl<'a> ContentServerRecord<'a> {
 
     /// Returns the HTTP request authority: a usable `vhost`, otherwise the record's host.
     ///
-    /// The directory record's `host` remains the transport and TLS identity. A `vhost` changes only the HTTP
-    /// authority used in the request target and `Host` header.
+    /// The directory record's `host` remains the DNS/TCP and proxy CONNECT identity. A usable `vhost` is the
+    /// virtual TLS SNI/certificate identity and the HTTP authority used in the request target and `Host` header.
     pub fn authority(&self) -> &'a str {
         self.vhost
             .filter(|value| !value.is_empty())

@@ -6530,15 +6530,14 @@ fn eager_authorization_complete(authorized_hosts: usize, eager_host_limit: usize
 /// The two names one ContentServerDirectory record contributes to a CDN request.
 ///
 /// Valve's records carry a `host` and sometimes a `vhost`. The record's own `host` remains the token-binding,
-/// DNS/TCP, proxy CONNECT, and TLS identity. A non-empty usable `vhost` is retained separately as the HTTP
-/// request authority; otherwise HTTP falls back to `host`. This distinction matters when the transport host's
-/// certificate does not cover the virtual HTTP authority, and it prevents a vhost from silently changing the
-/// route or certificate identity. The `sc-services` handoff preserves the same pair.
+/// DNS/TCP and proxy CONNECT identity. A non-empty usable `vhost` is retained separately as the strict TLS
+/// SNI/certificate and HTTP request authority; otherwise both fall back to `host`. This distinction matters when
+/// the routing host's certificate names only the virtual authority. The `sc-services` handoff preserves the pair.
 #[derive(Clone)]
 struct CdnRequestTarget {
-    /// The record's own host: token binding, DNS/TCP, proxy CONNECT, and TLS identity.
+    /// The record's own host: token binding, DNS/TCP, and proxy CONNECT identity.
     transport_host: String,
-    /// The HTTP request authority: the record's usable `vhost`, otherwise its `host`.
+    /// The TLS SNI/certificate and HTTP authority: a usable `vhost`, otherwise the record's `host`.
     request_authority: String,
 }
 
@@ -7779,9 +7778,8 @@ mod tests {
 
     #[test]
     fn a_record_with_a_vhost_preserves_transport_and_request_names() {
-        // The directory's host is the transport/TLS and token-binding identity. Its usable vhost survives as
-        // the distinct HTTP authority rather than replacing the name used for DNS, CONNECT, and certificate
-        // verification. Synthetic names only.
+        // The directory host remains the token-binding, DNS/TCP, and CONNECT identity. Its usable vhost survives
+        // separately for strict TLS certificate verification and HTTP authority. Synthetic names only.
         let target = CdnRequestTarget::for_record("transport.example", Some("request.example"));
         assert_eq!(target.transport_host, "transport.example");
         assert_eq!(target.request_authority, "request.example");

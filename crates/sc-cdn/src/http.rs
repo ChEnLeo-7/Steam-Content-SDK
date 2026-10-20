@@ -776,7 +776,7 @@ enum Transport {
 }
 
 /// Opens one fresh connection to the request's transport host, optionally through a proxy tunnel, and drives
-/// the TLS handshake against that same transport identity when the target scheme calls for it.
+/// the TLS handshake against the separately validated request authority when the target scheme calls for it.
 ///
 /// Everything up to a usable transport - the proxy's tunnel answer and the TLS handshake - runs under
 /// `establish_deadline`, the request's own connect-and-headers budget. It is deliberately not the body-derived
@@ -879,7 +879,9 @@ fn connect_connection(
             }
         }
         let transport = if target.tls {
-            let server_name = ServerName::try_from(transport_host.to_owned())
+            // SteamPipe may publish a routing host beside a virtual TLS/HTTP authority. CONNECT remains bound
+            // to the routing host, while SNI and strict certificate verification use the approved vhost.
+            let server_name = ServerName::try_from(request.request_authority.clone())
                 .map_err(|_| HttpError::TlsFailure(TlsFailureKind::Other))?;
             let mut connection = ClientConnection::new(Arc::clone(client_config), server_name)
                 .map_err(|error| HttpError::TlsFailure(classify_tls_error(&error)))?;
@@ -2111,7 +2113,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_uses_transport_host_while_http_uses_request_authority() {
+    fn tls_and_http_use_request_authority_while_tcp_uses_transport_host() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (head_sender, head_receiver) = mpsc::channel();
@@ -2141,8 +2143,8 @@ mod tests {
             .add(CertificateDer::from(TEST_CERTIFICATE.to_vec()))
             .unwrap();
         let mut client = TlsHttpClient::from_root_certificates(roots, Default::default()).unwrap();
-        let mut prepared = request(format!(":{port}/chunk"), None);
-        prepared.request_authority = "request.example".to_owned();
+        let mut prepared = request_to("transport.example", format!(":{port}/chunk"), None);
+        prepared.request_authority = "localhost".to_owned();
         prepared.address_override = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
         assert_eq!(client.get(&prepared).unwrap().status(), 200);
@@ -2150,11 +2152,11 @@ mod tests {
         server.join().unwrap();
         assert!(head.starts_with("GET /chunk HTTP/1.1\r\n"), "{head}");
         assert!(
-            head.contains(&format!("Host: request.example:{port}\r\n")),
+            head.contains(&format!("Host: localhost:{port}\r\n")),
             "{head}"
         );
-        // Success proves rustls verified the fixture certificate against the separate `localhost` transport host;
-        // the certificate does not name the URL's distinct HTTP authority.
+        // Success proves TCP used the address override for the distinct transport host while rustls verified
+        // the fixture certificate against the `localhost` virtual authority also written as the HTTP Host.
     }
 
     #[test]

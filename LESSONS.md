@@ -70,6 +70,6 @@ Each entry must contain:
 
 - **Trigger:** a ContentServerDirectory record supplies different validated `host` and `vhost` names, and HTTPS fails because one name is reused for DNS/TCP, proxy tunneling, certificate verification, and the HTTP `Host` header.
 - **Root cause:** discovery collapsed both names into `ContentServerRecord::authority()` and `CdnCandidate` retained only that value, leaving the HTTP executor no way to preserve Steam's distinct transport and virtual-host semantics.
-- **Prevention rule:** retain the record's `host` as the transport, proxy `CONNECT`, TLS `ServerName`, and token-binding identity; retain a usable `vhost` separately as the HTTP request authority. Never fix a mismatch by weakening TLS or downgrading to HTTP.
+- **Prevention rule:** retain the record's `host` as the token-binding, DNS/TCP, and proxy `CONNECT` identity; retain a usable `vhost` separately as the strict TLS `ServerName`/certificate identity and HTTP request authority. Never fix a mismatch by weakening TLS or downgrading to HTTP.
 - **Regression check:** the `sc-content` different-host/vhost discovery test and the `sc-cdn` TLS/Host and proxy-CONNECT tests.
 - **Promoted rule:** `docs/ARCHITECTURE_AND_DATA_FLOW.md` Manifest and CDN flow.

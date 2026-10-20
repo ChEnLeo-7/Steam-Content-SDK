@@ -368,8 +368,8 @@ fn map_async_provider_error(
 ///
 /// Every rule a content-server record answers is asked of [`sc_cdn::ContentServerRecord`], the same view the
 /// operational content path uses, and the eligibility selection is the same function: a proxy record is not a
-/// node, a record that names Apps serves only those, the transport/TLS host remains the record's `host`, and
-/// the HTTP request authority is a usable `vhost` otherwise that host. Authorized content stays HTTPS-only.
+/// node, a record that names Apps serves only those, DNS/TCP and proxy CONNECT use the record's `host`, and
+/// strict TLS plus HTTP authority use a usable `vhost` otherwise that host. Authorized content stays HTTPS-only.
 /// This path used to ignore the allowed-App list and to require `https_support` to name port 443, so the same
 /// directory produced different candidates here than in `sc-content`; both now read one implementation.
 ///

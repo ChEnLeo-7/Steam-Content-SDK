@@ -192,7 +192,7 @@ impl std::error::Error for ContentResolutionError {}
 #[derive(Clone)]
 pub(crate) struct PendingCdnHost {
     pub(crate) token_host: String,
-    /// Candidate label, transport/TLS host, HTTP request authority, scheme, and rank.
+    /// Candidate label, transport host, TLS/HTTP request authority, scheme, and rank.
     pub(crate) candidates: Vec<(String, String, String, CandidateScheme, u32)>,
 }
 
