@@ -1600,8 +1600,11 @@ impl<H, T, A> CdnClient<H, T, A> {
                 let target = current.resolve(location).ok_or_else(|| {
                     self.redirect_refused(current_index, RedirectFailure::InvalidLocation)
                 })?;
+                let unbound_http_delivery = current.scheme == CandidateScheme::Http
+                    && target.scheme == CandidateScheme::Http;
                 let target_index = self
                     .redirect_candidate(current_index, &current, &target)
+                    .or_else(|| unbound_http_delivery.then_some(current_index))
                     .ok_or_else(|| {
                         self.redirect_refused(current_index, RedirectFailure::UnboundCandidate)
                     })?;
@@ -1609,7 +1612,15 @@ impl<H, T, A> CdnClient<H, T, A> {
                 if !visited.insert(target_url.clone()) {
                     return Err(self.redirect_refused(current_index, RedirectFailure::Loop));
                 }
-                current_request = self.redirect_request(&current_request, target_index, target_url);
+                current_request = if unbound_http_delivery
+                    && self
+                        .redirect_candidate(current_index, &current, &target)
+                        .is_none()
+                {
+                    self.unbound_http_redirect_request(&current_request, target_url, &target)
+                } else {
+                    self.redirect_request(&current_request, target_index, target_url)
+                };
                 current_index = target_index;
                 redirects += 1;
                 continue;
@@ -1713,6 +1724,20 @@ impl<H, T, A> CdnClient<H, T, A> {
                 }
             }
         }
+        next
+    }
+
+    fn unbound_http_redirect_request(
+        &self,
+        previous: &HttpRequest,
+        target_url: String,
+        target: &ParsedRedirectUrl,
+    ) -> HttpRequest {
+        let mut next = previous.clone();
+        next.url = target_url;
+        next.request_authority = target.host.clone();
+        // The original node's token binds that node, not the delivery host learned from Location.
+        next.authorization = None;
         next
     }
 
@@ -3412,6 +3437,44 @@ mod tests {
         assert!(client.http.requests[1]
             .url
             .starts_with("http://one.example/"));
+    }
+
+    #[test]
+    fn an_http_only_candidate_follows_a_bounded_delivery_redirect_without_forwarding_auth() {
+        let http = RedirectClient::new([
+            (
+                302,
+                vec![location("http://delivery.example/redirected/chunk")],
+                Vec::new(),
+            ),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let candidate = candidate("cdn-http", "one.example", 0).with_scheme(CandidateScheme::Http);
+        let mut material = access(vec![candidate]);
+        material.candidate_authorizations = vec![CandidateAuthorization::new(
+            "cdn-http",
+            Some(Secret::new("token-one").unwrap()),
+            Some(100),
+        )
+        .unwrap()];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+
+        assert_eq!(
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[1]
+            .url
+            .starts_with("http://delivery.example/"));
+        assert_eq!(
+            client.http.requests[1].request_authority,
+            "delivery.example"
+        );
+        assert!(client.http.requests[1].authorization.is_none());
     }
 
     #[test]
