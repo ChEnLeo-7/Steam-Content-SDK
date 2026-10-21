@@ -1664,7 +1664,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         // authority and bound an authorization record to its candidate. Its separately retained transport host
         // is installed below; neither name is learned from the redirect itself.
         self.candidates.iter().position(|state| {
-            state.candidate.scheme == CandidateScheme::Https
+            state.candidate.scheme == target.scheme
                 && state.candidate.request_authority == target.host
                 && self.access.authorization_for(&state.candidate.id).is_some()
         })
@@ -1679,7 +1679,12 @@ impl<H, T, A> CdnClient<H, T, A> {
         let mut next = previous.clone();
         let candidate = &self.candidates[target_index].candidate;
         if let Some(target) = ParsedRedirectUrl::parse(&target_url) {
-            next.url = format!("https://{}{}", candidate.host, target.path_and_query);
+            next.url = format!(
+                "{}://{}{}",
+                scheme_name(candidate.scheme),
+                candidate.host,
+                target.path_and_query
+            );
         } else {
             next.url = target_url;
         }
@@ -1849,13 +1854,20 @@ fn redirect_location(headers: &[sc_transport::Header]) -> Option<&str> {
 
 #[derive(Debug, Eq, PartialEq)]
 struct ParsedRedirectUrl {
+    scheme: CandidateScheme,
     host: String,
     path_and_query: String,
 }
 
 impl ParsedRedirectUrl {
     fn parse(url: &str) -> Option<Self> {
-        let remainder = url.strip_prefix("https://")?;
+        let (scheme, remainder) = if let Some(remainder) = url.strip_prefix("https://") {
+            (CandidateScheme::Https, remainder)
+        } else if let Some(remainder) = url.strip_prefix("http://") {
+            (CandidateScheme::Http, remainder)
+        } else {
+            return None;
+        };
         let slash = remainder.find('/')?;
         let authority = &remainder[..slash];
         // Redirects deliberately accept no explicit port, userinfo, IP literal, private pseudo-domain, or
@@ -1869,17 +1881,18 @@ impl ParsedRedirectUrl {
             return None;
         }
         Some(Self {
+            scheme,
             host: authority.to_ascii_lowercase(),
             path_and_query: path_and_query.to_owned(),
         })
     }
 
     fn resolve(&self, location: &str) -> Option<Self> {
-        if location.starts_with("https://") {
-            return Self::parse(location);
+        if location.starts_with("https://") || location.starts_with("http://") {
+            return Self::parse(location).filter(|target| target.scheme == self.scheme);
         }
         // Any other URI scheme and a scheme-relative authority are refused. A relative Location can change
-        // only the path/query on the already authorized HTTPS candidate.
+        // only the path/query on the already authorized candidate and therefore preserves its scheme.
         if location.contains("://") || location.starts_with("//") {
             return None;
         }
@@ -1908,13 +1921,19 @@ impl ParsedRedirectUrl {
             normalize_redirect_path(&joined)?
         };
         Some(Self {
+            scheme: self.scheme,
             host: self.host.clone(),
             path_and_query,
         })
     }
 
     fn render(&self) -> String {
-        format!("https://{}{}", self.host, self.path_and_query)
+        format!(
+            "{}://{}{}",
+            scheme_name(self.scheme),
+            self.host,
+            self.path_and_query
+        )
     }
 }
 
@@ -3361,6 +3380,29 @@ mod tests {
 
         assert_eq!(client.fetch_manifest().unwrap(), b"ok");
         assert!(client.http.requests[0]
+            .url
+            .starts_with("http://one.example/"));
+    }
+
+    #[test]
+    fn an_http_only_manifest_keeps_its_authorized_scheme_across_relative_redirects() {
+        let http = RedirectClient::new([
+            (302, vec![location("../redirected/manifest")], Vec::new()),
+            (200, Vec::new(), b"ok".to_vec()),
+        ]);
+        let candidate = candidate("cdn-http", "one.example", 0).with_scheme(CandidateScheme::Http);
+        let mut material = access(vec![candidate]);
+        material.candidate_authorizations = vec![CandidateAuthorization::new(
+            "cdn-http",
+            Some(Secret::new("token-one").unwrap()),
+            Some(100),
+        )
+        .unwrap()];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+
+        assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+        assert!(client.http.requests[1]
             .url
             .starts_with("http://one.example/"));
     }
