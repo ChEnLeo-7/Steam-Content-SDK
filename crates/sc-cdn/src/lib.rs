@@ -522,8 +522,10 @@ pub struct ContentServerRecord<'a> {
     pub load: Option<i32>,
 }
 
-/// Authorized content requests are HTTPS-only; request codes and node tokens must never enter plaintext URLs.
+/// Directory-declared scheme sets. Unknown capability remains HTTPS-only; only an explicit Steam
+/// `https_support = "unavailable"` selects the provider's HTTP content endpoint.
 const SCHEMES_HTTPS_ONLY: [CandidateScheme; 1] = [CandidateScheme::Https];
+const SCHEMES_HTTP_ONLY: [CandidateScheme; 1] = [CandidateScheme::Http];
 
 impl<'a> ContentServerRecord<'a> {
     /// Returns whether the record may serve `app_id`.
@@ -551,9 +553,19 @@ impl<'a> ContentServerRecord<'a> {
             .unwrap_or(self.host)
     }
 
-    /// Returns the only scheme authorized content may use.
+    /// Returns the provider scheme Steam explicitly advertised.
+    ///
+    /// `unavailable` is the directory's statement that this content node has no HTTPS service. Unknown,
+    /// absent, and every other value remain HTTPS-only rather than guessing that plaintext is available.
     pub fn schemes(&self) -> &'static [CandidateScheme] {
-        &SCHEMES_HTTPS_ONLY
+        if self
+            .https_support
+            .is_some_and(|value| value.eq_ignore_ascii_case("unavailable"))
+        {
+            &SCHEMES_HTTP_ONLY
+        } else {
+            &SCHEMES_HTTPS_ONLY
+        }
     }
 }
 
@@ -1401,16 +1413,11 @@ impl<H, T, A> CdnClient<H, T, A> {
                 if state.candidate.scheme != CandidateScheme::Http {
                     return true;
                 }
-                // Never put a manifest request code or candidate authorization onto plaintext transport.
-                // Public, tokenless chunk candidates remain representable for injected transports.
-                let authorized = self
-                    .access
-                    .authorization_for(&state.candidate.id)
-                    .and_then(CandidateAuthorization::authorization)
-                    .is_some();
+                // HTTP is eligible only when the caller constructed an HTTP candidate from Steam's explicit
+                // `https_support = unavailable` declaration. A failed HTTPS sibling still fences the authority,
+                // so transport failure can never create an implicit downgrade.
+                let _ = resource;
                 !self.plaintext_excluded.contains(&state.candidate.host)
-                    && !matches!(resource, CdnRequest::Manifest)
-                    && !authorized
             })
             .min_by_key(|index| {
                 let state = &self.candidates[*index];
@@ -2647,10 +2654,14 @@ mod tests {
         );
         assert_eq!(record(None, false, None, &[]).authority(), "cdn.example");
 
-        // `schemes`: authorization material is never sent over plaintext HTTP.
+        // `schemes`: only Steam's explicit `unavailable` declaration selects HTTP; unknown stays HTTPS.
         assert_eq!(
             record(None, false, Some("mandatory"), &[]).schemes(),
             [CandidateScheme::Https]
+        );
+        assert_eq!(
+            record(None, false, Some("UNAVAILABLE"), &[]).schemes(),
+            [CandidateScheme::Http]
         );
         assert_eq!(
             record(None, false, Some("80,443"), &[]).schemes(),
@@ -3335,11 +3346,30 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_http_only_candidate_can_fetch_an_authorized_manifest() {
+        let http = FakeClient::new([Ok((200, Some(2), vec![b"ok".to_vec()]))]);
+        let candidate = candidate("cdn-http", "one.example", 0).with_scheme(CandidateScheme::Http);
+        let mut material = access(vec![candidate]);
+        material.candidate_authorizations = vec![CandidateAuthorization::new(
+            "cdn-http",
+            Some(Secret::new("token-one").unwrap()),
+            Some(100),
+        )
+        .unwrap()];
+        let mut client =
+            CdnClient::new(http, Trust, Refresher::default(), material, config(8)).unwrap();
+
+        assert_eq!(client.fetch_manifest().unwrap(), b"ok");
+        assert!(client.http.requests[0]
+            .url
+            .starts_with("http://one.example/"));
+    }
+
+    #[test]
     fn a_tls_failure_on_an_https_candidate_never_selects_the_same_host_http_sibling() {
-        // Each directory record yields an HTTPS candidate and, when the record does not mandate HTTPS, a
-        // same-host plain-HTTP sibling at the same rank. A TLS failure on the HTTPS one is a failure of that
-        // authority: falling through to the sibling would send the CDN authorization token and the manifest
-        // request code in cleartext to the host whose TLS just failed. Another authority must still be tried.
+        // Injected candidate sets may still contain both schemes. A TLS failure on the HTTPS one is a failure
+        // of that authority: falling through to a plaintext sibling would be an implicit downgrade rather than
+        // Steam's explicit HTTP-only directory declaration. Another authority must still be tried.
         // Synthetic hosts and values only.
         let http = FakeClient::new([
             Err(HttpError::TlsFailure(TlsFailureKind::Trust)),

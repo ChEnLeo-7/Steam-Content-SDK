@@ -1840,7 +1840,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 server.use_as_proxy,
                 server.https_support,
             ));
-            // Authorized content stays HTTPS-only even when a directory record advertises another scheme.
+            // Steam's explicit HTTPS capability selects the content scheme; unknown values remain HTTPS-only.
             let schemes = content_server_record(server).schemes().to_vec();
             // The record's host binds token, transport, and TLS; a usable vhost is retained separately for HTTP.
             let target = CdnRequestTarget::for_record(&host, server.vhost.as_deref());
@@ -7608,19 +7608,37 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_advertises_no_https_port_is_still_eligible() {
-        // The advertised-port rule the content-access path applies in its own context is deliberately not
-        // applied here: the working backend does not require one, and a real record's support field states
-        // `mandatory` or nothing rather than a port. A record that states no port remains an HTTPS candidate;
-        // authorized requests never downgrade to plaintext HTTP.
+    fn directory_https_capability_selects_the_only_allowed_content_scheme() {
         const REQUESTED_APP: u32 = 7;
-        let servers = vec![sc_protocol::ProtoContentServerInfo {
-            https_support: Some("mandatory".to_owned()),
-            ..sc_protocol::ProtoContentServerInfo::default()
-        }];
+        let servers = vec![
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("mandatory".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("unavailable".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+            sc_protocol::ProtoContentServerInfo {
+                https_support: Some("unexpected".to_owned()),
+                ..sc_protocol::ProtoContentServerInfo::default()
+            },
+        ];
         let (indices, fallback) = eligible_content_server_indices(&servers, REQUESTED_APP);
-        assert_eq!(indices, vec![0]);
+        assert_eq!(indices, vec![0, 1, 2]);
         assert_eq!(fallback, None);
+        assert_eq!(
+            content_server_record(&servers[0]).schemes(),
+            &[sc_cdn::CandidateScheme::Https]
+        );
+        assert_eq!(
+            content_server_record(&servers[1]).schemes(),
+            &[sc_cdn::CandidateScheme::Http]
+        );
+        assert_eq!(
+            content_server_record(&servers[2]).schemes(),
+            &[sc_cdn::CandidateScheme::Https]
+        );
     }
 
     #[test]
