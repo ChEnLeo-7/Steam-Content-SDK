@@ -168,7 +168,7 @@ The composition root owns:
 - operation-local CDN clients and authorization;
 - the relationship between downloaded manifests, chunk sources, storage roots, download tasks, and range streams;
 - redacted event/error translation;
-- generation-fenced recovery: an in-flight generation loss terminates that authorization window with a typed session failure, preserves durable download checkpoints, and lets the host retire only the failed account-session epoch before one bounded replacement attempt;
+- generation-fenced control-plane recovery: a generation change invalidates unresolved account-session work and cached resolution material, but does not revoke a Manifest/chunk data plane whose scoped Directory authorization was already admitted; idle transport sockets are cleared while active authorized requests and durable download checkpoints continue;
 - bounded CDN recovery: each candidate window is exhausted internally, later authorized windows are tried, and at most one live content-directory refresh admits changed endpoint identities without weakening TLS.
 
 Hosts must not retain a second concrete account provider, assemble another CDN client, or route one product operation through a different Steam backend. Low-level Rust provider setters are seams for deterministic tests and specialized embedding; they do not redefine the product topology.
@@ -287,8 +287,9 @@ The manifest path is:
 candidate selected under bounded policy
 -> URL built internally from candidate and identity
 -> scoped authorization attached internally
--> bounded HTTP(S)/proxy exchange
--> controlled redirect only to an already authorized candidate
+-> Directory-declared scheme (`mandatory` HTTPS, explicit `unavailable` HTTP, otherwise HTTPS)
+-> bounded HTTP(S)/proxy exchange with no failure-driven scheme switch
+-> same-scheme redirect bound to an authorized candidate; an explicit HTTP-only node may hand off to a bounded HTTP delivery host without forwarding its authorization
 -> container extraction
 -> manifest sections decoded with limits
 -> names decrypted with Depot key when required
@@ -297,9 +298,9 @@ candidate selected under bounded policy
 -> durable manifest cache / validated model
 ```
 
-Authorization is one-to-one with candidates: every usable candidate has exactly one record carrying its candidate identity plus optional authorization and optional expiry. A public/no-token candidate has neither secret nor expiry; an authenticated record has both a non-empty secret and a non-zero expiry. A token is never reused for another candidate. One logical fetch may perform at most one reactive authorization refresh for the rejected candidate, and the replacement record must still name that same candidate before retry. Redirect rebinding selects the target candidate's own record rather than forwarding source authorization.
+Authorization is one-to-one with candidates: every usable candidate has exactly one record carrying its candidate identity plus optional authorization and optional expiry. A public/no-token candidate has neither secret nor expiry; an authenticated record has both a non-empty secret and a non-zero expiry. A token is never reused for another candidate. One logical fetch may perform at most one reactive authorization refresh for the rejected candidate, and the replacement record must still name that same candidate before retry. Redirect rebinding selects the target candidate's own record rather than forwarding source authorization. The sole cross-candidate exception is a same-scheme absolute redirect from a Directory-declared HTTP-only node to a validated HTTP delivery host: the redirected request carries no source Authorization, cannot change scheme, port, userinfo, or use an IP literal, and remains under the normal redirect count/loop bounds.
 
-A ContentServerDirectory record's validated `host` is the candidate's routing identity: DNS resolution, TCP connection, and proxy `CONNECT` bind to it. When the record supplies a distinct validated `vhost`, that value is the virtual TLS identity used for rustls `ServerName` and strict certificate verification, and the HTTP authority used by an absolute-form proxy target and the `Host` header. This split must never disable hostname verification or permit cleartext downgrade; when `vhost` is absent or invalid, TLS and HTTP authority fall back to `host`.
+A ContentServerDirectory record's validated `host` is the candidate's routing identity: DNS resolution, TCP connection, and proxy `CONNECT` bind to it. When the record supplies a distinct validated `vhost`, that value is the virtual TLS identity used for rustls `ServerName` and strict certificate verification, and the HTTP authority used by an absolute-form proxy target and the `Host` header. This split must never disable hostname verification or invent cleartext fallback. Cleartext is admitted only when Steam Directory explicitly declares `https_support=unavailable`; `mandatory` is HTTPS-only, and absent or unknown values remain HTTPS-only. HTTP and HTTPS candidates are never switched because transport failed.
 
 The current local-development policy records the signature section rather than claiming cryptographic verification. v1 publication must not upgrade that claim without a reviewed trust algorithm/key policy and evidence.
 

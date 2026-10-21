@@ -73,3 +73,19 @@ Each entry must contain:
 - **Prevention rule:** retain the record's `host` as the token-binding, DNS/TCP, and proxy `CONNECT` identity; retain a usable `vhost` separately as the strict TLS `ServerName`/certificate identity and HTTP request authority. Never fix a mismatch by weakening TLS or downgrading to HTTP.
 - **Regression check:** the `sc-content` different-host/vhost discovery test and the `sc-cdn` TLS/Host and proxy-CONNECT tests.
 - **Promoted rule:** `docs/ARCHITECTURE_AND_DATA_FLOW.md` Manifest and CDN flow.
+
+## L-009 — Directory capability, not transport failure, chooses HTTP
+
+- **Trigger:** regional Steam content nodes are reachable on both ports but Directory declares `https_support=unavailable`; HTTPS presents a mismatched/self-signed certificate while HTTP/80 is the advertised delivery path.
+- **Root cause:** a universal HTTPS-only host policy overrode Steam's Directory capability and redirect parsing hard-coded `https://`, so authorized regional nodes could never fetch a Manifest or chunk.
+- **Prevention rule:** map explicit `unavailable` to HTTP-only, `mandatory` to HTTPS-only, and absent/unknown values to HTTPS-only. Never switch schemes after failure. Preserve scheme through relative/absolute redirects; an HTTP-only node may redirect to a validated same-scheme delivery host only under bounded redirect policy and without forwarding source Authorization.
+- **Regression check:** `sc-cdn` HTTP-only manifest, relative redirect, cross-host delivery redirect, no-authorization-forwarding, and HTTPS-sibling fencing tests; Android pure-mobile Manifest/chunk device run.
+- **Promoted rule:** `docs/ARCHITECTURE_AND_DATA_FLOW.md` Manifest and CDN flow.
+
+## L-010 — Account-session loss must not revoke admitted data-plane work
+
+- **Trigger:** a mobile carrier repeatedly closes account CM while an already-authorized Manifest/chunk transfer is active, and the task fails with `CDN session generation changed` despite valid tokens and continuing HTTP reachability.
+- **Root cause:** session replacement cleared resolution caches by bumping the shared HTTP transport generation, conflating unresolved control-plane authority with an operation-local data plane already admitted under scoped authorization.
+- **Prevention rule:** generation-fence unresolved account operations and clear cached resolution material, but preserve active authorized Manifest/chunk requests; clear idle sockets rather than bumping the transport generation. Hosts must keep persisted account identity distinct from temporary active-session availability.
+- **Regression check:** session cache invalidation tests, transport-generation tests, Android recovery projection tests, and a pure-mobile first-download run that reaches SDK `COMPLETED` while CM recovery continues independently.
+- **Promoted rule:** `docs/ARCHITECTURE_AND_DATA_FLOW.md` composition-root recovery contract.
