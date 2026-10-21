@@ -811,25 +811,6 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         }
     }
 
-    async fn connect(&self) -> Result<(), SessionError> {
-        self.transition(ConnectionState::Connecting);
-        let mut client = self.client.lock().await;
-        let mut discovery = self.discovery.lock().await;
-        if let Err(error) = client
-            .connect_with_discovery_at(
-                &mut discovery,
-                self.connect_policy,
-                self.started_at.elapsed(),
-            )
-            .await
-        {
-            self.transition(ConnectionState::Disconnected);
-            return Err(Self::map_connect_error(error));
-        }
-        self.transition(ConnectionState::Connected);
-        Ok(())
-    }
-
     async fn authenticate(&self, account_name: String) -> Result<(), SessionError> {
         let account_name_for_session = account_name.clone();
         let password = self.password_provider.password(&account_name).await?;
@@ -5437,14 +5418,49 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             if self.state() == ConnectionState::Authenticated {
                 return Ok(());
             }
-            self.connect().await?;
-            match self.authenticate(account_name).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
+            let max_attempts = self
+                .connect_policy
+                .max_attempts
+                .clamp(1, MAX_TOKEN_LOGON_ATTEMPTS);
+            let mut attempt = 0_u32;
+            loop {
+                attempt = attempt.saturating_add(1);
+                self.transition(ConnectionState::Connecting);
+                let candidate = {
                     let mut client = self.client.lock().await;
-                    client.close();
-                    self.transition(ConnectionState::Disconnected);
-                    Err(error)
+                    let mut discovery = self.discovery.lock().await;
+                    match client
+                        .connect_with_discovery_at(
+                            &mut discovery,
+                            self.connect_policy,
+                            self.started_at.elapsed(),
+                        )
+                        .await
+                    {
+                        Ok(candidate) => candidate,
+                        Err(error) => {
+                            self.transition(ConnectionState::Disconnected);
+                            return Err(Self::map_connect_error(error));
+                        }
+                    }
+                };
+                self.transition(ConnectionState::Connected);
+                match self.authenticate(account_name.clone()).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        let mut client = self.client.lock().await;
+                        client.close();
+                        self.transition(ConnectionState::Disconnected);
+                        if attempt >= max_attempts || !is_retryable_token_logon_failure(&error) {
+                            return Err(error);
+                        }
+                        let mut discovery = self.discovery.lock().await;
+                        let _ = discovery.record_failure_at(
+                            candidate.endpoint(),
+                            DiscoveryFailure::ConnectionReset,
+                            self.started_at.elapsed(),
+                        );
+                    }
                 }
             }
         })
