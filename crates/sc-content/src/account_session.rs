@@ -811,9 +811,12 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
         }
     }
 
-    async fn authenticate(&self, account_name: String) -> Result<(), SessionError> {
+    async fn authenticate(
+        &self,
+        account_name: String,
+        password: &SecretText,
+    ) -> Result<(), SessionError> {
         let account_name_for_session = account_name.clone();
-        let password = self.password_provider.password(&account_name).await?;
         let mut client = self.client.lock().await;
         self.transition(ConnectionState::Authenticating);
 
@@ -835,7 +838,6 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
                 cause: AuthenticationFailureCause::InvalidInput,
                 result: None,
             })?;
-        drop(password);
 
         let begin = {
             // The request is scoped so the encrypted password is dropped as soon as the call returns.
@@ -5418,6 +5420,9 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             if self.state() == ConnectionState::Authenticated {
                 return Ok(());
             }
+            // One host login command owns one password lease. Candidate failover must not ask the
+            // one-shot FFI password slot again after the first CM consumed it.
+            let password = self.password_provider.password(&account_name).await?;
             let max_attempts = self
                 .connect_policy
                 .max_attempts
@@ -5445,7 +5450,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                     }
                 };
                 self.transition(ConnectionState::Connected);
-                match self.authenticate(account_name.clone()).await {
+                match self.authenticate(account_name.clone(), &password).await {
                     Ok(()) => return Ok(()),
                     Err(error) => {
                         let mut client = self.client.lock().await;
