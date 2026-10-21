@@ -1937,6 +1937,13 @@ impl ParsedRedirectUrl {
     }
 }
 
+const fn scheme_name(scheme: CandidateScheme) -> &'static str {
+    match scheme {
+        CandidateScheme::Http => "http",
+        CandidateScheme::Https => "https",
+    }
+}
+
 fn valid_redirect_path(value: &str) -> bool {
     !value.is_empty()
         && value.is_ascii()
