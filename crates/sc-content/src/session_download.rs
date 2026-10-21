@@ -290,7 +290,9 @@ impl SessionContentPlane {
     pub fn clear_resolution_cache(&self) {
         self.resolver_cache.clear();
         if let Some(transport) = &self.transport {
-            transport.bump_generation();
+            // New resolution material is fenced by the cleared authenticated cache. Already-authorized
+            // Manifest/chunk requests remain valid across a transient CM replacement; only idle sockets go.
+            transport.clear_idle_connections();
         }
     }
 
