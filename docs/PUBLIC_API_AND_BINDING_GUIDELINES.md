@@ -157,6 +157,33 @@ Events are bounded observations, not the sole state authority. Hosts recover coh
 - ABI minor 44 appends Workshop resolution stage `SESSION_GENERATION_LOST = 13` and task failure ordinals `CONTENT_DIRECTORY_UNAVAILABLE = 12` and `MANIFEST_TRANSPORT_UNAVAILABLE = 13`. Existing values are unchanged. These machine-readable families let hosts apply separate bounded Session and CDN recovery budgets without parsing diagnostic text.
 - Unknown future status/event/error values map to an `Unknown` representation rather than a wrong known value.
 
+### 8.1 Current-account Workshop vote read (ABI minor 45)
+
+The additive Preview operation is `ContentEngine::workshop_user_vote(item_id)` in Rust,
+`sc_workshop_user_vote(engine, item_id, out_vote)` in C, and
+`SteamContentEngine.workshopUserVote(itemId): Int` through JNI
+`workshopUserVote(engine, itemId)` in Kotlin. The SDK ordinals are `NONE = 0`, `UP = 1`, and
+`DOWN = 2` (`SC_WORKSHOP_USER_VOTE_*` / `WorkshopUserVote`); these are not Steam wire values.
+Existing symbols, layouts, and ordinals are unchanged.
+
+The authenticated account is implicit in the engine's current session. No account identity or token is
+accepted from the caller. Zero item IDs are invalid; Kotlin/JNI additionally require positive signed
+`Long` IDs, as their peer Workshop operations do. The read blocks at the C/JNI seam while the async core
+operation runs on the SDK runtime. Engine admission/close ordering is the same as peer operations.
+The C output is written only on success. Missing summaries, service refusals, unauthenticated use, and
+transport failures never become a fabricated `NONE`; Kotlin throws instead of returning an error value.
+Absent session support and typed unsupported provider operations return `SC_STATUS_UNSUPPORTED`;
+closed engines return `SC_STATUS_CLOSED`, and remaining core failures use the existing
+`SC_STATUS_INTERNAL` and redacted diagnostic path. Negotiate ABI minor 45 and handle unsupported;
+this session-backed read adds no bit to the separate Workshop-provider capability report.
+
+Parity tracking: C declarations and Kotlin/JNI expose this addition. Node adaptation is deferred to
+Implementation Plan item `1.1`; dedicated C++ RAII and .NET adapters remain tracked under `1.3`.
+Java receives the Kotlin method through the AAR, not an independently verified runtime surface.
+These are explicit Preview gaps, not completion or support claims. Native input/handle/no-session/close
+conformance, Rust ordinal checks, the symbol/interface ledger, and Kotlin ordinal/signature checks cover
+the adapter contract; build, synthetic, live, and device evidence remain separate gates.
+
 ## 9. Secrets and authorization
 
 ### 9.1 High-level bindings

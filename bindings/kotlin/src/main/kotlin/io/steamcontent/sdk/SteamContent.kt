@@ -266,6 +266,17 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         return WorkshopInteractionState(values[0], values[1], values[2] != 0L, values[3].toInt())
     }
 
+    /**
+     * Reads the current authenticated engine account's vote as a [WorkshopUserVote] ordinal.
+     * Blocks like the other Workshop reads. Missing summaries and service failures throw; they never
+     * become [WorkshopUserVote.NONE]. No caller-supplied account identity is used for authentication.
+     */
+    @Synchronized
+    fun workshopUserVote(itemId: Long): Int {
+        require(itemId > 0) { "workshop user vote needs a positive item" }
+        return NativeBindings.workshopUserVote(requireOpen(), itemId)
+    }
+
     /** Sets or clears one item's favourite, answering with the confirmed state. */
     @Synchronized
     fun setFavorited(itemId: Long, accountId: Long, enabled: Boolean): WorkshopInteractionState {
@@ -1721,6 +1732,13 @@ object EngineCapability {
  * [SteamContentEngine.WorkshopCapabilities.providerSupports] and
  * [SteamContentEngine.WorkshopCapabilities.abiSupports].
  */
+/** SDK vote states, not Steam wire values. Unknown future values remain representable as Int. */
+object WorkshopUserVote {
+    const val NONE: Int = 0
+    const val UP: Int = 1
+    const val DOWN: Int = 2
+}
+
 object WorkshopOperation {
     const val DETAILS: Long = 1L shl 0
     const val SEARCH: Long = 1L shl 1
@@ -2179,6 +2197,7 @@ internal object NativeBindings {
     @JvmSynthetic external fun engineRetainDownloadTasks(handle: Long)
     @JvmSynthetic external fun engineRelease(handle: Long)
     @JvmSynthetic external fun workshopCapabilities(engine: Long): LongArray
+    @JvmSynthetic external fun workshopUserVote(engine: Long, itemId: Long): Int
     @JvmSynthetic external fun workshopSetSubscribed(
         engine: Long,
         itemId: Long,

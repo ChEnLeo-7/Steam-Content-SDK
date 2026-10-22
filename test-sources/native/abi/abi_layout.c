@@ -15,6 +15,10 @@ _Static_assert(SC_SESSION_FAILURE_PROTOCOL_ADAPTER == 8,
 _Static_assert(SC_SESSION_FAILURE_RATE_LIMITED == 9,
                "session rate-limited failure ordinal changed or is missing");
 
+_Static_assert(SC_WORKSHOP_USER_VOTE_NONE == 0, "Workshop no-vote ordinal changed");
+_Static_assert(SC_WORKSHOP_USER_VOTE_UP == 1, "Workshop up-vote ordinal changed");
+_Static_assert(SC_WORKSHOP_USER_VOTE_DOWN == 2, "Workshop down-vote ordinal changed");
+
 _Static_assert(sizeof(sc_version) == 8, "sc_version layout changed");
 _Static_assert(offsetof(sc_version, major) == 0, "sc_version.major offset changed");
 _Static_assert(offsetof(sc_version, minor) == 2, "sc_version.minor offset changed");

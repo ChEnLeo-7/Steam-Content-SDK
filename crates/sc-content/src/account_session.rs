@@ -3607,6 +3607,36 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
+    /// Reads the authenticated account's vote for one known item on this session's CM connection.
+    pub async fn read_published_file_user_vote(
+        &self,
+        item_id: u64,
+    ) -> sc_workshop::WorkshopResult<crate::WorkshopUserVote> {
+        let _operation = self.begin_operation("read_published_file_user_vote").await;
+        if self.state() != ConnectionState::Authenticated {
+            return Err(crate::workshop_session::workshop_error(
+                published_file_session_error(),
+            ));
+        }
+        if item_id == 0 {
+            return Err(sc_workshop::WorkshopError::new(
+                sc_workshop::WorkshopErrorCode::InvalidInput,
+                "a vote read needs a non-zero item identity",
+                sc_workshop::RetryAdvice::Never,
+            ));
+        }
+        let request = sc_protocol::ProtoPublishedFileGetUserVoteSummaryRequest {
+            published_file_ids: vec![item_id],
+        };
+        let mut client = self.client.lock().await;
+        let response = client
+            .published_file_get_user_vote_summary(&request)
+            .await
+            .map_err(published_file_call_error)
+            .map_err(crate::workshop_session::workshop_error)?;
+        crate::user_vote::vote_from_summaries(item_id, &response.summaries)
+    }
+
     /// Reads one or more Workshop items and returns the service's own item model.
     ///
     /// This is the typed read the Workshop seam is built on. The receipt-returning probe below wraps it, so
@@ -5235,6 +5265,13 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 Err(error) => Err(session_error_for(error.cause)),
             }
         })
+    }
+
+    fn published_file_user_vote<'a>(
+        &'a self,
+        item_id: u64,
+    ) -> BoxFuture<'a, sc_workshop::WorkshopResult<crate::WorkshopUserVote>> {
+        Box::pin(async move { self.read_published_file_user_vote(item_id).await })
     }
 
     fn published_file_subscription_state<'a>(
@@ -7950,6 +7987,13 @@ mod tests {
                 })
             )
         }
+        assert!(matches!(
+            futures_block_on(provider.read_published_file_user_vote(1)),
+            Err(sc_workshop::WorkshopError {
+                code: sc_workshop::WorkshopErrorCode::InvalidInput,
+                ..
+            })
+        ));
         assert!(refusal(futures_block_on(
             provider.read_published_file_details(Some(431_960), &[1_513_497_429])
         )));

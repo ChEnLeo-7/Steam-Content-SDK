@@ -18,6 +18,12 @@ mod player;
 
 mod published_file;
 mod published_file_state;
+mod published_file_vote;
+
+pub use published_file_vote::{
+    PublishedFileGetUserVoteSummaryRequest, PublishedFileGetUserVoteSummaryResponse,
+    PublishedFileVoteSummary,
+};
 
 mod published_file_relationship;
 

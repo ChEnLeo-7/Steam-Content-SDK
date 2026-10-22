@@ -308,6 +308,23 @@ Java_io_steamcontent_sdk_NativeBindings_workshopCapabilities(JNIEnv* env, jobjec
   return result;
 }
 
+JNIEXPORT jint JNICALL
+Java_io_steamcontent_sdk_NativeBindings_workshopUserVote(JNIEnv* env, jobject instance,
+                                                         jlong engine, jlong item_id) {
+  (void)instance;
+  if (engine <= 0 || item_id <= 0) {
+    throw_argument(env, "workshop user vote needs a positive engine and item");
+    return 0;
+  }
+  uint32_t vote = 0;
+  sc_status status = sc_workshop_user_vote((sc_engine_handle)engine, (uint64_t)item_id, &vote);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0; /* No result is observable while the exception is pending. */
+  }
+  return (jint)vote;
+}
+
 /* Both mutations share one shape: request in, confirmed state out. */
 static jlongArray workshop_interaction(JNIEnv* env, jlong engine, jlong item_id, jlong account_id,
                                        jboolean enabled, int favourite) {

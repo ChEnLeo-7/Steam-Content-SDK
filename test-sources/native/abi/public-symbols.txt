@@ -40,6 +40,7 @@ sc_workshop_search
 sc_workshop_set_favorited
 sc_workshop_set_subscribed
 sc_workshop_text_copy
+sc_workshop_user_vote
 sc_stream_preview_create
 sc_stream_read
 sc_stream_update_demand

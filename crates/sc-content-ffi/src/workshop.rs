@@ -1060,6 +1060,102 @@ mod tests {
     }
 }
 
+/// SDK vote states, independent of Steam wire values and append-only.
+pub mod workshop_user_vote {
+    pub const NONE: u32 = 0;
+    pub const UP: u32 = 1;
+    pub const DOWN: u32 = 2;
+}
+
+/// Reads the current engine account's vote for one non-zero Workshop item.
+///
+/// No account identity or authorization material is accepted from the caller. On every error, `out` is
+/// untouched; in particular, an unavailable or missing vote summary is not reported as `NONE`.
+///
+/// # Safety
+/// `out` must point to a writable `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn sc_workshop_user_vote(
+    engine: u64,
+    item_id: u64,
+    out: *mut u32,
+) -> ScStatus {
+    catch_abi(|| {
+        if out.is_null() || item_id == 0 {
+            set_error("workshop user vote needs a non-zero item and an output");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(engines(), "engine") {
+            Ok(registry) => registry.get(&engine).cloned(),
+            Err(status) => return status,
+        };
+        let Some(engine_entry) = entry else {
+            return invalid_handle("engine");
+        };
+        let _operation = match crate::admit_engine_operation(&engine_entry) {
+            Ok(operation) => operation,
+            Err(status) => return status,
+        };
+        let runtime = match crate::session::runtime() {
+            Ok(runtime) => runtime,
+            Err(status) => return status,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let answer = engine_entry.engine.workshop_user_vote(item_id).await;
+            let _ = sender.send(answer);
+        });
+        let answer = match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => {
+                set_error("the workshop user vote task did not answer");
+                return ScStatus::Internal;
+            }
+        };
+        match answer {
+            Ok(value) => {
+                unsafe { std::ptr::write(out, value as u32) };
+                ScStatus::Ok
+            }
+            Err(error) => {
+                let status = match &error {
+                    sc_content::ContentError::Unsupported { .. } => ScStatus::Unsupported,
+                    sc_content::ContentError::Workshop(error)
+                        if error.code == sc_content::WorkshopErrorCode::Unsupported =>
+                    {
+                        ScStatus::Unsupported
+                    }
+                    sc_content::ContentError::Closed => ScStatus::Closed,
+                    _ => ScStatus::Internal,
+                };
+                set_error(error.to_string());
+                status
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod user_vote_tests {
+    use super::workshop_user_vote;
+
+    #[test]
+    fn sdk_vote_ordinals_match_the_core_not_the_wire() {
+        assert_eq!(
+            sc_content::WorkshopUserVote::None as u32,
+            workshop_user_vote::NONE
+        );
+        assert_eq!(sc_content::WorkshopUserVote::Up as u32, workshop_user_vote::UP);
+        assert_eq!(
+            sc_content::WorkshopUserVote::Down as u32,
+            workshop_user_vote::DOWN
+        );
+        assert_eq!(workshop_user_vote::NONE, 0);
+        assert_eq!(workshop_user_vote::UP, 1);
+        assert_eq!(workshop_user_vote::DOWN, 2);
+    }
+}
+
 /// A versioned request to set one item's subscription or favourite state.
 ///
 /// `account_id` is the acting account, which the SDK records as an `Authorization`; it is an identifier the

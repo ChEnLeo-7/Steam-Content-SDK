@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 44,
+  SC_ABI_MINOR = 45,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -963,6 +963,18 @@ SC_API sc_status sc_workshop_set_subscribed(sc_engine_handle engine,
 SC_API sc_status sc_workshop_set_favorited(sc_engine_handle engine,
                                            const sc_workshop_interaction_request* request,
                                            sc_workshop_interaction_state* out);
+
+/* SDK vote states; these are not Steam wire ordinals. */
+enum {
+  SC_WORKSHOP_USER_VOTE_NONE = 0,
+  SC_WORKSHOP_USER_VOTE_UP = 1,
+  SC_WORKSHOP_USER_VOTE_DOWN = 2,
+};
+/* Reads one item's vote for the implicit current authenticated engine account. item_id must be non-zero.
+   Writes out_vote only on SC_STATUS_OK; errors (including a missing summary) never fabricate NONE.
+   A missing session/provider operation reports SC_STATUS_UNSUPPORTED. No new capability bit is implied;
+   negotiate ABI minor 45 and handle typed unsupported from the configured session. */
+SC_API sc_status sc_workshop_user_vote(sc_engine_handle engine, uint64_t item_id, uint32_t* out_vote);
 
 /* The player family (ADR 0032): the two readings the Workshop family cannot answer. Both ride the same
    authenticated unified-message path the Workshop reads use, and both are reported through the engine's

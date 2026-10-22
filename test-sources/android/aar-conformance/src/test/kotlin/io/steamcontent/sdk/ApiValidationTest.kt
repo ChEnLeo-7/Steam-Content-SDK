@@ -144,6 +144,21 @@ class ApiValidationTest {
     }
 
     @Test
+    fun workshopUserVoteConstantsAndSignaturesMatchTheCAbi() {
+        assertEquals(0, WorkshopUserVote.NONE)
+        assertEquals(1, WorkshopUserVote.UP)
+        assertEquals(2, WorkshopUserVote.DOWN)
+        val engineMethod = SteamContentEngine::class.java.getDeclaredMethod(
+            "workshopUserVote", Long::class.javaPrimitiveType,
+        )
+        assertEquals(Int::class.javaPrimitiveType, engineMethod.returnType)
+        val nativeMethod = NativeBindings::class.java.getDeclaredMethod(
+            "workshopUserVote", Long::class.javaPrimitiveType, Long::class.javaPrimitiveType,
+        )
+        assertEquals(Int::class.javaPrimitiveType, nativeMethod.returnType)
+    }
+
+    @Test
     fun playerConstantsMatchTheCAbi() {
         // The capability bit and the field ordinals ADR 0032 fixes. The four presence states are the
         // frame's own vocabulary, so they share the Workshop numbers rather than opening a second space.

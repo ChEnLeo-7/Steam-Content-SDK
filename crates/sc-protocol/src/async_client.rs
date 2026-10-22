@@ -19,7 +19,8 @@ use super::{
     ProtoPublishedFileAppRelationshipsResponse, ProtoPublishedFileCanSubscribeRequest,
     ProtoPublishedFileCanSubscribeResponse, ProtoPublishedFileGetDetailsRequest,
     ProtoPublishedFileGetDetailsResponse, ProtoPublishedFileGetUserFilesRequest,
-    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileQueryFilesRequest,
+    ProtoPublishedFileGetUserFilesResponse, ProtoPublishedFileGetUserVoteSummaryRequest,
+    ProtoPublishedFileGetUserVoteSummaryResponse, ProtoPublishedFileQueryFilesRequest,
     ProtoPublishedFileQueryFilesResponse, ProtoPublishedFileSubscribeRequest,
     ProtoPublishedFileSubscriptionListRequest, ProtoPublishedFileSubscriptionListResponse,
     ProtoSecretU64, RouteError, RouteOutcome, TcpEnvelopeError, TypedCmMessage, TypedMessage,
@@ -2132,6 +2133,30 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             )
             .await?;
         Ok(ProtoPublishedFileGetDetailsResponse::decode(
+            &response.body,
+            self.config.proto_limits,
+        )?)
+    }
+
+    /// Reads the authenticated caller's current votes for known published-file identities.
+    pub async fn published_file_get_user_vote_summary(
+        &mut self,
+        request: &ProtoPublishedFileGetUserVoteSummaryRequest,
+    ) -> Result<ProtoPublishedFileGetUserVoteSummaryResponse, AsyncCmClientError> {
+        if request.published_file_ids.is_empty() || request.published_file_ids.contains(&0) {
+            return Err(AsyncCmClientError::InvalidServiceMethodName);
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard_with_timeout(
+                "PublishedFile.GetUserVoteSummary#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                published_file_get_details_timeout(self.config.service_method_timeout),
+                false,
+            )
+            .await?;
+        Ok(ProtoPublishedFileGetUserVoteSummaryResponse::decode(
             &response.body,
             self.config.proto_limits,
         )?)
@@ -5234,11 +5259,17 @@ mod tests {
             Duration::from_secs(5)
         );
         assert_eq!(
-            interactive_service_timeout(Duration::from_secs(60), PUBLISHED_FILE_QUERY_FILES_TIMEOUT),
+            interactive_service_timeout(
+                Duration::from_secs(60),
+                PUBLISHED_FILE_QUERY_FILES_TIMEOUT
+            ),
             Duration::from_secs(8)
         );
         assert_eq!(
-            interactive_service_timeout(Duration::from_secs(60), PUBLISHED_FILE_GET_USER_FILES_TIMEOUT),
+            interactive_service_timeout(
+                Duration::from_secs(60),
+                PUBLISHED_FILE_GET_USER_FILES_TIMEOUT
+            ),
             Duration::from_secs(8)
         );
         assert_eq!(
@@ -5345,6 +5376,89 @@ mod tests {
             Some("A synthetic wallpaper")
         );
         assert_eq!(response.published_file_details[0].file_size, 4_194_304);
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_reads_known_id_vote_summary_through_standard_cm_jobs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let size =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0; size];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected protobuf request")
+            };
+            assert_eq!(
+                request.emsg.value(),
+                message_ids::SERVICE_METHOD_CALL_FROM_CLIENT
+            );
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("PublishedFile.GetUserVoteSummary#1")
+            );
+            let decoded = super::super::ProtoPublishedFileGetUserVoteSummaryRequest::decode(
+                request.body,
+                limits.proto_limits,
+            )
+            .unwrap();
+            assert_eq!(decoded.published_file_ids, vec![u64::MAX]);
+            let body = super::super::ProtoPublishedFileGetUserVoteSummaryResponse {
+                summaries: vec![super::super::ProtoPublishedFileVoteSummary {
+                    published_file_id: Some(u64::MAX),
+                    vote_for: Some(true),
+                    ..Default::default()
+                }],
+            }
+            .encode(limits.proto_limits)
+            .unwrap();
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("PublishedFile.GetUserVoteSummary#1".to_owned()),
+                    result: Some(1),
+                    ..Default::default()
+                },
+                &body,
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let response = client
+            .published_file_get_user_vote_summary(
+                &super::super::ProtoPublishedFileGetUserVoteSummaryRequest {
+                    published_file_ids: vec![u64::MAX],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.summaries[0].published_file_id, Some(u64::MAX));
+        assert_eq!(response.summaries[0].vote_for, Some(true));
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
     }

@@ -44,6 +44,9 @@ pub use sc_types::{
     AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, TaskProgress, TaskState,
     WorkshopId,
 };
+mod user_vote;
+pub use user_vote::WorkshopUserVote;
+
 pub use sc_workshop::{
     AccountId, AuthorQuery, Authorization, AuthorizationRequirement,
     CapabilityDescriptor as WorkshopCapabilityDescriptor,
@@ -1777,6 +1780,14 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_details")) })
     }
 
+    /// Reads the current account's vote for one known identity. Anonymous/older providers are unsupported.
+    fn published_file_user_vote<'a>(
+        &'a self,
+        _item_id: u64,
+    ) -> BoxFuture<'a, WorkshopResult<WorkshopUserVote>> {
+        Box::pin(async { Err(workshop_session::unsupported()) })
+    }
+
     /// Asks whether this account's subscription list holds one item.
     ///
     /// The default reports an unsupported operation, so a session that predates this read keeps compiling and
@@ -2787,6 +2798,29 @@ impl ContentEngine {
             capabilities: self.workshop_capabilities.clone(),
             lifecycle: Arc::clone(&self.lifecycle),
         }
+    }
+
+    /// Reads the authenticated session's current vote for one caller-supplied Workshop identity.
+    ///
+    /// This does not enumerate voted items. A missing or contradictory service summary is an error,
+    /// never `None`; no anonymous provider or replacement session is created for this operation.
+    pub async fn workshop_user_vote(&self, item_id: u64) -> Result<WorkshopUserVote, ContentError> {
+        self.lifecycle.ensure_open()?;
+        if item_id == 0 {
+            return Err(ContentError::Workshop(WorkshopError::new(
+                WorkshopErrorCode::InvalidInput,
+                "a vote read needs a non-zero item identity",
+                RetryAdvice::Never,
+            )));
+        }
+        self.session_provider
+            .as_ref()
+            .ok_or_else(|| {
+                ContentError::unsupported("workshop user vote", Capability::WorkshopControlPlane)
+            })?
+            .published_file_user_vote(item_id)
+            .await
+            .map_err(ContentError::Workshop)
     }
 
     /// Returns the player facade (ADR 0032).
@@ -5584,6 +5618,38 @@ mod tests {
                     ..
                 }))
             ));
+        });
+    }
+
+    #[test]
+    fn user_vote_requires_an_open_engine_nonzero_id_and_a_supporting_session() {
+        runtime().block_on(async {
+            let engine = ContentEngine::new(ContentEngineOptions::default()).unwrap();
+            assert!(matches!(
+                engine.workshop_user_vote(1).await,
+                Err(ContentError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                engine.workshop_user_vote(0).await,
+                Err(ContentError::Workshop(WorkshopError {
+                    code: WorkshopErrorCode::InvalidInput,
+                    ..
+                }))
+            ));
+            let legacy = ContentEngine::new(
+                ContentEngineOptions::default()
+                    .with_session_provider(Arc::new(StateOnlySessionProvider)),
+            )
+            .unwrap();
+            assert!(matches!(
+                legacy.workshop_user_vote(1).await,
+                Err(ContentError::Workshop(WorkshopError {
+                    code: WorkshopErrorCode::Unsupported,
+                    ..
+                }))
+            ));
+            engine.close().unwrap();
+            assert!(engine.workshop_user_vote(1).await.is_err());
         });
     }
 
