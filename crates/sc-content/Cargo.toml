@@ -8,7 +8,13 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Test APK diagnostic only: replaces the explicit user-vote read, never a runtime fallback.
+vote-http-probe = []
+
 [dependencies]
+base64.workspace = true
 rustls.workspace = true
 sc-cdn.workspace = true
 sc-depot.workspace = true

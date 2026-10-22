@@ -184,6 +184,12 @@ These are explicit Preview gaps, not completion or support claims. Native input/
 conformance, Rust ordinal checks, the symbol/interface ledger, and Kotlin ordinal/signature checks cover
 the adapter contract; build, synthetic, live, and device evidence remain separate gates.
 
+### 8.2 Explicit HTTP vote authentication experiment
+
+The default-off Cargo feature `vote-http-probe` is a controlled diagnostic build, not a second runtime source or automatic fallback. Only in that labeled build does the existing explicit known-ID vote operation exchange the current provider's private refresh credential for an operation-local access token and call the fixed first-party HTTPS vote-summary endpoint. The production/default operation remains CM. The feature adds no token getter, account owner, native ABI, list enumeration, or general Web API client. Probe artifacts must use distinct test-only Maven coordinates and must not replace normal artifacts silently.
+
+The operation refuses unexpected refresh-token output instead of adopting rotation, keeps the current account operation/generation fence, and drops access material after the read. TLS uses existing platform trust and explicit bootstrap route; redirects, alternate origins, insecure TLS, credential fallbacks and request replay are forbidden. Probe errors expose only fixed stage names and actual remote result codes; HTTP status is never mislabeled as Steam EResult. Synthetic framing and codec tests do not establish successful service authorization. A real authorization denial stops the experiment rather than triggering another credential strategy.
+
 ## 9. Secrets and authorization
 
 ### 9.1 High-level bindings

@@ -12,6 +12,11 @@ repository.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 path = "src/lib.rs"
 
+[features]
+default = []
+# Explicit staging opt-in only; production builds keep the CM vote path.
+vote-http-probe = ["sc-content/vote-http-probe"]
+
 [dependencies]
 sc-content.workspace = true
 sc-depot.workspace = true

@@ -4,6 +4,7 @@ use super::{
     AsyncTcpLinkConfig, AsyncTcpLinkError, BeginAuthSessionViaCredentialsRequest,
     BeginAuthSessionViaCredentialsResponse, ClientHeartbeat, CmClientConfig, CmDiscovery,
     CmEndpoint, DiscoveryCandidate, DiscoveryError, DiscoveryFailure, EMsg,
+    GenerateAccessTokenForAppRequest, GenerateAccessTokenForAppResponse,
     GetPasswordRsaPublicKeyRequest, GetPasswordRsaPublicKeyResponse, LegacyHeaderKind,
     MessageRouter, PollAuthSessionStatusRequest, PollAuthSessionStatusResponse, ProtoClientHello,
     ProtoCommunityGetCommentThreadRequest, ProtoCommunityGetCommentThreadResponse,
@@ -1730,6 +1731,51 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 return Ok(ServiceMethodResponse { result, body });
             }
         }
+    }
+
+    /// Exchanges a refresh token via `Authentication.GenerateAccessTokenForApp#1`.
+    ///
+    /// Uses the existing Authentication standard non-authed CM service flow, with strict job/name
+    /// correlation and a five-second total bound (or the host's shorter bound). Heartbeats cannot
+    /// extend this operation. No token is persisted or logged, and no retry is performed.
+    pub async fn generate_access_token_for_app(
+        &mut self,
+        request: &GenerateAccessTokenForAppRequest,
+    ) -> Result<GenerateAccessTokenForAppResponse, AsyncCmClientError> {
+        if request
+            .refresh_token
+            .as_ref()
+            .is_none_or(|value| value.expose_secret().is_empty())
+        {
+            return Err(ProtoError::InvalidValue { field: 1 }.into());
+        }
+        if request.steamid.is_none_or(|value| value == 0) {
+            return Err(ProtoError::InvalidValue { field: 2 }.into());
+        }
+        let body = request.encode(self.config.proto_limits)?;
+        let response = self
+            .service_method_standard_with_timeout(
+                "Authentication.GenerateAccessTokenForApp#1",
+                &body,
+                EMsg::new(super::message_ids::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED)
+                    .with_protobuf(true),
+                interactive_service_timeout(
+                    self.config.service_method_timeout,
+                    Duration::from_secs(5),
+                ),
+                false,
+            )
+            .await?;
+        let decoded =
+            GenerateAccessTokenForAppResponse::decode(&response.body, self.config.proto_limits)?;
+        if decoded
+            .access_token
+            .as_ref()
+            .is_none_or(|value| value.expose_secret().is_empty())
+        {
+            return Err(ProtoError::InvalidValue { field: 1 }.into());
+        }
+        Ok(decoded)
     }
 
     /// Calls `Authentication.GetPasswordRSAPublicKey#1`.
@@ -5169,6 +5215,166 @@ mod tests {
         assert_eq!(servers[0].host.as_deref(), Some("cdn.example"));
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn access_token_exchange_uses_correlated_standard_auth_and_strict_method_name() {
+        use super::super::ProtoSecretString;
+        const METHOD: &str = "Authentication.GenerateAccessTokenForApp#1";
+        for method_name in [
+            Some(METHOD),
+            None,
+            Some("Authentication.PollAuthSessionStatus#1"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let limits = config();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut prefix = [0_u8; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                let payload_len =
+                    usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+                let mut payload = vec![0_u8; payload_len];
+                stream.read_exact(&mut payload).await.unwrap();
+                let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+                let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+                let request =
+                    decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits)
+                        .unwrap();
+                let MessageHeader::Protobuf { fields, .. } = request.header else {
+                    panic!("expected standard Authentication request")
+                };
+                assert_eq!(
+                    request.emsg.value(),
+                    message_ids::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED
+                );
+                assert_eq!(fields.target_job_name.as_deref(), Some(METHOD));
+                let decoded =
+                    GenerateAccessTokenForAppRequest::decode(request.body, limits.proto_limits)
+                        .unwrap();
+                assert_eq!(decoded.steamid, Some(123));
+                assert_eq!(
+                    decoded.refresh_token.unwrap().expose_secret(),
+                    "synthetic-refresh"
+                );
+                assert_eq!(decoded.renewal_type, None);
+                let body = GenerateAccessTokenForAppResponse {
+                    access_token: Some(ProtoSecretString::new("synthetic-access")),
+                    refresh_token: None,
+                }
+                .encode(limits.proto_limits)
+                .unwrap();
+                // Echo the actual request Job ID. Unknown jobs are rejected by the router rather
+                // than ignored, so they must not precede this success/name-validation fixture.
+                let response = encode_protobuf_message_with_header(
+                    EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                    &ProtoHeaderFields {
+                        target_job: fields.source_job,
+                        target_job_name: method_name.map(str::to_owned),
+                        result: Some(1),
+                        ..ProtoHeaderFields::default()
+                    },
+                    &body,
+                    limits.message_limits,
+                )
+                .unwrap();
+                stream
+                    .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                    .await
+                    .unwrap();
+            });
+            let endpoint = CmEndpoint::new(
+                address.ip().to_string(),
+                address.port(),
+                super::super::CmTransport::Tcp,
+            )
+            .unwrap();
+            let channel =
+                AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+            let mut client = AsyncCmClient::new(channel, config()).unwrap();
+            client.connect(&endpoint).await.unwrap();
+            let result = client
+                .generate_access_token_for_app(&GenerateAccessTokenForAppRequest {
+                    refresh_token: Some(ProtoSecretString::new("synthetic-refresh")),
+                    steamid: Some(123),
+                    renewal_type: None,
+                })
+                .await;
+            if method_name == Some(METHOD) {
+                let response = result.unwrap();
+                assert_eq!(
+                    response.access_token.unwrap().expose_secret(),
+                    "synthetic-access"
+                );
+                assert!(response.refresh_token.is_none());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(AsyncCmClientError::ServiceMethodNameMismatch { .. })
+                ));
+            }
+            assert_eq!(client.pending_len(), 0);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn access_token_exchange_honors_shorter_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Retain an open socket without answering. No live service or credential is involved.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0_u8; 4096];
+            while stream.read(&mut bytes).await.unwrap_or(0) != 0 {}
+        });
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut limits = config();
+        limits.service_method_timeout = Duration::from_millis(25);
+        let mut client = AsyncCmClient::new(channel, limits).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let result = client
+            .generate_access_token_for_app(&GenerateAccessTokenForAppRequest {
+                refresh_token: Some(super::super::ProtoSecretString::new("synthetic-refresh")),
+                steamid: Some(123),
+                renewal_type: None,
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(AsyncCmClientError::ServiceMethodTimeout { .. })
+        ));
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn access_token_exchange_rejects_missing_credentials_before_network() {
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        for request in [
+            GenerateAccessTokenForAppRequest::default(),
+            GenerateAccessTokenForAppRequest {
+                refresh_token: Some(super::super::ProtoSecretString::new("synthetic-refresh")),
+                steamid: Some(0),
+                renewal_type: None,
+            },
+        ] {
+            assert!(matches!(
+                client.generate_access_token_for_app(&request).await,
+                Err(AsyncCmClientError::Typed(TypedMessageError::Proto(
+                    ProtoError::InvalidValue { .. }
+                )))
+            ));
+        }
+        assert_eq!(client.pending_len(), 0);
     }
 
     #[tokio::test]
