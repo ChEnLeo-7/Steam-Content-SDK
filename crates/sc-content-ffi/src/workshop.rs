@@ -1057,7 +1057,6 @@ mod tests {
     }
 }
 
-
 /// A versioned request to set one item's subscription or favourite state.
 ///
 /// `account_id` is the acting account, which the SDK records as an `Authorization`; it is an identifier the

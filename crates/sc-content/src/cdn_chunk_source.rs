@@ -55,9 +55,8 @@ impl ContinuationFailure {
             DownloadError::SessionGenerationLost => Self::SessionGenerationLost,
             DownloadError::ContentDirectoryUnavailable => Self::ContentDirectoryUnavailable,
             DownloadError::ManifestTransportUnavailable => Self::ManifestTransportUnavailable,
-            DownloadError::SourcePermanent(reason) | DownloadError::CandidateWindowRefused(reason) => {
-                Self::Permanent(reason.clone())
-            }
+            DownloadError::SourcePermanent(reason)
+            | DownloadError::CandidateWindowRefused(reason) => Self::Permanent(reason.clone()),
             other => Self::Permanent(other.to_string()),
         }
     }
@@ -807,7 +806,9 @@ mod tests {
         ] {
             assert!(should_advance_window(&error), "{error:?}");
         }
-        assert!(!should_advance_window(&DownloadError::SessionGenerationLost));
+        assert!(!should_advance_window(
+            &DownloadError::SessionGenerationLost
+        ));
         assert!(!should_advance_window(&DownloadError::SourcePermanent(
             "refused".to_owned()
         )));

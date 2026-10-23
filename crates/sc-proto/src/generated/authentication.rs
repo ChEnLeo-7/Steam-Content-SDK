@@ -3609,7 +3609,6 @@ pub mod cpublished_file_can_subscribe_response {
     }];
 }
 
-
 /// Fields generated from `CPublishedFile_GetUserFiles_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
 pub mod cpublished_file_get_user_files_request {
     use super::FieldDescriptor;

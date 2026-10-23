@@ -2545,7 +2545,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn a_personal_read_for_another_account_is_refused() {
         // The seam client refuses this pair; the provider repeats the check because it can be called directly.
