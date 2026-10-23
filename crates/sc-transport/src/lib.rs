@@ -19,7 +19,7 @@ use std::time::Duration;
 /// spelling is an alias for SOCKS5; SOCKS4 is not supported.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ProxyScheme {
-    /// Cleartext connection to the proxy followed by HTTP CONNECT (or absolute-form HTTP on the CDN path).
+    /// Cleartext connection to the proxy followed by HTTP CONNECT.
     #[default]
     Http,
     /// TLS verified against the proxy host, followed by HTTP CONNECT.

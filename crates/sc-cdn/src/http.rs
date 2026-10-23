@@ -602,11 +602,13 @@ impl HttpClient for TlsHttpClient {
             .is_none()
             .then_some(request.address_override)
             .flatten();
+        let proxy_scheme = proxy.as_ref().map(|(scheme, _, _, _)| *scheme);
         let key = ConnectionKey::new_with_authority(
             connect_host,
             connect_port,
             &request_authority.host,
             &target,
+            proxy_scheme,
             address_override,
             self.tls.trust_generation,
             self.session_scope,
@@ -619,7 +621,6 @@ impl HttpClient for TlsHttpClient {
         let proxy_authorization = proxy
             .as_ref()
             .and_then(|(_, _, _, authorization)| authorization.as_ref());
-        let proxy_scheme = proxy.as_ref().map(|(scheme, _, _, _)| *scheme);
         let wire_request = build_request(&target, request, target_form, proxy_authorization)?;
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
         let max_wire_header_bytes = self.config.max_wire_header_bytes;
@@ -730,6 +731,7 @@ struct ConnectionKey {
     transport_host: String,
     request_authority: String,
     target_port: u16,
+    proxy_scheme: Option<super::ProxyScheme>,
     tls: bool,
     address_override: Option<IpAddr>,
     trust_generation: u64,
@@ -753,6 +755,7 @@ impl ConnectionKey {
             connect_port,
             &target.host,
             target,
+            None,
             address_override,
             trust_generation,
             session_scope,
@@ -766,6 +769,7 @@ impl ConnectionKey {
         connect_port: u16,
         request_authority: &str,
         target: &ParsedUrl,
+        proxy_scheme: Option<super::ProxyScheme>,
         address_override: Option<IpAddr>,
         trust_generation: u64,
         session_scope: u64,
@@ -777,6 +781,7 @@ impl ConnectionKey {
             transport_host: target.host.to_ascii_lowercase(),
             request_authority: request_authority.to_ascii_lowercase(),
             target_port: target.port,
+            proxy_scheme,
             tls: target.tls,
             address_override,
             trust_generation,
@@ -3466,6 +3471,7 @@ mod tests {
                 "request.example",
                 &target,
                 None,
+                None,
                 7,
                 11,
                 false,
@@ -3483,6 +3489,29 @@ mod tests {
             base,
             ConnectionKey::new("proxy.example", 80, &target, None, 7, 11, false)
         );
+        let http_proxy = ConnectionKey::new_with_authority(
+            "proxy.example",
+            443,
+            "one.example",
+            &target,
+            Some(crate::ProxyScheme::Http),
+            None,
+            7,
+            11,
+            false,
+        );
+        let https_proxy = ConnectionKey::new_with_authority(
+            "proxy.example",
+            443,
+            "one.example",
+            &target,
+            Some(crate::ProxyScheme::Https),
+            None,
+            7,
+            11,
+            false,
+        );
+        assert_ne!(http_proxy, https_proxy);
         assert_ne!(
             base,
             ConnectionKey::new("one.example", 80, &target, pin, 7, 11, false)
