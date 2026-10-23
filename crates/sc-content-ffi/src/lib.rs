@@ -258,16 +258,17 @@ pub struct ScEngineSettings {
     /// Storage root for the Rust-owned data plane, as UTF-8. Empty leaves the engine without a data plane.
     pub storage_root: *const u8,
     pub storage_root_length: usize,
-    /// Optional `host:port` HTTP proxy for CDN requests, as UTF-8.
+    /// Optional proxy for CDN requests, as UTF-8. Legacy `host:port` means HTTP; URI forms accept
+    /// `http://`, `https://`, `socks://`, and `socks5://`.
     pub cdn_proxy: *const u8,
     pub cdn_proxy_length: usize,
-    /// Optional `host:port` HTTP proxy for the CM transport, as UTF-8.
+    /// Optional proxy for the CM transport, with the same UTF-8 forms as `cdn_proxy`.
     ///
     /// Appended after the CDN proxy pair, so a caller built against that layout still gets its candidates,
     /// storage root, and CDN proxy: each appended group is read only when the declared size covers it.
     pub cm_proxy: *const u8,
     pub cm_proxy_length: usize,
-    /// Optional `Proxy-Authorization` value for the CM proxy, as UTF-8.
+    /// Optional `Proxy-Authorization` value for an HTTP(S) CM proxy, as UTF-8; rejected for SOCKS.
     ///
     /// A host-supplied route credential. It is written to exactly one header and never echoed in a status,
     /// diagnostic, or error message; it is not a Steam credential and never leaves the engine.
@@ -462,6 +463,33 @@ fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String,
     Ok(entries)
 }
 
+/// Parses one proxy text field without changing its existing C ABI layout.
+///
+/// Legacy `host:port` selects HTTP. URI input accepts only `http://`, `https://`, `socks://`, and
+/// `socks5://`; credentials and URL tails remain invalid.
+fn parse_proxy_endpoint(
+    endpoint: &str,
+    label: &str,
+) -> Result<(sc_content::ProxyScheme, String, u16), ScStatus> {
+    let proxy = sc_content::ProxyEndpoint::parse(endpoint).map_err(|_| {
+        set_error(format!("the {label} endpoint is not usable"));
+        ScStatus::InvalidArgument
+    })?;
+    Ok((proxy.scheme(), proxy.host().to_owned(), proxy.port()))
+}
+
+fn validate_proxy_authorization(
+    scheme: sc_content::ProxyScheme,
+    has_authorization: bool,
+    label: &str,
+) -> Result<(), ScStatus> {
+    if scheme == sc_content::ProxyScheme::Socks5 && has_authorization {
+        set_error(format!("{label} authorization is not supported for SOCKS5"));
+        return Err(ScStatus::InvalidArgument);
+    }
+    Ok(())
+}
+
 /// Parses an optional CM proxy and its optional authorization.
 ///
 /// An empty endpoint means "no proxy"; an authorization without an endpoint is a caller error rather than a
@@ -478,11 +506,11 @@ fn parse_proxy(
         }
         return Ok(None);
     }
-    let (host, port) = parse_host_port(endpoint, "CM proxy")?;
-    let mut proxy = sc_content::ProxyEndpoint::new(host, port).map_err(|_| {
+    let mut proxy = sc_content::ProxyEndpoint::parse(endpoint).map_err(|_| {
         set_error("the CM proxy endpoint is not usable");
         ScStatus::InvalidArgument
     })?;
+    validate_proxy_authorization(proxy.scheme(), !authorization.is_empty(), "CM proxy")?;
     if !authorization.is_empty() {
         proxy = proxy
             .with_authorization(authorization.to_owned())
@@ -557,7 +585,12 @@ fn bootstrap_from_settings(
 /// The host inputs a Rust-owned data plane needs, when the host asked for one.
 struct DataPlaneWiring {
     storage_root: String,
-    cdn_proxy: Option<(String, u16, Option<sc_content::CdnSecret>)>,
+    cdn_proxy: Option<(
+        sc_content::ProxyScheme,
+        String,
+        u16,
+        Option<sc_content::CdnSecret>,
+    )>,
     trust_roots_pem: Vec<u8>,
 }
 
@@ -1346,7 +1379,7 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             let cdn_proxy = if proxy_text.trim().is_empty() {
                 None
             } else {
-                match parse_host_port(&proxy_text, "CDN proxy") {
+                match parse_proxy_endpoint(&proxy_text, "CDN proxy") {
                     Ok(value) => Some(value),
                     Err(status) => return status,
                 }
@@ -1394,7 +1427,17 @@ pub unsafe extern "C" fn sc_engine_create_with_settings(
             set_error("a CDN proxy authorization needs a CDN proxy endpoint");
             return ScStatus::InvalidArgument;
         }
-        let cdn_proxy = cdn_proxy.map(|(host, port)| (host, port, cdn_proxy_authorization));
+        if let Some((scheme, _, _)) = cdn_proxy.as_ref() {
+            if let Err(status) = validate_proxy_authorization(
+                *scheme,
+                cdn_proxy_authorization.is_some(),
+                "CDN proxy",
+            ) {
+                return status;
+            }
+        }
+        let cdn_proxy =
+            cdn_proxy.map(|(scheme, host, port)| (scheme, host, port, cdn_proxy_authorization));
         // The CM proxy pair is its own appended group: a caller from the layout before it keeps every field it
         // knew about, which is the whole point of versioning the struct by size rather than by a flag.
         // Keyed on this group's own end, not on the current struct size: a caller from the CM proxy layout
@@ -3664,6 +3707,41 @@ mod tests {
             cdn_proxy_authorization: std::ptr::null(),
             cdn_proxy_authorization_length: 0,
         }
+    }
+
+    #[test]
+    fn proxy_text_accepts_supported_uri_schemes_and_legacy_http() {
+        let cases = [
+            ("proxy.test:8080", sc_content::ProxyScheme::Http),
+            ("http://proxy.test:8080", sc_content::ProxyScheme::Http),
+            ("https://proxy.test:8443", sc_content::ProxyScheme::Https),
+            ("socks://proxy.test:1080", sc_content::ProxyScheme::Socks5),
+            ("socks5://proxy.test:1081", sc_content::ProxyScheme::Socks5),
+        ];
+        for (text, scheme) in cases {
+            let cm = parse_proxy(text, "")
+                .expect("CM proxy parse")
+                .expect("CM proxy");
+            assert_eq!(cm.scheme(), scheme, "CM proxy {text}");
+            let cdn = parse_proxy_endpoint(text, "CDN proxy").expect("CDN proxy parse");
+            assert_eq!(cdn, (scheme, "proxy.test".to_owned(), cm.port()));
+        }
+    }
+
+    #[test]
+    fn socks_proxy_authorization_is_rejected_for_cm_and_cdn() {
+        let authorization = "Basic dXNlcjpwYXNz";
+        assert_eq!(
+            parse_proxy("socks5://proxy.test:1080", authorization),
+            Err(ScStatus::InvalidArgument)
+        );
+        let diagnostic = last_error_message();
+        assert!(!diagnostic.contains(authorization));
+
+        let endpoint = parse_proxy_endpoint("socks://proxy.test:1080", "CDN proxy")
+            .expect("SOCKS endpoint itself is valid");
+        assert_eq!(endpoint.0, sc_content::ProxyScheme::Socks5);
+        assert!(validate_proxy_authorization(endpoint.0, true, "CDN proxy").is_err());
     }
 
     /// A CM proxy group is read only when the declared size covers it, and its authorization cannot travel

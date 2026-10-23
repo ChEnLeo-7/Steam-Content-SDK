@@ -102,8 +102,8 @@ pub use sc_download::{
     TaskControl, MAX_CHUNK_CONCURRENCY,
 };
 pub use sc_protocol::CmClientCounters;
-/// The CM route vocabulary a host supplies when it owns the path to Steam.
-pub use sc_protocol::{ProxyEndpoint, ProxyEndpointError, ProxyTunnelError};
+/// The CM/CDN route vocabulary a host supplies when it owns the path to Steam.
+pub use sc_protocol::{ProxyEndpoint, ProxyEndpointError, ProxyScheme, ProxyTunnelError};
 /// The streaming plane's own vocabulary, re-exported for the same reason.
 pub use sc_stream::{
     ChunkReader, PlaybackBufferSnapshot, PlaybackDemand, RangeStream, RangeStreamConfig,
@@ -401,7 +401,7 @@ pub struct ContentEngineOptions {
     /// The host's CDN proxy, when it declared one. It routes the manifest fetch inside operational
     /// resolution on the same path the chunk and stream fetches use, so one host input governs every CDN
     /// request instead of only the chunk source's own.
-    pub cdn_proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
+    pub cdn_proxy: Option<(sc_cdn::ProxyScheme, String, u16, Option<sc_cdn::Secret>)>,
 }
 
 impl fmt::Debug for ContentEngineOptions {
@@ -516,19 +516,29 @@ impl ContentEngineOptions {
     /// A host that declares none keeps the direct connection; the CDN client's own system-proxy default is
     /// never used for this route, because it refuses every candidate before connecting on the networks this
     /// SDK was measured against.
-    pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
-        self.cdn_proxy = Some((host.into(), port, None));
-        self
+    pub fn with_cdn_proxy(self, host: impl Into<String>, port: u16) -> Self {
+        self.with_cdn_proxy_endpoint(sc_cdn::ProxyScheme::Http, host, port, None)
     }
 
-    /// Records the host's CDN proxy and its optional route credential.
+    /// Records the host's legacy HTTP CDN proxy and its optional route credential.
     pub fn with_cdn_proxy_authorization(
-        mut self,
+        self,
         host: impl Into<String>,
         port: u16,
         authorization: Option<sc_cdn::Secret>,
     ) -> Self {
-        self.cdn_proxy = Some((host.into(), port, authorization));
+        self.with_cdn_proxy_endpoint(sc_cdn::ProxyScheme::Http, host, port, authorization)
+    }
+
+    /// Records the host's explicit CDN proxy protocol, endpoint, and optional HTTP(S) route credential.
+    pub fn with_cdn_proxy_endpoint(
+        mut self,
+        scheme: sc_cdn::ProxyScheme,
+        host: impl Into<String>,
+        port: u16,
+        authorization: Option<sc_cdn::Secret>,
+    ) -> Self {
+        self.cdn_proxy = Some((scheme, host.into(), port, authorization));
         self
     }
 
@@ -615,8 +625,8 @@ impl ContentEngineOptions {
         })?;
         let provider = provider.with_operational_policy(operational_policy.clone());
         let provider = match self.cdn_proxy.clone() {
-            Some((host, port, authorization)) => {
-                provider.with_cdn_proxy_authorization(host, port, authorization)
+            Some((scheme, host, port, authorization)) => {
+                provider.with_cdn_proxy_endpoint(scheme, host, port, authorization)
             }
             None => provider,
         };

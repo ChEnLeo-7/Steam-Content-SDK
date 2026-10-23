@@ -355,7 +355,7 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// The host's CDN proxy, when it declared one. The operational resolution's manifest fetch uses the same
     /// route as the chunk and stream fetches, so a network that blocks the CDN edges directly reaches the
     /// manifest through the host's own bridge instead of failing on a direct connection.
-    cdn_proxy: Option<(String, u16, Option<sc_cdn::Secret>)>,
+    cdn_proxy: Option<(sc_cdn::ProxyScheme, String, u16, Option<sc_cdn::Secret>)>,
     /// Operational manifest/chunk/range TLS and idle transport authority for this session plane.
     cdn_transport: Option<Arc<sc_cdn::HttpTransportContext>>,
     /// Small memory-only startup material cache, fenced whenever the authenticated generation changes.
@@ -590,13 +590,13 @@ fn fence_isolated_http_client(
 
 #[cfg(test)]
 fn resolution_cdn_config(
-    proxy: Option<&(String, u16, Option<sc_cdn::Secret>)>,
+    proxy: Option<&(sc_cdn::ProxyScheme, String, u16, Option<sc_cdn::Secret>)>,
 ) -> sc_cdn::CdnConfig {
     resolution_cdn_config_with_timeouts(proxy, resolution_manifest_timeouts(proxy.is_some()))
 }
 
 fn resolution_cdn_config_with_timeouts(
-    proxy: Option<&(String, u16, Option<sc_cdn::Secret>)>,
+    proxy: Option<&(sc_cdn::ProxyScheme, String, u16, Option<sc_cdn::Secret>)>,
     timeouts: sc_cdn::TimeoutPolicy,
 ) -> sc_cdn::CdnConfig {
     sc_cdn::CdnConfig {
@@ -609,7 +609,8 @@ fn resolution_cdn_config_with_timeouts(
             sc_cdn::AddressPolicy::PublicOnly
         },
         proxy: match proxy {
-            Some((host, port, authorization)) => sc_cdn::ProxyPolicy::Http {
+            Some((scheme, host, port, authorization)) => sc_cdn::ProxyPolicy::Endpoint {
+                scheme: *scheme,
                 host: host.clone(),
                 port: *port,
                 authorization: authorization.clone(),
@@ -722,18 +723,27 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     /// The proxy is a host input for the same reason the CM proxy is: on a network that blocks the CDN edges
     /// directly, the host reaches them through a bridge it runs. Declaring none keeps the direct connection
     /// the device readings proved reachable.
-    pub fn with_cdn_proxy(mut self, host: impl Into<String>, port: u16) -> Self {
-        self.cdn_proxy = Some((host.into(), port, None));
-        self
+    pub fn with_cdn_proxy(self, host: impl Into<String>, port: u16) -> Self {
+        self.with_cdn_proxy_endpoint(sc_cdn::ProxyScheme::Http, host, port, None)
     }
 
     pub fn with_cdn_proxy_authorization(
-        mut self,
+        self,
         host: impl Into<String>,
         port: u16,
         authorization: Option<sc_cdn::Secret>,
     ) -> Self {
-        self.cdn_proxy = Some((host.into(), port, authorization));
+        self.with_cdn_proxy_endpoint(sc_cdn::ProxyScheme::Http, host, port, authorization)
+    }
+
+    pub fn with_cdn_proxy_endpoint(
+        mut self,
+        scheme: sc_cdn::ProxyScheme,
+        host: impl Into<String>,
+        port: u16,
+        authorization: Option<sc_cdn::Secret>,
+    ) -> Self {
+        self.cdn_proxy = Some((scheme, host.into(), port, authorization));
         self
     }
 
@@ -757,10 +767,10 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
     }
 
     /// Returns the configured CDN proxy, so a caller can assert what the resolution will apply.
-    pub fn cdn_proxy(&self) -> Option<(&str, u16)> {
+    pub fn cdn_proxy(&self) -> Option<(sc_cdn::ProxyScheme, &str, u16)> {
         self.cdn_proxy
             .as_ref()
-            .map(|(host, port, _)| (host.as_str(), *port))
+            .map(|(scheme, host, port, _)| (*scheme, host.as_str(), *port))
     }
 
     fn transition(&self, state: ConnectionState) {
@@ -7279,10 +7289,16 @@ mod tests {
     /// none keeps the direct connection rather than the CDN client's system-proxy default.
     #[test]
     fn the_resolution_manifest_fetch_honors_the_host_proxy() {
-        let configured = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080, None)));
+        let configured = resolution_cdn_config(Some(&(
+            sc_cdn::ProxyScheme::Https,
+            "proxy.test".to_owned(),
+            8_080,
+            None,
+        )));
         assert_eq!(
             configured.proxy,
-            sc_cdn::ProxyPolicy::Http {
+            sc_cdn::ProxyPolicy::Endpoint {
+                scheme: sc_cdn::ProxyScheme::Https,
                 host: "proxy.test".to_owned(),
                 port: 8_080,
                 authorization: None,
@@ -7292,9 +7308,17 @@ mod tests {
         let direct = resolution_cdn_config(None);
         assert_eq!(direct.proxy, sc_cdn::ProxyPolicy::Direct);
 
-        // The session carries the host input the resolver reads when it builds that configuration.
-        let provider = offline_provider().with_cdn_proxy("proxy.test", 8_080);
-        assert_eq!(provider.cdn_proxy(), Some(("proxy.test", 8_080)));
+        // The session carries the host input and scheme the resolver reads when it builds that configuration.
+        let provider = offline_provider().with_cdn_proxy_endpoint(
+            sc_cdn::ProxyScheme::Socks5,
+            "proxy.test",
+            1_080,
+            None,
+        );
+        assert_eq!(
+            provider.cdn_proxy(),
+            Some((sc_cdn::ProxyScheme::Socks5, "proxy.test", 1_080))
+        );
     }
 
     /// The resolution's manifest attempt is budgeted as a small document, and the absolute offsets it produces
@@ -7312,7 +7336,12 @@ mod tests {
         assert_eq!(general.first_byte, Duration::from_secs(35));
         assert_eq!(general.total, Duration::from_secs(1064));
 
-        let proxied = resolution_cdn_config(Some(&("proxy.test".to_owned(), 8_080, None)));
+        let proxied = resolution_cdn_config(Some(&(
+            sc_cdn::ProxyScheme::Http,
+            "proxy.test".to_owned(),
+            8_080,
+            None,
+        )));
         let deadlines = proxied
             .timeouts
             .deadlines_for(
