@@ -635,8 +635,8 @@ pub enum ProxyPolicy {
     },
     /// Reach the target through an explicit host-supplied proxy endpoint.
     ///
-    /// `Http` uses CONNECT for HTTPS targets and absolute-form requests for HTTP targets. `Https` verifies the
-    /// proxy host with TLS before CONNECT. `Socks5` uses credentialless SOCKS5 CONNECT and proxy-side DNS.
+    /// `Http` establishes a cleartext CONNECT tunnel. `Https` verifies the proxy host with TLS before CONNECT.
+    /// `Socks5` uses credentialless SOCKS5 CONNECT and proxy-side DNS. Origin requests stay inside the tunnel.
     Endpoint {
         scheme: ProxyScheme,
         host: String,
