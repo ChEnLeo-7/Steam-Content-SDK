@@ -1896,10 +1896,9 @@ impl ParsedRedirectUrl {
     fn parse(url: &str) -> Option<Self> {
         let (scheme, remainder) = if let Some(remainder) = url.strip_prefix("https://") {
             (CandidateScheme::Https, remainder)
-        } else if let Some(remainder) = url.strip_prefix("http://") {
-            (CandidateScheme::Http, remainder)
         } else {
-            return None;
+            let remainder = url.strip_prefix("http://")?;
+            (CandidateScheme::Http, remainder)
         };
         let slash = remainder.find('/')?;
         let authority = &remainder[..slash];

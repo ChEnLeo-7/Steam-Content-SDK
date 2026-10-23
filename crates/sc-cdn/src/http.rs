@@ -1235,6 +1235,7 @@ enum TargetForm {
 /// Reading it under the body-derived total made the proxy handshake the one step of a request with no phase
 /// bound at all: a proxy that accepts the socket and then stays silent held a manifest request for minutes,
 /// which a host renders as the same resolving stage it shows before the first content byte exists.
+#[allow(clippy::too_many_arguments)]
 fn open_proxy_tunnel<S: Read + Write>(
     stream: &mut S,
     socket: &TcpStream,
