@@ -367,7 +367,7 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
 
     fn published_file_search<'a>(
         &'a self,
-        mut request: ProtoPublishedFileQueryFilesRequest,
+        request: ProtoPublishedFileQueryFilesRequest,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileQueryFilesResponse, SessionError>> {
         Box::pin(async move {
             if self.state() != ConnectionState::Authenticated {
