@@ -4170,18 +4170,14 @@ mod tests {
             unsafe { sc_engine_create_with_settings(&settings, &mut engine) },
             ScStatus::InvalidArgument
         );
-        assert_eq!(
-            parse_host_port("cdn.invalid:443", "CDN proxy")
-                .expect("parsed")
-                .1,
-            443
-        );
-        assert_eq!(
-            parse_host_port("[::1]:8080", "CDN proxy").expect("parsed"),
-            ("::1".to_owned(), 8080)
-        );
-        assert!(parse_host_port("cdn.invalid:0", "CDN proxy").is_err());
-        assert!(parse_host_port("cdn.invalid", "CDN proxy").is_err());
+        let default_http = parse_proxy_endpoint("cdn.invalid:443", "CDN proxy").expect("parsed");
+        assert_eq!(default_http.1, "cdn.invalid");
+        assert_eq!(default_http.2, 443);
+        let ipv6 = parse_proxy_endpoint("http://[::1]:8080", "CDN proxy").expect("parsed");
+        assert_eq!(ipv6.1, "::1");
+        assert_eq!(ipv6.2, 8080);
+        assert!(parse_proxy_endpoint("cdn.invalid:0", "CDN proxy").is_err());
+        assert!(parse_proxy_endpoint("cdn.invalid", "CDN proxy").is_err());
 
         // A storage root without an account session is refused rather than silently ignored.
         let root = "/tmp/sc-no-session";

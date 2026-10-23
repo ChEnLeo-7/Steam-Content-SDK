@@ -45,12 +45,15 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
          * [EngineCapability.DOWNLOAD_CONTROL] available and lets downloads run without a platform backend.
          */
         val storageRoot: String? = null,
-        /** Optional `host:port` HTTP proxy for CDN requests, for a network that blocks the CDN edges. */
+        /**
+         * Optional proxy for CDN requests: legacy `host:port` means HTTP, while `http://`, `https://`,
+         * `socks://`, and `socks5://` select an explicit transport. SOCKS is the credentialless SOCKS5 protocol.
+         */
         val cdnProxy: String? = null,
         /**
-         * Optional `host:port` HTTP proxy for the CM transport, for a network that passes no Steam CM traffic
-         * directly. The proxy receives one CONNECT naming the CM authority; TLS still runs end to end to the
-         * origin, so certificate verification is unchanged.
+         * Optional proxy for the CM transport using the same legacy/URI forms as [cdnProxy]. HTTP(S) proxies
+         * receive CONNECT; HTTPS proxy certificates and the final Steam origin certificate are both verified.
+         * SOCKS uses proxy-side DNS, followed by end-to-end TLS to the original Steam authority.
          */
         val cmProxy: String? = null,
         /**

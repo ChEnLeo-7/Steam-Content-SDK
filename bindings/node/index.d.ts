@@ -51,9 +51,9 @@ export interface EngineSettings {
   readonly cmCandidates?: string;
   /** Storage root for the SDK-owned data plane; a non-empty root needs an account session. */
   readonly storageRoot?: string;
-  /** Optional `host:port` HTTP proxy for CDN requests. */
+  /** Optional CDN proxy; legacy `host:port` means HTTP, or use `http://`, `https://`, `socks://`, or `socks5://`. */
   readonly cdnProxy?: string;
-  /** Optional `host:port` HTTP proxy for the CM transport. */
+  /** Optional CM proxy using the same forms; `socks` is credentialless SOCKS5 and HTTPS verifies the proxy host. */
   readonly cmProxy?: string;
   /**
    * Optional `Proxy-Authorization` value for `cmProxy`, taken from the host's own secure store.

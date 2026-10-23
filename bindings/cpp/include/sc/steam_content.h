@@ -260,18 +260,17 @@ typedef struct sc_engine_settings {
      earlier layout passes the smaller struct_size and these fields are simply absent. */
   const uint8_t* cm_candidates;
   size_t cm_candidates_length;
-  /* Appended next: the storage root for the Rust-owned data plane and an optional CDN HTTP proxy. A
-     non-empty storage root installs the data plane, so DOWNLOAD_CONTROL becomes available; a non-empty
-     proxy routes CDN requests through the host, which is what a blocked network needs. */
+  /* Appended next: the storage root for the Rust-owned data plane and an optional CDN proxy. Legacy
+     host:port means HTTP; http://, https://, socks://, and socks5:// select the explicit transport.
+     A non-empty storage root installs the data plane, so DOWNLOAD_CONTROL becomes available. */
   const uint8_t* storage_root;
   size_t storage_root_length;
   const uint8_t* cdn_proxy;
   size_t cdn_proxy_length;
-  /* Appended next: an optional HTTP proxy for the CM transport and its optional Proxy-Authorization value.
-     A host that owns the only working path to Steam supplies both; the proxy receives one CONNECT naming
-     the CM authority and TLS still runs end to end to the origin, so certificate verification is unchanged.
-     The authorization is a route credential from the host's own store: it is never logged, echoed in a
-     status or diagnostic, or retained in a durable artifact. */
+  /* Appended next: an optional CM proxy in the same legacy/URI forms as cdn_proxy. HTTP(S) proxies receive
+     CONNECT; HTTPS proxy certificates and the final Steam origin certificate are both verified. socks:// and
+     socks5:// mean credentialless SOCKS5 with proxy-side DNS. Proxy-Authorization is valid only for HTTP(S),
+     is sent only to that proxy, and is never logged, echoed, or retained in a durable artifact. */
   const uint8_t* cm_proxy;
   size_t cm_proxy_length;
   const uint8_t* cm_proxy_authorization;
