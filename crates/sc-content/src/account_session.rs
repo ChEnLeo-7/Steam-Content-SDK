@@ -366,9 +366,6 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     /// in memory and never cross this seam.
     manifest_cache: Option<sc_storage::ContentCache>,
     operational_policy: crate::ContentOperationalPolicy,
-    /// Compile-time test APK probe only; no separate host configuration or token seam.
-    #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-    vote_probe_tls: Option<sc_protocol::AsyncTlsTcpChannelConfig>,
 }
 
 /// A content-server directory is shared download infrastructure, not one item's authorization.
@@ -707,19 +704,7 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             startup_cache: std::sync::Mutex::new(StartupCache::default()),
             manifest_cache: None,
             operational_policy: crate::ContentOperationalPolicy::default(),
-            #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-            vote_probe_tls: None,
         })
-    }
-
-    /// Installs only the bootstrap's directory TLS policy for an explicit test APK vote probe.
-    #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-    pub(crate) fn with_vote_probe_tls(
-        mut self,
-        tls: Option<sc_protocol::AsyncTlsTcpChannelConfig>,
-    ) -> Self {
-        self.vote_probe_tls = tls;
-        self
     }
 
     /// Applies validated operational bounds supplied by the canonical content builder.
@@ -3622,164 +3607,6 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
     }
 
-    /// Reads the authenticated account's vote for one known item on this session's CM connection.
-    ///
-    /// The default-off `vote-http-probe` build feature replaces only this explicit read with a
-    /// test-APK HTTP probe. It never falls back between transports or rotates the owner's token.
-    pub async fn read_published_file_user_vote(
-        &self,
-        item_id: u64,
-    ) -> sc_workshop::WorkshopResult<crate::WorkshopUserVote> {
-        let _operation = self.begin_operation("read_published_file_user_vote").await;
-        if self.state() != ConnectionState::Authenticated {
-            return Err(crate::workshop_session::workshop_error(
-                published_file_session_error(),
-            ));
-        }
-        if item_id == 0 {
-            return Err(sc_workshop::WorkshopError::new(
-                sc_workshop::WorkshopErrorCode::InvalidInput,
-                "a vote read needs a non-zero item identity",
-                sc_workshop::RetryAdvice::Never,
-            ));
-        }
-        #[cfg(feature = "vote-http-probe")]
-        {
-            // The caller's operation guard stays held over the exchange and HTTP read. Logout,
-            // restore, reconnect, and account changes cannot interleave with this probe.
-            self.read_user_vote_http_probe(item_id).await
-        }
-        #[cfg(not(feature = "vote-http-probe"))]
-        {
-            let request = sc_protocol::ProtoPublishedFileGetUserVoteSummaryRequest {
-                published_file_ids: vec![item_id],
-            };
-            let mut client = self.client.lock().await;
-            let response = client
-                .published_file_get_user_vote_summary(&request)
-                .await
-                .map_err(published_file_call_error)
-                .map_err(crate::workshop_session::workshop_error)?;
-            crate::user_vote::vote_from_summaries(item_id, &response.summaries)
-        }
-    }
-
-    /// Operation-local probe implementation; only the guarded explicit vote read calls it.
-    #[cfg(feature = "vote-http-probe")]
-    async fn read_user_vote_http_probe(
-        &self,
-        item_id: u64,
-    ) -> sc_workshop::WorkshopResult<crate::WorkshopUserVote> {
-        use sc_workshop::{RetryAdvice, WorkshopError, WorkshopErrorCode};
-        let failure = |summary| {
-            WorkshopError::new(
-                WorkshopErrorCode::ProviderContractViolation,
-                summary,
-                RetryAdvice::Never,
-            )
-        };
-        self.note_service_stage("http-vote-probe: stage=tls-config");
-        let tls = self
-            .vote_probe_tls
-            .as_ref()
-            .ok_or_else(|| failure("http-vote-probe: stage=tls-config missing"))?;
-        let item_id = std::num::NonZeroU64::new(item_id)
-            .ok_or_else(|| failure("http-vote-probe: stage=input invalid"))?;
-        let generation = self.content_generation();
-        let identity = self.identity.lock().await.clone();
-        let steamid = identity
-            .as_ref()
-            .and_then(|identity| identity.steam_id)
-            .filter(|steamid| *steamid != 0)
-            .ok_or_else(|| failure("http-vote-probe: stage=identity missing"))?;
-        if self.state() != ConnectionState::Authenticated {
-            return Err(failure("http-vote-probe: stage=session changed"));
-        }
-        self.note_service_stage("http-vote-probe: stage=auth-exchange");
-        let request = {
-            // Borrow the private retained refresh secret only long enough to make the bounded,
-            // zeroizing request-local copy. No getter, host callback, persistence, or rotation.
-            let session = self.session_token.lock().await;
-            let session = session
-                .as_ref()
-                .ok_or_else(|| failure("http-vote-probe: stage=auth-refresh missing"))?;
-            if session.token.expose_secret().is_empty() {
-                return Err(failure("http-vote-probe: stage=auth-refresh missing"));
-            }
-            sc_protocol::GenerateAccessTokenForAppRequest {
-                refresh_token: Some(ProtoSecretString::new(session.token.expose_secret())),
-                steamid: Some(steamid),
-                renewal_type: Some(0),
-            }
-        };
-        let response: sc_protocol::GenerateAccessTokenForAppResponse = {
-            let mut client = self.client.lock().await;
-            client
-                .generate_access_token_for_app(&request)
-                .await
-                .map_err(|error| {
-                    let mut error =
-                        crate::workshop_session::workshop_error(published_file_call_error(error));
-                    error.summary = "http-vote-probe: stage=auth-exchange denied";
-                    error
-                })?
-        };
-        drop(request);
-        self.note_service_stage("http-vote-probe: stage=auth-result success");
-        if self.state() != ConnectionState::Authenticated
-            || self.content_generation() != generation
-            || *self.identity.lock().await != identity
-        {
-            return Err(failure("http-vote-probe: stage=session changed"));
-        }
-        // The no-renewal probe must never adopt refresh material. Reject even a repeated nonempty
-        // refresh response rather than compare secrets or silently accept owner rotation.
-        if response
-            .refresh_token
-            .as_ref()
-            .is_some_and(|token| !token.expose_secret().is_empty())
-        {
-            return Err(failure("http-vote-probe: stage=auth-refresh unexpected"));
-        }
-        let access_token = response
-            .access_token
-            .as_ref()
-            .filter(|token| !token.expose_secret().is_empty())
-            .ok_or_else(|| failure("http-vote-probe: stage=auth-token missing"))?;
-        let access_token = SecretText::new(access_token.expose_secret());
-        drop(response);
-        self.note_service_stage("http-vote-probe: stage=http");
-        let result = crate::user_vote_http::get_user_vote_summary(&access_token, item_id, tls)
-            .await
-            .map_err(|error| {
-                let summary = match error.status() {
-                    Some(401) => "http-vote-probe: stage=status401",
-                    Some(403) => "http-vote-probe: stage=status403",
-                    Some(429) => "http-vote-probe: stage=status429",
-                    Some(_) => "http-vote-probe: stage=status_other",
-                    None => error.stage(),
-                };
-                let service_result = match error {
-                    crate::user_vote_http::UserVoteHttpError::RemoteResult(result) => Some(result),
-                    _ => None,
-                };
-                failure(summary).with_service_result(service_result)
-            });
-        drop(access_token);
-        if self.state() != ConnectionState::Authenticated
-            || self.content_generation() != generation
-            || *self.identity.lock().await != identity
-        {
-            return Err(failure("http-vote-probe: stage=session changed"));
-        }
-        self.note_service_stage(if result.is_ok() {
-            "http-vote-probe: stage=result success"
-        } else {
-            "http-vote-probe: stage=result failed"
-        });
-        result
-    }
-
     /// Reads one or more Workshop items and returns the service's own item model.
     ///
     /// This is the typed read the Workshop seam is built on. The receipt-returning probe below wraps it, so
@@ -3799,11 +3626,10 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         let request = PublishedFileGetDetailsRequest {
             published_file_ids: published_file_ids.to_vec(),
-            // Tags and the caller's own vote state are the two optional parts the seam's model uses. The
+            // Tags and collection children are the optional parts the seam's model uses. The
             // children list is asked for unconditionally because one details response serves both the item
             // and, when it is a collection, its ordered children.
             include_tags: true,
-            include_votes: true,
             include_children: true,
             app_id,
         };
@@ -3908,79 +3734,6 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         if !search_bounds_are_valid(page, num_per_page) {
             return Err(published_file_bounds_error());
-        }
-        #[cfg(feature = "community-web-session-probe")]
-        if user_files_type == PublishedFileUserFilesType::Voted {
-            if page != 1 || num_per_page != 30 || app_id != 431960 {
-                return Err(AccountContentProbeError {
-                    stage: AccountContentProbeStage::PublishedFileDetails,
-                    cause: AccountContentProbeCause::Protocol,
-                    result: None,
-                    product_info_pages_received: None,
-                    product_info_response_pending: None,
-                    product_info_diagnostics: None,
-                });
-            }
-            let tls = self
-                .vote_probe_tls
-                .as_ref()
-                .ok_or_else(|| AccountContentProbeError {
-                    stage: AccountContentProbeStage::PublishedFileDetails,
-                    cause: AccountContentProbeCause::TransportOther,
-                    result: None,
-                    product_info_pages_received: None,
-                    product_info_response_pending: None,
-                    product_info_diagnostics: None,
-                })?;
-            let generation = self.content_generation();
-            let identity = self.identity.lock().await.clone();
-            if identity.as_ref().and_then(|v| v.steam_id) != Some(steam_id) {
-                return Err(published_file_identity_error());
-            }
-            let refresh = {
-                let stored = self.session_token.lock().await;
-                let stored = stored.as_ref().ok_or_else(published_file_session_error)?;
-                SecretText::new(stored.token.expose_secret())
-            };
-            self.note_service_stage("community-session-probe: stage=finalize");
-            let result = crate::community_web_session_probe::read_first_myvotes_page(
-                &refresh, steam_id, tls,
-            )
-            .await;
-            drop(refresh);
-            if self.state() != ConnectionState::Authenticated
-                || self.content_generation() != generation
-                || *self.identity.lock().await != identity
-            {
-                return Err(published_file_session_error());
-            }
-            let page = result.map_err(|error| {
-                self.note_service_stage(error.stage());
-                AccountContentProbeError {
-                    stage: AccountContentProbeStage::PublishedFileDetails,
-                    cause: AccountContentProbeCause::TransportOther,
-                    // HTTP status is not Steam EResult and must not cross that typed field.
-                    result: None,
-                    product_info_pages_received: None,
-                    product_info_response_pending: None,
-                    product_info_diagnostics: None,
-                }
-            })?;
-            self.note_service_stage("community-session-probe: stage=success");
-            return Ok(ProtoPublishedFileGetUserFilesResponse {
-                total: page.total,
-                start_index: 0,
-                published_file_details: page
-                    .ids
-                    .into_iter()
-                    .map(|id| ProtoPublishedFileDetails {
-                        result: 1,
-                        published_file_id: id,
-                        consumer_app_id: Some(431960),
-                        ..ProtoPublishedFileDetails::default()
-                    })
-                    .collect(),
-            });
         }
         let request = PublishedFileGetUserFilesRequest {
             steam_id,
@@ -5481,13 +5234,6 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 Err(error) => Err(session_error_for(error.cause)),
             }
         })
-    }
-
-    fn published_file_user_vote<'a>(
-        &'a self,
-        item_id: u64,
-    ) -> BoxFuture<'a, sc_workshop::WorkshopResult<crate::WorkshopUserVote>> {
-        Box::pin(async move { self.read_published_file_user_vote(item_id).await })
     }
 
     fn published_file_subscription_state<'a>(
@@ -8203,13 +7949,6 @@ mod tests {
                 })
             )
         }
-        assert!(matches!(
-            futures_block_on(provider.read_published_file_user_vote(1)),
-            Err(sc_workshop::WorkshopError {
-                code: sc_workshop::WorkshopErrorCode::InvalidInput,
-                ..
-            })
-        ));
         assert!(refusal(futures_block_on(
             provider.read_published_file_details(Some(431_960), &[1_513_497_429])
         )));

@@ -18,12 +18,6 @@ mod player;
 
 mod published_file;
 mod published_file_state;
-mod published_file_vote;
-
-pub use published_file_vote::{
-    PublishedFileGetUserVoteSummaryRequest, PublishedFileGetUserVoteSummaryResponse,
-    PublishedFileVoteSummary,
-};
 
 mod published_file_relationship;
 
@@ -33,11 +27,6 @@ pub mod generated {
 
 mod authentication;
 pub use authentication::*;
-mod authentication_access_token;
-pub use authentication_access_token::{
-    GenerateAccessTokenForAppRequest, GenerateAccessTokenForAppResponse,
-    MAX_AUTH_ACCESS_TOKEN_BYTES,
-};
 
 pub use community::{
     CommunityComment, CommunityGetCommentThreadRequest, CommunityGetCommentThreadResponse,

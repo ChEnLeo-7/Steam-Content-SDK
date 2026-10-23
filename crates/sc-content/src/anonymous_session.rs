@@ -353,7 +353,6 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             let request = ProtoPublishedFileGetDetailsRequest {
                 published_file_ids: published_file_ids.to_vec(),
                 include_tags: true,
-                include_votes: true,
                 include_children: true,
                 app_id,
             };
@@ -382,9 +381,6 @@ impl<C: AsyncCmChannel + 'static> SessionProvider for AnonymousSessionProvider<C
             {
                 return Err(SessionError::AdapterFailure);
             }
-            // Vote data includes caller-relative state on this service. Anonymous rows keep every public
-            // display payload but omit that account-relative field.
-            request.result_fields.vote_data = false;
             let _operation = self.operation.lock().await;
             let mut client = self.client.lock().await;
             client

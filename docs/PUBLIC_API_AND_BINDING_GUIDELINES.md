@@ -157,45 +157,6 @@ Events are bounded observations, not the sole state authority. Hosts recover coh
 - ABI minor 44 appends Workshop resolution stage `SESSION_GENERATION_LOST = 13` and task failure ordinals `CONTENT_DIRECTORY_UNAVAILABLE = 12` and `MANIFEST_TRANSPORT_UNAVAILABLE = 13`. Existing values are unchanged. These machine-readable families let hosts apply separate bounded Session and CDN recovery budgets without parsing diagnostic text.
 - Unknown future status/event/error values map to an `Unknown` representation rather than a wrong known value.
 
-### 8.1 Current-account Workshop vote read (ABI minor 45)
-
-The additive Preview operation is `ContentEngine::workshop_user_vote(item_id)` in Rust,
-`sc_workshop_user_vote(engine, item_id, out_vote)` in C, and
-`SteamContentEngine.workshopUserVote(itemId): Int` through JNI
-`workshopUserVote(engine, itemId)` in Kotlin. The SDK ordinals are `NONE = 0`, `UP = 1`, and
-`DOWN = 2` (`SC_WORKSHOP_USER_VOTE_*` / `WorkshopUserVote`); these are not Steam wire values.
-Existing symbols, layouts, and ordinals are unchanged.
-
-The authenticated account is implicit in the engine's current session. No account identity or token is
-accepted from the caller. Zero item IDs are invalid; Kotlin/JNI additionally require positive signed
-`Long` IDs, as their peer Workshop operations do. The read blocks at the C/JNI seam while the async core
-operation runs on the SDK runtime. Engine admission/close ordering is the same as peer operations.
-The C output is written only on success. Missing summaries, service refusals, unauthenticated use, and
-transport failures never become a fabricated `NONE`; Kotlin throws instead of returning an error value.
-Absent session support and typed unsupported provider operations return `SC_STATUS_UNSUPPORTED`;
-closed engines return `SC_STATUS_CLOSED`, and remaining core failures use the existing
-`SC_STATUS_INTERNAL` and redacted diagnostic path. Negotiate ABI minor 45 and handle unsupported;
-this session-backed read adds no bit to the separate Workshop-provider capability report.
-
-Parity tracking: C declarations and Kotlin/JNI expose this addition. Node adaptation is deferred to
-Implementation Plan item `1.1`; dedicated C++ RAII and .NET adapters remain tracked under `1.3`.
-Java receives the Kotlin method through the AAR, not an independently verified runtime surface.
-These are explicit Preview gaps, not completion or support claims. Native input/handle/no-session/close
-conformance, Rust ordinal checks, the symbol/interface ledger, and Kotlin ordinal/signature checks cover
-the adapter contract; build, synthetic, live, and device evidence remain separate gates.
-
-### 8.2 Explicit HTTP vote authentication experiment
-
-The default-off Cargo feature `vote-http-probe` is a controlled diagnostic build, not a second runtime source or automatic fallback. Only in that labeled build does the existing explicit known-ID vote operation exchange the current provider's private refresh credential for an operation-local access token and call the fixed first-party HTTPS vote-summary endpoint. The production/default operation remains CM. The feature adds no token getter, account owner, native ABI, list enumeration, or general Web API client. Probe artifacts must use distinct test-only Maven coordinates and must not replace normal artifacts silently.
-
-The operation refuses unexpected refresh-token output instead of adopting rotation, keeps the current account operation/generation fence, and drops access material after the read. TLS uses existing platform trust and explicit bootstrap route; redirects, alternate origins, insecure TLS, credential fallbacks and request replay are forbidden. Probe errors expose only fixed stage names and actual remote result codes; HTTP status is never mislabeled as Steam EResult. Synthetic framing and codec tests do not establish successful service authorization. A real authorization denial stops the experiment rather than triggering another credential strategy.
-
-### 8.3 Explicit Community web-session experiment
-
-The mutually exclusive, default-off `community-web-session-probe` feature tests Valve's public `jwt/finalizelogin` and server-directed transfer flow using the current account owner's retained PollAuthSessionStatus refresh credential. It adds no credential getter, account owner, native ABI, cookie API, automatic fallback, or supported production data source. It accepts only fixed first-party HTTPS origins, exact transfer paths, matching account identity, operation-local server-issued Community cookies, and the fixed English first page of the Wallpaper Engine `myvotes` list. Missing identity, cards, or an exact total is failure rather than an empty list or zero count. All credential-bearing request, response, JSON, cookie, and receive buffers are overwritten on drop.
-
-Only a distinctly versioned diagnostic artifact may enable this feature. Synthetic compilation/parser evidence is not live interoperability evidence. The authorized Android run reached the official login origin but did not complete while the same device's CM owner repeatedly lost and restored its authenticated generation; therefore the experiment remains inconclusive and must not replace the visible Help authorization reader or the production CM paths.
-
 ## 9. Secrets and authorization
 
 ### 9.1 High-level bindings

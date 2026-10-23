@@ -708,13 +708,12 @@ typedef struct sc_workshop_search_page {
   uint32_t reserved2;
 } sc_workshop_search_page;
 
-/* The personal-content collection a personal-items request asks for, append-only: the signed-in account's
-   published items, its subscriptions, its favourites, or the files it voted on. */
+/* The personal-content collection a personal-items request asks for: the signed-in account's
+   published items, subscriptions, or favourites. */
 enum {
   SC_WORKSHOP_PERSONAL_PUBLISHED = 1,
   SC_WORKSHOP_PERSONAL_SUBSCRIBED = 2,
   SC_WORKSHOP_PERSONAL_FAVORITED = 3,
-  SC_WORKSHOP_PERSONAL_VOTED = 4,
 };
 
 /* Versioned request for one author's published items. `author_id` is the account whose profile screen is
@@ -964,17 +963,6 @@ SC_API sc_status sc_workshop_set_favorited(sc_engine_handle engine,
                                            const sc_workshop_interaction_request* request,
                                            sc_workshop_interaction_state* out);
 
-/* SDK vote states; these are not Steam wire ordinals. */
-enum {
-  SC_WORKSHOP_USER_VOTE_NONE = 0,
-  SC_WORKSHOP_USER_VOTE_UP = 1,
-  SC_WORKSHOP_USER_VOTE_DOWN = 2,
-};
-/* Reads one item's vote for the implicit current authenticated engine account. item_id must be non-zero.
-   Writes out_vote only on SC_STATUS_OK; errors (including a missing summary) never fabricate NONE.
-   A missing session/provider operation reports SC_STATUS_UNSUPPORTED. No new capability bit is implied;
-   negotiate ABI minor 45 and handle typed unsupported from the configured session. */
-SC_API sc_status sc_workshop_user_vote(sc_engine_handle engine, uint64_t item_id, uint32_t* out_vote);
 
 /* The player family (ADR 0032): the two readings the Workshop family cannot answer. Both ride the same
    authenticated unified-message path the Workshop reads use, and both are reported through the engine's

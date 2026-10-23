@@ -25,10 +25,10 @@ pub use workshop::{
     sc_workshop_page_size, sc_workshop_page_state, sc_workshop_page_text_copy,
     sc_workshop_personal_items, sc_workshop_result_release, sc_workshop_search,
     sc_workshop_set_favorited, sc_workshop_set_subscribed, sc_workshop_text_copy,
-    sc_workshop_user_vote, workshop_authorization, workshop_capability, workshop_comment_field, workshop_comment_sort,
+    workshop_authorization, workshop_capability, workshop_comment_field, workshop_comment_sort,
     workshop_content_type, workshop_details_status, workshop_field, workshop_item_field,
     workshop_personal_list, workshop_sort, workshop_source, workshop_text_field,
-    workshop_trend_window, workshop_user_vote, workshop_visibility, ScWorkshopAuthorRequest,
+    workshop_trend_window, workshop_visibility, ScWorkshopAuthorRequest,
     ScWorkshopCapabilityReport, ScWorkshopCommentsRequest, ScWorkshopDetailsResult,
     ScWorkshopField, ScWorkshopFieldValue, ScWorkshopInteractionRequest,
     ScWorkshopInteractionState, ScWorkshopPersonalRequest, ScWorkshopSearchPage,
@@ -59,7 +59,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const ABI_MAJOR: u16 = 0;
-// 20 appends the VOTED personal list ordinal, 21 lets a page row answer `FILE_SIZE` (the same ordinal a
+// 21 lets a page row answer `FILE_SIZE` (the same ordinal a
 // details read already answered), 22 adds an App-scoped details entry point plus the App field the
 // personal request's spare word now carries, 23 lets the resolve request name the App its own details
 // read is scoped to, 24 lets the download request name how many chunks one run keeps in flight, and 25 lets a
@@ -86,7 +86,7 @@ const ABI_MAJOR: u16 = 0;
 // 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes.
 // 43 adds explicit retained-task opt-in; legacy engine-owned task retirement remains the default (ADR 0044).
 // 44 appends the Workshop resolution stage that distinguishes an in-flight session-generation loss.
-// 45 adds the current account's single-item Workshop vote read; existing layouts and ordinals are unchanged.
+// ABI minor values remain monotonic when a preview surface is removed.
 const ABI_MINOR: u16 = 45;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;

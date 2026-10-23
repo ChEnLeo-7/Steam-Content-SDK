@@ -235,7 +235,7 @@ Evidence: `review` + `synthetic` + `live` + `build`.
 
 ### 2.3 Complete Depot selection and the exact Workshop matrix
 
-Implement the finite contracts in `PRODUCT_REQUIREMENTS.md` Sections 6.2, 6.3, and 9. Depot content selection covers public/named-beta branches, branch-password secret input, and OS/architecture/language/file filters. Workshop covers the enumerated text/App/tag/excluded-tag/tag-group/content-type/visibility/trend/language/date/ranking/page vocabulary plus details, search, author items, the four personal lists, comments read/post, subscribe, favorite, collection children, fields/statistics, and content resolution. Extend beyond that matrix only after an owner-approved requirements update and reviewed schema/service evidence.
+Implement the finite contracts in `PRODUCT_REQUIREMENTS.md` Sections 6.2, 6.3, and 9. Depot content selection covers public/named-beta branches, branch-password secret input, and OS/architecture/language/file filters. Workshop covers the enumerated text/App/tag/excluded-tag/tag-group/content-type/visibility/trend/language/date/ranking/page vocabulary plus details, search, author items, the supported personal lists, comments read/post, subscribe, favorite, collection children, fields/statistics, and content resolution. Extend beyond that matrix only after an owner-approved requirements update and reviewed schema/service evidence.
 
 Exit gate:
 

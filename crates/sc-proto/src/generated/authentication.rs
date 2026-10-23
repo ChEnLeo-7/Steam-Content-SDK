@@ -3609,28 +3609,6 @@ pub mod cpublished_file_can_subscribe_response {
     }];
 }
 
-/// Fields generated from `CPublishedFile_Vote_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
-pub mod cpublished_file_vote_request {
-    use super::FieldDescriptor;
-
-    pub const PUBLISHEDFILEID: u32 = 1;
-    pub const VOTE_UP: u32 = 2;
-
-    pub const FIELDS: [FieldDescriptor; 2] = [
-        FieldDescriptor {
-            name: "publishedfileid",
-            number: 1,
-            proto_type: "uint64",
-            label: "optional",
-        },
-        FieldDescriptor {
-            name: "vote_up",
-            number: 2,
-            proto_type: "bool",
-            label: "optional",
-        },
-    ];
-}
 
 /// Fields generated from `CPublishedFile_GetUserFiles_Request` in `steam/steammessages_publishedfile.steamclient.proto`.
 pub mod cpublished_file_get_user_files_request {

@@ -159,8 +159,6 @@ pub struct PublishedFileGetDetailsRequest {
     pub published_file_ids: Vec<u64>,
     /// Whether the service should include tag lists.
     pub include_tags: bool,
-    /// Whether the service should include the caller's vote state.
-    pub include_votes: bool,
     /// Whether the service should include each item's child list.
     pub include_children: bool,
     /// The App the items belong to, when the caller knows it.
@@ -187,9 +185,6 @@ impl ProtoMessage for PublishedFileGetDetailsRequest {
         if self.include_tags {
             push_bool(&mut output, get_details_request::INCLUDETAGS, true, limits)?;
         }
-        if self.include_votes {
-            push_bool(&mut output, get_details_request::INCLUDEVOTES, true, limits)?;
-        }
         if self.include_children {
             push_bool(
                 &mut output,
@@ -213,7 +208,6 @@ impl ProtoMessage for PublishedFileGetDetailsRequest {
                     request.published_file_ids.push(read_fixed64(field)?);
                 }
                 get_details_request::INCLUDETAGS => request.include_tags = read_bool(field)?,
-                get_details_request::INCLUDEVOTES => request.include_votes = read_bool(field)?,
                 get_details_request::INCLUDECHILDREN => {
                     request.include_children = read_bool(field)?
                 }
@@ -928,13 +922,7 @@ impl ProtoMessage for PublishedFileSubscribeRequest {
 /// The `type` selector a `PublishedFile.GetUserFiles#1` read sends.
 ///
 /// The locked schema names the field (`type`, number 6) but not its accepted string vocabulary. These values
-/// are the ones the approved development route records for the account-collection lists
-/// (`docs/schema-review-request-workshop.md`, Path A: `myfiles` / `myfavorites` / `mysubscriptions`, and the
-/// `myvotes` selector the same document's decision record names for the account collection lists), and they
-/// are what the Android product's own `GetUserFiles` calls send (`docs/android-workshop-adapter-spec.md` §2).
-/// The vocabulary is therefore the reviewed one rather than a guess: `myvotes` is listed with the other three
-/// in the request's own section and again in "Decision recorded", so carrying it adds no schema path, no lock
-/// entry, and no string this repository has not already put in front of the owner.
+/// are the ones the approved development route records for the supported account-collection lists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublishedFileUserFilesType {
     /// The account's own published files.
@@ -943,8 +931,6 @@ pub enum PublishedFileUserFilesType {
     Favorited,
     /// The account's subscriptions.
     Subscribed,
-    /// The files the account has voted on.
-    Voted,
 }
 
 impl PublishedFileUserFilesType {
@@ -954,7 +940,6 @@ impl PublishedFileUserFilesType {
             Self::Published => "myfiles",
             Self::Favorited => "myfavorites",
             Self::Subscribed => "mysubscriptions",
-            Self::Voted => "myvotes",
         }
     }
 }
@@ -963,9 +948,8 @@ impl PublishedFileUserFilesType {
 ///
 /// `sortmethod` is a string whose accepted vocabulary is not in the locked schema, so this codec omits it and
 /// the service applies its own documented default (`lastupdated`), which is the ordering the Android path
-/// sent. `type` (field 6) is carried because the selectors this SDK sends - the account's own files, its
-/// favourites, its subscriptions, and the files it voted on - are named by the approved development route
-/// rather than guessed;
+/// sent. `type` (field 6) is carried because the supported selectors this SDK sends are named by the approved
+/// development route rather than guessed;
 /// see [`PublishedFileUserFilesType`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileGetUserFilesRequest {
@@ -1258,7 +1242,6 @@ mod tests {
         let request = PublishedFileGetDetailsRequest {
             published_file_ids: vec![1_513_497_429],
             include_tags: true,
-            include_votes: false,
             include_children: false,
             app_id: Some(431_960),
         };
@@ -1617,11 +1600,6 @@ mod tests {
             PublishedFileUserFilesType::Subscribed.as_str(),
             "mysubscriptions"
         );
-        assert_eq!(
-            PublishedFileUserFilesType::Voted.as_str(),
-            "myvotes",
-            "the account's voted files, the selector the old Android path sent for its Voted list"
-        );
         assert_eq!(encoded[0], 0x09);
         let selector_key = encoded
             .windows(2)
@@ -1663,11 +1641,8 @@ mod tests {
     }
 
     #[test]
-    fn the_three_personal_selectors_differ_in_nothing_but_the_selector() {
-        // The device answered `mysubscriptions` and `myfavorites` with a page and refused `myvotes` with
-        // EResult 8 (InvalidParam), and the three reads were otherwise identical. This pins that claim at the
-        // bytes: with every other field equal, the encoded bodies differ only inside field 6's value, so the
-        // refused parameter is the selector string and not the account, the App, the window, or the flags.
+    fn personal_selectors_differ_in_nothing_but_the_selector() {
+        // With every other field equal, the encoded bodies differ only inside field 6's value.
         let request = PublishedFileGetUserFilesRequest {
             steam_id: 76_561_197_999_999_999,
             app_id: 431_960,
@@ -1685,7 +1660,6 @@ mod tests {
         };
         let favorites = encode(PublishedFileUserFilesType::Favorited.as_str());
         let subscriptions = encode(PublishedFileUserFilesType::Subscribed.as_str());
-        let voted = encode(PublishedFileUserFilesType::Voted.as_str());
 
         // Field 6 key and length, then the selector itself, which is all the three bodies may differ in.
         let body_without_selector = |body: &Vec<u8>| {
@@ -1698,11 +1672,6 @@ mod tests {
             body_without_selector(&favorites),
             body_without_selector(&subscriptions)
         );
-        assert_eq!(
-            body_without_selector(&favorites),
-            body_without_selector(&voted)
-        );
-        assert_eq!(PublishedFileUserFilesType::Voted.as_str(), "myvotes");
     }
 
     #[test]

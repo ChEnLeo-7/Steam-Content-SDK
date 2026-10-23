@@ -129,20 +129,6 @@ int main(void) {
                  extended_results[1].tail == UINT64_C(0x8877665544332211),
              143))
     return 143;
-  /* Vote reads never overwrite the caller's sentinel on failure, including absent session support. */
-  uint32_t user_vote = UINT32_C(0xfeedbeef);
-  if (sc_workshop_user_vote(frame_engine, 7, NULL) != SC_STATUS_INVALID_ARGUMENT) return 144;
-  if (sc_workshop_user_vote(frame_engine, 0, &user_vote) != SC_STATUS_INVALID_ARGUMENT) return 145;
-  if (sc_workshop_user_vote(UINT64_MAX, 7, &user_vote) != SC_STATUS_INVALID_HANDLE) return 146;
-  if (sc_workshop_user_vote(frame_engine, UINT64_MAX, &user_vote) != SC_STATUS_UNSUPPORTED) return 147;
-  if (user_vote != UINT32_C(0xfeedbeef)) return 148;
-  if (sc_engine_close(frame_engine) != SC_STATUS_OK) return 149;
-  if (sc_workshop_user_vote(frame_engine, 7, &user_vote) != SC_STATUS_CLOSED) return 150;
-  if (user_vote != UINT32_C(0xfeedbeef)) return 151;
-  if (sc_engine_release(frame_engine) != SC_STATUS_OK) return 38;
-  if (sc_workshop_user_vote(frame_engine, 7, &user_vote) != SC_STATUS_INVALID_HANDLE) return 152;
-  if (user_vote != UINT32_C(0xfeedbeef)) return 153;
-
   /* Session family: an engine without a session provider must say so instead of pretending. */
   sc_engine_handle session_engine = 0;
   if (sc_engine_create(NULL, &session_engine) != SC_STATUS_OK) return 39;

@@ -3,7 +3,7 @@
   "abi": {
     "major": 0,
     "minor": 45,
-    "publicSymbolCount": 95
+    "publicSymbolCount": 94
   },
   "ordinalModules": {
     "capability": "SC_CAPABILITY_",
@@ -41,8 +41,7 @@
     "workshop_source": "SC_WORKSHOP_SOURCE_",
     "workshop_text_field": "SC_WORKSHOP_TEXT_",
     "workshop_trend_window": "SC_WORKSHOP_TREND_",
-    "workshop_visibility": "SC_WORKSHOP_VISIBILITY_",
-    "workshop_user_vote": "SC_WORKSHOP_USER_VOTE_"
+    "workshop_visibility": "SC_WORKSHOP_VISIBILITY_"
   },
   "handles": {
     "sc_engine_handle": {
@@ -169,8 +168,7 @@
         "sc_workshop_result_tag_text_copy",
         "sc_workshop_search",
         "sc_workshop_set_favorited",
-        "sc_workshop_set_subscribed",
-        "sc_workshop_user_vote"
+        "sc_workshop_set_subscribed"
       ],
       "kotlinJni": "complete",
       "node": "partial",

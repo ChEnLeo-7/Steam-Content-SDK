@@ -154,9 +154,6 @@ pub struct PreparedSession {
     connect_policy: DiscoveryConnectPolicy,
     protocol_version: u32,
     heartbeat: Option<AsyncHeartbeatPolicy>,
-    /// Test-only vote probe uses the exact directory trust, proxy, and timeout policy.
-    #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-    vote_probe_tls: Option<AsyncTlsTcpChannelConfig>,
 }
 
 impl SessionBootstrap {
@@ -222,8 +219,6 @@ impl SessionBootstrap {
             CmDiscovery::new(entries, self.connect_attempts)
                 .map_err(|_| SessionBootstrapFailure::InvalidCandidate)?
         };
-        #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-        let vote_probe_tls = Some(tls.clone());
         let channel: Box<dyn AsyncCmChannel> = match self.transport {
             SessionTransport::Steam3 => Box::new(
                 AsyncSteam3TcpChannel::new(Steam3ChannelConfig::public(tcp))
@@ -250,8 +245,6 @@ impl SessionBootstrap {
             },
             protocol_version: self.protocol_version,
             heartbeat: self.heartbeat,
-            #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-            vote_probe_tls,
         })
     }
 }
@@ -309,8 +302,6 @@ impl ContentEngineOptions {
             prepared.connect_policy,
             config,
             operational_policy,
-            #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
-            prepared.vote_probe_tls,
         )
     }
 }

@@ -257,7 +257,7 @@ Unsupported filters or sorts must be refused, not silently dropped. Current sour
 
 The current high-level product needs are split across:
 
-- Workshop personal lists (published/subscribed/favorited/voted shapes);
+- Workshop personal lists (published/subscribed/favorited shapes);
 - player persona/profile reads;
 - per-App owned-game playtime;
 - lower-level license/package/product-information reads used by authorization and diagnostics.

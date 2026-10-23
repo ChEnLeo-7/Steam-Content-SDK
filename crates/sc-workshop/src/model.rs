@@ -454,8 +454,6 @@ pub enum PersonalList {
     Published,
     Subscribed,
     Favorited,
-    /// The files the account voted on (`myvotes` on the wire).
-    Voted,
 }
 
 /// Query for account-scoped Workshop content.

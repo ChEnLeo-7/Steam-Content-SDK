@@ -137,25 +137,9 @@ class ApiValidationTest {
         assertEquals(0, WorkshopTrendWindow.DEFAULT)
         assertEquals(3, WorkshopPersonalList.FAVORITED)
         // Appended so the three earlier ordinals keep their meaning (ADR 0024).
-        assertEquals(4, WorkshopPersonalList.VOTED)
         assertEquals(2, WorkshopCommentSort.NEWEST_FIRST)
         assertEquals(9, WorkshopContentType.GAME_MANAGED_ITEM)
         assertEquals(4, WorkshopVisibility.PRIVATE)
-    }
-
-    @Test
-    fun workshopUserVoteConstantsAndSignaturesMatchTheCAbi() {
-        assertEquals(0, WorkshopUserVote.NONE)
-        assertEquals(1, WorkshopUserVote.UP)
-        assertEquals(2, WorkshopUserVote.DOWN)
-        val engineMethod = SteamContentEngine::class.java.getDeclaredMethod(
-            "workshopUserVote", Long::class.javaPrimitiveType,
-        )
-        assertEquals(Int::class.javaPrimitiveType, engineMethod.returnType)
-        val nativeMethod = NativeBindings::class.java.getDeclaredMethod(
-            "workshopUserVote", Long::class.javaPrimitiveType, Long::class.javaPrimitiveType,
-        )
-        assertEquals(Int::class.javaPrimitiveType, nativeMethod.returnType)
     }
 
     @Test

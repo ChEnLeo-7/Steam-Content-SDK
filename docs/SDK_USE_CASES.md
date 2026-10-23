@@ -196,13 +196,13 @@ Controls are requests. A successful pause/resume/cancel call means **accepted**,
 2. Read detail fields and availability/source metadata. Each requested position has its own success/failure result, so one failure never erases successful siblings.
 3. For a collection, read ordered child IDs from the same detail result.
 4. Read tags individually and views/statistics without delimiter encoding.
-5. Request author items or an authenticated personal list (`published` where required, subscribed, favorited, voted).
+5. Request author items or an authenticated personal list (`published` where required, subscribed, favorited).
 6. Request comments with explicit ordering and paging.
 7. Optionally resolve persona/avatar-hash facts for displayed authors.
 
 **Failures:** One bad ID in a multi-ID request is represented per-item where the interface permits. A failed personal-list request MUST NOT become a successful empty list. Missing persona, comment, or preview data remains missing/unknown.
 
-**Current:** These families and ABI surfaces largely exist. The recorded voted-list product path has shown a typed invalid-input failure; that is a failure, not evidence of an empty list.
+**Current:** These families and ABI surfaces largely exist. The personal-list families preserve typed failure rather than fabricating an empty list.
 
 **Target:** Every operation has conformance plus live/device evidence and identical failure-versus-empty semantics.
 

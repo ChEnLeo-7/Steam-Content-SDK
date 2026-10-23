@@ -131,7 +131,7 @@ The v1 Workshop query contract is finite and consists of:
 - ordering `Relevance`, `MostRecent`, `LastUpdated`, `MostSubscribed`, `MostFavorited`, `MostPopular`, `TotalVotes`, `FriendsFavorited`, or `FriendsCreated`;
 - bounded paging.
 
-The operation matrix is: single and true multi-ID details; search/browse; author items; personal `Published`, `Subscribed`, `Favorited`, and `Voted` lists; comments read; comment post; subscribe/unsubscribe; favorite/unfavorite; collection children; fields/tags/statistics; and item-to-content resolution. A provider MUST execute the requested semantic or return typed `Unsupported`/degradation information; it MUST NOT silently substitute another filter, sort, source, or operation. Client-side product filtering MAY refine a returned page but MUST NOT be represented as server-side filtering or used to fabricate totals.
+The operation matrix is: single and true multi-ID details; search/browse; author items; personal `Published`, `Subscribed`, and `Favorited` lists; comments read; comment post; subscribe/unsubscribe; favorite/unfavorite; collection children; fields/tags/statistics; and item-to-content resolution. A provider MUST execute the requested semantic or return typed `Unsupported`/degradation information; it MUST NOT silently substitute another filter, sort, source, or operation. Client-side product filtering MAY refine a returned page but MUST NOT be represented as server-side filtering or used to fabricate totals.
 
 ## 7. Platform and package matrix
 
@@ -186,7 +186,7 @@ The v1.0 Workshop family MUST implement the complete operation and query matrix 
 - browse/search with every paging, filter, and ranking value enumerated in Section 6.3;
 - collection details and ordered child IDs;
 - author items;
-- personal lists: published where product-required, subscribed, favorited, and voted;
+- personal lists: published where product-required, subscribed, and favorited;
 - comment paging and ordering;
 - comment posting;
 - subscribe/unsubscribe;
