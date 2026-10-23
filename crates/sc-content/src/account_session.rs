@@ -367,7 +367,7 @@ pub struct AccountSessionProvider<C: AsyncCmChannel, P: ?Sized> {
     manifest_cache: Option<sc_storage::ContentCache>,
     operational_policy: crate::ContentOperationalPolicy,
     /// Compile-time test APK probe only; no separate host configuration or token seam.
-    #[cfg(feature = "vote-http-probe")]
+    #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
     vote_probe_tls: Option<sc_protocol::AsyncTlsTcpChannelConfig>,
 }
 
@@ -707,13 +707,13 @@ impl<C: AsyncCmChannel, P: AccountPasswordProvider + ?Sized> AccountSessionProvi
             startup_cache: std::sync::Mutex::new(StartupCache::default()),
             manifest_cache: None,
             operational_policy: crate::ContentOperationalPolicy::default(),
-            #[cfg(feature = "vote-http-probe")]
+            #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
             vote_probe_tls: None,
         })
     }
 
     /// Installs only the bootstrap's directory TLS policy for an explicit test APK vote probe.
-    #[cfg(feature = "vote-http-probe")]
+    #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
     pub(crate) fn with_vote_probe_tls(
         mut self,
         tls: Option<sc_protocol::AsyncTlsTcpChannelConfig>,
@@ -3908,6 +3908,79 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         }
         if !search_bounds_are_valid(page, num_per_page) {
             return Err(published_file_bounds_error());
+        }
+        #[cfg(feature = "community-web-session-probe")]
+        if user_files_type == PublishedFileUserFilesType::Voted {
+            if page != 1 || num_per_page != 30 || app_id != 431960 {
+                return Err(AccountContentProbeError {
+                    stage: AccountContentProbeStage::PublishedFileDetails,
+                    cause: AccountContentProbeCause::Protocol,
+                    result: None,
+                    product_info_pages_received: None,
+                    product_info_response_pending: None,
+                    product_info_diagnostics: None,
+                });
+            }
+            let tls = self
+                .vote_probe_tls
+                .as_ref()
+                .ok_or_else(|| AccountContentProbeError {
+                    stage: AccountContentProbeStage::PublishedFileDetails,
+                    cause: AccountContentProbeCause::TransportOther,
+                    result: None,
+                    product_info_pages_received: None,
+                    product_info_response_pending: None,
+                    product_info_diagnostics: None,
+                })?;
+            let generation = self.content_generation();
+            let identity = self.identity.lock().await.clone();
+            if identity.as_ref().and_then(|v| v.steam_id) != Some(steam_id) {
+                return Err(published_file_identity_error());
+            }
+            let refresh = {
+                let stored = self.session_token.lock().await;
+                let stored = stored.as_ref().ok_or_else(published_file_session_error)?;
+                SecretText::new(stored.token.expose_secret())
+            };
+            self.note_service_stage("community-session-probe: stage=finalize");
+            let result = crate::community_web_session_probe::read_first_myvotes_page(
+                &refresh, steam_id, tls,
+            )
+            .await;
+            drop(refresh);
+            if self.state() != ConnectionState::Authenticated
+                || self.content_generation() != generation
+                || *self.identity.lock().await != identity
+            {
+                return Err(published_file_session_error());
+            }
+            let page = result.map_err(|error| {
+                self.note_service_stage(error.stage());
+                AccountContentProbeError {
+                    stage: AccountContentProbeStage::PublishedFileDetails,
+                    cause: AccountContentProbeCause::TransportOther,
+                    // HTTP status is not Steam EResult and must not cross that typed field.
+                    result: None,
+                    product_info_pages_received: None,
+                    product_info_response_pending: None,
+                    product_info_diagnostics: None,
+                }
+            })?;
+            self.note_service_stage("community-session-probe: stage=success");
+            return Ok(ProtoPublishedFileGetUserFilesResponse {
+                total: page.total,
+                start_index: 0,
+                published_file_details: page
+                    .ids
+                    .into_iter()
+                    .map(|id| ProtoPublishedFileDetails {
+                        result: 1,
+                        published_file_id: id,
+                        consumer_app_id: Some(431960),
+                        ..ProtoPublishedFileDetails::default()
+                    })
+                    .collect(),
+            });
         }
         let request = PublishedFileGetUserFilesRequest {
             steam_id,

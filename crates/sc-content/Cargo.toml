@@ -12,9 +12,13 @@ repository.workspace = true
 default = []
 # Test APK diagnostic only: replaces the explicit user-vote read, never a runtime fallback.
 vote-http-probe = []
+# Default-off diagnostic: official finalizelogin transfers followed by one Community myvotes page.
+community-web-session-probe = []
 
 [dependencies]
 base64.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
 rustls.workspace = true
 sc-cdn.workspace = true
 sc-depot.workspace = true

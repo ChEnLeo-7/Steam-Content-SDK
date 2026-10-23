@@ -44,9 +44,15 @@ pub use sc_types::{
     AppId, DepotId, ErrorCode, ManifestId, SdkError, TaskEvent, TaskId, TaskProgress, TaskState,
     WorkshopId,
 };
+#[cfg(feature = "community-web-session-probe")]
+mod community_web_session_probe;
 mod user_vote;
 #[cfg(feature = "vote-http-probe")]
 mod user_vote_http;
+#[cfg(all(feature = "vote-http-probe", feature = "community-web-session-probe"))]
+compile_error!(
+    "vote-http-probe and community-web-session-probe are mutually exclusive diagnostics"
+);
 pub use user_vote::WorkshopUserVote;
 
 pub use sc_workshop::{
@@ -580,7 +586,7 @@ impl ContentEngineOptions {
             connect_policy,
             session_config,
             ContentOperationalPolicy::default(),
-            #[cfg(feature = "vote-http-probe")]
+            #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
             None,
         )
     }
@@ -594,9 +600,8 @@ impl ContentEngineOptions {
         connect_policy: sc_protocol::DiscoveryConnectPolicy,
         session_config: AccountSessionConfig,
         operational_policy: ContentOperationalPolicy,
-        #[cfg(feature = "vote-http-probe")] vote_probe_tls: Option<
-            sc_protocol::AsyncTlsTcpChannelConfig,
-        >,
+        #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
+        vote_probe_tls: Option<sc_protocol::AsyncTlsTcpChannelConfig>,
     ) -> Result<Self, ContentError> {
         let password_provider = self.account_password_provider.clone().ok_or_else(|| {
             ContentError::Sdk(SdkError::new(
@@ -624,7 +629,7 @@ impl ContentEngineOptions {
             ContentError::Sdk(SdkError::new(ErrorCode::InvalidInput, error.to_string()))
         })?;
         let provider = provider.with_operational_policy(operational_policy.clone());
-        #[cfg(feature = "vote-http-probe")]
+        #[cfg(any(feature = "vote-http-probe", feature = "community-web-session-probe"))]
         let provider = provider.with_vote_probe_tls(vote_probe_tls);
         let provider = match self.cdn_proxy.clone() {
             Some((host, port, authorization)) => {

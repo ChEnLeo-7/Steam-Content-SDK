@@ -190,6 +190,12 @@ The default-off Cargo feature `vote-http-probe` is a controlled diagnostic build
 
 The operation refuses unexpected refresh-token output instead of adopting rotation, keeps the current account operation/generation fence, and drops access material after the read. TLS uses existing platform trust and explicit bootstrap route; redirects, alternate origins, insecure TLS, credential fallbacks and request replay are forbidden. Probe errors expose only fixed stage names and actual remote result codes; HTTP status is never mislabeled as Steam EResult. Synthetic framing and codec tests do not establish successful service authorization. A real authorization denial stops the experiment rather than triggering another credential strategy.
 
+### 8.3 Explicit Community web-session experiment
+
+The mutually exclusive, default-off `community-web-session-probe` feature tests Valve's public `jwt/finalizelogin` and server-directed transfer flow using the current account owner's retained PollAuthSessionStatus refresh credential. It adds no credential getter, account owner, native ABI, cookie API, automatic fallback, or supported production data source. It accepts only fixed first-party HTTPS origins, exact transfer paths, matching account identity, operation-local server-issued Community cookies, and the fixed English first page of the Wallpaper Engine `myvotes` list. Missing identity, cards, or an exact total is failure rather than an empty list or zero count. All credential-bearing request, response, JSON, cookie, and receive buffers are overwritten on drop.
+
+Only a distinctly versioned diagnostic artifact may enable this feature. Synthetic compilation/parser evidence is not live interoperability evidence. The authorized Android run reached the official login origin but did not complete while the same device's CM owner repeatedly lost and restored its authenticated generation; therefore the experiment remains inconclusive and must not replace the visible Help authorization reader or the production CM paths.
+
 ## 9. Secrets and authorization
 
 ### 9.1 High-level bindings

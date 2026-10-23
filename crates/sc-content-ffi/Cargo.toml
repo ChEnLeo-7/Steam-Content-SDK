@@ -16,6 +16,7 @@ path = "src/lib.rs"
 default = []
 # Explicit staging opt-in only; production builds keep the CM vote path.
 vote-http-probe = ["sc-content/vote-http-probe"]
+community-web-session-probe = ["sc-content/community-web-session-probe"]
 
 [dependencies]
 sc-content.workspace = true
