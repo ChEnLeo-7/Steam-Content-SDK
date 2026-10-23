@@ -3057,6 +3057,7 @@ mod tests {
             "/depot/11/chunk/ab".to_owned(),
             None,
         );
+        request.request_authority = "localhost".to_owned();
         request.must_be_public = true;
 
         assert_eq!(
