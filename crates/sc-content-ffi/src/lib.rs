@@ -378,31 +378,6 @@ fn read_text(
     }
 }
 
-/// Parses one `host:port` endpoint. A bracketed IPv6 literal is accepted.
-fn parse_host_port(text: &str, label: &str) -> Result<(String, u16), ScStatus> {
-    let Some((host, port)) = text.trim().rsplit_once(':') else {
-        set_error(format!("{label} must be written as host:port"));
-        return Err(ScStatus::InvalidArgument);
-    };
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        set_error(format!("{label} has an empty host"));
-        return Err(ScStatus::InvalidArgument);
-    }
-    let port: u16 = match port.trim().parse() {
-        Ok(value) => value,
-        Err(_) => {
-            set_error(format!("{label} port is not a number"));
-            return Err(ScStatus::InvalidArgument);
-        }
-    };
-    if port == 0 {
-        set_error(format!("{label} port must not be zero"));
-        return Err(ScStatus::InvalidArgument);
-    }
-    Ok((host.to_owned(), port))
-}
-
 /// Parses a newline-separated `host:port` candidate list. Blank lines and `#` comments are skipped.
 fn parse_cm_candidates(pointer: *const u8, length: usize) -> Result<Vec<(String, u16)>, ScStatus> {
     if length > MAX_CM_CANDIDATE_TOTAL_BYTES {
