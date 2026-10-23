@@ -81,11 +81,11 @@ pub use sc_proto::{
     PublishedFileSubscriptionListRequest as ProtoPublishedFileSubscriptionListRequest,
     PublishedFileSubscriptionListResponse as ProtoPublishedFileSubscriptionListResponse,
     PublishedFileTag as ProtoPublishedFileTag, PublishedFileTagGroup as ProtoPublishedFileTagGroup,
-    PublishedFileUserFilesType as ProtoPublishedFileUserFilesType, SecretString as ProtoSecretString,
-    SecretU64 as ProtoSecretU64, SessionPersistence, TypedMessage,
-    UpdateAuthSessionWithSteamGuardCodeRequest, UpdateAuthSessionWithSteamGuardCodeResponse,
-    COMMENT_THREAD_FEATURE2_PUBLISHED_FILE, COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC,
-    FAVORITES_LIST_TYPE, FAVORITE_RELATIONSHIP,
+    PublishedFileUserFilesType as ProtoPublishedFileUserFilesType,
+    SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
+    TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,
+    UpdateAuthSessionWithSteamGuardCodeResponse, COMMENT_THREAD_FEATURE2_PUBLISHED_FILE,
+    COMMENT_THREAD_TYPE_PUBLISHED_FILE_PUBLIC, FAVORITES_LIST_TYPE, FAVORITE_RELATIONSHIP,
     QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_FAVORITED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
     QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
@@ -336,7 +336,7 @@ pub use http_upgrade::{
     build_upgrade_request, compute_websocket_accept, parse_upgrade_response, HttpUpgradeError,
     HttpUpgradeLimits, UpgradeRequest,
 };
-pub use proxy::{ProxyEndpoint, ProxyEndpointError, ProxyTunnelError};
+pub use proxy::{ProxyEndpoint, ProxyEndpointError, ProxyScheme, ProxyTunnelError};
 pub use replay::{ReplayDriver, ReplayDriverError, ReplayRequest};
 pub use router::{
     MessageRouter, PendingRoute, RouteError, RouteOutcome, RouterLimits, UnsolicitedMessage,

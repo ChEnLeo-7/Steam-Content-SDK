@@ -6,9 +6,11 @@ use super::{AsyncTcpChannelError, CmEndpoint, CmTransport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
@@ -98,10 +100,61 @@ impl AsyncTlsTcpChannelConfig {
     }
 }
 
+enum ProxyIo {
+    Tcp(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl AsyncRead for ProxyIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(context, buffer),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_read(context, buffer),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(context, buffer),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_write(context, buffer),
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(context),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_shutdown(context),
+        }
+    }
+}
+
 /// Tokio-owned TLS-over-TCP CM channel.
 pub struct AsyncTlsTcpChannel {
     config: AsyncTlsTcpChannelConfig,
-    stream: Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    stream: Option<tokio_rustls::client::TlsStream<ProxyIo>>,
     bytes_sent: u64,
     bytes_received: u64,
 }
@@ -171,11 +224,65 @@ impl AsyncTlsTcpChannel {
             .unwrap_or(endpoint.host());
         let server_name = ServerName::try_from(server_host.to_owned())
             .map_err(|_| AsyncTcpChannelError::Tls(AsyncTlsChannelError::InvalidServerName))?;
-        let tcp = connect_tcp_stream(self.config.tcp, endpoint, self.config.proxy.as_ref()).await?;
+        let route = match self.config.proxy.as_ref() {
+            None => ProxyIo::Tcp(connect_tcp_stream(self.config.tcp, endpoint, None).await?),
+            Some(proxy) => {
+                let proxy_endpoint =
+                    CmEndpoint::new(proxy.host().to_owned(), proxy.port(), CmTransport::Tcp)
+                        .map_err(|_| AsyncTcpChannelError::InvalidConfiguration)?;
+                let tcp = connect_tcp_stream(self.config.tcp, &proxy_endpoint, None).await?;
+                let mut route = match proxy.scheme() {
+                    super::ProxyScheme::Http | super::ProxyScheme::Socks5 => ProxyIo::Tcp(tcp),
+                    super::ProxyScheme::Https => {
+                        let proxy_name =
+                            ServerName::try_from(proxy.host().to_owned()).map_err(|_| {
+                                AsyncTcpChannelError::Proxy(super::ProxyTunnelError::TlsRejected)
+                            })?;
+                        let proxy_connector = TlsConnector::from(self.config.client_config.clone());
+                        let proxy_tls = timeout(
+                            self.config.handshake_timeout,
+                            proxy_connector.connect(proxy_name, tcp),
+                        )
+                        .await
+                        .map_err(|_| {
+                            AsyncTcpChannelError::Proxy(super::ProxyTunnelError::ReadTimeout)
+                        })?
+                        .map_err(|_| {
+                            AsyncTcpChannelError::Proxy(super::ProxyTunnelError::TlsRejected)
+                        })?;
+                        ProxyIo::Tls(Box::new(proxy_tls))
+                    }
+                };
+                match proxy.scheme() {
+                    super::ProxyScheme::Http | super::ProxyScheme::Https => {
+                        crate::proxy::open_tunnel(
+                            &mut route,
+                            &endpoint.address(),
+                            proxy,
+                            self.config.tcp.write_timeout,
+                            self.config.tcp.read_timeout,
+                        )
+                        .await
+                    }
+                    super::ProxyScheme::Socks5 => {
+                        crate::proxy::open_socks5_tunnel(
+                            &mut route,
+                            endpoint.host(),
+                            endpoint.port(),
+                            self.config.tcp.write_timeout,
+                            self.config.tcp.read_timeout,
+                        )
+                        .await
+                    }
+                }
+                .map_err(AsyncTcpChannelError::Proxy)?;
+                route
+            }
+        };
         let connector = TlsConnector::from(self.config.client_config.clone());
         let stream = match timeout(
             self.config.handshake_timeout,
-            connector.connect(server_name, tcp),
+            connector.connect(server_name, route),
         )
         .await
         {
@@ -681,6 +788,64 @@ pub(crate) mod tests {
         assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
         origin_server.await.unwrap();
         channel.shutdown().await.unwrap();
+        proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_socks5_proxy_resolves_the_cm_domain_and_preserves_origin_tls() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let origin_server = tokio::spawn(async move {
+            let (stream, _) = origin.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config());
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut request = [0_u8; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"hello");
+            stream.write_all(b"world").await.unwrap();
+        });
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut greeting = [0_u8; 3];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            client.write_all(&[5, 0]).await.unwrap();
+            let mut prefix = [0_u8; 5];
+            client.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, &[5, 1, 0, 3, 9]);
+            let mut target = vec![0_u8; 11];
+            client.read_exact(&mut target).await.unwrap();
+            assert_eq!(&target[..9], b"localhost");
+            assert_eq!(&target[9..], &origin_address.port().to_be_bytes());
+            client
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(origin_address)
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        let proxy = super::super::ProxyEndpoint::with_scheme(
+            super::super::ProxyScheme::Socks5,
+            "127.0.0.1",
+            proxy_address.port(),
+        )
+        .unwrap();
+        let endpoint =
+            CmEndpoint::new("localhost", origin_address.port(), CmTransport::Tcp).unwrap();
+        let mut channel =
+            AsyncTlsTcpChannel::new(test_channel_config(Duration::from_secs(2)).with_proxy(proxy))
+                .unwrap();
+        channel.connect(&endpoint).await.unwrap();
+        channel.send(b"hello").await.unwrap();
+        let mut response = [0_u8; 5];
+        assert_eq!(channel.receive(&mut response).await.unwrap(), 5);
+        assert_eq!(&response, b"world");
+        channel.shutdown().await.unwrap();
+        origin_server.await.unwrap();
         proxy_server.await.unwrap();
     }
 

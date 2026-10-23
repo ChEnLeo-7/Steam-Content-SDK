@@ -19,7 +19,7 @@ pub use pem::{pem_certificates, PemError};
 
 use sc_download::{ChunkSource, DownloadError};
 use sc_transport::{BodyLimits, ByteSource, RequestDeadlines, Response, ResponseError, RetryClass};
-pub use sc_transport::{RetryFailure, TimeoutPolicy};
+pub use sc_transport::{ProxyScheme, RetryFailure, TimeoutPolicy};
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId, RetryDisposition};
 use std::fmt;
 use std::net::IpAddr;
@@ -627,15 +627,21 @@ pub enum ProxyPolicy {
     System,
     /// Use a caller-defined opaque proxy profile, resolved by the injected client.
     Profile(String),
-    /// Reach the target through this explicit HTTP proxy.
-    ///
-    /// The endpoint is host-supplied. This SDK never reads proxy environment variables and never guesses an
-    /// endpoint, because a proxy chosen without the operator's knowledge changes which network path a
-    /// request takes and hides that from the caller.
+    /// Reach the target through a legacy cleartext HTTP proxy.
     Http {
         host: String,
         port: u16,
-        /// Optional route credential sent only to the proxy, never to the CDN origin.
+        authorization: Option<Secret>,
+    },
+    /// Reach the target through an explicit host-supplied proxy endpoint.
+    ///
+    /// `Http` uses CONNECT for HTTPS targets and absolute-form requests for HTTP targets. `Https` verifies the
+    /// proxy host with TLS before CONNECT. `Socks5` uses credentialless SOCKS5 CONNECT and proxy-side DNS.
+    Endpoint {
+        scheme: ProxyScheme,
+        host: String,
+        port: u16,
+        /// Optional route credential sent only to an HTTP(S) proxy, never to the CDN origin.
         authorization: Option<Secret>,
     },
 }
@@ -1173,8 +1179,10 @@ impl<H, T, A> CdnClient<H, T, A> {
         T: TrustProvider,
     {
         access.validate()?;
-        if matches!(config.proxy, ProxyPolicy::Http { .. })
-            && config.address_policy == AddressPolicy::PublicOnly
+        if matches!(
+            config.proxy,
+            ProxyPolicy::Http { .. } | ProxyPolicy::Endpoint { .. }
+        ) && config.address_policy == AddressPolicy::PublicOnly
         {
             return Err(CdnError::InvalidPolicy(
                 "an explicit proxy requires the Any address policy",
@@ -3900,7 +3908,8 @@ mod tests {
     #[test]
     fn an_explicit_proxy_requires_the_any_address_policy() {
         let public_proxy = CdnConfig {
-            proxy: ProxyPolicy::Http {
+            proxy: ProxyPolicy::Endpoint {
+                scheme: ProxyScheme::Http,
                 host: "proxy.example".to_owned(),
                 port: 8080,
                 authorization: None,
@@ -3922,7 +3931,8 @@ mod tests {
 
         let trusted_proxy = CdnConfig {
             address_policy: AddressPolicy::Any,
-            proxy: ProxyPolicy::Http {
+            proxy: ProxyPolicy::Endpoint {
+                scheme: ProxyScheme::Http,
                 host: "proxy.example".to_owned(),
                 port: 8080,
                 authorization: None,

@@ -13,6 +13,21 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
+/// Explicit proxy protocol selected by a host-owned route.
+///
+/// `Socks5` uses SOCKS5 CONNECT with domain-name addressing, so the proxy resolves DNS. The `socks://`
+/// spelling is an alias for SOCKS5; SOCKS4 is not supported.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ProxyScheme {
+    /// Cleartext connection to the proxy followed by HTTP CONNECT (or absolute-form HTTP on the CDN path).
+    #[default]
+    Http,
+    /// TLS verified against the proxy host, followed by HTTP CONNECT.
+    Https,
+    /// Credentialless SOCKS5 CONNECT with proxy-side DNS resolution.
+    Socks5,
+}
+
 /// A source of received bytes supplied by an external transport implementation.
 pub trait ByteSource {
     /// The source-specific error returned when reading fails.

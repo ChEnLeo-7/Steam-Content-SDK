@@ -554,6 +554,25 @@ impl HttpClient for TlsHttpClient {
                 port,
                 authorization,
             } => {
+                if request.must_be_public {
+                    return Err(HttpError::AddressPolicyRefused);
+                }
+                if host.is_empty() || *port == 0 {
+                    return Err(HttpError::ProxyFailure);
+                }
+                Some((
+                    super::ProxyScheme::Http,
+                    host.clone(),
+                    *port,
+                    authorization.clone(),
+                ))
+            }
+            super::ProxyPolicy::Endpoint {
+                scheme,
+                host,
+                port,
+                authorization,
+            } => {
                 // The proxy, not this client, resolves and connects to the target. Claiming PublicOnly here
                 // would silently waive the target-address check, so the caller must explicitly select Any.
                 if request.must_be_public {
@@ -562,7 +581,10 @@ impl HttpClient for TlsHttpClient {
                 if host.is_empty() || *port == 0 {
                     return Err(HttpError::ProxyFailure);
                 }
-                Some((host.clone(), *port, authorization.clone()))
+                if *scheme == super::ProxyScheme::Socks5 && authorization.is_some() {
+                    return Err(HttpError::ProxyFailure);
+                }
+                Some((*scheme, host.clone(), *port, authorization.clone()))
             }
             super::ProxyPolicy::System | super::ProxyPolicy::Profile(_) => {
                 return Err(HttpError::ProxyFailure)
@@ -572,7 +594,7 @@ impl HttpClient for TlsHttpClient {
         let total_deadline = deadline(started, request.deadlines.total)?;
         let connect_deadline = deadline(started, request.deadlines.connect)?.min(total_deadline);
         let (connect_host, connect_port) = match &proxy {
-            Some((host, port, _)) => (host.as_str(), *port),
+            Some((_, host, port, _)) => (host.as_str(), *port),
             None => (target.host.as_str(), target.port),
         };
         // An address override names the target, never the proxy.
@@ -590,16 +612,14 @@ impl HttpClient for TlsHttpClient {
             self.session_scope,
             request.must_be_public,
         );
-        // A plain target behind a proxy is sent with an absolute request target instead, which is the form
-        // a proxy routes on.
-        let target_form = if proxy.is_some() && !target.tls {
-            TargetForm::Absolute
-        } else {
-            TargetForm::Origin
-        };
+        // Every explicit proxy route establishes a tunnel first. Keeping the origin-form request inside that
+        // tunnel prevents proxy-only headers from ever sharing an origin request and preserves one route model
+        // for HTTP and HTTPS targets.
+        let target_form = TargetForm::Origin;
         let proxy_authorization = proxy
             .as_ref()
-            .and_then(|(_, _, authorization)| authorization.as_ref());
+            .and_then(|(_, _, _, authorization)| authorization.as_ref());
+        let proxy_scheme = proxy.as_ref().map(|(scheme, _, _, _)| *scheme);
         let wire_request = build_request(&target, request, target_form, proxy_authorization)?;
         let headers_deadline = deadline(started, request.deadlines.headers)?.min(total_deadline);
         let max_wire_header_bytes = self.config.max_wire_header_bytes;
@@ -658,7 +678,7 @@ impl HttpClient for TlsHttpClient {
             request,
             &target.host,
             &target,
-            proxy.is_some(),
+            proxy_scheme,
             proxy_authorization,
             address_override,
         )?;
@@ -775,9 +795,39 @@ struct Connection {
     transport: Transport,
 }
 
-enum Transport {
-    Plain(TcpStream),
+enum RouteStream {
+    Tcp(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for RouteStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buffer),
+            Self::Tls(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for RouteStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buffer),
+            Self::Tls(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+enum Transport {
+    Plain(RouteStream),
+    Tls(Box<StreamOwned<ClientConnection, RouteStream>>),
 }
 
 /// Opens one fresh connection to the request's transport host, optionally through a proxy tunnel, and drives
@@ -801,7 +851,7 @@ fn connect_connection(
     request: &HttpRequest,
     transport_host: &str,
     target: &ParsedUrl,
-    through_proxy: bool,
+    proxy_scheme: Option<super::ProxyScheme>,
     proxy_authorization: Option<&super::Secret>,
     address_override: Option<IpAddr>,
 ) -> Result<Connection, HttpError> {
@@ -812,7 +862,7 @@ fn connect_connection(
         max_address_candidates,
         request.prefer_ipv4,
         address_override,
-        request.must_be_public && !through_proxy,
+        request.must_be_public && proxy_scheme.is_none(),
     )?;
     let establishment_deadline = connect_deadline.max(establish_deadline).min(total_deadline);
     let mut last_error = HttpError::ConnectFailure;
@@ -831,7 +881,7 @@ fn connect_connection(
             .checked_add(candidate_budget)
             .unwrap_or(establishment_deadline)
             .min(establishment_deadline);
-        let mut stream = match TcpStream::connect_timeout(&address, candidate_budget) {
+        let stream = match TcpStream::connect_timeout(&address, candidate_budget) {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 last_error = HttpError::ConnectTimeout;
@@ -866,22 +916,52 @@ fn connect_connection(
             last_error = error;
             continue;
         }
-        if through_proxy && target.tls {
-            if let Err(error) = open_proxy_tunnel(
-                &stream,
+        let mut route = match proxy_scheme {
+            Some(super::ProxyScheme::Https) => {
+                let proxy_name = ServerName::try_from(connect_host.to_owned())
+                    .map_err(|_| HttpError::ProxyFailure)?;
+                let proxy_connection = ClientConnection::new(Arc::clone(client_config), proxy_name)
+                    .map_err(|_| HttpError::ProxyFailure)?;
+                let mut proxy_tls = StreamOwned::new(proxy_connection, stream);
+                let handshake = (|| {
+                    while proxy_tls.conn.is_handshaking() {
+                        proxy_tls
+                            .conn
+                            .complete_io(&mut proxy_tls.sock)
+                            .map_err(|_| HttpError::ProxyFailure)?;
+                    }
+                    Ok::<(), HttpError>(())
+                })();
+                if let Err(error) = handshake {
+                    last_error = error;
+                    continue;
+                }
+                RouteStream::Tls(Box::new(proxy_tls))
+            }
+            _ => RouteStream::Tcp(stream),
+        };
+        let tunnel_result = match proxy_scheme {
+            Some(super::ProxyScheme::Http | super::ProxyScheme::Https) => open_proxy_tunnel(
+                &mut route,
+                &socket,
                 transport_host,
                 target,
                 request,
                 proxy_authorization,
                 candidate_deadline,
                 total_deadline,
-            ) {
-                if error == HttpError::Cancelled {
-                    return Err(error);
-                }
-                last_error = error;
-                continue;
+            ),
+            Some(super::ProxyScheme::Socks5) => {
+                open_socks5_tunnel(&mut route, transport_host, target.port, request)
             }
+            None => Ok(()),
+        };
+        if let Err(error) = tunnel_result {
+            if error == HttpError::Cancelled {
+                return Err(error);
+            }
+            last_error = error;
+            continue;
         }
         let transport = if target.tls {
             // SteamPipe may publish a routing host beside a virtual TLS/HTTP authority. CONNECT remains bound
@@ -897,7 +977,7 @@ fn connect_connection(
                         return Err(HttpError::ConnectTimeout);
                     }
                     connection
-                        .complete_io(&mut stream)
+                        .complete_io(&mut route)
                         .map_err(|error| HttpError::TlsFailure(classify_tls_io_error(&error)))?;
                 }
                 Ok(())
@@ -909,9 +989,9 @@ fn connect_connection(
                 last_error = error;
                 continue;
             }
-            Transport::Tls(Box::new(StreamOwned::new(connection, stream)))
+            Transport::Tls(Box::new(StreamOwned::new(connection, route)))
         } else {
-            Transport::Plain(stream)
+            Transport::Plain(route)
         };
         return Ok(Connection {
             key,
@@ -1155,8 +1235,9 @@ enum TargetForm {
 /// Reading it under the body-derived total made the proxy handshake the one step of a request with no phase
 /// bound at all: a proxy that accepts the socket and then stays silent held a manifest request for minutes,
 /// which a host renders as the same resolving stage it shows before the first content byte exists.
-fn open_proxy_tunnel(
-    stream: &TcpStream,
+fn open_proxy_tunnel<S: Read + Write>(
+    stream: &mut S,
+    socket: &TcpStream,
     transport_host: &str,
     target: &ParsedUrl,
     request: &HttpRequest,
@@ -1181,19 +1262,16 @@ fn open_proxy_tunnel(
     connect_request.push_str(&request.request_authority);
     connect_request.push_str("\r\n");
     connect_request.push_str("\r\n");
-    // `Write` is implemented for `&TcpStream`, so a shared handle is enough to write through it.
-    let mut writer = stream;
-    writer
+    stream
         .write_all(connect_request.as_bytes())
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
-    writer
+    stream
         .flush()
         .map_err(|error| map_io_error(error, HttpError::TotalDeadlineExceeded))?;
-    let mut reader = stream;
     check_cancelled(request)?;
     let (head, _) = read_headers(
-        &mut reader,
         stream,
+        socket,
         headers_deadline,
         total_deadline,
         u64::from(request.body_limits.max_header_value_bytes),
@@ -1203,6 +1281,62 @@ fn open_proxy_tunnel(
     if !(200..300).contains(&parsed.status) {
         return Err(HttpError::ProxyFailure);
     }
+    Ok(())
+}
+
+fn open_socks5_tunnel<S: Read + Write>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    request: &HttpRequest,
+) -> Result<(), HttpError> {
+    check_cancelled(request)?;
+    let host = target_host.as_bytes();
+    if host.is_empty() || host.len() > u8::MAX as usize || target_port == 0 {
+        return Err(HttpError::ProxyFailure);
+    }
+    stream
+        .write_all(&[5, 1, 0])
+        .map_err(|_| HttpError::ProxyFailure)?;
+    stream.flush().map_err(|_| HttpError::ProxyFailure)?;
+    let mut method = [0_u8; 2];
+    stream
+        .read_exact(&mut method)
+        .map_err(|_| HttpError::ProxyFailure)?;
+    if method != [5, 0] {
+        return Err(HttpError::ProxyFailure);
+    }
+    let mut connect = Vec::with_capacity(host.len() + 7);
+    connect.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
+    connect.extend_from_slice(host);
+    connect.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&connect)
+        .map_err(|_| HttpError::ProxyFailure)?;
+    stream.flush().map_err(|_| HttpError::ProxyFailure)?;
+    let mut head = [0_u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|_| HttpError::ProxyFailure)?;
+    if head[0] != 5 || head[1] != 0 || head[2] != 0 {
+        return Err(HttpError::ProxyFailure);
+    }
+    let tail = match head[3] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            let mut length = [0_u8; 1];
+            stream
+                .read_exact(&mut length)
+                .map_err(|_| HttpError::ProxyFailure)?;
+            usize::from(length[0]) + 2
+        }
+        _ => return Err(HttpError::ProxyFailure),
+    };
+    let mut ignored = vec![0_u8; tail];
+    stream
+        .read_exact(&mut ignored)
+        .map_err(|_| HttpError::ProxyFailure)?;
     Ok(())
 }
 
@@ -2520,23 +2654,72 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_http_request_through_a_proxy_uses_an_absolute_target() {
+    fn a_plain_http_request_through_a_proxy_uses_connect() {
         let path = "/depot/11/chunk/ab";
         let (captured, result) = through_proxy(
             &format!("http://cdn.example{path}"),
             None,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
             false,
             None,
         );
         assert!(
-            captured.starts_with(&format!("GET http://cdn.example{path} HTTP/1.1\r\n")),
+            captured.starts_with("CONNECT cdn.example:80 HTTP/1.1\r\n"),
             "{captured}"
         );
-        assert!(captured.contains("Host: cdn.example\r\n"), "{captured}");
+        assert!(captured.contains("Host: cdn.example:80\r\n"), "{captured}");
         assert!(!captured.contains("Proxy-Authorization:"), "{captured}");
-        let response = result.unwrap();
-        assert_eq!(response.status(), 200);
+        assert!(result.is_err(), "the synthetic proxy closes after CONNECT");
+    }
+
+    #[test]
+    fn a_socks5_proxy_receives_domain_connect_and_never_origin_authorization() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (capture_sender, capture_receiver) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0_u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut prefix = [0_u8; 5];
+            stream.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix[..4], &[5, 1, 0, 3]);
+            let mut tail = vec![0_u8; usize::from(prefix[4]) + 2];
+            stream.read_exact(&mut tail).unwrap();
+            capture_sender.send((prefix, tail)).unwrap();
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(!String::from_utf8_lossy(&request).contains("Proxy-Authorization"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let mut client = loopback_client();
+        let mut prepared = request(String::new(), None);
+        prepared.url = "http://cdn.example/depot/11/chunk/ab".to_owned();
+        prepared.request_authority = "cdn.example".to_owned();
+        prepared.authorization = Some(Secret::new("origin-token").unwrap());
+        prepared.proxy = ProxyPolicy::Endpoint {
+            scheme: crate::ProxyScheme::Socks5,
+            host: "127.0.0.1".to_owned(),
+            port,
+            authorization: None,
+        };
+        assert_eq!(client.get(&prepared).unwrap().status(), 200);
+        let (prefix, tail) = capture_receiver.recv().unwrap();
+        assert_eq!(&prefix, &[5, 1, 0, 3, 11]);
+        assert_eq!(&tail[..11], b"cdn.example");
+        assert_eq!(&tail[11..], &80_u16.to_be_bytes());
+        server.join().unwrap();
     }
 
     #[test]
@@ -2574,15 +2757,15 @@ mod tests {
         assert!(connect.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
         assert!(!format!("{secret:?}").contains("dXNlcjpwYXNz"));
 
-        let (absolute, result) = through_proxy(
+        let (plain_connect, result) = through_proxy(
             "http://cdn.example/depot/11/chunk/ab",
             None,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
             false,
             Some(secret),
         );
-        assert!(absolute.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
-        assert_eq!(result.unwrap().status(), 200);
+        assert!(plain_connect.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        assert!(result.is_err(), "the synthetic proxy closes after CONNECT");
     }
 
     #[test]
@@ -3046,7 +3229,7 @@ mod tests {
             Connection {
                 key,
                 socket,
-                transport: Transport::Plain(client),
+                transport: Transport::Plain(RouteStream::Tcp(client)),
             },
             peer,
         )

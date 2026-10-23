@@ -14,9 +14,12 @@
 use std::fmt;
 use std::io;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+pub use sc_transport::ProxyScheme;
 
 /// Maximum bytes of a proxy response head this client will read.
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024;
@@ -34,6 +37,8 @@ pub enum ProxyEndpointError {
     InvalidPort,
     /// The authorization value is empty or could inject a header.
     InvalidAuthorization,
+    /// The endpoint URI has an unsupported scheme, credentials, path/query/fragment, or malformed authority.
+    InvalidEndpoint,
 }
 
 /// A transport-level proxy failure.
@@ -47,19 +52,31 @@ pub enum ProxyTunnelError {
     Rejected,
     /// The proxy answered a head this client could not accept.
     Malformed,
+    /// TLS to an HTTPS proxy failed verification or handshake.
+    TlsRejected,
 }
 
 /// A host-supplied HTTP proxy endpoint.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyEndpoint {
+    scheme: ProxyScheme,
     host: String,
     port: u16,
     authorization: Option<String>,
 }
 
 impl ProxyEndpoint {
-    /// Creates an endpoint from a host and port.
+    /// Creates a legacy cleartext HTTP proxy endpoint from a host and port.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, ProxyEndpointError> {
+        Self::with_scheme(ProxyScheme::Http, host, port)
+    }
+
+    /// Creates an endpoint with an explicit proxy protocol.
+    pub fn with_scheme(
+        scheme: ProxyScheme,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Result<Self, ProxyEndpointError> {
         let host = host.into();
         if host.is_empty() {
             return Err(ProxyEndpointError::EmptyHost);
@@ -78,13 +95,49 @@ impl ProxyEndpoint {
             return Err(ProxyEndpointError::InvalidPort);
         }
         Ok(Self {
+            scheme,
             host,
             port,
             authorization: None,
         })
     }
 
-    /// Attaches a `Proxy-Authorization` header value, for a proxy that requires one.
+    /// Parses `http://`, `https://`, `socks://`, or `socks5://` without credentials.
+    ///
+    /// A legacy `host:port` value remains an HTTP proxy. A proxy URI must contain only an authority; userinfo,
+    /// paths, queries, and fragments are rejected. `socks://` is explicitly an alias for SOCKS5.
+    pub fn parse(value: &str) -> Result<Self, ProxyEndpointError> {
+        let value = value.trim();
+        let (scheme, authority) = match value.split_once("://") {
+            Some(("http", authority)) => (ProxyScheme::Http, authority),
+            Some(("https", authority)) => (ProxyScheme::Https, authority),
+            Some(("socks", authority) | ("socks5", authority)) => (ProxyScheme::Socks5, authority),
+            Some(_) => return Err(ProxyEndpointError::InvalidEndpoint),
+            None => (ProxyScheme::Http, value),
+        };
+        if authority.is_empty()
+            || authority.contains(['@', '/', '?', '#'])
+            || authority.chars().any(char::is_whitespace)
+        {
+            return Err(ProxyEndpointError::InvalidEndpoint);
+        }
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (host, port) = rest
+                .split_once("]:")
+                .ok_or(ProxyEndpointError::InvalidEndpoint)?;
+            (host, port)
+        } else {
+            authority
+                .rsplit_once(':')
+                .ok_or(ProxyEndpointError::InvalidEndpoint)?
+        };
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| ProxyEndpointError::InvalidEndpoint)?;
+        Self::with_scheme(scheme, host.to_owned(), port)
+    }
+
+    /// Attaches a `Proxy-Authorization` header value, for an HTTP proxy that requires one.
     ///
     /// The value is opaque to this crate: the caller decides whether it is `Basic …` or another scheme.
     pub fn with_authorization(
@@ -92,7 +145,8 @@ impl ProxyEndpoint {
         value: impl Into<String>,
     ) -> Result<Self, ProxyEndpointError> {
         let value = value.into();
-        if value.is_empty()
+        if self.scheme == ProxyScheme::Socks5
+            || value.is_empty()
             || value
                 .bytes()
                 .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
@@ -101,6 +155,11 @@ impl ProxyEndpoint {
         }
         self.authorization = Some(value);
         Ok(self)
+    }
+
+    /// Returns the selected proxy protocol.
+    pub const fn scheme(&self) -> ProxyScheme {
+        self.scheme
     }
 
     /// Returns the proxy host without resolving it.
@@ -127,6 +186,7 @@ impl fmt::Debug for ProxyEndpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProxyEndpoint")
+            .field("scheme", &self.scheme)
             .field("host", &self.host)
             .field("port", &self.port)
             .field(
@@ -178,13 +238,16 @@ fn tunnel_status(head: &[u8]) -> Result<(), ProxyTunnelError> {
 ///
 /// The response head is read before this returns, so a proxy that refuses the tunnel is reported as a proxy
 /// failure rather than as a TLS failure later.
-pub(crate) async fn open_tunnel(
-    stream: &mut TcpStream,
+pub(crate) async fn open_tunnel<S>(
+    stream: &mut S,
     target_authority: &str,
     proxy: &ProxyEndpoint,
     write_timeout: Duration,
     read_timeout: Duration,
-) -> Result<(), ProxyTunnelError> {
+) -> Result<(), ProxyTunnelError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let request = tunnel_request(target_authority, proxy.authorization());
     match timeout(write_timeout, stream.write_all(request.as_bytes())).await {
         Err(_) => return Err(ProxyTunnelError::WriteTimeout),
@@ -220,9 +283,143 @@ pub(crate) async fn open_tunnel(
     tunnel_status(&head)
 }
 
+/// Opens a credentialless SOCKS5 CONNECT using a domain-name target.
+///
+/// Domain-name form (`ATYP=3`) deliberately leaves target DNS to the proxy. The proxy endpoint itself is
+/// resolved locally so the SDK can connect to it. No username/password negotiation is offered.
+pub(crate) async fn open_socks5_tunnel<S>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(), ProxyTunnelError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let host = target_host.as_bytes();
+    if host.is_empty() || host.len() > u8::MAX as usize || target_port == 0 {
+        return Err(ProxyTunnelError::Malformed);
+    }
+    match timeout(write_timeout, stream.write_all(&[5, 1, 0])).await {
+        Err(_) => return Err(ProxyTunnelError::WriteTimeout),
+        Ok(Err(_)) => return Err(ProxyTunnelError::Malformed),
+        Ok(Ok(())) => {}
+    }
+    let mut method = [0_u8; 2];
+    match timeout(read_timeout, stream.read_exact(&mut method)).await {
+        Err(_) => return Err(ProxyTunnelError::ReadTimeout),
+        Ok(Err(_)) => return Err(ProxyTunnelError::Malformed),
+        Ok(Ok(_)) => {}
+    }
+    if method != [5, 0] {
+        return Err(ProxyTunnelError::Rejected);
+    }
+    let mut request = Vec::with_capacity(7 + host.len());
+    request.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
+    request.extend_from_slice(host);
+    request.extend_from_slice(&target_port.to_be_bytes());
+    match timeout(write_timeout, stream.write_all(&request)).await {
+        Err(_) => return Err(ProxyTunnelError::WriteTimeout),
+        Ok(Err(_)) => return Err(ProxyTunnelError::Malformed),
+        Ok(Ok(())) => {}
+    }
+    let mut head = [0_u8; 4];
+    match timeout(read_timeout, stream.read_exact(&mut head)).await {
+        Err(_) => return Err(ProxyTunnelError::ReadTimeout),
+        Ok(Err(_)) => return Err(ProxyTunnelError::Malformed),
+        Ok(Ok(_)) => {}
+    }
+    if head[0] != 5 || head[2] != 0 {
+        return Err(ProxyTunnelError::Malformed);
+    }
+    if head[1] != 0 {
+        return Err(ProxyTunnelError::Rejected);
+    }
+    let tail = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut length = [0_u8; 1];
+            match timeout(read_timeout, stream.read_exact(&mut length)).await {
+                Err(_) => return Err(ProxyTunnelError::ReadTimeout),
+                Ok(Err(_)) => return Err(ProxyTunnelError::Malformed),
+                Ok(Ok(_)) => {}
+            }
+            usize::from(length[0]) + 2
+        }
+        _ => return Err(ProxyTunnelError::Malformed),
+    };
+    let mut ignored = vec![0_u8; tail];
+    match timeout(read_timeout, stream.read_exact(&mut ignored)).await {
+        Err(_) => Err(ProxyTunnelError::ReadTimeout),
+        Ok(Err(_)) => Err(ProxyTunnelError::Malformed),
+        Ok(Ok(_)) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_proxy_endpoint_parsing_accepts_supported_schemes_and_legacy_http() {
+        let cases = [
+            (
+                "proxy.example:8080",
+                ProxyScheme::Http,
+                "proxy.example",
+                8080,
+            ),
+            (
+                "http://proxy.example:8080",
+                ProxyScheme::Http,
+                "proxy.example",
+                8080,
+            ),
+            (
+                "https://proxy.example:8443",
+                ProxyScheme::Https,
+                "proxy.example",
+                8443,
+            ),
+            (
+                "socks://proxy.example:1080",
+                ProxyScheme::Socks5,
+                "proxy.example",
+                1080,
+            ),
+            (
+                "socks5://proxy.example:1081",
+                ProxyScheme::Socks5,
+                "proxy.example",
+                1081,
+            ),
+        ];
+        for (text, scheme, host, port) in cases {
+            let endpoint = ProxyEndpoint::parse(text).expect("supported proxy endpoint");
+            assert_eq!(endpoint.scheme(), scheme);
+            assert_eq!(endpoint.host(), host);
+            assert_eq!(endpoint.port(), port);
+        }
+    }
+
+    #[test]
+    fn public_proxy_endpoint_parsing_rejects_credentials_and_url_tail() {
+        for text in [
+            "http://user:pass@proxy.example:8080",
+            "socks5://user@proxy.example:1080",
+            "https://proxy.example:8443/path",
+            "http://proxy.example:8080?x=1",
+            "ftp://proxy.example:21",
+        ] {
+            assert_eq!(
+                ProxyEndpoint::parse(text),
+                Err(ProxyEndpointError::InvalidEndpoint),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn a_proxy_endpoint_rejects_a_description_that_could_not_be_a_host() {

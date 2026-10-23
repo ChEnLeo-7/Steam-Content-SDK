@@ -258,6 +258,9 @@ impl fmt::Display for AsyncTcpChannelError {
                     super::ProxyTunnelError::Malformed => {
                         formatter.write_str("the configured proxy answered an unusable response")
                     }
+                    super::ProxyTunnelError::TlsRejected => {
+                        formatter.write_str("TLS verification of the configured HTTPS proxy failed")
+                    }
                 }
             }
             Self::ConnectTimeout => formatter.write_str("async TCP connect timed out"),
