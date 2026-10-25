@@ -870,8 +870,8 @@ impl CmDiscovery {
             // An exclusion that carries a deadline is a long cooldown, not a verdict: one bad handshake must not
             // retire a host for the life of the process.
             (true, Some(deadline)) => now >= *deadline,
-            // An exclusion without one is the deliberate policy for a machine the transport could not reach at
-            // all, after the failure threshold was passed.
+            // Retained for compatibility with constructed/imported health state; current failure recording always
+            // gives an exclusion a bounded deadline so no route is retired for the process lifetime.
             (true, None) => false,
             (false, Some(deadline)) => now >= *deadline,
             (false, None) => true,
@@ -920,7 +920,10 @@ impl CmDiscovery {
                     .ok_or_else(|| DiscoveryError::FailureCountOverflow(key.clone()))?;
                 if health.failures >= self.exclusion_threshold {
                     health.excluded = true;
-                    self.cooldown_until.remove(&key);
+                    let deadline = now
+                        .checked_add(self.cooldown_policy.maximum)
+                        .ok_or_else(|| DiscoveryError::CooldownDeadlineOverflow(key.clone()))?;
+                    self.cooldown_until.insert(key.clone(), deadline);
                 } else {
                     let exponent = health.failures.saturating_sub(1).min(31);
                     let delay = self
@@ -3603,6 +3606,36 @@ mod tests {
             discovery.health(&first).unwrap(),
             DiscoveryHealth::default()
         );
+    }
+
+    #[test]
+    fn threshold_exclusions_become_eligible_after_the_maximum_cooldown() {
+        let first = CmEndpoint::new("cm-one.invalid", 27017, CmTransport::Tcp).unwrap();
+        let second = CmEndpoint::new("cm-two.invalid", 27018, CmTransport::Tcp).unwrap();
+        let policy = DiscoveryCooldownPolicy {
+            initial: Duration::from_secs(1),
+            maximum: Duration::from_secs(8),
+        };
+        let mut discovery = CmDiscovery::with_cooldown(
+            vec![
+                DiscoveryCandidate::new(first.clone(), 0),
+                DiscoveryCandidate::new(second.clone(), 1),
+            ],
+            2,
+            policy,
+        )
+        .unwrap();
+        for endpoint in [&first, &second] {
+            discovery
+                .record_failure_at(endpoint, DiscoveryFailure::ConnectionReset, Duration::ZERO)
+                .unwrap();
+            discovery
+                .record_failure_at(endpoint, DiscoveryFailure::ConnectionReset, Duration::ZERO)
+                .unwrap();
+        }
+
+        assert!(discovery.ordered_at(Duration::from_secs(7)).is_empty());
+        assert_eq!(discovery.ordered_at(Duration::from_secs(8)).len(), 2);
     }
 
     /// One rejected handshake must not retire a candidate for the life of the process.

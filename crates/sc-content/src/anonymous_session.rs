@@ -151,7 +151,8 @@ impl<C: AsyncCmChannel> AnonymousSessionProvider<C> {
         self.transition(ConnectionState::Disconnected);
         self.transition(ConnectionState::Connecting);
 
-        self.discovery.lock().await.reset_health();
+        // A reconnect is not itself evidence of a host-network change. Preserve failed-candidate cooldowns so
+        // the same unreachable CM is not immediately selected again.
         let replayable_requests = disposition.replayable.len();
         let abandoned_requests = disposition.other_pending;
         let reconnect = async {

@@ -723,6 +723,26 @@ impl<C: AsyncCmChannel> AsyncTcpLink<C> {
 
     /// Reads one bounded block and returns every complete CM payload now available.
     pub async fn receive_payloads(&mut self) -> Result<Vec<Vec<u8>>, AsyncTcpLinkError> {
+        self.receive_payloads_with_wait(None)
+            .await
+            .map(|payloads| payloads.unwrap_or_default())
+    }
+
+    /// Reads one bounded block without closing the link when the caller's shorter wait expires.
+    pub async fn receive_payloads_for(
+        &mut self,
+        max_wait: std::time::Duration,
+    ) -> Result<Option<Vec<Vec<u8>>>, AsyncTcpLinkError> {
+        if max_wait.is_zero() {
+            return Err(AsyncTcpLinkError::InvalidConfiguration);
+        }
+        self.receive_payloads_with_wait(Some(max_wait)).await
+    }
+
+    async fn receive_payloads_with_wait(
+        &mut self,
+        max_wait: Option<std::time::Duration>,
+    ) -> Result<Option<Vec<Vec<u8>>>, AsyncTcpLinkError> {
         if !self.connected {
             return Err(AsyncTcpLinkError::Channel(
                 AsyncTcpChannelError::NotConnected,
@@ -742,7 +762,18 @@ impl<C: AsyncCmChannel> AsyncTcpLink<C> {
         })?;
         buffer.resize(size, 0);
         let mut operation = LinkOperationGuard::new(&mut self.channel, &mut self.connected);
-        let count = match operation.channel().receive(&mut buffer).await {
+        let receive = operation.channel().receive(&mut buffer);
+        let received = match max_wait {
+            Some(max_wait) => match tokio::time::timeout(max_wait, receive).await {
+                Ok(result) => result,
+                Err(_) => {
+                    operation.disarm();
+                    return Ok(None);
+                }
+            },
+            None => receive.await,
+        };
+        let count = match received {
             Ok(count) => count,
             // A read timeout is an idle link rather than a protocol failure: the framing decoder keeps whatever
             // partial frame it holds, so the next read resumes exactly where this one stopped. Closing the
@@ -780,7 +811,7 @@ impl<C: AsyncCmChannel> AsyncTcpLink<C> {
         match self.decoder.push(&buffer[..count]) {
             Ok(payloads) => {
                 operation.disarm();
-                Ok(payloads)
+                Ok(Some(payloads))
             }
             Err(error) => Err(error.into()),
         }

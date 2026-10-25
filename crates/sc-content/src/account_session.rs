@@ -4980,7 +4980,32 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     /// Nothing is re-sent automatically. Without a retained token this reports an authentication
     /// failure, because only the caller can obtain a new one.
     pub async fn reconnect(&self) -> Result<ReconnectOutcome, SessionError> {
+        let expected_generation = self.content_generation();
+        self.reconnect_expected_generation(expected_generation)
+            .await
+    }
+
+    /// Reconnects only when the generation observed by the caller still owns the session.
+    ///
+    /// The check runs after acquiring the operation lock. Concurrent recovery requests can therefore observe
+    /// the same failed generation, but only the first may replace it; later requests see the new generation and
+    /// treat that already-completed recovery as success instead of tearing down the fresh connection again.
+    async fn reconnect_expected_generation(
+        &self,
+        expected_generation: u64,
+    ) -> Result<ReconnectOutcome, SessionError> {
         let _operation = self.begin_operation("reconnect").await;
+        if self.content_generation() != expected_generation {
+            return if self.state() == ConnectionState::Authenticated {
+                Ok(ReconnectOutcome::default())
+            } else {
+                Err(SessionError::ReconnectFailure {
+                    cause: ReconnectFailureCause::Transport,
+                    replayable_requests: 0,
+                    abandoned_requests: 0,
+                })
+            };
+        }
         let mut client = self.client.lock().await;
         let disposition = client.abandon_pending();
         client.close();
@@ -5002,9 +5027,8 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             });
         };
 
-        // Explicit host recovery is a new network generation: do not carry a prior network's permanent
-        // exclusions into it, while retaining the host-supplied candidate order.
-        self.discovery.lock().await.reset_health();
+        // Ordinary reconnect preserves candidate health: a dropped CM session does not prove that the host's
+        // network changed, and clearing cooldowns here would immediately select the same bad endpoint again.
         self.transition(ConnectionState::Connecting);
         if let Err(cause) = self
             .connect_and_complete_token_logon(&mut client, &account_name, token)
@@ -7140,6 +7164,68 @@ mod tests {
             ))),
         )
         .expect("provider")
+    }
+
+    #[tokio::test]
+    async fn stale_reconnect_admission_does_not_report_a_failed_recovery_as_success() {
+        let provider = offline_provider();
+        provider.transition(ConnectionState::Authenticated);
+        let stale = provider.content_generation();
+        provider.transition(ConnectionState::Disconnected);
+
+        let error = provider
+            .reconnect_expected_generation(stale)
+            .await
+            .expect_err("a newer disconnected generation is not a successful recovery");
+
+        assert!(matches!(
+            error,
+            SessionError::ReconnectFailure {
+                cause: ReconnectFailureCause::Transport,
+                ..
+            }
+        ));
+        assert_eq!(provider.state(), ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn ordinary_reconnect_preserves_failed_candidate_health() {
+        let provider = offline_provider();
+        let endpoint = provider
+            .discovery
+            .lock()
+            .await
+            .ordered()
+            .first()
+            .expect("candidate")
+            .endpoint()
+            .clone();
+        {
+            let mut discovery = provider.discovery.lock().await;
+            for _ in 0..2 {
+                discovery
+                    .record_failure(&endpoint, DiscoveryFailure::ConnectionReset)
+                    .expect("known candidate");
+            }
+        }
+        *provider.session_token.lock().await = Some(RestorableSession {
+            account_name: "synthetic-account".to_owned(),
+            token: SecretText::new("synthetic-token".to_owned()),
+        });
+
+        let _ = provider.reconnect().await;
+
+        assert_eq!(
+            provider
+                .discovery
+                .lock()
+                .await
+                .health(&endpoint)
+                .expect("known candidate")
+                .failures,
+            2,
+            "an ordinary reconnect on the same network must keep the bad-node cooldown"
+        );
     }
 
     #[test]

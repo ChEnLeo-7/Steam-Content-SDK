@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Idle deadline for the idempotent Workshop details read.
 ///
@@ -1276,6 +1277,44 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         Ok(())
     }
 
+    /// Waits for service traffic while keeping the connection heartbeat live.
+    ///
+    /// A service method owns the mutable client while it waits for its correlated answer, so an external
+    /// maintenance call cannot acquire the client to send a due heartbeat. Slice that wait at the next heartbeat
+    /// deadline and send from the owning operation instead. `None` means the caller's own request deadline won.
+    async fn receive_service_traffic(
+        &mut self,
+        max_wait: Duration,
+    ) -> Result<Option<Vec<AsyncReceivedCmMessage>>, AsyncCmClientError> {
+        let started = Instant::now();
+        loop {
+            match self.heartbeat_decision() {
+                AsyncHeartbeatDecision::TimedOut => {
+                    self.close();
+                    return Err(AsyncCmClientError::HeartbeatTimedOut);
+                }
+                AsyncHeartbeatDecision::Send => self.send_heartbeat(true).await?,
+                AsyncHeartbeatDecision::Idle => {}
+            }
+            let remaining = max_wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let until_heartbeat = self
+                .heartbeat_policy
+                .interval
+                .saturating_sub(self.last_sent.elapsed());
+            let wait = remaining.min(until_heartbeat);
+            if wait.is_zero() {
+                continue;
+            }
+            let received = self.receive_typed_for(wait).await?;
+            if !received.is_empty() {
+                return Ok(Some(received));
+            }
+        }
+    }
+
     /// Sends a periodic heartbeat or closes the connection after a liveness timeout.
     pub async fn poll_heartbeat(&mut self) -> Result<AsyncHeartbeatDecision, AsyncCmClientError> {
         match self.heartbeat_decision() {
@@ -1456,7 +1495,18 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     emsg_samples,
                 });
             }
-            for received in self.receive_typed().await? {
+            let remaining = self
+                .config
+                .service_method_timeout
+                .saturating_sub(last_progress.elapsed());
+            let Some(received_messages) = self.receive_service_traffic(remaining).await? else {
+                return Err(AsyncCmClientError::ServiceMethodTimeout {
+                    waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    messages: seen_messages,
+                    emsg_samples,
+                });
+            };
+            for received in received_messages {
                 seen_messages = seen_messages.saturating_add(1);
                 if emsg_samples.len() < 8 {
                     emsg_samples.push(received.typed.emsg.value());
@@ -1642,16 +1692,13 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                 });
             }
             let remaining = service_method_timeout.saturating_sub(elapsed);
-            let received = match tokio::time::timeout(remaining, self.receive_typed()).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    publish(true, seen_messages, &emsg_samples, true);
-                    return Err(AsyncCmClientError::ServiceMethodTimeout {
-                        waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        messages: seen_messages,
-                        emsg_samples,
-                    });
-                }
+            let Some(received) = self.receive_service_traffic(remaining).await? else {
+                publish(true, seen_messages, &emsg_samples, true);
+                return Err(AsyncCmClientError::ServiceMethodTimeout {
+                    waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    messages: seen_messages,
+                    emsg_samples,
+                });
             };
             for received in received {
                 seen_messages = seen_messages.saturating_add(1);
@@ -2772,17 +2819,17 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
             &mut self.replayable_ids,
             &mut self.observations,
         );
-        let receive = operation.link().receive_payloads();
         let received = if let Some(max_wait) = max_wait {
-            match tokio::time::timeout(max_wait, receive).await {
-                Ok(result) => result,
-                Err(_) => {
+            match operation.link().receive_payloads_for(max_wait).await {
+                Ok(Some(payloads)) => Ok(payloads),
+                Ok(None) => {
                     operation.disarm();
                     return Ok(Vec::new());
                 }
+                Err(error) => Err(error),
             }
         } else {
-            receive.await
+            operation.link().receive_payloads().await
         };
         let payloads = match received {
             Ok(payloads) => payloads,
@@ -3640,6 +3687,42 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct WaitingServiceChannel {
+        connected: bool,
+        sends: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl AsyncCmChannel for WaitingServiceChannel {
+        fn connect<'a>(
+            &'a mut self,
+            _endpoint: &'a CmEndpoint,
+        ) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            self.connected = true;
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send<'a>(&'a mut self, _bytes: &'a [u8]) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            let _ = self.sends.send(());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive<'a>(
+            &'a mut self,
+            _buffer: &'a mut [u8],
+        ) -> super::super::AsyncCmChannelFuture<'a, usize> {
+            Box::pin(std::future::pending())
+        }
+
+        fn close(&mut self) {
+            self.connected = false;
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+    }
+
+    #[derive(Debug)]
     struct ScriptedConnectChannel {
         connected: bool,
         outcomes: VecDeque<Result<(), super::super::AsyncTcpChannelError>>,
@@ -3785,6 +3868,51 @@ mod tests {
             max_multi_depth: 2,
             receive_buffer_bytes: 256,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unified_service_wait_sends_due_connection_heartbeat() {
+        let (sends, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let channel = WaitingServiceChannel {
+            connected: false,
+            sends,
+        };
+        let mut client_config = config();
+        client_config.service_method_timeout = TokioDuration::from_secs(30);
+        let mut client = AsyncCmClient::new(channel, client_config).expect("client");
+        client
+            .set_heartbeat_policy(AsyncHeartbeatPolicy {
+                interval: TokioDuration::from_secs(1),
+                timeout: TokioDuration::from_secs(10),
+            })
+            .expect("heartbeat policy");
+        let endpoint =
+            CmEndpoint::new("waiting.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.expect("connect");
+
+        let waiting = tokio::spawn(async move {
+            client
+                .service_method_standard(
+                    "PublishedFile.GetDetails#1",
+                    &[],
+                    EMsg::new(message_ids::SERVICE_METHOD_CALL_FROM_CLIENT).with_protobuf(true),
+                )
+                .await
+        });
+        sent.recv().await.expect("request send");
+
+        tokio::time::advance(TokioDuration::from_millis(1_001)).await;
+        tokio::time::timeout(TokioDuration::from_millis(100), sent.recv())
+            .await
+            .expect("heartbeat send deadline")
+            .expect("heartbeat send");
+
+        tokio::time::advance(TokioDuration::from_secs(10)).await;
+        let error = waiting
+            .await
+            .expect("service task")
+            .expect_err("silent peer");
+        assert!(matches!(error, AsyncCmClientError::HeartbeatTimedOut));
     }
 
     #[tokio::test]
