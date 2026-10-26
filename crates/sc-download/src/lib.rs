@@ -422,6 +422,7 @@ pub trait ChunkSource {
             source_micros: elapsed_micros(started),
             decode_micros: 0,
             cdn_provider: 0,
+            cdn_host: None,
         })
     }
 }
@@ -439,8 +440,11 @@ pub struct ChunkFetch {
     pub duplicate_bytes: u64,
     pub source_micros: u64,
     pub decode_micros: u64,
-    /// Sanitized provider ordinal; zero means unknown. No hostname crosses this seam.
+    /// Sanitized provider ordinal; zero means unknown.
     pub cdn_provider: u32,
+    /// Validated bare transport hostname for this successful CDN fetch, when known.
+    /// It contains no scheme, port, path, token, credentials, or request authority.
+    pub cdn_host: Option<String>,
 }
 
 fn elapsed_micros(started: std::time::Instant) -> u64 {
@@ -468,6 +472,7 @@ pub trait SharedChunkSource: Send + Sync {
             source_micros: elapsed_micros(started),
             decode_micros: 0,
             cdn_provider: 0,
+            cdn_host: None,
         })
     }
 }

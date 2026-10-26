@@ -318,6 +318,7 @@ where
             .max(telemetry.failovers);
         let received_bytes = telemetry.received_bytes;
         let cdn_provider = telemetry.last_successful_provider as u32;
+        let cdn_host = telemetry.last_successful_host.clone();
         if matches!(&outcome, Err(DownloadError::AuthorizationExhausted)) {
             self.authorization_exhausted.store(true, Ordering::Release);
             self.ready.notify_all();
@@ -332,6 +333,7 @@ where
                 source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
                 decode_micros: 0,
                 cdn_provider,
+                cdn_host,
             }
         })
     }

@@ -729,6 +729,7 @@ struct StreamState {
 struct StreamEntry {
     owner: Option<u64>,
     state: Mutex<StreamState>,
+    last_cdn_host: Mutex<Option<String>>,
     /// Process-wide cache admission held only while this stream is open.
     _cache_permit: Mutex<Option<StreamCachePermit>>,
     /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
@@ -1874,6 +1875,7 @@ pub unsafe extern "C" fn sc_stream_preview_create(
                 closed: false,
                 cancelled: false,
             }),
+            last_cdn_host: Mutex::new(None),
             _cache_permit: Mutex::new(None),
             cancelled: sc_content::ContentStreamCancellation::default(),
             closed: Arc::new(AtomicBool::new(false)),
@@ -2016,6 +2018,12 @@ pub unsafe extern "C" fn sc_stream_read_ex(
             unsafe { std::slice::from_raw_parts_mut(data, capacity) }
         };
         let result = body.read_at_ex(position, destination);
+        if let Some(host) = result.cdn_host.as_ref() {
+            match entry.last_cdn_host.lock() {
+                Ok(mut last) => *last = Some(host.clone()),
+                Err(_) => return ScStatus::Internal,
+            }
+        }
         let mut failure = result
             .failure
             .as_ref()
@@ -2040,6 +2048,46 @@ pub unsafe extern "C" fn sc_stream_read_ex(
                     reserved: 0,
                 },
             );
+        }
+        ScStatus::Ok
+    })
+}
+
+/// Copies the last successful bare CDN transport hostname for a stream into caller-owned UTF-8 storage.
+/// An empty result means no network-backed read has completed yet.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` bytes when non-null and `out_length` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_current_cdn_host(
+    stream: u64,
+    buffer: *mut u8,
+    capacity: usize,
+    out_length: *mut usize,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_length.is_null() || (capacity != 0 && buffer.is_null()) {
+            set_error("CDN hostname output is invalid");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        let host = match entry.last_cdn_host.lock() {
+            Ok(value) => value.clone().unwrap_or_default(),
+            Err(_) => return ScStatus::Internal,
+        };
+        let bytes = host.as_bytes();
+        unsafe { *out_length = bytes.len() };
+        if capacity < bytes.len() {
+            return ScStatus::InvalidArgument;
+        }
+        if !bytes.is_empty() {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
         }
         ScStatus::Ok
     })
@@ -2297,6 +2345,7 @@ pub unsafe extern "C" fn sc_stream_open(
                 closed: false,
                 cancelled: false,
             }),
+            last_cdn_host: Mutex::new(None),
             _cache_permit: Mutex::new(Some(cache_permit)),
             cancelled: cancellation,
             closed: Arc::new(AtomicBool::new(false)),
@@ -4102,6 +4151,7 @@ mod tests {
                         closed: false,
                         cancelled: false,
                     }),
+                    last_cdn_host: Mutex::new(None),
                     _cache_permit: Mutex::new(None),
                     cancelled: sc_content::ContentStreamCancellation::default(),
                     closed: Arc::new(AtomicBool::new(false)),

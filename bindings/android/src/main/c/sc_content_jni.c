@@ -286,6 +286,31 @@ Java_io_steamcontent_sdk_NativeBindings_streamReadEx(JNIEnv* env, jobject instan
   return output;
 }
 
+JNIEXPORT jstring JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamCurrentCdnHost(JNIEnv* env, jobject instance,
+                                                              jlong handle) {
+  (void)instance;
+  if (handle <= 0) {
+    throw_argument(env, "stream handle must be positive");
+    return NULL;
+  }
+  uint8_t buffer[254] = {0};
+  size_t length = 0;
+  sc_status status = sc_stream_current_cdn_host((sc_stream_handle)handle, buffer,
+                                                 sizeof(buffer) - 1, &length);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return NULL;
+  }
+  if (length == 0) return NULL;
+  if (length >= sizeof(buffer)) {
+    throw_argument(env, "CDN hostname exceeds the supported length");
+    return NULL;
+  }
+  buffer[length] = 0;
+  return (*env)->NewStringUTF(env, (const char*)buffer);
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopCapabilities(JNIEnv* env, jobject instance,
                                                               jlong engine) {

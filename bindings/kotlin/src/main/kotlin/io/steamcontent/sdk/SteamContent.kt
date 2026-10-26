@@ -914,7 +914,7 @@ enum class StreamReadFailure(val ordinalValue: Int) {
     }
 }
 
-/** Sanitized CDN provider family. Candidate hostnames never cross the native boundary. */
+/** Sanitized CDN provider family for stable telemetry and diagnostics. */
 enum class CdnProvider(val ordinalValue: Int) {
     UNKNOWN(0), VALVE(1), STEAMCHINA(2), HUAWEI_CLOUD(3), BAISHAN_CLOUD(4),
     TENCENT_CLOUD(5), ALIBABA_CLOUD(6), NETEASE_CLOUD(7), CHINANETCENTER(8),
@@ -976,6 +976,10 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         }
         return NativeBindings.streamRead(requireOpen(), position, destination, offset, length)
     }
+
+    /** Returns the last successful CDN transport hostname, without scheme, port, path, credentials, or token. */
+    @Synchronized
+    fun currentCdnHost(): String? = NativeBindings.streamCurrentCdnHost(requireOpen())
 
     /** Atomically returns bytes written, typed failure, seek generation, and sanitized CDN provider. */
     @Synchronized
@@ -2278,6 +2282,7 @@ internal object NativeBindings {
     ): Long
     @JvmSynthetic external fun streamRead(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): Int
     @JvmSynthetic external fun streamReadEx(handle: Long, position: Long, destination: ByteArray, offset: Int, length: Int): LongArray
+    @JvmSynthetic external fun streamCurrentCdnHost(handle: Long): String?
     @JvmSynthetic external fun streamUpdateDemand(
         handle: Long,
         position: Long,

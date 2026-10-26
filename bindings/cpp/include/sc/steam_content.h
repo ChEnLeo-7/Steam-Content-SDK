@@ -1149,6 +1149,9 @@ SC_API sc_status sc_stream_read(sc_stream_handle stream, uint64_t position, uint
 /* Versioned additive read. The legacy call above retains its exact signature and status behavior. */
 SC_API sc_status sc_stream_read_ex(sc_stream_handle stream, uint64_t position, uint8_t* data,
                                    size_t capacity, sc_stream_read_result* out);
+/* Copies the last successful bare transport hostname; empty means no CDN-backed read has completed. */
+SC_API sc_status sc_stream_current_cdn_host(sc_stream_handle stream, uint8_t* buffer,
+                                            size_t capacity, size_t* out_length);
 /* Publishes bounded speculative work without waiting for network or decode. */
 SC_API sc_status sc_stream_update_demand(sc_stream_handle stream, const sc_stream_demand* demand);
 SC_API sc_status sc_stream_get_buffer_snapshot(sc_stream_handle stream, sc_stream_buffer_snapshot* out);

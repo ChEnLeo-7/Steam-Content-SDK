@@ -45,6 +45,8 @@ pub struct ChunkRead {
     pub decode_micros: u64,
     /// Sanitized CDN provider ordinal. Zero means unknown or not a CDN read.
     pub cdn_provider: u32,
+    /// Validated bare transport hostname for the successful source read, when known.
+    pub cdn_host: Option<String>,
 }
 
 /// A source of decoded bytes for one manifest chunk.
@@ -70,6 +72,7 @@ pub trait ChunkReader: Send + Sync + 'static {
             source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
             decode_micros: 0,
             cdn_provider: 0,
+            cdn_host: None,
         })
     }
 }
@@ -326,6 +329,8 @@ pub struct RangeReadResult<E> {
     /// Provider used by this read, or zero when every chunk was cache-served.
     /// For a multi-chunk read whose misses use different providers, the last actual source provider wins.
     pub cdn_provider: u32,
+    /// Bare transport hostname used by the last source-backed chunk in this read, when known.
+    pub cdn_host: Option<String>,
 }
 
 #[derive(Default)]
@@ -435,6 +440,7 @@ impl<R: ChunkReader> Speculative<R> {
                     bytes,
                     cache_hit: false,
                     cdn_provider: read.cdn_provider,
+                    cdn_host: read.cdn_host,
                 })
         });
         self.telemetry
@@ -606,6 +612,7 @@ impl<R: ChunkReader> RangeStream<R> {
         let generation = self.generation.load(Ordering::Acquire);
         let mut written = 0_usize;
         let mut cdn_provider = 0_u32;
+        let mut cdn_host = None;
         let outcome = (|| {
             self.ensure_open()?;
             let length = u64::try_from(destination.len())
@@ -627,6 +634,7 @@ impl<R: ChunkReader> RangeStream<R> {
                 let loaded = self.load_chunk(&chunk)?;
                 if loaded.cdn_provider != 0 {
                     cdn_provider = loaded.cdn_provider;
+                    cdn_host = loaded.cdn_host.clone();
                 }
                 let chunk_end = chunk
                     .offset
@@ -663,6 +671,7 @@ impl<R: ChunkReader> RangeStream<R> {
             failure: outcome.err(),
             generation,
             cdn_provider,
+            cdn_host,
         }
     }
 
@@ -1214,6 +1223,7 @@ impl<R: ChunkReader> RangeStream<R> {
                 bytes,
                 cache_hit: true,
                 cdn_provider: 0,
+                cdn_host: None,
             });
         }
         let slot = self
@@ -1277,7 +1287,7 @@ impl<R: ChunkReader> RangeStream<R> {
             .foreground_fetch_started
             .fetch_add(1, Ordering::Relaxed);
         let read = self.reader.read_chunk_measured(chunk);
-        let (bytes, cdn_provider): (Arc<[u8]>, u32) = match read {
+        let (bytes, cdn_provider, cdn_host): (Arc<[u8]>, u32, Option<String>) = match read {
             Ok(read) => {
                 self.speculative
                     .telemetry
@@ -1291,7 +1301,7 @@ impl<R: ChunkReader> RangeStream<R> {
                     .telemetry
                     .foreground_decode_micros
                     .fetch_add(read.decode_micros, Ordering::Relaxed);
-                (read.payload.into(), read.cdn_provider)
+                (read.payload.into(), read.cdn_provider, read.cdn_host)
             }
             Err(error) => {
                 self.speculative
@@ -1345,6 +1355,7 @@ impl<R: ChunkReader> RangeStream<R> {
             bytes,
             cache_hit: false,
             cdn_provider,
+            cdn_host,
         })
     }
 }
@@ -1354,6 +1365,7 @@ struct LoadedChunk {
     bytes: Arc<[u8]>,
     cache_hit: bool,
     cdn_provider: u32,
+    cdn_host: Option<String>,
 }
 
 fn checked_range_end<E>(offset: u64, length: u64) -> Result<u64, RangeStreamError<E>> {
@@ -1633,6 +1645,10 @@ mod tests {
                 source_micros: 0,
                 decode_micros: 0,
                 cdn_provider: self.providers.get(&chunk.id).copied().unwrap_or(0),
+                cdn_host: self
+                    .providers
+                    .contains_key(&chunk.id)
+                    .then(|| format!("cdn-{}.example", chunk.id)),
             })
         }
     }
@@ -1725,14 +1741,23 @@ mod tests {
         let mut first = [0_u8; 3];
         let fetched = stream.read_at_ex(0, &mut first);
         assert_eq!(fetched.cdn_provider, 3);
+        assert_eq!(
+            fetched.cdn_host.as_deref(),
+            Some(format!("cdn-{}.example", stream.file.chunks[0].id).as_str())
+        );
 
         let cached = stream.read_at_ex(0, &mut first);
         assert_eq!(cached.cdn_provider, 0);
+        assert_eq!(cached.cdn_host, None);
 
         let mut spanning = [0_u8; 7];
         let mixed = stream.read_at_ex(0, &mut spanning);
         assert_eq!(&spanning, b"abcdefg");
         assert_eq!(mixed.cdn_provider, 6);
+        assert_eq!(
+            mixed.cdn_host.as_deref(),
+            Some(format!("cdn-{}.example", stream.file.chunks[1].id).as_str())
+        );
     }
 
     #[test]

@@ -1054,7 +1054,10 @@ pub struct CdnTelemetry {
     pub peak_active_requests: u64,
     /// Sanitized candidate identifier used internally by current diagnostic consumers.
     pub last_successful_candidate: Option<String>,
-    /// Provider ordinal safe for public bindings; never a hostname.
+    /// Validated bare transport hostname from the candidate that most recently completed a request.
+    /// It never contains a scheme, port, path, token, credentials, or the distinct request authority.
+    pub last_successful_host: Option<String>,
+    /// Sanitized provider ordinal retained for public consumers that need a stable provider family.
     pub last_successful_provider: CdnProvider,
 }
 
@@ -1077,6 +1080,7 @@ impl CdnTelemetry {
         self.peak_active_requests = self.peak_active_requests.max(other.peak_active_requests);
         if other.last_successful_candidate.is_some() {
             self.last_successful_candidate = other.last_successful_candidate.clone();
+            self.last_successful_host = other.last_successful_host.clone();
             self.last_successful_provider = other.last_successful_provider;
         }
     }
@@ -1306,6 +1310,8 @@ impl<H, T, A> CdnClient<H, T, A> {
                     )?;
                     self.telemetry.last_successful_candidate =
                         Some(self.candidates[index].candidate.id.clone());
+                    self.telemetry.last_successful_host =
+                        Some(self.candidates[index].candidate.host().to_owned());
                     self.telemetry.last_successful_provider =
                         provider_from_hostname(self.candidates[index].candidate.host());
                     return Ok(bytes);

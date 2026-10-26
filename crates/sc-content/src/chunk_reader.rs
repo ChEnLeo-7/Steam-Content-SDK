@@ -86,6 +86,7 @@ impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
                         source_micros,
                         decode_micros,
                         cdn_provider: fetch.cdn_provider,
+                        cdn_host: fetch.cdn_host,
                     });
                 }
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {
