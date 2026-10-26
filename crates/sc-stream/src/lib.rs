@@ -384,6 +384,7 @@ struct Speculative<R> {
     memory_available: Condvar,
     generation: AtomicU64,
     telemetry: TelemetryCounters,
+    last_cdn_host: Arc<Mutex<Option<String>>>,
     closed: AtomicBool,
 }
 
@@ -423,6 +424,7 @@ impl<R: ChunkReader> Speculative<R> {
             .queue_micros
             .fetch_add(elapsed_micros(queued), Ordering::Relaxed);
         let measured = self.reader.read_chunk_measured(&chunk).ok();
+        let source_host = measured.as_ref().and_then(|read| read.cdn_host.clone());
         if let Some(read) = measured.as_ref() {
             self.telemetry
                 .fetch_micros
@@ -447,6 +449,11 @@ impl<R: ChunkReader> Speculative<R> {
             .decode_micros
             .fetch_add(elapsed_micros(validation_started), Ordering::Relaxed);
         if result.is_some() {
+            if let Some(host) = source_host {
+                if let Ok(mut last) = self.last_cdn_host.lock() {
+                    *last = Some(host);
+                }
+            }
             self.telemetry
                 .fetch_completed
                 .fetch_add(1, Ordering::Relaxed);
@@ -512,6 +519,7 @@ pub struct RangeStream<R> {
     generation: AtomicU64,
     playback_planner: Mutex<AdaptiveBufferPlanner>,
     playback_snapshot: Mutex<PlaybackBufferSnapshot>,
+    last_cdn_host: Arc<Mutex<Option<String>>>,
     closed: AtomicBool,
     cancelled: AtomicBool,
     metrics: Mutex<StreamMetrics>,
@@ -560,6 +568,7 @@ impl<R: ChunkReader> RangeStream<R> {
         .map_err(|_| RangeStreamError::InvalidPrefetch("invalid playback buffer bounds"))?;
         let reader = Arc::new(reader);
         let cache = Arc::new(Mutex::new(LruCache::new(config.cache_capacity_bytes)));
+        let last_cdn_host = Arc::new(Mutex::new(None));
         let speculative = Arc::new(Speculative {
             executor_id: NEXT_SPECULATIVE_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             reader: Arc::clone(&reader),
@@ -569,6 +578,7 @@ impl<R: ChunkReader> RangeStream<R> {
             memory_available: Condvar::new(),
             generation: AtomicU64::new(0),
             telemetry: TelemetryCounters::default(),
+            last_cdn_host: Arc::clone(&last_cdn_host),
             closed: AtomicBool::new(false),
         });
         Ok(Self {
@@ -579,6 +589,7 @@ impl<R: ChunkReader> RangeStream<R> {
             generation: AtomicU64::new(0),
             playback_planner: Mutex::new(playback_planner),
             playback_snapshot: Mutex::new(PlaybackBufferSnapshot::default()),
+            last_cdn_host,
             closed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             metrics: Mutex::new(StreamMetrics::default()),
@@ -588,6 +599,11 @@ impl<R: ChunkReader> RangeStream<R> {
     /// Returns the manifest file owned by this stream.
     pub fn file(&self) -> &ManifestFile {
         &self.file
+    }
+
+    /// Returns the last validated successful bare transport hostname, including speculative fetches.
+    pub fn current_cdn_host(&self) -> Option<String> {
+        self.last_cdn_host.lock().ok().and_then(|host| host.clone())
     }
 
     /// Reads exactly the requested range into `destination`.
@@ -1351,6 +1367,11 @@ impl<R: ChunkReader> RangeStream<R> {
             .map_err(|_| RangeStreamError::ArithmeticOverflow)?
             .commit_reserved(chunk.id, Arc::clone(&bytes), chunk.uncompressed_size)?;
         self.speculative.memory_available.notify_all();
+        if let Some(host) = cdn_host.as_ref() {
+            if let Ok(mut last) = self.last_cdn_host.lock() {
+                *last = Some(host.clone());
+            }
+        }
         Ok(LoadedChunk {
             bytes,
             cache_hit: false,

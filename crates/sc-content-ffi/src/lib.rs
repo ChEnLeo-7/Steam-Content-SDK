@@ -2018,9 +2018,14 @@ pub unsafe extern "C" fn sc_stream_read_ex(
             unsafe { std::slice::from_raw_parts_mut(data, capacity) }
         };
         let result = body.read_at_ex(position, destination);
-        if let Some(host) = result.cdn_host.as_ref() {
+        if let Some(host) = result
+            .cdn_host
+            .as_ref()
+            .cloned()
+            .or_else(|| body.current_cdn_host())
+        {
             match entry.last_cdn_host.lock() {
-                Ok(mut last) => *last = Some(host.clone()),
+                Ok(mut last) => *last = Some(host),
                 Err(_) => return ScStatus::Internal,
             }
         }
