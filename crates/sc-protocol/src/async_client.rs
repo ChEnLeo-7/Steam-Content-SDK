@@ -1005,12 +1005,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     AsyncCmDiscoveryError::Client(Box::new(AsyncCmClientError::AllocationFailed))
                 })?;
             for candidate in ordered {
-                let health = discovery
-                    .health(candidate.endpoint())
-                    .map_err(AsyncCmDiscoveryError::Discovery)?;
-                if health.excluded {
-                    continue;
-                }
+                // `ordered_at` is the single eligibility authority. In particular, an excluded candidate whose
+                // bounded cooldown has expired is intentionally present here and must be attempted again; checking
+                // the sticky health bit a second time would turn that cooldown back into a process-lifetime ban.
                 candidates.push(candidate.clone());
                 if candidates.len() >= usize::try_from(policy.max_attempts).unwrap_or(0) {
                     break;
@@ -6733,6 +6730,43 @@ mod tests {
         ));
         assert!(attempted.lock().unwrap().is_empty());
         assert!(!client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn async_client_discovery_retries_an_excluded_candidate_after_its_cooldown() {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ScriptedConnectChannel::new([Ok(())], attempted.clone());
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        let endpoint =
+            CmEndpoint::new("recovered.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        let mut discovery =
+            CmDiscovery::new(vec![DiscoveryCandidate::new(endpoint.clone(), 0)], 1).unwrap();
+        discovery
+            .record_failure_at(
+                &endpoint,
+                DiscoveryFailure::RequiresCallerAction,
+                Duration::ZERO,
+            )
+            .unwrap();
+
+        let connected = client
+            .connect_with_discovery_at(
+                &mut discovery,
+                DiscoveryConnectPolicy::default(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("candidate after maximum cooldown");
+
+        assert_eq!(connected.endpoint(), &endpoint);
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["recovered.invalid".to_owned()]
+        );
+        assert_eq!(
+            discovery.health(&endpoint).unwrap(),
+            super::super::DiscoveryHealth::default()
+        );
     }
 
     #[tokio::test]
