@@ -87,7 +87,7 @@ const ABI_MAJOR: u16 = 0;
 // 43 adds explicit retained-task opt-in; legacy engine-owned task retirement remains the default (ADR 0044).
 // 44 appends the Workshop resolution stage that distinguishes an in-flight session-generation loss.
 // ABI minor values remain monotonic when a preview surface is removed.
-const ABI_MINOR: u16 = 45;
+const ABI_MINOR: u16 = 46;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -729,7 +729,6 @@ struct StreamState {
 struct StreamEntry {
     owner: Option<u64>,
     state: Mutex<StreamState>,
-    last_cdn_host: Mutex<Option<String>>,
     /// Process-wide cache admission held only while this stream is open.
     _cache_permit: Mutex<Option<StreamCachePermit>>,
     /// Set by cancel/close without taking `state`, so a host is never blocked behind an in-flight read.
@@ -1875,7 +1874,6 @@ pub unsafe extern "C" fn sc_stream_preview_create(
                 closed: false,
                 cancelled: false,
             }),
-            last_cdn_host: Mutex::new(None),
             _cache_permit: Mutex::new(None),
             cancelled: sc_content::ContentStreamCancellation::default(),
             closed: Arc::new(AtomicBool::new(false)),
@@ -2018,17 +2016,6 @@ pub unsafe extern "C" fn sc_stream_read_ex(
             unsafe { std::slice::from_raw_parts_mut(data, capacity) }
         };
         let result = body.read_at_ex(position, destination);
-        if let Some(host) = result
-            .cdn_host
-            .as_ref()
-            .cloned()
-            .or_else(|| body.current_cdn_host())
-        {
-            match entry.last_cdn_host.lock() {
-                Ok(mut last) => *last = Some(host),
-                Err(_) => return ScStatus::Internal,
-            }
-        }
         let mut failure = result
             .failure
             .as_ref()
@@ -2082,10 +2069,16 @@ pub unsafe extern "C" fn sc_stream_current_cdn_host(
         let Some(entry) = entry else {
             return invalid_handle("stream");
         };
-        let host = match entry.last_cdn_host.lock() {
-            Ok(value) => value.clone().unwrap_or_default(),
+        let body = match entry.state.lock() {
+            Ok(state) => match &state.body {
+                StreamBody::Preview { .. } => None,
+                StreamBody::Depot(stream) => Some(Arc::clone(stream)),
+            },
             Err(_) => return ScStatus::Internal,
         };
+        let host = body
+            .and_then(|stream| stream.current_cdn_host())
+            .unwrap_or_default();
         let bytes = host.as_bytes();
         unsafe { *out_length = bytes.len() };
         if capacity < bytes.len() {
@@ -2350,7 +2343,6 @@ pub unsafe extern "C" fn sc_stream_open(
                 closed: false,
                 cancelled: false,
             }),
-            last_cdn_host: Mutex::new(None),
             _cache_permit: Mutex::new(Some(cache_permit)),
             cancelled: cancellation,
             closed: Arc::new(AtomicBool::new(false)),
@@ -4156,7 +4148,6 @@ mod tests {
                         closed: false,
                         cancelled: false,
                     }),
-                    last_cdn_host: Mutex::new(None),
                     _cache_permit: Mutex::new(None),
                     cancelled: sc_content::ContentStreamCancellation::default(),
                     closed: Arc::new(AtomicBool::new(false)),

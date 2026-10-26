@@ -4492,6 +4492,7 @@ mod tests {
                 source_micros: 0,
                 decode_micros: 0,
                 cdn_provider: 0,
+                cdn_host: None,
             })
         }
     }
@@ -4599,6 +4600,7 @@ mod tests {
                     source_micros: 0,
                     decode_micros: 0,
                     cdn_provider: 0,
+                    cdn_host: None,
                 })
             }
         }

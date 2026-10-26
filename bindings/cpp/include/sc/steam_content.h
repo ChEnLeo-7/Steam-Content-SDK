@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 45,
+  SC_ABI_MINOR = 46,
 };
 enum {
   SC_STATUS_OK = 0,
