@@ -526,6 +526,9 @@ impl<C: AsyncCmChannel> Drop for ClientOperationGuard<'_, C> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AsyncReceivedCmMessage {
     pub typed: TypedCmMessage,
+    /// The routing decision. `UnsolicitedQueued` identifies unsolicited delivery through
+    /// `typed`; the client's private router copy is not retained for later polling. A Multi
+    /// child with an unknown target Job is also reported as `UnsolicitedQueued`.
     pub routed: RouteOutcome,
 }
 
@@ -2899,6 +2902,11 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                     return Err(error.into());
                 }
             };
+            // This client owns the router and starts it empty; every successful unsolicited
+            // route is drained immediately, so FIFO polling removes this message's copy.
+            if matches!(routed, RouteOutcome::UnsolicitedQueued) {
+                operation.router().poll_unsolicited();
+            }
             operation.forget_completed(&routed);
             if let RouteOutcome::Heartbeat {
                 source_job,
@@ -2945,7 +2953,13 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
                         pics_response_pending_state(&child_typed).unwrap_or(false),
                         Some(outer_target_job),
                     ) {
-                        Ok(routed) => routed,
+                        Ok(routed) => {
+                            // Only a successful unsolicited route inserted a private copy.
+                            if matches!(routed, RouteOutcome::UnsolicitedQueued) {
+                                operation.router().poll_unsolicited();
+                            }
+                            routed
+                        }
                         // A CMsgMulti child can be an unsolicited session message, including
                         // ClientLogonResponse. Keep its typed form visible to the waiter even
                         // when Steam omits or changes the wire Job correlation.
@@ -3865,6 +3879,159 @@ mod tests {
             max_multi_depth: 2,
             receive_buffer_bytes: 256,
         }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedReceiveChannel {
+        connected: bool,
+        frames: VecDeque<Vec<u8>>,
+    }
+
+    impl AsyncCmChannel for ScriptedReceiveChannel {
+        fn connect<'a>(
+            &'a mut self,
+            _: &'a CmEndpoint,
+        ) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            self.connected = true;
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send<'a>(&'a mut self, _: &'a [u8]) -> super::super::AsyncCmChannelFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive<'a>(
+            &'a mut self,
+            buffer: &'a mut [u8],
+        ) -> super::super::AsyncCmChannelFuture<'a, usize> {
+            let frame = self.frames.pop_front().expect("scripted frame");
+            buffer[..frame.len()].copy_from_slice(&frame);
+            Box::pin(async move { Ok(frame.len()) })
+        }
+
+        fn close(&mut self) {
+            self.connected = false;
+        }
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_typed_delivers_unsolicited_messages_past_router_capacity_in_order() {
+        let mut cfg = config();
+        cfg.router_limits.max_unsolicited = 1;
+        let frames = [b"first".as_slice(), b"second", b"third"]
+            .into_iter()
+            .map(|body| {
+                let payload = encode_protobuf_message_with_header(
+                    EMsg::new(9999),
+                    &ProtoHeaderFields::default(),
+                    body,
+                    cfg.message_limits,
+                )
+                .unwrap();
+                encode_tcp_envelope(&payload, cfg.envelope_limits).unwrap()
+            })
+            .collect();
+        let channel = ScriptedReceiveChannel {
+            connected: false,
+            frames,
+        };
+        let mut client = AsyncCmClient::new(channel, cfg).unwrap();
+        let endpoint =
+            CmEndpoint::new("mock.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        for expected in [b"first".as_slice(), b"second", b"third"] {
+            let messages = client.receive_typed().await.unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].routed, RouteOutcome::UnsolicitedQueued);
+            assert!(
+                matches!(&messages[0].typed.body, TypedMessage::Unknown { body, .. } if body == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_typed_delivers_multi_children_without_saturating_private_queue() {
+        let mut cfg = config();
+        cfg.router_limits.max_unsolicited = 1;
+        let child = |body: &[u8], target_job| {
+            encode_protobuf_message_with_header(
+                EMsg::new(9999),
+                &ProtoHeaderFields {
+                    target_job,
+                    ..ProtoHeaderFields::default()
+                },
+                body,
+                cfg.message_limits,
+            )
+            .unwrap()
+        };
+        let first = child(b"first", WireJobId::NONE);
+        let second = child(b"second", WireJobId::new(42));
+        let third = child(b"third", WireJobId::NONE);
+        let multi = MultiMessage::from_messages(&[&first, &second, &third], cfg.proto_limits)
+            .unwrap()
+            .encode(cfg.proto_limits)
+            .unwrap();
+        let outer = encode_protobuf_message_with_header(
+            EMsg::new(message_ids::MULTI),
+            &ProtoHeaderFields::default(),
+            &multi,
+            cfg.message_limits,
+        )
+        .unwrap();
+        let channel = ScriptedReceiveChannel {
+            connected: false,
+            frames: [encode_tcp_envelope(&outer, cfg.envelope_limits).unwrap()].into(),
+        };
+        let mut client = AsyncCmClient::new(channel, cfg).unwrap();
+        let endpoint =
+            CmEndpoint::new("mock.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let messages = client.receive_typed().await.unwrap();
+        assert_eq!(messages.len(), 4);
+        for (message, expected) in
+            messages
+                .iter()
+                .take(3)
+                .zip([b"first".as_slice(), b"second", b"third"])
+        {
+            assert_eq!(message.routed, RouteOutcome::UnsolicitedQueued);
+            assert!(
+                matches!(&message.typed.body, TypedMessage::Unknown { body, .. } if body == expected)
+            );
+        }
+        assert!(matches!(messages[3].typed.body, TypedMessage::Multi(_)));
+    }
+
+    #[tokio::test]
+    async fn receive_typed_still_enforces_router_body_limit() {
+        let mut cfg = config();
+        cfg.router_limits.max_body_bytes = 2;
+        let payload = encode_protobuf_message_with_header(
+            EMsg::new(9999),
+            &ProtoHeaderFields::default(),
+            b"abc",
+            cfg.message_limits,
+        )
+        .unwrap();
+        let channel = ScriptedReceiveChannel {
+            connected: false,
+            frames: [encode_tcp_envelope(&payload, cfg.envelope_limits).unwrap()].into(),
+        };
+        let mut client = AsyncCmClient::new(channel, cfg).unwrap();
+        let endpoint =
+            CmEndpoint::new("mock.invalid", 27017, super::super::CmTransport::Tcp).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        assert!(matches!(
+            client.receive_typed().await,
+            Err(AsyncCmClientError::Route(RouteError::BodyTooLarge {
+                actual: 3,
+                limit: 2
+            }))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
