@@ -1,71 +1,79 @@
 # Steam Content SDK
 
-> Unofficial, embeddable Steam content framework for Windows, Linux, and Android. The project is unreleased; no package or platform is supported or published yet.
->
-> 非官方、可嵌入的 Steam 内容框架，面向 Windows、Linux 与 Android。项目尚未发布，目前没有任何包或平台被声明为正式支持。
+[简体中文](README.md) · [English](README_EN.md)
 
-## Documentation
+非官方、可嵌入的 Steam 内容框架，面向 Windows、Linux 与 Android。用 Rust 编写核心，向上提供 C ABI、C++、Kotlin/Android AAR、Node N-API 与 .NET 绑定。
 
-The six English specifications below are the project's source of truth. Coding agents MUST read the relevant specifications before planning or modifying the project.
+> **状态：预览阶段。** 当前仓库不发布任何包，也不声明任何平台已被正式支持。请勿从当前状态发布制品。
 
-| Concern | Authoritative specification |
-|---|---|
-| Product scope and v1.0 acceptance | [`docs/PRODUCT_REQUIREMENTS.md`](docs/PRODUCT_REQUIREMENTS.md) |
-| Actor flows, failures, cancellation, recovery | [`docs/SDK_USE_CASES.md`](docs/SDK_USE_CASES.md) |
-| Toolchains, dependencies, platforms, checks, packaging | [`docs/TECH_STACK.md`](docs/TECH_STACK.md) |
-| Public Rust/C/binding interface rules | [`docs/PUBLIC_API_AND_BINDING_GUIDELINES.md`](docs/PUBLIC_API_AND_BINDING_GUIDELINES.md) |
-| Modules, seams, data, secrets, persistence | [`docs/ARCHITECTURE_AND_DATA_FLOW.md`](docs/ARCHITECTURE_AND_DATA_FLOW.md) |
-| Dependency-ordered work and evidence gates | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) |
+## 提供什么
 
-Additional maintained documents have deliberately narrow roles:
+SDK 负责 Steam 内容侧的公共能力：会话与授权、创意工坊浏览、已购库内容读取、Manifest 与 CDN 访问、可恢复下载、共享缓存、增量更新，以及基于 manifest 分块的随机 Range 读取。Rust 与 .NET 同时暴露 SteamKit 风格的低层协议接口。
 
-- [`AGENTS.md`](AGENTS.md): mandatory repository instructions and canonical checks for coding agents;
-- [`CONTRIBUTING.md`](CONTRIBUTING.md): contribution workflow;
-- [`SECURITY.md`](SECURITY.md): secret handling and vulnerability reporting policy;
-- [`LICENSE-INTENT.md`](LICENSE-INTENT.md): pre-release Apache-2.0 licensing direction; this is not yet a publication grant;
-- [`docs/build-and-device-notes.md`](docs/build-and-device-notes.md): operational build/device runbook, not product or architecture authority;
-- [`LESSONS.md`](LESSONS.md): recurring failure patterns, root causes, prevention rules, and regression checks;
-- [`progress.md`](progress.md): append-only historical evidence, not current status or the work queue;
-- directory `README.md` files: local navigation and test/run instructions only.
+首个迁移消费方是 WallHub Android。UI、MPKG/纹理转换、渲染、生命周期与导出行为属于消费方，不进入可复用核心。
 
-Source code, lock files, generated baselines, and executable tests are authoritative for the exact implementation at a commit. When an implementation fact changes, update the affected specification instead of adding another design note.
+## 架构
 
-## Product direction / 产品方向
+工作区由 15 个 crate 组成，依赖方向自上而下，越靠下越不依赖运行时：
 
-The v1.0 objective is a public, open-source SDK with prebuilt packages for:
+| Crate | 职责 |
+| --- | --- |
+| `sc-content` | 平台无关的高层 API 入口 |
+| `sc-content-ffi` | C ABI 预览层（运行时生命周期与任务句柄） |
+| `sc-workshop` | 创意工坊领域模型与注入式服务边界 |
+| `sc-services` | 基于注入 `ProtocolAdapter` 的受限类型化服务调用 |
+| `sc-session` | 确定性的会话与认证契约 |
+| `sc-download` | 同步、可断点续传的下载引擎 |
+| `sc-stream` | 基于 manifest 分块的无运行时字节流 |
+| `sc-cdn` | 凭据安全的 CDN 请求 |
+| `sc-depot` | 受限的 depot 数据面原语 |
+| `sc-protocol` | Steam CM 线协议与内容协议类型切片 |
+| `sc-proto` | 独立维护的受限 protobuf 类型 |
+| `sc-transport` | 无运行时传输原语 |
+| `sc-runtime` | 高层 API 所需的运行时原语 |
+| `sc-storage` | 同步、持久的存储原语 |
+| `sc-types` | 跨层共享的稳定数据类型 |
 
-- Rust on Linux x86_64, Windows x86_64, and Android ARM64;
-- C/C++ on Linux x86_64, Windows x86_64, and Android ARM64;
-- Kotlin/Java AAR on Android ARM64 (API 26+);
-- Node N-API on supported Linux x86_64 and Windows x86_64 Node LTS releases;
-- .NET 8+ NuGet on Linux x86_64 and Windows x86_64.
+`bindings/` 下是各语言的适配层：`android`、`kotlin`、`cpp`、`node`、`dotnet`。适配层只做类型与生命周期转换，不含业务逻辑。
 
-WallHub Android is the first migrated consumer. WallHub Webview must reach parity on the same Rust core and remove its SteamKit2/DepotDownloader/.NET child-process backend before v1.0. Independent third-party applications are equal first-class consumers; WallHub-specific UI, MPKG/texture conversion, rendering, lifecycle, and export behavior stay outside the reusable core.
+## 环境要求
 
-The high-level product owns session, Workshop, owned-library content views, authorization, Manifest/CDN access, durable download/recovery, shared cache, incremental update, and random-access Range bytes. Rust and .NET also expose a SteamKit-style low-level protocol interface. Friends/chat/voice, inventory/market/trading, game launching/DRM/anti-cheat, cloud saves/achievements, video decoding/rendering, and arbitrary-URL downloading are non-goals.
+| 目标 | 要求 |
+| --- | --- |
+| Rust 工作区 | Rust 1.85 及以上（`rust-toolchain.toml` 固定 1.98.0），Android 目标额外需要 `aarch64-linux-android` |
+| Android AAR | Android NDK `27.0.12077973`，以及可用的 Gradle/JDK 17 |
+| Node 绑定 | Node LTS 与 N-API 构建链 |
+| .NET 绑定 | .NET 8 SDK |
 
-This project is not affiliated with or endorsed by Valve. It must not bypass entitlement, DRM, access control, regional restrictions, or Steam authorization decisions.
-
-## Development / 开发
-
-Run the canonical local gate:
+## 构建与检查
 
 ```bash
+# 规范本地门禁
 ./scripts/check.sh
-```
 
-Run the full available sweep:
-
-```bash
+# 全量可执行检查集
 ./scripts/check-all.sh
+
+# 仅构建 Android AAR（产物在 target/build/android-aar/maven）
+SC_ANDROID_AAR_VERSION=<version> ./scripts/check-android-aar.sh
 ```
 
-Exact specialized commands, evidence meanings, toolchain requirements, live-test limits, and platform rules are defined in [`AGENTS.md`](AGENTS.md) and [`docs/TECH_STACK.md`](docs/TECH_STACK.md). A build is not runtime support; loopback, live Steam, physical-device, clean-package, and review evidence are separate gates.
+按目标拆分的检查脚本位于 `scripts/`，例如 `check-protocol.sh`、`check-download.sh`、`check-android-elf-16k.js`、`check-supply-chain.sh`。CI 执行的是 `scripts/check-harness.sh`。
 
-Never place passwords, Guard codes, QR URIs, refresh tokens, Depot Keys, CDN tokens, signed URLs, proxy authorization, raw account captures, or proprietary content in chat, source control, fixtures, logs, or reports. Use local echo-disabled input or host-owned secure storage.
+“能编译”不等于“可运行”：回环、真实 Steam 服务、真机、干净安装包与评审是彼此独立的证据门禁。
 
-## Release status / 发布状态
+## 范围之外
 
-The workspace uses the temporary `sc-*` / `sc_*` prefix. The public project name and package names remain undecided pending trademark and registry review. Apache-2.0 is the intended license for self-authored code, subject to the pre-release provenance, dependency, privacy, security, Steam-terms, schema/fixture, generated-output, and trademark review described in the specifications.
+好友/聊天/语音、库存/市场/交易、游戏启动与 DRM/反作弊、云存档与成就、视频解码与渲染、任意 URL 下载，均不在范围内。
 
-Do not publish packages from the current repository state.
+本项目与 Valve 无隶属或背书关系，不得用于绕过授权、DRM、访问控制、区域限制或 Steam 的授权判定。
+
+## 许可与安全
+
+自研代码的许可意向是 Apache-2.0，但当前仓库尚未包含最终的 `LICENSE`/`NOTICE` 文件，`LICENSE-INTENT.md` 说明的只是发布前意向，不构成授权。
+
+请勿在聊天、源码、夹具、日志或报告中写入密码、Guard 码、QR URI、刷新令牌、Depot Key、CDN 令牌、签名 URL、代理凭据或原始账户抓包。漏洞与密钥处理流程见 `SECURITY.md`。
+
+## 参与
+
+贡献流程见 `CONTRIBUTING.md`。提交前请确保 `scripts/check.sh` 通过，并遵守 `SECURITY.md` 中的密钥处理约定。
