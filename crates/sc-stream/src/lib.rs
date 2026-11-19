@@ -1079,14 +1079,13 @@ impl<R: ChunkReader> RangeStream<R> {
                 }
             })?;
         let plan = self.prefetch_plan(window.offset, window.length)?;
-        let worker_limit =
-            if demand.throughput_bytes_per_second >= HIGH_THROUGHPUT_BYTES_PER_SECOND
-                && demand.buffered_bytes < window.target_bytes / 2
-            {
-                MAX_SPECULATIVE_WORKERS
-            } else {
-                BASE_SPECULATIVE_WORKERS
-            };
+        let worker_limit = if demand.throughput_bytes_per_second >= HIGH_THROUGHPUT_BYTES_PER_SECOND
+            && demand.buffered_bytes < window.target_bytes / 2
+        {
+            MAX_SPECULATIVE_WORKERS
+        } else {
+            BASE_SPECULATIVE_WORKERS
+        };
         let mut started = 0_usize;
         for request in plan.chunks {
             if started >= worker_limit {
@@ -1519,7 +1518,7 @@ impl<R: ChunkReader> RangeStream<R> {
         if let Some(slot) = slot {
             // A foreground read must not inherit an optional prefetch's potentially slow CDN candidate. Cancel the
             // speculative operation and retry directly with the foreground request budget.
-            self.speculative.cancel_job(&chunk, &slot);
+            self.speculative.cancel_job(chunk, &slot);
             self.speculative
                 .telemetry
                 .deduplicated

@@ -165,7 +165,11 @@ fn an_empty_playback_window_does_not_speculate_the_foreground_chunk() {
     stream.update_playback_demand(demand(0)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let observed = state.0.lock().unwrap();
-    assert!(!observed.started.contains(&1), "foreground chunk was speculated: {:?}", observed.started);
+    assert!(
+        !observed.started.contains(&1),
+        "foreground chunk was speculated: {:?}",
+        observed.started
+    );
     drop(observed);
     state.0.lock().unwrap().released = true;
     state.1.notify_all();
@@ -437,16 +441,26 @@ fn foreground_takes_over_an_inflight_speculative_chunk_without_waiting() {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         observed = lock.lock().unwrap();
-        let foreground_started = observed.started.iter().filter(|marker| **marker == 1).count();
+        let foreground_started = observed
+            .started
+            .iter()
+            .filter(|marker| **marker == 1)
+            .count();
         if foreground_started >= 2 || Instant::now() >= deadline {
             break;
         }
-        let (next, _) = wake.wait_timeout(observed, Duration::from_millis(10)).unwrap();
+        let (next, _) = wake
+            .wait_timeout(observed, Duration::from_millis(10))
+            .unwrap();
         observed = next;
         drop(observed);
     }
     assert_eq!(
-        observed.started.iter().filter(|marker| **marker == 1).count(),
+        observed
+            .started
+            .iter()
+            .filter(|marker| **marker == 1)
+            .count(),
         2,
         "foreground takeover did not issue its own fetch"
     );
