@@ -264,7 +264,9 @@ _Static_assert(offsetof(sc_workshop_author_request, content_types) == 24,
 _Static_assert(offsetof(sc_workshop_author_request, content_type_count) == 32,
                "sc_workshop_author_request.content_type_count offset changed");
 
-_Static_assert(sizeof(sc_workshop_personal_request) == 32, "sc_workshop_personal_request layout changed");
+_Static_assert(sizeof(sc_workshop_personal_request) == 40, "sc_workshop_personal_request layout changed");
+_Static_assert(offsetof(sc_workshop_personal_request, sort) == 32, "personal sort tail offset");
+_Static_assert(SC_WORKSHOP_PERSONAL_SORT_DEFAULT == 0 && SC_WORKSHOP_PERSONAL_SORT_CREATED_DESC == 4, "personal sort ordinals");
 _Static_assert(offsetof(sc_workshop_personal_request, account_id) == 8,
                "sc_workshop_personal_request.account_id offset changed");
 _Static_assert(offsetof(sc_workshop_personal_request, list) == 16,
@@ -391,11 +393,13 @@ _Static_assert(offsetof(sc_stream_buffer_snapshot, cached_bytes) == 48,
                "sc_stream_buffer_snapshot.cached_bytes offset changed");
 _Static_assert(offsetof(sc_stream_buffer_snapshot, contiguous_cached_bytes) == 56,
                "sc_stream_buffer_snapshot.contiguous_cached_bytes must append");
-_Static_assert(sizeof(sc_stream_telemetry) == 152, "sc_stream_telemetry append-only layout changed");
+_Static_assert(sizeof(sc_stream_telemetry) == 168, "sc_stream_telemetry append-only layout changed");
 _Static_assert(offsetof(sc_stream_telemetry, cache_evictions) == 104,
                "sc_stream_telemetry original prefix changed");
 _Static_assert(offsetof(sc_stream_telemetry, foreground_fetch_started) == 112,
                "sc_stream_telemetry foreground counters must append");
+_Static_assert(offsetof(sc_stream_telemetry, cancelled_requests) == 152,
+               "sc_stream_telemetry cancellation counters must append");
 _Static_assert(sizeof(sc_stream_read_result) == 32, "sc_stream_read_result layout changed");
 _Static_assert(offsetof(sc_stream_read_result, failure) == 4,
                "sc_stream_read_result.failure offset changed");

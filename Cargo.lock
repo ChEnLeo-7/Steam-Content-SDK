@@ -314,7 +314,6 @@ dependencies = [
  "generic-array",
 ]
 
-
 [[package]]
 name = "libc"
 version = "0.2.189"
@@ -330,7 +329,6 @@ dependencies = [
  "byteorder",
  "crc",
 ]
-
 
 [[package]]
 name = "miniz_oxide"
@@ -525,10 +523,12 @@ name = "sc-cdn"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "rustls",
  "sc-download",
  "sc-transport",
  "sc-types",
+ "socket2",
 ]
 
 [[package]]
@@ -545,6 +545,7 @@ dependencies = [
  "sc-session",
  "sc-storage",
  "sc-stream",
+ "sc-transport",
  "sc-types",
  "sc-workshop",
  "tokio",
@@ -581,6 +582,7 @@ version = "0.1.0"
 dependencies = [
  "sc-depot",
  "sc-storage",
+ "sc-transport",
  "sc-types",
  "sha1",
 ]
@@ -653,6 +655,7 @@ name = "sc-stream"
 version = "0.1.0"
 dependencies = [
  "sc-storage",
+ "sc-transport",
  "sc-types",
 ]
 
@@ -699,7 +702,6 @@ dependencies = [
  "quote",
  "syn",
 ]
-
 
 [[package]]
 name = "serdect"

@@ -1837,6 +1837,24 @@ pub trait SessionProvider: Send + Sync {
         Box::pin(async { Err(unsupported_read("published_file_user_files")) })
     }
 
+    /// Explicit ordering extension; legacy providers refuse explicit sorts instead of dropping them.
+    fn published_file_user_files_sorted<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: sc_protocol::ProtoPublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+    ) -> BoxFuture<'a, Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, SessionError>>
+    {
+        if sort.is_none() {
+            self.published_file_user_files(steam_id, app_id, page, num_per_page, user_files_type)
+        } else {
+            Box::pin(async { Err(unsupported_read("published_file_user_files_sorted")) })
+        }
+    }
+
     /// Subscribes to or unsubscribes from one item.
     fn published_file_set_subscribed<'a>(
         &'a self,

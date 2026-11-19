@@ -6,6 +6,7 @@ use sc_download::{ChunkFetch, ChunkSource, DownloadError, SharedChunkSource};
 use sc_types::{ManifestChunk, RetryDisposition};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// Builds one CDN client. The pool calls it when it has budget for a client that does not exist yet, and hands
 /// it the client's ordinal so a builder can vary what that client starts with - the candidate order, above all,
@@ -238,10 +239,16 @@ impl<C> CdnClientPool<C> {
 
     /// Waits for a client, building one first if the budget still has room.
     ///
-    /// The wait is what turns "more threads than clients" into queueing rather than into an unbounded number of
-    /// sockets. It is bounded by the pool's own budget, so it cannot outlast the fetch that will release a
-    /// client by more than one client's own timeouts.
-    fn checkout(&self) -> Result<C, DownloadError> {
+    /// A cancelled Range generation must not consume an executor worker while another client is slow. The timed
+    /// wait keeps this generic pool independent from a specific cancellation runtime while bounding cancellation
+    /// settlement to a short scheduling interval.
+    fn checkout(
+        &self,
+        cancellation: Option<&sc_transport::OperationCancellation>,
+    ) -> Result<C, DownloadError> {
+        if cancellation.is_some_and(sc_transport::OperationCancellation::is_cancelled) {
+            return Err(DownloadError::Cancelled);
+        }
         if self.authorization_exhausted.load(Ordering::Acquire) {
             return Err(DownloadError::AuthorizationExhausted);
         }
@@ -250,10 +257,18 @@ impl<C> CdnClientPool<C> {
             .lock()
             .map_err(|_| pool_error("chunk source pool lock is poisoned"))?;
         loop {
+            if cancellation.is_some_and(sc_transport::OperationCancellation::is_cancelled) {
+                return Err(DownloadError::Cancelled);
+            }
             if self.authorization_exhausted.load(Ordering::Acquire) {
                 return Err(DownloadError::AuthorizationExhausted);
             }
             if let Some(client) = state.idle.pop() {
+                if cancellation.is_some_and(sc_transport::OperationCancellation::is_cancelled) {
+                    state.idle.push(client);
+                    self.ready.notify_one();
+                    return Err(DownloadError::Cancelled);
+                }
                 return Ok(client);
             }
             if state.live < self.budget {
@@ -262,6 +277,13 @@ impl<C> CdnClientPool<C> {
                 let ordinal = state.live - 1;
                 drop(state);
                 return match (self.builder)(ordinal) {
+                    Ok(client)
+                        if cancellation
+                            .is_some_and(sc_transport::OperationCancellation::is_cancelled) =>
+                    {
+                        self.checkin(client, CdnTelemetry::default());
+                        Err(DownloadError::Cancelled)
+                    }
                     Ok(client) => Ok(client),
                     Err(error) => {
                         // The budget slot was taken for a client that now does not exist. Giving it back before
@@ -276,8 +298,9 @@ impl<C> CdnClientPool<C> {
             }
             state = self
                 .ready
-                .wait(state)
-                .map_err(|_| pool_error("chunk source pool lock is poisoned"))?;
+                .wait_timeout(state, Duration::from_millis(10))
+                .map_err(|_| pool_error("chunk source pool lock is poisoned"))?
+                .0;
         }
     }
 
@@ -303,12 +326,32 @@ where
     /// Fetches one chunk and converts the CDN client's per-operation attempt/failover counters into the
     /// download engine's retry and duplicate-byte vocabulary.
     pub fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.fetch_with_optional_cancellation(chunk, None)
+    }
+
+    pub fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        self.fetch_with_optional_cancellation(chunk, Some(cancellation))
+    }
+
+    fn fetch_with_optional_cancellation(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: Option<&sc_transport::OperationCancellation>,
+    ) -> Result<ChunkFetch, DownloadError> {
         let started = std::time::Instant::now();
-        let mut client = self.checkout()?;
+        let mut client = self.checkout(cancellation)?;
         let candidates = client.access().candidates.len();
-        let outcome = client
-            .fetch_chunk(chunk.id, chunk.compressed_size)
-            .map_err(|error| source_failure(error, candidates));
+        let outcome = match cancellation {
+            Some(cancellation) => {
+                client.fetch_chunk_cancellable(chunk.id, chunk.compressed_size, cancellation)
+            }
+            None => client.fetch_chunk(chunk.id, chunk.compressed_size),
+        }
+        .map_err(|error| source_failure(error, candidates));
         // Draining the client's counters as it returns is what stops a reused client's cumulative totals from
         // being counted again on every later fetch.
         let telemetry = client.take_telemetry();
@@ -352,10 +395,34 @@ where
     A: AuthorizationRefresher,
 {
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
+        self.fetch_with_optional_cancellation(chunk, None)
+    }
+
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        self.fetch_with_optional_cancellation(chunk, Some(cancellation))
+    }
+
+    fn fetch_with_optional_cancellation(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: Option<&sc_transport::OperationCancellation>,
+    ) -> Result<ChunkFetch, DownloadError> {
         loop {
+            if cancellation.is_some_and(sc_transport::OperationCancellation::is_cancelled) {
+                return Err(DownloadError::Cancelled);
+            }
             let (pool, generation) = self.current()?;
-            match pool.fetch_with_telemetry(chunk) {
+            let result = match cancellation {
+                Some(cancellation) => pool.fetch_with_telemetry_cancellable(chunk, cancellation),
+                None => pool.fetch_with_telemetry(chunk),
+            };
+            match result {
                 Ok(fetch) => return Ok(fetch),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
                 Err(error) if should_advance_window(&error) => {
                     if !self.advance(generation)? {
                         return Err(error);
@@ -380,6 +447,37 @@ where
     let fetched = source.fetch_with_telemetry(chunk)?;
     let transform_started = std::time::Instant::now();
     let payload = transform(fetched.payload)?;
+    Ok(ChunkFetch {
+        payload,
+        decode_micros: transform_started
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX),
+        ..fetched
+    })
+}
+
+fn fetch_transformed_cancellable<H, T, A>(
+    source: &ContinuingChunkSource<CdnClient<H, T, A>>,
+    chunk: &ManifestChunk,
+    cancellation: &sc_transport::OperationCancellation,
+    transform: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DownloadError>,
+) -> Result<ChunkFetch, DownloadError>
+where
+    H: HttpClient,
+    T: TrustProvider,
+    A: AuthorizationRefresher,
+{
+    let fetched = source.fetch_with_telemetry_cancellable(chunk, cancellation)?;
+    if cancellation.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let transform_started = std::time::Instant::now();
+    let payload = transform(fetched.payload)?;
+    if cancellation.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     Ok(ChunkFetch {
         payload,
         decode_micros: transform_started
@@ -470,6 +568,14 @@ where
 
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
         fetch_transformed(&self.source, chunk, Ok)
+    }
+
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        fetch_transformed_cancellable(&self.source, chunk, cancellation, Ok)
     }
 }
 
@@ -649,6 +755,16 @@ where
             decode_payload(&payload, chunk, &self.depot_key)
         })
     }
+
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        fetch_transformed_cancellable(&self.source, chunk, cancellation, |payload| {
+            decode_payload_cancellable(&payload, chunk, &self.depot_key, cancellation)
+        })
+    }
 }
 
 /// Decodes one fetched payload against the manifest's own checksum and size.
@@ -670,6 +786,26 @@ fn decode_payload(
         sc_depot::DecodeLimits::default(),
     )
     .map_err(DownloadError::Decode)
+}
+
+fn decode_payload_cancellable(
+    payload: &[u8],
+    chunk: &ManifestChunk,
+    depot_key: &[u8; 32],
+    cancellation: &sc_transport::OperationCancellation,
+) -> Result<Vec<u8>, DownloadError> {
+    sc_depot::decode_self_describing_chunk_cancellable(
+        payload,
+        chunk.uncompressed_size,
+        chunk.checksum,
+        depot_key,
+        sc_depot::DecodeLimits::default(),
+        &|| cancellation.is_cancelled(),
+    )
+    .map_err(|error| match error {
+        sc_depot::DepotError::Cancelled => DownloadError::Cancelled,
+        other => DownloadError::Decode(other),
+    })
 }
 
 #[cfg(test)]
@@ -957,10 +1093,12 @@ mod tests {
     #[test]
     fn a_returned_client_is_the_next_one_handed_out() {
         let (pool, built) = counting_pool(1);
-        let first = pool.checkout().expect("the seeded client is available");
+        let first = pool.checkout(None).expect("the seeded client is available");
         assert_eq!(first.id, 0, "the built client is the first one handed out");
         release(&pool, first);
-        let second = pool.checkout().expect("the returned client is available");
+        let second = pool
+            .checkout(None)
+            .expect("the returned client is available");
         assert_eq!(second.id, 0, "the same client comes back");
         assert_eq!(
             built.load(Ordering::SeqCst),
@@ -975,7 +1113,7 @@ mod tests {
     fn a_returned_clients_telemetry_is_folded_into_the_pool_total() {
         let (pool, _built) = counting_pool(1);
         for attempts in 1..=3_u64 {
-            let mut client = pool.checkout().expect("the seeded client is available");
+            let mut client = pool.checkout(None).expect("the seeded client is available");
             client.telemetry.attempts = attempts;
             release(&pool, client);
         }
@@ -993,7 +1131,7 @@ mod tests {
         let (pool, _built) = counting_pool(4);
         // All four are held at once: returning one would hand the same client back, and no other would exist.
         let held: Vec<FakeClient> = (0..4)
-            .map(|_| pool.checkout().expect("the pool has budget for four"))
+            .map(|_| pool.checkout(None).expect("the pool has budget for four"))
             .collect();
         let mut ordinals: Vec<usize> = held.iter().map(|client| client.ordinal).collect();
         ordinals.sort_unstable();
@@ -1008,11 +1146,11 @@ mod tests {
     #[test]
     fn a_fetch_beyond_the_budget_waits_for_a_client_to_return() {
         let (pool, _built) = counting_pool(1);
-        let held = pool.checkout().expect("the seeded client is available");
+        let held = pool.checkout(None).expect("the seeded client is available");
         let waiter = Arc::clone(&pool);
         let (sender, receiver) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let client = waiter.checkout();
+            let client = waiter.checkout(None);
             let _ = sender.send(client.is_ok());
         });
         assert!(
@@ -1028,5 +1166,34 @@ mod tests {
             "returning a client must release the waiting checkout"
         );
         handle.join().expect("the waiting thread must finish");
+    }
+
+    #[test]
+    fn a_cancelled_checkout_returns_before_a_held_client_is_released() {
+        let (pool, _built) = counting_pool(1);
+        let held = pool.checkout(None).expect("the seeded client is available");
+        let cancellation = sc_transport::OperationCancellation::new();
+        let waiter = Arc::clone(&pool);
+        let waiting_cancellation = cancellation.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = waiter.checkout(Some(&waiting_cancellation));
+            let _ = sender.send(matches!(result, Err(DownloadError::Cancelled)));
+        });
+
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the waiter must actually reach the exhausted pool"
+        );
+        cancellation.cancel();
+        assert_eq!(
+            receiver.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(true),
+            "cancellation must settle before the held client is returned"
+        );
+        release(&pool, held);
+        handle.join().expect("the cancelled waiter must finish");
     }
 }

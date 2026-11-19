@@ -1,4 +1,4 @@
-use sc_stream::{ChunkReader, PlaybackDemand, RangeStream};
+use sc_stream::{ChunkRead, ChunkReadCancellation, ChunkReader, PlaybackDemand, RangeStream};
 use sc_types::{ChunkCompression, ChunkId, ManifestChunk, ManifestFile, RelativePath};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -16,6 +16,7 @@ fn executor_test_guard() -> MutexGuard<'static, ()> {
 #[derive(Default)]
 struct BlockingState {
     started: Vec<u8>,
+    cancelled: Vec<u8>,
     threads: HashSet<ThreadId>,
     active: usize,
     peak: usize,
@@ -32,8 +33,56 @@ impl ChunkReader for BlockingReader {
     type Error = &'static str;
 
     fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+        self.read_chunk_measured_cancellable(chunk, &ChunkReadCancellation::new())
+            .map(|read| read.payload)
+    }
+
+    fn read_chunk_measured_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &ChunkReadCancellation,
+    ) -> Result<ChunkRead, Self::Error> {
         let marker = chunk.id.as_bytes()[0];
         let (lock, wake) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        state.started.push(marker);
+        cancellation.record_received_bytes(1);
+        state.threads.insert(std::thread::current().id());
+        state.active += 1;
+        state.peak = state.peak.max(state.active);
+        wake.notify_all();
+        while !state.released && !cancellation.is_cancelled() {
+            state = wake
+                .wait_timeout(state, Duration::from_millis(5))
+                .unwrap()
+                .0;
+        }
+        state.active -= 1;
+        if cancellation.is_cancelled() {
+            state.cancelled.push(marker);
+            wake.notify_all();
+            return Err("cancelled");
+        }
+        wake.notify_all();
+        Ok(ChunkRead {
+            payload: self.payloads.get(&chunk.id).cloned().ok_or("missing")?,
+            source_micros: 0,
+            decode_micros: 0,
+            cdn_provider: 0,
+            cdn_host: None,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct NonCooperativeReader(BlockingReader);
+
+impl ChunkReader for NonCooperativeReader {
+    type Error = &'static str;
+
+    fn read_chunk(&self, chunk: &ManifestChunk) -> Result<Vec<u8>, Self::Error> {
+        let marker = chunk.id.as_bytes()[0];
+        let (lock, wake) = &*self.0.state;
         let mut state = lock.lock().unwrap();
         state.started.push(marker);
         state.threads.insert(std::thread::current().id());
@@ -45,7 +94,7 @@ impl ChunkReader for BlockingReader {
         }
         state.active -= 1;
         wake.notify_all();
-        self.payloads.get(&chunk.id).cloned().ok_or("missing")
+        self.0.payloads.get(&chunk.id).cloned().ok_or("missing")
     }
 }
 
@@ -109,6 +158,20 @@ fn demand(position: u64) -> PlaybackDemand {
 }
 
 #[test]
+fn an_empty_playback_window_does_not_speculate_the_foreground_chunk() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = RangeStream::new(file, reader, 48).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let observed = state.0.lock().unwrap();
+    assert!(!observed.started.contains(&1), "foreground chunk was speculated: {:?}", observed.started);
+    drop(observed);
+    state.0.lock().unwrap().released = true;
+    state.1.notify_all();
+}
+
+#[test]
 fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
     let _guard = executor_test_guard();
     let (file, reader, state) = fixture(12);
@@ -130,6 +193,32 @@ fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
     assert!(observed.started.len() <= 4);
     observed.released = true;
     wake.notify_all();
+}
+
+#[test]
+fn high_throughput_low_buffer_can_admit_eight_workers() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(24);
+    let stream = RangeStream::new(file, reader, 192).unwrap();
+    stream
+        .update_playback_demand(PlaybackDemand {
+            position: 0,
+            buffered_bytes: 0,
+            throughput_bytes_per_second: 8 * 1024 * 1024,
+            bitrate_bits_per_second: 8_000,
+            rebuffered: false,
+        })
+        .unwrap();
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| value.peak < 7)
+        .unwrap()
+        .0;
+    assert!((7..=8).contains(&observed.peak), "peak={}", observed.peak);
+    drop(observed);
+    state.0.lock().unwrap().released = true;
+    state.1.notify_all();
 }
 
 #[test]
@@ -316,11 +405,19 @@ fn close_is_bounded_and_fences_late_workers_from_cache_admission() {
 }
 
 #[test]
-fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
+fn foreground_takes_over_an_inflight_speculative_chunk_without_waiting() {
     let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = Arc::new(RangeStream::new(file, reader, 32).unwrap());
-    stream.update_playback_demand(demand(0)).unwrap();
+    stream
+        .update_playback_demand(PlaybackDemand {
+            position: 0,
+            buffered_bytes: 1,
+            throughput_bytes_per_second: 1_000,
+            bitrate_bits_per_second: 8_000,
+            rebuffered: false,
+        })
+        .unwrap();
 
     let (lock, wake) = &*state;
     let observed = lock.lock().unwrap();
@@ -337,15 +434,21 @@ fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
         let mut byte = [0_u8; 1];
         foreground.read_at(0, &mut byte).map(|_| byte)
     });
-    std::thread::sleep(Duration::from_millis(30));
-    observed = lock.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        observed = lock.lock().unwrap();
+        let foreground_started = observed.started.iter().filter(|marker| **marker == 1).count();
+        if foreground_started >= 2 || Instant::now() >= deadline {
+            break;
+        }
+        let (next, _) = wake.wait_timeout(observed, Duration::from_millis(10)).unwrap();
+        observed = next;
+        drop(observed);
+    }
     assert_eq!(
-        observed
-            .started
-            .iter()
-            .filter(|marker| **marker == 1)
-            .count(),
-        1
+        observed.started.iter().filter(|marker| **marker == 1).count(),
+        2,
+        "foreground takeover did not issue its own fetch"
     );
     observed.released = true;
     wake.notify_all();
@@ -359,7 +462,7 @@ fn foreground_joins_one_inflight_chunk_instead_of_starting_a_duplicate() {
         std::thread::yield_now();
     }
     let telemetry = stream.telemetry();
-    assert_eq!(telemetry.fetch_started, telemetry.fetch_completed);
+    assert!(telemetry.fetch_completed <= telemetry.fetch_started);
     assert!(telemetry.deduplicated >= 1);
     assert!(telemetry.foreground_waits <= 1);
 }
@@ -392,7 +495,7 @@ fn foreground_and_completed_speculation_share_one_cache_byte_budget() {
 }
 
 #[test]
-fn a_new_generation_discards_completion_from_old_speculation() {
+fn a_new_generation_cancels_old_speculation_without_stale_completion() {
     let _guard = executor_test_guard();
     let (file, reader, state) = fixture(12);
     let stream = RangeStream::new(file, reader, 48).unwrap();
@@ -428,5 +531,247 @@ fn a_new_generation_discards_completion_from_old_speculation() {
         std::thread::yield_now();
     }
     assert_eq!(stream.buffer_snapshot().generation, generation);
-    assert!(stream.telemetry().stale_completions >= 1);
+    assert_eq!(stream.telemetry().stale_completions, 0);
+    assert!(stream.telemetry().cancelled_requests >= 1);
+}
+
+#[test]
+fn concurrent_seeks_publish_only_the_latest_generation() {
+    let _guard = executor_test_guard();
+    let (file, reader, _) = fixture(12);
+    let stream = Arc::new(RangeStream::new(file, reader, 48).unwrap());
+    let mut seeks = (0..16)
+        .map(|index| {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || stream.seek((index % 12) * 4).unwrap())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|seek| seek.join().unwrap())
+        .collect::<Vec<_>>();
+    seeks.sort_unstable();
+    assert_eq!(seeks, (1..=16).collect::<Vec<_>>());
+    assert_eq!(stream.seek_generation(), 16);
+}
+
+#[test]
+fn seek_cancels_a_running_foreground_read_as_normal_control_flow() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = Arc::new(RangeStream::new(file, reader, 48).unwrap());
+    let reading = Arc::clone(&stream);
+    let read = std::thread::spawn(move || {
+        let mut byte = [0_u8; 1];
+        reading.read_at(0, &mut byte)
+    });
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.is_empty()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(observed.started, vec![1]);
+    drop(observed);
+
+    assert_eq!(stream.seek(32).unwrap(), 1);
+    assert!(matches!(
+        read.join().unwrap(),
+        Err(sc_stream::RangeStreamError::Cancelled)
+    ));
+    let telemetry = stream.telemetry();
+    assert_eq!(telemetry.foreground_fetch_failed, 0);
+    assert_eq!(telemetry.cancelled_requests, 1);
+    assert_eq!(telemetry.cancelled_bytes, 1);
+}
+
+#[test]
+fn close_interrupts_a_running_foreground_read_and_fences_cache_admission() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = Arc::new(RangeStream::new(file, reader, 48).unwrap());
+    let reading = Arc::clone(&stream);
+    let read = std::thread::spawn(move || {
+        let mut byte = [0_u8; 1];
+        reading.read_at(0, &mut byte)
+    });
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.is_empty()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(observed.started, vec![1]);
+    drop(observed);
+
+    assert!(stream.close());
+    assert!(matches!(
+        read.join().unwrap(),
+        Err(sc_stream::RangeStreamError::Cancelled)
+    ));
+    assert_eq!(stream.cache_stats().entries, 0);
+}
+
+#[test]
+fn concurrent_foreground_cancellation_counts_each_requests_bytes_once() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = Arc::new(RangeStream::new(file, reader, 48).unwrap());
+    let reads = [0_u64, 4]
+        .into_iter()
+        .map(|position| {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || {
+                let mut byte = [0_u8; 1];
+                stream.read_at(position, &mut byte)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 2
+        })
+        .unwrap()
+        .0;
+    assert_eq!(observed.started.len(), 2);
+    drop(observed);
+
+    stream.seek(32).unwrap();
+    for read in reads {
+        assert!(matches!(
+            read.join().unwrap(),
+            Err(sc_stream::RangeStreamError::Cancelled)
+        ));
+    }
+    let telemetry = stream.telemetry();
+    assert_eq!(telemetry.cancelled_requests, 2);
+    assert_eq!(telemetry.cancelled_bytes, 2);
+}
+
+#[test]
+fn seek_cancels_running_old_generation_before_starting_new_generation() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = RangeStream::new(file, reader, 48).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.started.len() < 4
+        })
+        .unwrap()
+        .0;
+    assert_eq!(observed.started.len(), 4);
+    drop(observed);
+
+    let generation = stream.seek(32).unwrap();
+    assert_eq!(generation, 1);
+    stream.update_playback_demand(demand(32)).unwrap();
+
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            value.cancelled.len() < 4 || value.active != 0
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        observed.cancelled.len(),
+        4,
+        "old bodies must observe cancellation"
+    );
+    assert_eq!(observed.active, 0, "old workers must return their permits");
+    assert!(!observed.released);
+    drop(observed);
+
+    stream.update_playback_demand(demand(32)).unwrap();
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            !value.started.iter().any(|marker| *marker >= 9)
+        })
+        .unwrap()
+        .0;
+    assert!(
+        observed.started.iter().any(|marker| *marker >= 9),
+        "new-generation work starts after old physical permits are returned"
+    );
+    drop(observed);
+
+    let telemetry = stream.telemetry();
+    assert_eq!(telemetry.stale_completions, 0);
+    assert!(telemetry.cancelled_requests >= 4);
+
+    let mut observed = lock.lock().unwrap();
+    observed.released = true;
+    wake.notify_all();
+}
+
+#[test]
+fn non_cooperative_old_generation_keeps_physical_resource_ownership() {
+    let _guard = executor_test_guard();
+    let (file, reader, state) = fixture(12);
+    let stream = RangeStream::new(file, NonCooperativeReader(reader), 16).unwrap();
+    stream.update_playback_demand(demand(0)).unwrap();
+
+    let (lock, wake) = &*state;
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| value.active < 4)
+        .unwrap()
+        .0;
+    assert_eq!(observed.active, 4);
+    assert_eq!(observed.peak, 4);
+    drop(observed);
+
+    for position in [32, 0, 32, 0, 32] {
+        stream.seek(position).unwrap();
+        stream.update_playback_demand(demand(position)).unwrap();
+    }
+
+    let observed = lock.lock().unwrap();
+    assert_eq!(
+        observed.active, 4,
+        "cancelled work is still physically running"
+    );
+    assert_eq!(
+        observed.peak, 4,
+        "later generations must not exceed the worker cap"
+    );
+    assert_eq!(
+        observed.started.len(),
+        4,
+        "no replacement may start before a permit is returned"
+    );
+    assert_eq!(stream.decoded_memory_snapshot().reserved_bytes, 16);
+    drop(observed);
+
+    let mut observed = lock.lock().unwrap();
+    observed.released = true;
+    wake.notify_all();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| value.active != 0)
+        .unwrap()
+        .0;
+    assert_eq!(observed.active, 0);
+    drop(observed);
+
+    stream.update_playback_demand(demand(32)).unwrap();
+    let observed = lock.lock().unwrap();
+    let observed = wake
+        .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+            !value.started.iter().any(|marker| *marker >= 9)
+        })
+        .unwrap()
+        .0;
+    assert!(observed.started.iter().any(|marker| *marker >= 9));
 }

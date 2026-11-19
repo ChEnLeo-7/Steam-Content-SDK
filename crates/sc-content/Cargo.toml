@@ -22,6 +22,7 @@ sc-runtime.workspace = true
 sc-session.workspace = true
 sc-storage.workspace = true
 sc-stream.workspace = true
+sc-transport.workspace = true
 sc-types.workspace = true
 sc-workshop.workspace = true
 tokio.workspace = true

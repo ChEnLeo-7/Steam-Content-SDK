@@ -73,14 +73,31 @@ impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
     }
 
     fn read_chunk_measured(&self, chunk: &ManifestChunk) -> Result<ChunkRead, Self::Error> {
+        self.read_chunk_measured_cancellable(chunk, &sc_stream::ChunkReadCancellation::new())
+    }
+
+    fn read_chunk_measured_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_stream::ChunkReadCancellation,
+    ) -> Result<ChunkRead, Self::Error> {
         let mut attempt = 0_u32;
         let mut source_micros = 0_u64;
         let mut decode_micros = 0_u64;
         loop {
-            match self.source.fetch_with_telemetry(chunk) {
+            if cancellation.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            match self
+                .source
+                .fetch_with_telemetry_cancellable(chunk, cancellation)
+            {
                 Ok(fetch) => {
                     source_micros = source_micros.saturating_add(fetch.source_micros);
                     decode_micros = decode_micros.saturating_add(fetch.decode_micros);
+                    if cancellation.is_cancelled() {
+                        return Err(DownloadError::Cancelled);
+                    }
                     return Ok(ChunkRead {
                         payload: fetch.payload,
                         source_micros,
@@ -89,13 +106,18 @@ impl<S: SharedChunkSource + 'static> ChunkReader for SourceChunkReader<S> {
                         cdn_host: fetch.cdn_host,
                     });
                 }
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
                 Err(error) if attempt < self.retry_limit && is_retryable(&error) => {
                     attempt = attempt.saturating_add(1);
                     self.retries
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // Keep retries from hammering a failing transport. The next fetch re-checks the
-                    // stream cancellation control before doing any source work.
-                    std::thread::sleep(retry_delay(attempt));
+                    let deadline = std::time::Instant::now() + retry_delay(attempt);
+                    while std::time::Instant::now() < deadline {
+                        if cancellation.is_cancelled() {
+                            return Err(DownloadError::Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
                 Err(error) => return Err(error),
             }

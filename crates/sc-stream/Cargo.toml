@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 sc-storage.workspace = true
+sc-transport.workspace = true
 sc-types.workspace = true
 
 [lib]

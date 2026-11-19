@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 46,
+  SC_ABI_MINOR = 48,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -731,11 +731,19 @@ typedef struct sc_workshop_author_request {
   uint32_t reserved2;
 } sc_workshop_author_request;
 
+enum {
+  SC_WORKSHOP_PERSONAL_SORT_DEFAULT = 0,
+  SC_WORKSHOP_PERSONAL_SORT_RELATIONSHIP_DATE_DESC = 1,
+  SC_WORKSHOP_PERSONAL_SORT_TITLE_ASC = 2,
+  SC_WORKSHOP_PERSONAL_SORT_UPDATED_DESC = 3,
+  SC_WORKSHOP_PERSONAL_SORT_CREATED_DESC = 4,
+};
+
 /* Versioned request for the signed-in account's own Workshop items. `account_id` is the acting account - an
    identifier the host already knows, never a credential - and is both the account the list belongs to and the
    account the read is authorized as. `list` is an SC_WORKSHOP_PERSONAL_* ordinal. `page_offset` and
    `page_size` are the cursor the response starts at and the hard ceiling on its item count. The request
-   carries no ordering: the SDK asks the core for its own default. The whole struct is required. */
+   accepts its original 32-byte prefix (service default). ABI 48 appends optional sort. */
 typedef struct sc_workshop_personal_request {
   uint32_t struct_size;
   uint32_t reserved;
@@ -748,6 +756,9 @@ typedef struct sc_workshop_personal_request {
      which leaves a row untyped. This reuses the struct's spare word, so the layout is unchanged and a caller
      that leaves it zero asks exactly the question it asked before. */
   uint32_t app_id;
+  /* SC_WORKSHOP_PERSONAL_SORT_*. Favorites relationship date is currently Unsupported. */
+  uint32_t sort;
+  uint32_t reserved2;
 } sc_workshop_personal_request;
 
 /* The ordering a comments request asks for, append-only. A comment list is ordered by time, so this is its own
@@ -1095,6 +1106,8 @@ typedef struct sc_stream_telemetry {
   /* Foreground-only fetch accounting, appended in ABI minor 40. */
   uint64_t foreground_fetch_started, foreground_fetch_completed, foreground_fetch_failed;
   uint64_t foreground_fetch_micros, foreground_decode_micros;
+  /* Real generation-cancellation outcomes, appended in ABI minor 47. */
+  uint64_t cancelled_requests, cancelled_bytes;
 } sc_stream_telemetry;
 
 /* Typed read failures. Append-only: existing ordinals must never be renumbered. */
@@ -1154,6 +1167,8 @@ SC_API sc_status sc_stream_current_cdn_host(sc_stream_handle stream, uint8_t* bu
                                             size_t capacity, size_t* out_length);
 /* Publishes bounded speculative work without waiting for network or decode. */
 SC_API sc_status sc_stream_update_demand(sc_stream_handle stream, const sc_stream_demand* demand);
+/* Advances generation synchronously before a new-position read and cancels old speculative requests. */
+SC_API sc_status sc_stream_seek(sc_stream_handle stream, uint64_t position, uint64_t* out_generation);
 SC_API sc_status sc_stream_get_buffer_snapshot(sc_stream_handle stream, sc_stream_buffer_snapshot* out);
 SC_API sc_status sc_stream_get_telemetry(sc_stream_handle stream, sc_stream_telemetry* out);
 /* Invalidates only the current demand generation; the stream remains readable and accepts later demand. */

@@ -475,6 +475,25 @@ pub trait SharedChunkSource: Send + Sync {
             cdn_host: None,
         })
     }
+
+    /// Fetches one payload under a generation-scoped cancellation signal.
+    ///
+    /// Production network sources override this method so cancellation reaches their real transport/body.
+    /// The default preserves custom source compatibility while fencing cancelled output from callers.
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        if cancellation.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        let fetched = self.fetch_with_telemetry(chunk)?;
+        if cancellation.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        Ok(fetched)
+    }
 }
 
 /// Adapts an exclusive [`ChunkSource`] to the shared boundary by serializing access.

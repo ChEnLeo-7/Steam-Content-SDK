@@ -1063,10 +1063,11 @@ JNIEXPORT jlong JNICALL
 Java_io_steamcontent_sdk_NativeBindings_workshopPersonalItems(JNIEnv* env, jobject instance,
                                                               jlong engine, jlong account_id,
                                                               jint list, jint page_size,
-                                                              jint page_offset, jlong app_id) {
+                                                              jint page_offset, jlong app_id, jint sort) {
   (void)instance;
   if (engine <= 0 || account_id <= 0 || page_size <= 0 || page_offset < 0 || app_id < 0 ||
-      (uint64_t)app_id > UINT32_MAX) {
+      (uint64_t)app_id > UINT32_MAX || sort < SC_WORKSHOP_PERSONAL_SORT_DEFAULT ||
+      sort > SC_WORKSHOP_PERSONAL_SORT_CREATED_DESC) {
     throw_argument(env, "invalid workshop personal read arguments");
     return 0;
   }
@@ -1077,6 +1078,7 @@ Java_io_steamcontent_sdk_NativeBindings_workshopPersonalItems(JNIEnv* env, jobje
   request.page_size = (uint32_t)page_size;
   request.page_offset = (uint32_t)page_offset;
   request.app_id = (uint32_t)app_id;
+  request.sort = (uint32_t)sort;
   uint64_t handle = 0;
   sc_status status = sc_workshop_personal_items((sc_engine_handle)engine, &request, &handle);
   if (status != SC_STATUS_OK) {
@@ -1301,6 +1303,23 @@ Java_io_steamcontent_sdk_NativeBindings_streamUpdateDemand(JNIEnv* env, jobject 
   if (status != SC_STATUS_OK) throw_status(env, status);
 }
 
+JNIEXPORT jlong JNICALL
+Java_io_steamcontent_sdk_NativeBindings_streamSeek(JNIEnv* env, jobject instance, jlong handle,
+                                                   jlong position) {
+  (void)instance;
+  if (handle <= 0 || position < 0) {
+    throw_argument(env, "stream seek needs a positive handle and non-negative position");
+    return 0;
+  }
+  uint64_t generation = 0;
+  sc_status status = sc_stream_seek((sc_stream_handle)handle, (uint64_t)position, &generation);
+  if (status != SC_STATUS_OK) {
+    throw_status(env, status);
+    return 0;
+  }
+  return (jlong)generation;
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_io_steamcontent_sdk_NativeBindings_streamBufferSnapshot(JNIEnv* env, jobject instance,
                                                              jlong handle) {
@@ -1333,16 +1352,17 @@ Java_io_steamcontent_sdk_NativeBindings_streamTelemetry(JNIEnv* env, jobject ins
   sc_stream_telemetry telemetry = {0}; telemetry.struct_size = (uint32_t)sizeof(telemetry);
   sc_status status = sc_stream_get_telemetry((sc_stream_handle)handle, &telemetry);
   if (status != SC_STATUS_OK) { throw_status(env, status); return NULL; }
-  jlong values[18] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
+  jlong values[20] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
     (jlong)telemetry.fetch_failed, (jlong)telemetry.deduplicated, (jlong)telemetry.foreground_waits,
     (jlong)telemetry.stale_completions, (jlong)telemetry.fetch_micros, (jlong)telemetry.queue_micros,
     (jlong)telemetry.lock_micros, (jlong)telemetry.decode_micros, (jlong)telemetry.cache_hits,
     (jlong)telemetry.cache_misses, (jlong)telemetry.cache_evictions,
     (jlong)telemetry.foreground_fetch_started, (jlong)telemetry.foreground_fetch_completed,
     (jlong)telemetry.foreground_fetch_failed, (jlong)telemetry.foreground_fetch_micros,
-    (jlong)telemetry.foreground_decode_micros};
-  jlongArray result = (*env)->NewLongArray(env, 18); if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 18, values); return result;
+    (jlong)telemetry.foreground_decode_micros, (jlong)telemetry.cancelled_requests,
+    (jlong)telemetry.cancelled_bytes};
+  jlongArray result = (*env)->NewLongArray(env, 20); if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 20, values); return result;
 }
 
 JNIEXPORT void JNICALL

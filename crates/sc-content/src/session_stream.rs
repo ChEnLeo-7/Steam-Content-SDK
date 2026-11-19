@@ -46,6 +46,15 @@ impl SharedChunkSource for SharedOpenedSource {
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
         self.inner.fetch_with_telemetry(chunk)
     }
+
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        self.inner
+            .fetch_with_telemetry_cancellable(chunk, cancellation)
+    }
 }
 
 /// A bounded read-through range stream over one manifest file of one authorized depot.
@@ -125,6 +134,20 @@ impl SharedChunkSource for CancellableSource {
     fn fetch_with_telemetry(&self, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError> {
         self.check_cancelled()?;
         self.inner.fetch_with_telemetry(chunk)
+    }
+
+    fn fetch_with_telemetry_cancellable(
+        &self,
+        chunk: &ManifestChunk,
+        cancellation: &sc_transport::OperationCancellation,
+    ) -> Result<ChunkFetch, DownloadError> {
+        self.check_cancelled()?;
+        let linked =
+            sc_transport::OperationCancellation::linked(&self.cancellation.transport, cancellation);
+        let result = self.inner.fetch_with_telemetry_cancellable(chunk, &linked);
+        cancellation
+            .record_received_bytes(usize::try_from(linked.received_bytes()).unwrap_or(usize::MAX));
+        result
     }
 }
 
@@ -581,6 +604,36 @@ mod tests {
         ));
         assert_eq!(fetches.load(AtomicOrdering::Relaxed), 1);
         assert_eq!(reader.retries(), 1);
+    }
+
+    #[test]
+    fn linked_transport_bytes_are_projected_to_the_range_request_token() {
+        struct PartialSource;
+        impl SharedChunkSource for PartialSource {
+            fn fetch(&self, _chunk: &ManifestChunk) -> Result<Vec<u8>, DownloadError> {
+                unreachable!("the cancellable path is required")
+            }
+
+            fn fetch_with_telemetry_cancellable(
+                &self,
+                _chunk: &ManifestChunk,
+                cancellation: &sc_transport::OperationCancellation,
+            ) -> Result<ChunkFetch, DownloadError> {
+                cancellation.record_received_bytes(7);
+                Err(DownloadError::Cancelled)
+            }
+        }
+
+        let source = CancellableSource {
+            inner: Box::new(PartialSource),
+            cancellation: ContentStreamCancellation::default(),
+        };
+        let request = sc_transport::OperationCancellation::new();
+        assert!(matches!(
+            source.fetch_with_telemetry_cancellable(&payload(4, b"partial").0, &request),
+            Err(DownloadError::Cancelled)
+        ));
+        assert_eq!(request.received_bytes(), 7);
     }
 
     #[test]

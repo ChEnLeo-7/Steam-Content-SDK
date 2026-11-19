@@ -43,6 +43,7 @@ sc_workshop_text_copy
 sc_stream_preview_create
 sc_stream_read
 sc_stream_update_demand
+sc_stream_seek
 sc_stream_get_buffer_snapshot
 sc_stream_get_telemetry
 sc_stream_cancel_demand

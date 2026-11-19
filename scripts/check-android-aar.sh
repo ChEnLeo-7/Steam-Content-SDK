@@ -9,11 +9,20 @@ export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/27.0.12077973}"
 # on another host sets CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER itself and the tag only matters for the
 # derived CC/CXX/AR names below.
 case "$(uname -s)" in
-  MINGW* | MSYS* | CYGWIN*) ndk_host_tag="windows-x86_64" ;;
-  Darwin) ndk_host_tag="darwin-x86_64" ;;
-  *) ndk_host_tag="linux-x86_64" ;;
+  MINGW* | MSYS* | CYGWIN*)
+    ndk_host_tag="windows-x86_64"
+    ndk_tool_suffix=".cmd"
+    ;;
+  Darwin)
+    ndk_host_tag="darwin-x86_64"
+    ndk_tool_suffix=""
+    ;;
+  *)
+    ndk_host_tag="linux-x86_64"
+    ndk_tool_suffix=""
+    ;;
 esac
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${ndk_host_tag}/bin/aarch64-linux-android26-clang}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/${ndk_host_tag}/bin/aarch64-linux-android26-clang${ndk_tool_suffix}}"
 # `ring` and other build-script crates compile C/assembly through cc-rs, which reads the
 # `CC_<target>`/`CXX_<target>`/`AR_<target>` variables rather than the cargo linker variable,
 # so the NDK tools must also be exported under those names for the cross build to succeed.
@@ -34,8 +43,9 @@ if [ -z "${readelf_bin}" ]; then
   fi
 fi
 export CC_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}"
-export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android26-clang++"
+export CXX_aarch64_linux_android="${ndk_bin}/aarch64-linux-android26-clang++${ndk_tool_suffix}"
 export AR_aarch64_linux_android="${ndk_bin}/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
 export CARGO_TARGET_DIR="${PWD}/target/build/android-aar/rust"
 # A caller that wants the resolved dependencies to survive the run points this at a persistent directory;
 # the default stays inside `target/`, which is what a one-shot host wants.
@@ -49,9 +59,16 @@ classes="${PWD}/target/build/android-aar/verify/classes"
 local_maven="${PWD}/target/build/android-aar/local-maven/org/jetbrains/kotlin"
 project_cache="${PWD}/target/build/android-aar/project-cache"
 
-# The NDK ships its target wrappers as `.cmd` files on Windows and cargo runs them through cmd.exe, but
-# MSYS does not report a `.cmd` as executable - so the gate is "the file is there", not "it has the x bit".
-# The Gradle distribution's `gradle` shell wrapper is the same: on Windows the file exists without a mode.
+expected_ndk_revision="27.0.12077973"
+ndk_revision="$(sed -n 's/^Pkg.Revision = //p' "${ANDROID_NDK_HOME}/source.properties" 2>/dev/null || true)"
+if [ "${ndk_revision}" != "${expected_ndk_revision}" ]; then
+  printf 'SC_ANDROID_NDK_UNSUPPORTED: expected NDK %s at ANDROID_NDK_HOME, found %s\n' \
+    "${expected_ndk_revision}" "${ndk_revision:-unknown}" >&2
+  exit 1
+fi
+
+# The NDK ships target wrappers as `.cmd` files on Windows. MSYS does not report their execute bit,
+# so the gate checks file presence. The Gradle shell wrapper has the same constraint on Windows.
 if [ ! -f "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}" ]; then
   printf '%s\n' "SC_ANDROID_TOOLCHAIN_MISSING: no NDK linker at ${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER}; install the Android NDK or set ANDROID_NDK_HOME" >&2
   exit 1
@@ -98,6 +115,7 @@ fi
 # An optimized, stripped core. This used to build the dev profile, which compiled the code unoptimized and
 # linked 92.6 MiB of DWARF into a 104 MiB library - 89% of every published APK, and debug information the
 # loader never reads. The exported symbols live in the dynamic table, which stripping keeps.
+node --test test-sources/android/elf-16k.test.js
 cargo build -p sc-content-ffi --release --target aarch64-linux-android --offline --locked
 cp "${CARGO_TARGET_DIR}/aarch64-linux-android/release/libsc_content_ffi.so" "${native_dir}/"
 
@@ -121,11 +139,12 @@ fi
   -I"${PWD}/bindings/cpp/include" \
   "${PWD}/bindings/android/src/main/c/sc_content_jni.c" \
   -L"${native_dir}" -lsc_content_ffi \
-  -Wl,--no-undefined -Wl,-z,defs -Wl,-soname,libsc_content_jni.so \
+  -Wl,--no-undefined -Wl,-z,defs -Wl,-z,max-page-size=16384 -Wl,-soname,libsc_content_jni.so \
   -o "${native_dir}/libsc_content_jni.so"
 if [ -x "${strip_bin}" ]; then
   "${strip_bin}" --strip-debug "${native_dir}/libsc_content_jni.so"
 fi
+node scripts/check-android-elf-16k.js "${native_dir}/libsc_content_ffi.so" "${native_dir}/libsc_content_jni.so"
 
 "${gradle}" ${gradle_offline} --no-daemon --project-cache-dir "${project_cache}" -p bindings/android clean
 typedef_dir="${PWD}/target/build/android-aar/gradle/intermediates/annotations_typedef_file/release/extractReleaseAnnotations"
@@ -137,8 +156,22 @@ mkdir -p "${typedef_dir}"
 test -f "${aar}"
 unzip -Z1 "${aar}" | LC_ALL=C sort > "${PWD}/target/build/android-aar/verify/aar-entries.txt"
 grep -Fx 'classes.jar' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
-grep -Fx 'jni/arm64-v8a/libsc_content_ffi.so' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
-grep -Fx 'jni/arm64-v8a/libsc_content_jni.so' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+awk '
+  $0 == "jni/arm64-v8a/libsc_content_ffi.so" { ffi++ }
+  $0 == "jni/arm64-v8a/libsc_content_jni.so" { jni++ }
+  END {
+    if (ffi != 1 || jni != 1) {
+      print "Expected exactly one entry for each Android native library" > "/dev/stderr"
+      exit 1
+    }
+  }
+' "${PWD}/target/build/android-aar/verify/aar-entries.txt"
+
+aar_native_verify="$(mktemp -d "${PWD}/target/build/android-aar/verify/native.XXXXXXXX")"
+trap 'rm -rf "${aar_native_verify}"' EXIT
+unzip -p "${aar}" jni/arm64-v8a/libsc_content_ffi.so > "${aar_native_verify}/libsc_content_ffi.so"
+unzip -p "${aar}" jni/arm64-v8a/libsc_content_jni.so > "${aar_native_verify}/libsc_content_jni.so"
+node scripts/check-android-elf-16k.js "${aar_native_verify}/libsc_content_ffi.so" "${aar_native_verify}/libsc_content_jni.so"
 
 rm -rf "${classes}"
 mkdir -p "${classes}"
@@ -159,7 +192,13 @@ javac -cp "${PWD}/target/build/android-aar/verify/classes.jar" \
 aar_version="${SC_ANDROID_AAR_VERSION:-0.1.20}"
 maven_out="${PWD}/target/build/android-aar/maven/io/steamcontent/sdk/sc-content-android-preview/${aar_version}"
 mkdir -p "${maven_out}"
-cp "${aar}" "${maven_out}/sc-content-android-preview-${aar_version}.aar"
+staged_aar="${maven_out}/sc-content-android-preview-${aar_version}.aar"
+if [ -f "${staged_aar}" ] && ! cmp -s "${aar}" "${staged_aar}"; then
+  printf 'SC_ANDROID_AAR_VERSION_IMMUTABLE: %s already contains different bytes; bump SC_ANDROID_AAR_VERSION\n' \
+    "${staged_aar}" >&2
+  exit 1
+fi
+cp "${aar}" "${staged_aar}"
 cat > "${maven_out}/sc-content-android-preview-${aar_version}.pom" <<POM
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"

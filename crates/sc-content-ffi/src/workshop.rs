@@ -699,6 +699,15 @@ pub mod workshop_personal_list {
     pub const FAVORITED: u32 = 3;
 }
 
+/// Personal-list ordering, separate from general search ranking.
+pub mod workshop_personal_sort {
+    pub const DEFAULT: u32 = 0;
+    pub const RELATIONSHIP_DATE_DESC: u32 = 1;
+    pub const TITLE_ASC: u32 = 2;
+    pub const UPDATED_DESC: u32 = 3;
+    pub const CREATED_DESC: u32 = 4;
+}
+
 /// The ordering a `comments` request asks for, one-based and append-only.
 ///
 /// A comment list is ordered by time and the core's `CommentSort` carries exactly two states, so this is its
@@ -2526,7 +2535,7 @@ impl Default for ScWorkshopAuthorRequest {
 /// `list` is a [`workshop_personal_list`] ordinal naming the collection; a number this release does not define
 /// is a caller error rather than a silent fallback to published items. `page_offset` and `page_size` are the
 /// cursor the response starts at and the hard ceiling on its item count. As with the author request, the
-/// request carries no ordering and the SDK asks the core for its default. The whole struct is required.
+/// the original 32-byte prefix defaults to service ordering; ABI 48 appends optional `sort`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScWorkshopPersonalRequest {
@@ -2546,6 +2555,9 @@ pub struct ScWorkshopPersonalRequest {
     /// play action. This field reuses the struct's spare word, so the layout is unchanged and a caller that
     /// leaves it zero asks exactly the question it asked before.
     pub app_id: u32,
+    /// Optional ABI 48 tail; zero omits sortmethod.
+    pub sort: u32,
+    pub reserved2: u32,
 }
 
 /// A versioned request for one item's comment list.
@@ -3004,7 +3016,19 @@ fn personal_query(
         sc_content::PersonalQuery {
             account_id,
             list,
-            sort: sc_content::WorkshopSort::Relevance,
+            sort: match request.sort {
+                workshop_personal_sort::DEFAULT => sc_content::WorkshopSort::Relevance,
+                workshop_personal_sort::RELATIONSHIP_DATE_DESC => {
+                    sc_content::WorkshopSort::RelationshipDateDescending
+                }
+                workshop_personal_sort::TITLE_ASC => sc_content::WorkshopSort::TitleAscending,
+                workshop_personal_sort::UPDATED_DESC => sc_content::WorkshopSort::LastUpdated,
+                workshop_personal_sort::CREATED_DESC => sc_content::WorkshopSort::MostRecent,
+                _ => {
+                    set_error("workshop personal-sort ordinal is not defined");
+                    return Err(ScStatus::InvalidArgument);
+                }
+            },
             filter,
             page,
         },
@@ -3324,14 +3348,26 @@ pub unsafe extern "C" fn sc_workshop_personal_items(
             return ScStatus::InvalidArgument;
         }
         let declared = unsafe { std::ptr::read_unaligned(request.cast::<u32>()) };
-        let full = std::mem::size_of::<ScWorkshopPersonalRequest>() as u32;
-        if declared < full {
+        let minimum = std::mem::offset_of!(ScWorkshopPersonalRequest, sort) as u32;
+        if declared < minimum {
             set_error("workshop personal items struct size is below the supported size");
             return ScStatus::InvalidStructSize;
         }
         // The request is read and validated before the provider is consulted, so a malformed request is a
         // caller error on every engine rather than a provider answer.
-        let values = unsafe { std::ptr::read_unaligned(request) };
+        let mut values = ScWorkshopPersonalRequest::default();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                request.cast::<u8>(),
+                (&mut values as *mut ScWorkshopPersonalRequest).cast::<u8>(),
+                minimum as usize,
+            );
+        }
+        let sort_end =
+            std::mem::offset_of!(ScWorkshopPersonalRequest, sort) + std::mem::size_of::<u32>();
+        if declared as usize >= sort_end {
+            values.sort = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*request).sort)) };
+        }
         if values.account_id == 0 {
             set_error("a workshop personal read needs a non-zero account");
             return ScStatus::InvalidArgument;
@@ -5693,6 +5729,76 @@ mod read_tests {
             page_size: 20,
             ..ScWorkshopAuthorRequest::default()
         }
+    }
+
+    #[test]
+    fn personal_sort_ordinals_map_without_changing_legacy_default() {
+        for (ordinal, expected) in [
+            (0, sc_content::WorkshopSort::Relevance),
+            (1, sc_content::WorkshopSort::RelationshipDateDescending),
+            (2, sc_content::WorkshopSort::TitleAscending),
+            (3, sc_content::WorkshopSort::LastUpdated),
+            (4, sc_content::WorkshopSort::MostRecent),
+        ] {
+            let mut request = personal_request();
+            request.sort = ordinal;
+            assert_eq!(personal_query(&request).expect("query").1.sort, expected);
+        }
+        let mut request = personal_request();
+        request.sort = 99;
+        assert_eq!(personal_query(&request), Err(ScStatus::InvalidArgument));
+    }
+
+    #[test]
+    fn personal_abi_accepts_old_allocation_without_reading_sort_tail() {
+        // Exactly 32 readable bytes: a full-struct dereference would exceed this allocation.
+        #[repr(C)]
+        struct OldRequest {
+            size: u32,
+            reserved: u32,
+            account: u64,
+            list: u32,
+            page_size: u32,
+            offset: u32,
+            app: u32,
+        }
+        let old = OldRequest {
+            size: 32,
+            reserved: 0,
+            account: 11,
+            list: 2,
+            page_size: 8,
+            offset: 0,
+            app: 431960,
+        };
+        assert_eq!(std::mem::size_of_val(&old), 32);
+        let engine = sc_content::ContentEngine::new(sc_content::ContentEngineOptions::default())
+            .expect("engine");
+        let token = crate::register_engine_for_test(
+            engine,
+            std::sync::Arc::new(crate::session::SlotPasswordProvider::new()),
+        )
+        .expect("registered");
+        let mut page = 912;
+        assert_eq!(
+            unsafe {
+                sc_workshop_personal_items(token, (&old as *const OldRequest).cast(), &mut page)
+            },
+            ScStatus::Unsupported
+        );
+        assert_eq!(page, 912);
+        let mut request = personal_request();
+        request.sort = 99;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::InvalidArgument
+        );
+        request.struct_size = 32;
+        assert_eq!(
+            unsafe { sc_workshop_personal_items(token, &request, &mut page) },
+            ScStatus::Unsupported
+        );
+        unsafe { crate::sc_engine_release(token) };
     }
 
     fn personal_request() -> ScWorkshopPersonalRequest {

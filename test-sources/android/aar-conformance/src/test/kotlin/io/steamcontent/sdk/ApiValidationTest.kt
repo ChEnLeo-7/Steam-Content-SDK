@@ -136,6 +136,12 @@ class ApiValidationTest {
         assertEquals(9, WorkshopSort.FRIENDS_CREATED)
         assertEquals(0, WorkshopTrendWindow.DEFAULT)
         assertEquals(3, WorkshopPersonalList.FAVORITED)
+        assertEquals(0, WorkshopPersonalSort.DEFAULT)
+        assertEquals(1, WorkshopPersonalSort.RELATIONSHIP_DATE_DESC)
+        assertEquals(2, WorkshopPersonalSort.TITLE_ASC)
+        assertEquals(3, WorkshopPersonalSort.UPDATED_DESC)
+        assertEquals(4, WorkshopPersonalSort.CREATED_DESC)
+        assertEquals(0, SteamContentEngine.WorkshopPersonalRequest(1L, 2, 8).sort)
         // Appended so the three earlier ordinals keep their meaning (ADR 0024).
         assertEquals(2, WorkshopCommentSort.NEWEST_FIRST)
         assertEquals(9, WorkshopContentType.GAME_MANAGED_ITEM)

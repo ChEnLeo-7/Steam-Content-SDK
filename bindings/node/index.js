@@ -272,6 +272,14 @@ const WORKSHOP_TREND_WINDOWS = Object.freeze({
 });
 
 /** The personal-content collection a personal-items request asks for, mirroring `SC_WORKSHOP_PERSONAL_*`. */
+const WORKSHOP_PERSONAL_SORTS = Object.freeze({
+  DEFAULT: 0,
+  RELATIONSHIP_DATE_DESC: 1,
+  TITLE_ASC: 2,
+  UPDATED_DESC: 3,
+  CREATED_DESC: 4,
+});
+
 const WORKSHOP_PERSONAL_LISTS = Object.freeze({
   PUBLISHED: 1,
   SUBSCRIBED: 2,
@@ -768,6 +776,11 @@ class RangeStream {
       destinationOffset,
       length,
     );
+  }
+
+  seek(positionValue) {
+    if (this.#handle === 0n) throw this.#closedError();
+    return this.#native.streamSeek(this.#handle, position(positionValue));
   }
 
   cancel() {
@@ -1525,6 +1538,8 @@ class SteamContentEngine {
       this.#native.workshopPersonalItems(this.#handle, {
         accountId: u64(fields.accountId, "accountId"),
         list: integer(fields.list ?? 0, "list", 0, MAX_U32),
+        sort: integer(fields.sort ?? 0, "sort", 0, 4),
+        appId: integer(fields.appId ?? 0, "appId", 0, MAX_U32),
         pageSize: integer(fields.pageSize ?? 0, "pageSize", 0, MAX_U32),
         pageOffset: integer(fields.pageOffset ?? 0, "pageOffset", 0, MAX_U32),
       }),
@@ -1660,6 +1675,7 @@ module.exports = {
   WORKSHOP_ITEM_FIELDS,
   WORKSHOP_OPERATIONS,
   WORKSHOP_PERSONAL_LISTS,
+  WORKSHOP_PERSONAL_SORTS,
   WORKSHOP_RESOLVE_STAGES,
   WORKSHOP_SORTS,
   WORKSHOP_SOURCES,

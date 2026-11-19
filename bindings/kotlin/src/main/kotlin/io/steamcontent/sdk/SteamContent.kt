@@ -491,6 +491,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         val pageSize: Int,
         val pageOffset: Int = 0,
         val appId: Long = 0L,
+        val sort: Int = WorkshopPersonalSort.DEFAULT,
     )
 
     /**
@@ -710,6 +711,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
         require(request.pageSize > 0) { "a workshop personal read needs a positive page size" }
         require(request.pageOffset >= 0) { "a workshop personal read needs a non-negative offset" }
         require(request.appId >= 0L) { "a workshop personal read needs a non-negative app" }
+        require(request.sort in WorkshopPersonalSort.DEFAULT..WorkshopPersonalSort.CREATED_DESC) { "undefined personal sort" }
         val handle =
             NativeBindings.workshopPersonalItems(
                 requireOpen(),
@@ -718,6 +720,7 @@ class SteamContentEngine private constructor(@Volatile private var nativeHandle:
                 request.pageSize,
                 request.pageOffset,
                 request.appId,
+                request.sort,
             )
         check(handle > 0L) { "the native workshop personal read produced no handle" }
         return WorkshopPage(handle, comments = false)
@@ -952,6 +955,7 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         val foregroundFetchStarted: Long = 0, val foregroundFetchCompleted: Long = 0,
         val foregroundFetchFailed: Long = 0, val foregroundFetchMicros: Long = 0,
         val foregroundDecodeMicros: Long = 0,
+        val cancelledRequests: Long = 0, val cancelledBytes: Long = 0,
     )
 
     data class ReadResult(
@@ -962,7 +966,6 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
     )
 
     /** Reads into [destination] and returns the bytes written; zero means EOF. */
-    @Synchronized
     @JvmOverloads
     fun readAt(
         position: Long,
@@ -982,7 +985,6 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
     fun currentCdnHost(): String? = NativeBindings.streamCurrentCdnHost(requireOpen())
 
     /** Atomically returns bytes written, typed failure, seek generation, and sanitized CDN provider. */
-    @Synchronized
     @JvmOverloads
     fun readAtEx(
         position: Long,
@@ -1029,6 +1031,12 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         )
     }
 
+    /** Advances the seek generation and interrupts old native reads without waiting for their monitor. */
+    fun seek(position: Long): Long {
+        require(position >= 0) { "position must not be negative" }
+        return NativeBindings.streamSeek(requireOpen(), position)
+    }
+
     @Synchronized
     fun bufferSnapshot(): BufferSnapshot {
         val values = NativeBindings.streamBufferSnapshot(requireOpen())
@@ -1048,7 +1056,7 @@ class DepotRangeStream internal constructor(@Volatile private var nativeHandle: 
         val v = NativeBindings.streamTelemetry(requireOpen())
         return Telemetry(
             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
-            v[13], v[14], v[15], v[16], v[17],
+            v[13], v[14], v[15], v[16], v[17], v[18], v[19],
         )
     }
 
@@ -1920,6 +1928,15 @@ object WorkshopTrendWindow {
     const val ALL_TIME: Int = 5
 }
 
+/** Personal server ordering. Favorite relationship date currently returns Unsupported. */
+object WorkshopPersonalSort {
+    const val DEFAULT: Int = 0
+    const val RELATIONSHIP_DATE_DESC: Int = 1
+    const val TITLE_ASC: Int = 2
+    const val UPDATED_DESC: Int = 3
+    const val CREATED_DESC: Int = 4
+}
+
 /** The personal-content collection a personal-items request asks for, append-only. */
 object WorkshopPersonalList {
     const val PUBLISHED: Int = 1
@@ -2248,6 +2265,7 @@ internal object NativeBindings {
         pageSize: Int,
         pageOffset: Int,
         appId: Long,
+        sort: Int,
     ): Long
     @JvmSynthetic external fun workshopComments(
         engine: Long,
@@ -2291,6 +2309,7 @@ internal object NativeBindings {
         bitrateBitsPerSecond: Long,
         rebuffered: Boolean,
     )
+    @JvmSynthetic external fun streamSeek(handle: Long, position: Long): Long
     @JvmSynthetic external fun streamBufferSnapshot(handle: Long): LongArray
     @JvmSynthetic external fun streamTelemetry(handle: Long): LongArray
     @JvmSynthetic external fun streamCancelDemand(handle: Long)

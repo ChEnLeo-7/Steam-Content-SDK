@@ -88,7 +88,15 @@ impl Default for ContentOperationalPolicy {
             manifest_network_timeouts,
             manifest_proxy_network_timeouts,
             chunk_network_timeouts,
-            stream_network_timeouts: sc_cdn::TimeoutPolicy::default(),
+            stream_network_timeouts: sc_cdn::TimeoutPolicy {
+                connect: Duration::from_secs(2),
+                headers: Duration::from_secs(2),
+                first_byte: Duration::from_secs(2),
+                no_progress: Duration::from_secs(4),
+                total_base: Duration::from_secs(8),
+                total_slack: Duration::from_secs(2),
+                ..sc_cdn::TimeoutPolicy::default()
+            },
             transport_pool: sc_cdn::HttpTransportPoolConfig::default(),
             download_retry: sc_download::TransientRetryPolicy::default(),
             download_budgets: sc_download::StageBudgets::default(),

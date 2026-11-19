@@ -773,6 +773,17 @@ napi_value stream_create(napi_env env, napi_callback_info info) {
   return status == SC_STATUS_OK ? make_u64(env, stream) : throw_status(env, status);
 }
 
+napi_value stream_seek(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!get_args(env, info, 2, args)) return nullptr;
+  std::uint64_t stream;
+  std::uint64_t position;
+  if (!get_u64(env, args[0], &stream) || !get_u64(env, args[1], &position)) return nullptr;
+  std::uint64_t generation = 0;
+  const sc_status status = sc_stream_seek(stream, position, &generation);
+  return status == SC_STATUS_OK ? make_u64(env, generation) : throw_status(env, status);
+}
+
 napi_value stream_read(napi_env env, napi_callback_info info) {
   napi_value args[5];
   if (!get_args(env, info, 5, args)) return nullptr;
@@ -1682,6 +1693,8 @@ napi_value workshop_personal_items(napi_env env, napi_callback_info info) {
   sc_workshop_personal_request request{};
   request.struct_size = sizeof(request);
   request.account_id = account_id;
+  if (!get_optional_u32(env, args[1], "sort", &request.sort)) return nullptr;
+  if (!get_optional_u32(env, args[1], "appId", &request.app_id)) return nullptr;
   request.list = list;
   request.page_size = page_size;
   request.page_offset = page_offset;
@@ -1851,6 +1864,7 @@ NAPI_MODULE_INIT() {
   export_function(env, exports, "eventPoll", event_poll);
   export_function(env, exports, "streamCreate", stream_create);
   export_function(env, exports, "streamOpen", stream_open);
+  export_function(env, exports, "streamSeek", stream_seek);
   export_function(env, exports, "streamRead", stream_read);
   export_function(env, exports, "streamCancel", handle_call<sc_stream_cancel>);
   export_function(env, exports, "streamClose", handle_call<sc_stream_close>);

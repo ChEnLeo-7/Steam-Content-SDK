@@ -27,8 +27,8 @@ pub use workshop::{
     sc_workshop_set_favorited, sc_workshop_set_subscribed, sc_workshop_text_copy,
     workshop_authorization, workshop_capability, workshop_comment_field, workshop_comment_sort,
     workshop_content_type, workshop_details_status, workshop_field, workshop_item_field,
-    workshop_personal_list, workshop_sort, workshop_source, workshop_text_field,
-    workshop_trend_window, workshop_visibility, ScWorkshopAuthorRequest,
+    workshop_personal_list, workshop_personal_sort, workshop_sort, workshop_source,
+    workshop_text_field, workshop_trend_window, workshop_visibility, ScWorkshopAuthorRequest,
     ScWorkshopCapabilityReport, ScWorkshopCommentsRequest, ScWorkshopDetailsResult,
     ScWorkshopField, ScWorkshopFieldValue, ScWorkshopInteractionRequest,
     ScWorkshopInteractionState, ScWorkshopPersonalRequest, ScWorkshopSearchPage,
@@ -86,8 +86,9 @@ const ABI_MAJOR: u16 = 0;
 // 42 appends typed download no-progress, abort-timeout, and session-generation-loss outcomes.
 // 43 adds explicit retained-task opt-in; legacy engine-owned task retirement remains the default (ADR 0044).
 // 44 appends the Workshop resolution stage that distinguishes an in-flight session-generation loss.
+// 47 adds explicit depot Range seek and appends cancellation request/byte telemetry.
 // ABI minor values remain monotonic when a preview surface is removed.
-const ABI_MINOR: u16 = 46;
+const ABI_MINOR: u16 = 48;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -832,6 +833,10 @@ pub struct ScStreamTelemetry {
     pub foreground_fetch_failed: u64,
     pub foreground_fetch_micros: u64,
     pub foreground_decode_micros: u64,
+    /// Appended in ABI minor 47.
+    pub cancelled_requests: u64,
+    /// Body bytes received before cancelled request transport shutdown settled; appended in ABI minor 47.
+    pub cancelled_bytes: u64,
 }
 
 /// One coherent extended stream-read result.
@@ -2432,6 +2437,60 @@ pub unsafe extern "C" fn sc_stream_update_demand(
     })
 }
 
+/// Advances one depot stream's seek generation and cancels old-generation speculative work.
+///
+/// # Safety
+/// `out_generation` must point to writable `u64` storage.
+#[no_mangle]
+pub unsafe extern "C" fn sc_stream_seek(
+    stream: u64,
+    position: u64,
+    out_generation: *mut u64,
+) -> ScStatus {
+    catch_abi(|| {
+        if out_generation.is_null() {
+            set_error("stream seek generation output is null");
+            return ScStatus::InvalidArgument;
+        }
+        let entry = match lock(streams(), "stream") {
+            Ok(registry) => registry.get(&stream).cloned(),
+            Err(status) => return status,
+        };
+        let Some(entry) = entry else {
+            return invalid_handle("stream");
+        };
+        if entry.cancelled.is_cancelled() || entry.closed.load(Ordering::Acquire) {
+            return ScStatus::Closed;
+        }
+        let range = match entry.state.lock() {
+            Ok(state) => match &state.body {
+                StreamBody::Depot(range) => Arc::clone(range),
+                StreamBody::Preview { .. } => {
+                    set_error("preview streams do not support seek generations");
+                    return ScStatus::Unsupported;
+                }
+            },
+            Err(_) => {
+                set_error("stream state is poisoned");
+                return ScStatus::Internal;
+            }
+        };
+        match range.seek(position) {
+            Ok(generation) => {
+                unsafe { *out_generation = generation };
+                ScStatus::Ok
+            }
+            Err(sc_content::RangeStreamError::OutOfBounds { .. }) => ScStatus::InvalidArgument,
+            Err(sc_content::RangeStreamError::Closed)
+            | Err(sc_content::RangeStreamError::Cancelled) => ScStatus::Closed,
+            Err(error) => {
+                set_error(format!("stream seek failed: {error}"));
+                ScStatus::Internal
+            }
+        }
+    })
+}
+
 /// Reads one stream's bounded playback-buffer snapshot.
 ///
 /// # Safety
@@ -2548,6 +2607,8 @@ pub unsafe extern "C" fn sc_stream_get_telemetry(
             foreground_fetch_failed: t.foreground_fetch_failed,
             foreground_fetch_micros: t.foreground_fetch_micros,
             foreground_decode_micros: t.foreground_decode_micros,
+            cancelled_requests: t.cancelled_requests,
+            cancelled_bytes: t.cancelled_bytes,
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -3128,6 +3189,30 @@ mod tests {
             unsafe { sc_stream_release(stream) },
             ScStatus::InvalidHandle
         );
+    }
+
+    #[test]
+    fn explicit_seek_validates_output_handle_and_stream_family() {
+        let mut stream = 0;
+        assert_eq!(
+            unsafe { sc_stream_preview_create(std::ptr::null(), 0, &mut stream) },
+            ScStatus::Ok
+        );
+        let mut generation = 77_u64;
+        assert_eq!(
+            unsafe { sc_stream_seek(stream, 0, std::ptr::null_mut()) },
+            ScStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { sc_stream_seek(999_999, 0, &mut generation) },
+            ScStatus::InvalidHandle
+        );
+        assert_eq!(
+            unsafe { sc_stream_seek(stream, 0, &mut generation) },
+            ScStatus::Unsupported
+        );
+        assert_eq!(generation, 77, "failed seek must not write output storage");
+        assert_eq!(unsafe { sc_stream_release(stream) }, ScStatus::Ok);
     }
 
     #[test]

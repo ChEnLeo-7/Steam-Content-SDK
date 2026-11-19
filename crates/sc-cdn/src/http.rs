@@ -1,11 +1,12 @@
 use super::{HttpClient, HttpError, HttpRequest, HttpResponse, TlsFailureKind};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use sc_transport::{Header, InMemoryByteSource, Response};
+use sc_transport::{CancellationRegistration, Header, InMemoryByteSource, Response};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, RwLock, RwLockReadGuard,
@@ -630,8 +631,21 @@ impl HttpClient for TlsHttpClient {
         let reusable = request.omit_connection_close;
 
         if let Some(mut connection) = self.pool.checkout(&key, Instant::now()) {
+            let cancellation_registration = request
+                .cancellation
+                .as_ref()
+                .map(|cancellation| {
+                    let socket = connection
+                        .socket
+                        .try_clone()
+                        .map_err(|_| HttpError::Other)?;
+                    Ok::<_, HttpError>(cancellation.register_cancel_hook(move || {
+                        let _ = socket.shutdown(Shutdown::Both);
+                    }))
+                })
+                .transpose()?;
             let scope_request = self.lock_current_scope()?;
-            match exchange_connection(
+            let exchange = exchange_connection(
                 &mut connection,
                 &wire_request,
                 scope_request,
@@ -641,7 +655,9 @@ impl HttpClient for TlsHttpClient {
                 headers_deadline,
                 max_wire_header_bytes,
                 read_buffer_bytes,
-            ) {
+            );
+            drop(cancellation_registration);
+            match exchange {
                 Ok((response, keep_alive)) => {
                     if !self.scope_is_current() {
                         return Err(HttpError::StaleSession);
@@ -667,7 +683,7 @@ impl HttpClient for TlsHttpClient {
         // A stale pooled exchange may have overlapped an account-generation transition. Recheck before the
         // fresh fallback so the previous generation cannot transmit its authorization on a newly opened socket.
         self.require_current_scope()?;
-        let mut connection = connect_connection(
+        let (mut connection, cancellation_registration) = connect_connection(
             &self.tls.client_config,
             key,
             connect_host,
@@ -685,7 +701,7 @@ impl HttpClient for TlsHttpClient {
         )?;
         self.pool.created();
         let scope_request = self.lock_current_scope()?;
-        match exchange_connection(
+        let exchange = exchange_connection(
             &mut connection,
             &wire_request,
             scope_request,
@@ -695,7 +711,9 @@ impl HttpClient for TlsHttpClient {
             headers_deadline,
             max_wire_header_bytes,
             read_buffer_bytes,
-        ) {
+        );
+        drop(cancellation_registration);
+        match exchange {
             Ok((response, keep_alive)) => {
                 if !self.scope_is_current() {
                     return Err(HttpError::StaleSession);
@@ -835,6 +853,76 @@ enum Transport {
     Tls(Box<StreamOwned<ClientConnection, RouteStream>>),
 }
 
+const CONNECT_CANCELLATION_POLL: Duration = Duration::from_millis(10);
+
+fn connect_is_in_progress(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        return error.raw_os_error() == Some(libc::EINPROGRESS);
+    }
+    #[cfg(windows)]
+    {
+        // WSAEWOULDBLOCK, WSAEINPROGRESS, and WSAEALREADY.
+        return matches!(error.raw_os_error(), Some(10035..=10037));
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+fn connect_socket_cancellable(
+    address: SocketAddr,
+    deadline: Instant,
+    request: &HttpRequest,
+) -> Result<TcpStream, HttpError> {
+    check_cancelled(request)?;
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )
+    .map_err(|_| HttpError::ConnectFailure)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|_| HttpError::ConnectFailure)?;
+    match socket.connect(&SockAddr::from(address)) {
+        Ok(()) => {}
+        Err(error) if connect_is_in_progress(&error) => {
+            wait_for_connect_completion(request, deadline, || {
+                if let Some(error) = socket.take_error()? {
+                    return Err(error);
+                }
+                Ok(socket.peer_addr().is_ok())
+            })?;
+        }
+        Err(_) => return Err(HttpError::ConnectFailure),
+    }
+    check_cancelled(request)?;
+    socket
+        .set_nonblocking(false)
+        .map_err(|_| HttpError::ConnectFailure)?;
+    Ok(socket.into())
+}
+
+fn wait_for_connect_completion(
+    request: &HttpRequest,
+    deadline: Instant,
+    mut connected: impl FnMut() -> io::Result<bool>,
+) -> Result<(), HttpError> {
+    loop {
+        check_cancelled(request)?;
+        if connected().map_err(|_| HttpError::ConnectFailure)? {
+            return Ok(());
+        }
+        let Some(remaining_budget) = remaining(deadline) else {
+            return Err(HttpError::ConnectTimeout);
+        };
+        std::thread::sleep(remaining_budget.min(CONNECT_CANCELLATION_POLL));
+    }
+}
+
 /// Opens one fresh connection to the request's transport host, optionally through a proxy tunnel, and drives
 /// the TLS handshake against the separately validated request authority when the target scheme calls for it.
 ///
@@ -859,7 +947,7 @@ fn connect_connection(
     proxy_scheme: Option<super::ProxyScheme>,
     proxy_authorization: Option<&super::Secret>,
     address_override: Option<IpAddr>,
-) -> Result<Connection, HttpError> {
+) -> Result<(Connection, Option<CancellationRegistration>), HttpError> {
     check_cancelled(request)?;
     let addresses = resolved_addresses(
         connect_host,
@@ -886,12 +974,13 @@ fn connect_connection(
             .checked_add(candidate_budget)
             .unwrap_or(establishment_deadline)
             .min(establishment_deadline);
-        let stream = match TcpStream::connect_timeout(&address, candidate_budget) {
+        let stream = match connect_socket_cancellable(address, candidate_deadline, request) {
             Ok(stream) => stream,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Err(HttpError::ConnectTimeout) => {
                 last_error = HttpError::ConnectTimeout;
                 continue;
             }
+            Err(HttpError::Cancelled) => return Err(HttpError::Cancelled),
             Err(_) => {
                 last_error = HttpError::ConnectFailure;
                 continue;
@@ -908,6 +997,19 @@ fn connect_connection(
                 continue;
             }
         };
+        let cancellation_socket = match socket.try_clone() {
+            Ok(socket) => socket,
+            Err(_) => {
+                last_error = HttpError::Other;
+                continue;
+            }
+        };
+        let cancellation_registration = request.cancellation.as_ref().map(|cancellation| {
+            cancellation.register_cancel_hook(move || {
+                let _ = cancellation_socket.shutdown(Shutdown::Both);
+            })
+        });
+        check_cancelled(request)?;
         if let Err(error) = set_write_timeout(&socket, candidate_deadline) {
             last_error = error;
             continue;
@@ -938,6 +1040,7 @@ fn connect_connection(
                     Ok::<(), HttpError>(())
                 })();
                 if let Err(error) = handshake {
+                    check_cancelled(request)?;
                     last_error = error;
                     continue;
                 }
@@ -988,6 +1091,7 @@ fn connect_connection(
                 Ok(())
             })();
             if let Err(error) = handshake {
+                check_cancelled(request)?;
                 if error == HttpError::Cancelled {
                     return Err(error);
                 }
@@ -998,11 +1102,14 @@ fn connect_connection(
         } else {
             Transport::Plain(route)
         };
-        return Ok(Connection {
-            key,
-            socket,
-            transport,
-        });
+        return Ok((
+            Connection {
+                key,
+                socket,
+                transport,
+            },
+            cancellation_registration,
+        ));
     }
     // Preserve the layer that consumed the establishment budget. Collapsing a proxy-head or TLS
     // timeout into ConnectTimeout hides the failing stage and makes retry diagnostics misleading.
@@ -1619,16 +1726,21 @@ fn read_headers(
             total_deadline,
             HttpError::HeadersTimeout,
         )?;
-        let count = stream.read(&mut buffer).map_err(|error| {
-            map_io_error(
-                error,
-                if total_deadline <= headers_deadline {
-                    HttpError::TotalDeadlineExceeded
-                } else {
-                    HttpError::HeadersTimeout
-                },
-            )
-        })?;
+        let count = match stream.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                check_cancelled(request)?;
+                return Err(map_io_error(
+                    error,
+                    if total_deadline <= headers_deadline {
+                        HttpError::TotalDeadlineExceeded
+                    } else {
+                        HttpError::HeadersTimeout
+                    },
+                ));
+            }
+        };
+        check_cancelled(request)?;
         if count == 0 {
             return Err(HttpError::ConnectionClosed);
         }
@@ -1893,18 +2005,23 @@ fn read_chunked_body(
                 HttpError::NoProgressTimeout
             },
         )?;
-        let count = stream.read(&mut buffer).map_err(|error| {
-            map_io_error(
-                error,
-                if total_deadline <= phase_deadline {
-                    HttpError::TotalDeadlineExceeded
-                } else if received == 0 {
-                    HttpError::FirstByteTimeout
-                } else {
-                    HttpError::NoProgressTimeout
-                },
-            )
-        })?;
+        let count = match stream.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                check_cancelled(request)?;
+                return Err(map_io_error(
+                    error,
+                    if total_deadline <= phase_deadline {
+                        HttpError::TotalDeadlineExceeded
+                    } else if received == 0 {
+                        HttpError::FirstByteTimeout
+                    } else {
+                        HttpError::NoProgressTimeout
+                    },
+                ));
+            }
+        };
+        check_cancelled(request)?;
         if count == 0 {
             return Err(HttpError::ConnectionClosed);
         }
@@ -2191,6 +2308,30 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_interrupts_an_in_progress_connect_wait() {
+        let cancellation = sc_transport::OperationCancellation::new();
+        let mut request = request("/connect".to_owned(), None);
+        request.cancellation = Some(cancellation.clone());
+        let cancelling = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cancellation.cancel();
+        });
+        let started = Instant::now();
+
+        let result =
+            wait_for_connect_completion(&request, Instant::now() + Duration::from_secs(2), || {
+                Ok(false)
+            });
+
+        cancelling.join().unwrap();
+        assert!(matches!(result, Err(HttpError::Cancelled)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "connect cancellation must not spend the full deadline"
+        );
+    }
+
+    #[test]
     fn tls_http_client_verifies_roots_and_sends_range_authorization() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2359,9 +2500,14 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(observed.received_bytes(), 2);
+        let cancelled_at = Instant::now();
         observed.cancel();
-        release_sender.send(()).unwrap();
         assert!(matches!(client.join().unwrap(), Err(HttpError::Cancelled)));
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(500),
+            "socket cancellation must interrupt the blocked body read"
+        );
+        release_sender.send(()).unwrap();
         assert_eq!(observed.received_bytes(), 2);
         server.join().unwrap();
     }

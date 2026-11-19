@@ -299,6 +299,9 @@ export interface WorkshopAuthorRequest {
  * `WORKSHOP_PERSONAL_LISTS` ordinal. `pageSize` is required.
  */
 export interface WorkshopPersonalRequest {
+  /** Personal server ordering; defaults to service ordering. Favorite relationship date is Unsupported. */
+  readonly sort?: number;
+  readonly appId?: number;
   readonly accountId: U64;
   readonly list: number;
   readonly pageSize: number;
@@ -563,6 +566,14 @@ export const WORKSHOP_TREND_WINDOWS: Readonly<{
 }>;
 
 /** The personal-content collection a personal-items request asks for, mirroring `SC_WORKSHOP_PERSONAL_*`. */
+export const WORKSHOP_PERSONAL_SORTS: Readonly<{
+  DEFAULT: 0;
+  RELATIONSHIP_DATE_DESC: 1;
+  TITLE_ASC: 2;
+  UPDATED_DESC: 3;
+  CREATED_DESC: 4;
+}>;
+
 export const WORKSHOP_PERSONAL_LISTS: Readonly<{
   PUBLISHED: 1;
   SUBSCRIBED: 2;
@@ -731,6 +742,8 @@ export class RangeStream {
   private constructor();
   /** Reads into the caller-owned Buffer and returns the number of bytes written; zero means EOF. */
   readAt(position: U64, destination: Buffer, destinationOffset?: number, length?: number): number;
+  /** Advances the Range generation synchronously before the next-position read. */
+  seek(position: U64): bigint;
   cancel(): void;
   /** Idempotently closes and releases the native stream. */
   close(): void;

@@ -944,13 +944,33 @@ impl PublishedFileUserFilesType {
     }
 }
 
+/// Explicit personal-list ordering. Valve documents these Workshop `sortmethod` strings at
+/// <https://partner.steamgames.com/doc/api/ISteamUGC#EUserUGCListSortOrder>.
+/// This vocabulary alone does not prove that `myfavorites` interprets `subscriptiondate` as favorite time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishedFileUserFilesSort {
+    RelationshipDateDescending,
+    TitleAscending,
+    LastUpdatedDescending,
+    CreationDateDescending,
+}
+
+impl PublishedFileUserFilesSort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RelationshipDateDescending => "subscriptiondate",
+            Self::TitleAscending => "alpha",
+            Self::LastUpdatedDescending => "lastupdated",
+            Self::CreationDateDescending => "newestfirst",
+        }
+    }
+}
+
 /// `PublishedFile.GetUserFiles#1`'s request, bounded to the fields this SDK sets.
 ///
-/// `sortmethod` is a string whose accepted vocabulary is not in the locked schema, so this codec omits it and
-/// the service applies its own documented default (`lastupdated`), which is the ordering the Android path
-/// sent. `type` (field 6) is carried because the supported selectors this SDK sends are named by the approved
-/// development route rather than guessed;
-/// see [`PublishedFileUserFilesType`].
+/// `sortmethod` uses field 7 from the locked schema. `None` preserves the service's default
+/// (`lastupdated`). The optional explicit values follow Valve's documented `EUserUGCListSortOrder`
+/// workshop-page strings; see [`PublishedFileUserFilesSort`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublishedFileGetUserFilesRequest {
     /// The account whose files are requested.
@@ -964,6 +984,8 @@ pub struct PublishedFileGetUserFilesRequest {
     /// The `type` selector, one of the strings [`PublishedFileUserFilesType`] names, or `None` for the
     /// service's documented default (`myfiles`).
     pub user_files_type: Option<String>,
+    /// Explicit server ordering, or `None` to leave field 7 absent for legacy callers.
+    pub sort_method: Option<String>,
     /// The optional result payloads this read asks the service to include. This request's own field numbers
     /// differ from `QueryFiles`, so [`PublishedFileResultFields`] is written here through
     /// `get_user_files_request`.
@@ -1008,6 +1030,14 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 &mut output,
                 get_user_files_request::TYPE,
                 user_files_type,
+                limits,
+            )?;
+        }
+        if let Some(sort_method) = &self.sort_method {
+            push_string(
+                &mut output,
+                get_user_files_request::SORTMETHOD,
+                sort_method,
                 limits,
             )?;
         }
@@ -1065,8 +1095,9 @@ impl ProtoMessage for PublishedFileGetUserFilesRequest {
                 get_user_files_request::APPID => request.app_id = read_u32(field)?,
                 get_user_files_request::PAGE => request.page = read_u32(field)?,
                 get_user_files_request::NUMPERPAGE => request.num_per_page = read_u32(field)?,
-                // `sortmethod` (field 7) is not named here: this codec never writes it and the service's own
-                // default applies, so a value read back would be one this build did not ask for.
+                get_user_files_request::SORTMETHOD => {
+                    request.sort_method = Some(read_string(field)?)
+                }
                 get_user_files_request::TYPE => {
                     request.user_files_type = Some(read_string(field)?);
                 }
@@ -1575,6 +1606,7 @@ mod tests {
             page: 1,
             num_per_page: 8,
             user_files_type: Some(PublishedFileUserFilesType::Favorited.as_str().to_owned()),
+            sort_method: None,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let encoded = request.encode(limits()).expect("encodes");
@@ -1583,8 +1615,7 @@ mod tests {
             request
         );
         // Field 6 `type` is a length-delimited string: its key is `(6 << 3) | 2` = `0x32`, and the value is
-        // the selector the caller named. Field 7 `sortmethod` is still not written, because its accepted
-        // vocabulary is not in the locked schema and the service's documented default applies instead.
+        // the selector the caller named. Legacy requests keep field 7 absent.
         assert_eq!(get_user_files_request::TYPE, 6);
         assert_eq!(get_user_files_request::SORTMETHOD, 7);
         assert_eq!(
@@ -1641,6 +1672,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_user_file_sort_encodes_exact_field_seven_and_preserves_defaults() {
+        for (sort, text) in [
+            (
+                PublishedFileUserFilesSort::RelationshipDateDescending,
+                "subscriptiondate",
+            ),
+            (PublishedFileUserFilesSort::TitleAscending, "alpha"),
+            (
+                PublishedFileUserFilesSort::LastUpdatedDescending,
+                "lastupdated",
+            ),
+            (
+                PublishedFileUserFilesSort::CreationDateDescending,
+                "newestfirst",
+            ),
+        ] {
+            assert_eq!(sort.as_str(), text);
+            let request = PublishedFileGetUserFilesRequest {
+                sort_method: Some(sort.as_str().to_owned()),
+                ..Default::default()
+            };
+            let encoded = request.encode(limits()).expect("encode");
+            let mut expected = vec![0x3a, text.len() as u8];
+            expected.extend_from_slice(text.as_bytes());
+            assert_eq!(encoded, expected);
+            assert_eq!(
+                PublishedFileGetUserFilesRequest::decode(&encoded, limits()).expect("decode"),
+                request
+            );
+        }
+        assert!(PublishedFileGetUserFilesRequest::default()
+            .encode(limits())
+            .expect("default")
+            .is_empty());
+        assert!(PublishedFileGetUserFilesRequest {
+            sort_method: Some("long".repeat(100)),
+            ..Default::default()
+        }
+        .encode(ProtoLimits {
+            max_field_bytes: 8,
+            ..limits()
+        })
+        .is_err());
+    }
+
+    #[test]
     fn personal_selectors_differ_in_nothing_but_the_selector() {
         // With every other field equal, the encoded bodies differ only inside field 6's value.
         let request = PublishedFileGetUserFilesRequest {
@@ -1649,12 +1726,13 @@ mod tests {
             page: 1,
             num_per_page: 1,
             user_files_type: None,
+            sort_method: None,
             result_fields: PublishedFileResultFields::PAGE_ROWS,
         };
         let encode = |selector: &str| {
             let request = PublishedFileGetUserFilesRequest {
                 user_files_type: Some(selector.to_owned()),
-                ..request
+                ..request.clone()
             };
             request.encode(limits()).expect("encodes")
         };

@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "abi": {
     "major": 0,
-    "minor": 46,
-    "publicSymbolCount": 95
+    "minor": 48,
+    "publicSymbolCount": 96
   },
   "ordinalModules": {
     "capability": "SC_CAPABILITY_",
@@ -36,6 +36,7 @@
     "workshop_identity_field": "SC_WORKSHOP_IDENTITY_",
     "workshop_item_field": "SC_WORKSHOP_ITEM_",
     "workshop_personal_list": "SC_WORKSHOP_PERSONAL_",
+    "workshop_personal_sort": "SC_WORKSHOP_PERSONAL_SORT_",
     "workshop_resolve_stage": "SC_WORKSHOP_RESOLVE_STAGE_",
     "workshop_sort": "SC_WORKSHOP_SORT_",
     "workshop_source": "SC_WORKSHOP_SOURCE_",
@@ -254,6 +255,7 @@
         "sc_stream_read",
         "sc_stream_read_ex",
         "sc_stream_release",
+        "sc_stream_seek",
         "sc_stream_update_demand"
       ],
       "kotlinJni": "partial",

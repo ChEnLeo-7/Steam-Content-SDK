@@ -2260,19 +2260,44 @@ impl Default for DecodeLimits {
 pub enum DepotError {
     InvalidUtf8,
     UnsafePath(RelativePathError),
-    CompressedSizeMismatch { expected: u64, actual: u64 },
-    CompressedLimitExceeded { requested: u64, limit: u64 },
-    DecompressedLimitExceeded { requested: u64, limit: u64 },
-    DecompressedSizeMismatch { expected: u64, actual: u64 },
+    CompressedSizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    CompressedLimitExceeded {
+        requested: u64,
+        limit: u64,
+    },
+    DecompressedLimitExceeded {
+        requested: u64,
+        limit: u64,
+    },
+    DecompressedSizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
     UnsupportedCompression(ChunkCompression),
     InvalidEncryption(&'static str),
     InvalidPadding,
-    InvalidCompressionEnvelope { expected: &'static str },
+    InvalidCompressionEnvelope {
+        expected: &'static str,
+    },
     CompressionFailure(&'static str),
-    ChecksumMismatch { expected: u32, actual: u32 },
+    ChecksumMismatch {
+        expected: u32,
+        actual: u32,
+    },
     InvalidZip(&'static str),
-    ZipCrcMismatch { expected: u32, actual: u32 },
-    ZipTooManyEntries { count: u64, limit: u64 },
+    ZipCrcMismatch {
+        expected: u32,
+        actual: u32,
+    },
+    ZipTooManyEntries {
+        count: u64,
+        limit: u64,
+    },
+    /// The caller cancelled this bounded decode before its payload could be admitted.
+    Cancelled,
     ArithmeticOverflow,
 }
 
@@ -2320,6 +2345,7 @@ impl fmt::Display for DepotError {
             Self::ZipTooManyEntries { count, limit } => {
                 write!(formatter, "ZIP has {count} entries, limit is {limit}")
             }
+            Self::Cancelled => formatter.write_str("chunk decode was cancelled"),
             Self::ArithmeticOverflow => formatter.write_str("chunk arithmetic overflowed"),
         }
     }
@@ -2519,14 +2545,41 @@ pub fn decode_self_describing_chunk(
     key: &[u8; 32],
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, DepotError> {
-    let decrypted = decrypt_chunk(payload, key)?;
+    decode_self_describing_chunk_cancellable(
+        payload,
+        uncompressed_size,
+        checksum,
+        key,
+        limits,
+        &|| false,
+    )
+}
+
+/// Decodes a depot chunk while observing a caller-owned cancellation signal between bounded crypto, decode, and
+/// validation work units. Cancellation is control flow, not a content-corruption reading.
+pub fn decode_self_describing_chunk_cancellable(
+    payload: &[u8],
+    uncompressed_size: u64,
+    checksum: u32,
+    key: &[u8; 32],
+    limits: DecodeLimits,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
+    let decrypted = decrypt_chunk_cancellable(payload, key, is_cancelled)?;
     let decoded = match decrypted.as_slice() {
-        [b'V', b'S', b'Z', b'a', ..] => decode_vzstd(&decrypted, uncompressed_size, limits)?,
-        [b'V', b'Z', b'a', ..] => decode_vzip(&decrypted, uncompressed_size, limits)?,
-        [b'P', b'K', 0x03, 0x04, ..] => decode_zip_stored(&decrypted, uncompressed_size, limits)?,
-        _ => decode_stored(&decrypted, uncompressed_size, limits)?,
+        [b'V', b'S', b'Z', b'a', ..] => {
+            decode_vzstd_cancellable(&decrypted, uncompressed_size, limits, is_cancelled)?
+        }
+        [b'V', b'Z', b'a', ..] => {
+            decode_vzip_cancellable(&decrypted, uncompressed_size, limits, is_cancelled)?
+        }
+        [b'P', b'K', 0x03, 0x04, ..] => {
+            decode_zip_stored_cancellable(&decrypted, uncompressed_size, limits, is_cancelled)?
+        }
+        _ => decode_stored_cancellable(&decrypted, uncompressed_size, limits, is_cancelled)?,
     };
-    let actual = adler32_checksum(&decoded);
+    let actual = adler32_checksum_cancellable(&decoded, is_cancelled)?;
     if actual != checksum {
         return Err(DepotError::ChecksumMismatch {
             expected: checksum,
@@ -2536,7 +2589,43 @@ pub fn decode_self_describing_chunk(
     Ok(decoded)
 }
 
+fn check_decode_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), DepotError> {
+    if is_cancelled() {
+        Err(DepotError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn adler32_checksum_cancellable(
+    value: &[u8],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<u32, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
+    const BASE: u32 = 65_521;
+    let mut first = 0_u32;
+    let mut second = 0_u32;
+    for chunk in value.chunks(8 * 1024) {
+        check_decode_cancelled(is_cancelled)?;
+        for byte in chunk {
+            first = (first + u32::from(*byte)) % BASE;
+            second = (second + first) % BASE;
+        }
+    }
+    check_decode_cancelled(is_cancelled)?;
+    Ok((second << 16) | first)
+}
+
 fn decrypt_chunk(payload: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, DepotError> {
+    decrypt_chunk_cancellable(payload, key, &|| false)
+}
+
+fn decrypt_chunk_cancellable(
+    payload: &[u8],
+    key: &[u8; 32],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
     if payload.len() < 32 {
         return Err(DepotError::InvalidEncryption(
             "missing wrapped IV or ciphertext",
@@ -2557,15 +2646,18 @@ fn decrypt_chunk(payload: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, DepotError> 
 
     let mut plaintext = Vec::with_capacity(ciphertext.len());
     let mut previous = iv;
-    for block_bytes in ciphertext.chunks_exact(16) {
-        let mut block = [0_u8; 16];
-        block.copy_from_slice(block_bytes);
-        cipher.decrypt_block((&mut block).into());
-        for (byte, previous_byte) in block.iter_mut().zip(previous) {
-            *byte ^= previous_byte;
+    for work_unit in ciphertext.chunks(8 * 1024) {
+        check_decode_cancelled(is_cancelled)?;
+        for block_bytes in work_unit.chunks_exact(16) {
+            let mut block = [0_u8; 16];
+            block.copy_from_slice(block_bytes);
+            cipher.decrypt_block((&mut block).into());
+            for (byte, previous_byte) in block.iter_mut().zip(previous) {
+                *byte ^= previous_byte;
+            }
+            plaintext.extend_from_slice(&block);
+            previous.copy_from_slice(block_bytes);
         }
-        plaintext.extend_from_slice(&block);
-        previous.copy_from_slice(block_bytes);
     }
     let padding = usize::from(*plaintext.last().ok_or(DepotError::InvalidPadding)?);
     if !(1..=16).contains(&padding) || padding > plaintext.len() {
@@ -2591,6 +2683,16 @@ fn decode_stored(
     expected: u64,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, DepotError> {
+    decode_stored_cancellable(payload, expected, limits, &|| false)
+}
+
+fn decode_stored_cancellable(
+    payload: &[u8],
+    expected: u64,
+    limits: DecodeLimits,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
     let length = u64::try_from(payload.len()).map_err(|_| DepotError::ArithmeticOverflow)?;
     if length > limits.max_decompressed_bytes {
         return Err(DepotError::DecompressedLimitExceeded {
@@ -2612,6 +2714,16 @@ fn decode_vzstd(
     expected: u64,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, DepotError> {
+    decode_vzstd_cancellable(payload, expected, limits, &|| false)
+}
+
+fn decode_vzstd_cancellable(
+    payload: &[u8],
+    expected: u64,
+    limits: DecodeLimits,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
     const HEADER_LENGTH: usize = 8;
     const FOOTER_LENGTH: usize = 15;
     if payload.len() < HEADER_LENGTH + FOOTER_LENGTH {
@@ -2663,11 +2775,12 @@ fn decode_vzstd(
     }
     let mut decoder = ruzstd::StreamingDecoder::new(Cursor::new(data))
         .map_err(|_| DepotError::CompressionFailure("Zstandard header"))?;
-    let output = read_limited(
+    let output = read_limited_cancellable(
         &mut decoder,
         expected,
         limits.max_decompressed_bytes,
         "Zstandard",
+        is_cancelled,
     )?;
     let (source, _) = decoder.into_parts();
     if source.position() != u64::try_from(data.len()).map_err(|_| DepotError::ArithmeticOverflow)? {
@@ -2677,6 +2790,16 @@ fn decode_vzstd(
 }
 
 fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Vec<u8>, DepotError> {
+    decode_vzip_cancellable(payload, expected, limits, &|| false)
+}
+
+fn decode_vzip_cancellable(
+    payload: &[u8],
+    expected: u64,
+    limits: DecodeLimits,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
     const HEADER_LENGTH: usize = 7;
     const FOOTER_LENGTH: usize = 10;
     const LZMA_PROPERTIES_LENGTH: usize = 5;
@@ -2709,7 +2832,7 @@ fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Ve
         });
     }
     let mut source = Cursor::new(data);
-    let mut output = BoundedWriter::new(expected, limits.max_decompressed_bytes);
+    let mut output = CancellableWriter::new(expected, limits.max_decompressed_bytes, is_cancelled);
     let memlimit = usize::try_from(limits.max_lzma_dictionary_bytes).unwrap_or(usize::MAX);
     let options = lzma_rs::decompress::Options {
         unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(expected)),
@@ -2718,7 +2841,10 @@ fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Ve
     };
     let result = lzma_rs::lzma_decompress_with_options(&mut source, &mut output, &options);
     if result.is_err() {
-        if let Some(error) = output.failure.take() {
+        if is_cancelled() {
+            return Err(DepotError::Cancelled);
+        }
+        if let Some(error) = output.inner.failure.take() {
             return Err(match error {
                 DecodeWriteError::Limit { requested, limit } => {
                     DepotError::DecompressedLimitExceeded { requested, limit }
@@ -2737,6 +2863,7 @@ fn decode_vzip(payload: &[u8], expected: u64, limits: DecodeLimits) -> Result<Ve
     if source.position() != u64::try_from(data.len()).map_err(|_| DepotError::ArithmeticOverflow)? {
         return Err(DepotError::CompressionFailure("LZMA trailing data"));
     }
+    check_decode_cancelled(is_cancelled)?;
     exact_output(output.finish(), expected)
 }
 
@@ -3150,6 +3277,16 @@ fn decode_zip_stored(
     expected: u64,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, DepotError> {
+    decode_zip_stored_cancellable(payload, expected, limits, &|| false)
+}
+
+fn decode_zip_stored_cancellable(
+    payload: &[u8],
+    expected: u64,
+    limits: DecodeLimits,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
     if limits.max_zip_entries == 0 {
         return Err(DepotError::ZipTooManyEntries { count: 1, limit: 0 });
     }
@@ -3197,7 +3334,7 @@ fn decode_zip_stored(
             actual: uncompressed_size,
         });
     }
-    let actual_crc = crc32(data);
+    let actual_crc = crc32_cancellable(data, is_cancelled)?;
     if actual_crc != expected_crc {
         return Err(DepotError::ZipCrcMismatch {
             expected: expected_crc,
@@ -3295,15 +3432,17 @@ fn decode_zip_stored(
     Ok(data.to_vec())
 }
 
-fn read_limited<R: Read>(
+fn read_limited_cancellable<R: Read>(
     source: &mut R,
     expected: u64,
     limit: u64,
     codec: &'static str,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, DepotError> {
     let mut writer = BoundedWriter::new(expected, limit);
     let mut buffer = [0_u8; 8 * 1024];
     loop {
+        check_decode_cancelled(is_cancelled)?;
         let read = source
             .read(&mut buffer)
             .map_err(|_| DepotError::CompressionFailure(codec))?;
@@ -3340,6 +3479,40 @@ fn exact_output(output: Vec<u8>, expected: u64) -> Result<Vec<u8>, DepotError> {
 enum DecodeWriteError {
     Limit { requested: u64, limit: u64 },
     Expected { requested: u64, expected: u64 },
+}
+
+struct CancellableWriter<'a> {
+    inner: BoundedWriter,
+    is_cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> CancellableWriter<'a> {
+    fn new(expected: u64, limit: u64, is_cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            inner: BoundedWriter::new(expected, limit),
+            is_cancelled,
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.inner.finish()
+    }
+}
+
+impl Write for CancellableWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if (self.is_cancelled)() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "chunk decode cancelled",
+            ));
+        }
+        self.inner.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 struct BoundedWriter {
@@ -3413,6 +3586,26 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn crc32_cancellable(data: &[u8], is_cancelled: &dyn Fn() -> bool) -> Result<u32, DepotError> {
+    check_decode_cancelled(is_cancelled)?;
+    let mut crc = 0xffff_ffff_u32;
+    for chunk in data.chunks(8 * 1024) {
+        check_decode_cancelled(is_cancelled)?;
+        for byte in chunk {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ 0xedb8_8320
+                };
+            }
+        }
+    }
+    check_decode_cancelled(is_cancelled)?;
+    Ok(!crc)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -3495,6 +3688,25 @@ mod tests {
         max_lzma_dictionary_bytes: 64,
         max_zip_entries: 1,
     };
+
+    #[test]
+    fn self_describing_decode_observes_cancellation_during_decryption() {
+        let plaintext = vec![0x5a; 256 * 1024];
+        let key = [0x31; 32];
+        let encrypted = encrypt_chunk_for_fixture(&plaintext, &key, &[0x72; 16]).unwrap();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let result = decode_self_describing_chunk_cancellable(
+            &encrypted,
+            plaintext.len() as u64,
+            adler32_checksum(&plaintext),
+            &key,
+            DecodeLimits::default(),
+            &|| polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 8,
+        );
+
+        assert_eq!(result, Err(DepotError::Cancelled));
+        assert!(polls.load(std::sync::atomic::Ordering::SeqCst) > 8);
+    }
 
     struct CorpusRng(u64);
 

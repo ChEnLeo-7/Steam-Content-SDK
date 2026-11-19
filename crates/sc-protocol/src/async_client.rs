@@ -2228,7 +2228,9 @@ impl<C: AsyncCmChannel> AsyncCmClient<C> {
         }
         let request = ProtoPublishedFileSubscribeRequest {
             published_file_id,
-            list_type: None,
+            // Name the account's ordinary subscription list explicitly. Omitting the field lets the service
+            // accept the request without applying it to the list queried by GetUserFiles/AreFilesInSubscriptionList.
+            list_type: Some(crate::SUBSCRIPTION_LIST_TYPE),
             notify_client: true,
         };
         let body = request.encode(self.config.proto_limits)?;
@@ -5939,6 +5941,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.comment_id, 7);
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_unsubscribes_through_the_subscription_list_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = config();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; 8];
+            stream.read_exact(&mut prefix).await.unwrap();
+            let payload_len =
+                usize::try_from(u32::from_le_bytes(prefix[..4].try_into().unwrap())).unwrap();
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            let envelope = [prefix.as_slice(), payload.as_slice()].concat();
+            let payload = decode_tcp_envelope(&envelope, limits.envelope_limits).unwrap();
+            let request =
+                decode_message(payload, LegacyHeaderKind::Basic, limits.message_limits).unwrap();
+            let MessageHeader::Protobuf { fields, .. } = request.header else {
+                panic!("expected standard service protobuf request")
+            };
+            assert_eq!(
+                fields.target_job_name.as_deref(),
+                Some("PublishedFile.Unsubscribe#1")
+            );
+            let decoded = super::super::ProtoPublishedFileSubscribeRequest::decode(
+                request.body,
+                limits.proto_limits,
+            )
+            .unwrap();
+            assert_eq!(decoded.published_file_id, 1_513_497_429);
+            assert_eq!(
+                decoded.list_type,
+                Some(super::super::SUBSCRIPTION_LIST_TYPE)
+            );
+
+            let response = encode_protobuf_message_with_header(
+                EMsg::new(message_ids::SERVICE_METHOD_RESPONSE),
+                &ProtoHeaderFields {
+                    target_job: fields.source_job,
+                    target_job_name: Some("PublishedFile.Unsubscribe#1".to_owned()),
+                    result: Some(1),
+                    ..ProtoHeaderFields::default()
+                },
+                &[],
+                limits.message_limits,
+            )
+            .unwrap();
+            stream
+                .write_all(&encode_tcp_envelope(&response, limits.envelope_limits).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let endpoint = CmEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            super::super::CmTransport::Tcp,
+        )
+        .unwrap();
+        let channel = AsyncTcpChannel::new(super::super::AsyncTcpChannelConfig::default()).unwrap();
+        let mut client = AsyncCmClient::new(channel, config()).unwrap();
+        client.connect(&endpoint).await.unwrap();
+        client
+            .published_file_set_subscribed(1_513_497_429, false)
+            .await
+            .unwrap();
         assert_eq!(client.pending_len(), 0);
         server.await.unwrap();
     }

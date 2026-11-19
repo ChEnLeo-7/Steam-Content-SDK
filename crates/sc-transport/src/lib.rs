@@ -11,7 +11,239 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+/// Cloneable cooperative cancellation and byte accounting for one bounded transport operation.
+///
+/// Clones identify the same operation. Cancellation is normal control flow: users of this signal must stop
+/// bounded I/O promptly and must not reinterpret the signal as a retryable transport failure.
+#[derive(Default)]
+struct OperationCancellationInner {
+    cancelled: AtomicBool,
+    received_bytes: AtomicU64,
+    children: Mutex<BTreeMap<u64, Weak<OperationCancellationInner>>>,
+    next_child: AtomicU64,
+    next_hook: AtomicU64,
+    hooks: Mutex<BTreeMap<u64, Box<dyn Fn() + Send + Sync + 'static>>>,
+}
+
+/// Removes one child registration when the last child token owner goes away.
+struct ChildRegistration {
+    parent: Weak<OperationCancellationInner>,
+    id: u64,
+}
+
+impl Drop for ChildRegistration {
+    fn drop(&mut self) {
+        if let Some(parent) = self.parent.upgrade() {
+            parent
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.id);
+        }
+    }
+}
+
+/// Cloneable cooperative cancellation and byte accounting for one bounded transport operation.
+#[derive(Clone)]
+pub struct OperationCancellation {
+    inner: Arc<OperationCancellationInner>,
+    // Every clone shares these registrations. They are removed only after the last child clone drops.
+    _parent_registrations: Arc<Vec<ChildRegistration>>,
+}
+
+impl Default for OperationCancellation {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(OperationCancellationInner::default()),
+            _parent_registrations: Arc::new(Vec::new()),
+        }
+    }
+}
+
+impl fmt::Debug for OperationCancellation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OperationCancellation")
+            .field("cancelled", &self.is_cancelled())
+            .field("received_bytes", &self.received_bytes())
+            .finish()
+    }
+}
+
+/// Removes one live transport wake-up hook when the request no longer owns its socket.
+pub struct CancellationRegistration {
+    inner: Weak<OperationCancellationInner>,
+    id: Option<u64>,
+}
+
+impl Drop for CancellationRegistration {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        if let Some(inner) = self.inner.upgrade() {
+            inner
+                .hooks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
+        }
+    }
+}
+
+impl OperationCancellation {
+    /// Creates an active operation signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a child with request-local byte accounting that follows one parent cancellation.
+    pub fn child(parent: &Self) -> Self {
+        Self::from_parents([parent])
+    }
+
+    /// Creates a child cancelled when either parent is cancelled.
+    pub fn linked(first: &Self, second: &Self) -> Self {
+        Self::from_parents([first, second])
+    }
+
+    fn from_parents<'a>(parents: impl IntoIterator<Item = &'a Self>) -> Self {
+        let child = Self::new();
+        let registrations = parents
+            .into_iter()
+            .filter_map(|parent| parent.link_child(&child))
+            .collect();
+        Self {
+            inner: child.inner,
+            _parent_registrations: Arc::new(registrations),
+        }
+    }
+
+    fn link_child(&self, child: &Self) -> Option<ChildRegistration> {
+        if self.is_cancelled() {
+            child.cancel();
+            return None;
+        }
+        let id = self.inner.next_child.fetch_add(1, Ordering::Relaxed);
+        let mut children = self
+            .inner
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() {
+            drop(children);
+            child.cancel();
+            return None;
+        }
+        children.insert(id, Arc::downgrade(&child.inner));
+        Some(ChildRegistration {
+            parent: Arc::downgrade(&self.inner),
+            id,
+        })
+    }
+
+    /// Registers a bounded transport wake-up action such as socket shutdown.
+    ///
+    /// A hook registered after cancellation runs immediately. Hooks are owned by this operation token and are
+    /// discarded with it; implementations must make hooks idempotent.
+    pub fn register_cancel_hook(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> CancellationRegistration {
+        if self.is_cancelled() {
+            hook();
+            return CancellationRegistration {
+                inner: Weak::new(),
+                id: None,
+            };
+        }
+        let id = self.inner.next_hook.fetch_add(1, Ordering::Relaxed);
+        let mut hooks = self
+            .inner
+            .hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() {
+            drop(hooks);
+            hook();
+            CancellationRegistration {
+                inner: Weak::new(),
+                id: None,
+            }
+        } else {
+            hooks.insert(id, Box::new(hook));
+            CancellationRegistration {
+                inner: Arc::downgrade(&self.inner),
+                id: Some(id),
+            }
+        }
+    }
+
+    /// Requests cancellation. Repeated calls are harmless.
+    pub fn cancel(&self) {
+        if self.inner.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hooks = {
+            let mut hooks = self
+                .inner
+                .hooks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *hooks)
+        };
+        for (_, hook) in hooks {
+            hook();
+        }
+        let children = {
+            let mut children = self
+                .inner
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *children)
+        };
+        for child in children.into_values().filter_map(|child| child.upgrade()) {
+            Self {
+                inner: child,
+                _parent_registrations: Arc::new(Vec::new()),
+            }
+            .cancel();
+        }
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Response bytes observed before cancellation or completion.
+    pub fn received_bytes(&self) -> u64 {
+        self.inner.received_bytes.load(Ordering::Acquire)
+    }
+
+    /// Records one non-empty body read with saturating accounting.
+    pub fn record_received_bytes(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let _ = self.inner.received_bytes.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |current| Some(current.saturating_add(bytes)),
+        );
+    }
+}
+
+impl PartialEq for OperationCancellation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for OperationCancellation {}
 
 /// Explicit proxy protocol selected by a host-owned route.
 ///
@@ -1408,6 +1640,33 @@ mod tests {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+
+    #[test]
+    fn completed_children_unregister_from_their_parent() {
+        let parent = OperationCancellation::new();
+        for _ in 0..10_000 {
+            let child = OperationCancellation::child(&parent);
+            assert_eq!(
+                parent
+                    .inner
+                    .children
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
+            drop(child);
+        }
+        assert!(
+            parent
+                .inner
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "completed requests must not make a later generation cancel scan history"
+        );
     }
 
     #[test]

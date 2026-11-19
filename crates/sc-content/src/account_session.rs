@@ -187,6 +187,8 @@ pub enum AccountContentProbeStage {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountContentProbeCause {
+    /// Provider does not implement the requested optional semantic.
+    Unsupported,
     RemoteResult,
     PicsTokenDenied,
     PicsTokenMissing,
@@ -3723,8 +3725,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
     ///
     /// `type` is sent as the caller's selection (the account's own files, its favourites, or its
     /// subscriptions), so the service answers the list that was asked for rather than its own default.
-    /// `sortmethod` is still not sent: the accepted vocabulary for that string is not named by the locked
-    /// schema, so the service's own documented default applies instead of a guessed value. A zero `app_id`
+    /// The legacy form leaves `sortmethod` absent. A zero `app_id`
     /// omits the App field, which is the service's own scope rather than a guessed App; the author and
     /// personal reads are addressed that way when the host names no App.
     pub async fn read_published_file_user_files(
@@ -3734,6 +3735,27 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         page: u32,
         num_per_page: u32,
         user_files_type: PublishedFileUserFilesType,
+    ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
+        self.read_published_file_user_files_sorted(
+            steam_id,
+            app_id,
+            page,
+            num_per_page,
+            user_files_type,
+            None,
+        )
+        .await
+    }
+
+    /// Reads the same account list with optional explicit server ordering.
+    pub async fn read_published_file_user_files_sorted(
+        &self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
     ) -> Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError> {
         let _operation = self.begin_operation("read_published_file_user_files").await;
         if self.state() != ConnectionState::Authenticated {
@@ -3751,6 +3773,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             page,
             num_per_page,
             user_files_type: Some(user_files_type.as_str().to_owned()),
+            sort_method: sort.map(|sort| sort.as_str().to_owned()),
             // The personal list's rows are built from the same payloads as a search page: without them the
             // service answers with identities, and a Library row loses its preview, tags, size and counts.
             result_fields: PublishedFileResultFields::PAGE_ROWS,
@@ -5326,6 +5349,29 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
         })
     }
 
+    fn published_file_user_files_sorted<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, SessionError>> {
+        Box::pin(async move {
+            self.read_published_file_user_files_sorted(
+                steam_id,
+                app_id,
+                page,
+                num_per_page,
+                user_files_type,
+                sort,
+            )
+            .await
+            .map_err(|error| session_error_for(error.cause))
+        })
+    }
+
     fn published_file_comments<'a>(
         &'a self,
         request: ProtoCommunityGetCommentThreadRequest,
@@ -6762,6 +6808,29 @@ pub trait PublishedFileSource: Send + Sync {
         user_files_type: PublishedFileUserFilesType,
     ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>;
 
+    /// Sorted extension; an older source must reject explicit ordering.
+    fn published_file_user_files_sorted<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>
+    {
+        if sort.is_none() {
+            self.published_file_user_files(steam_id, app_id, page, num_per_page, user_files_type)
+        } else {
+            Box::pin(async {
+                Err(AccountContentProbeError {
+                    cause: AccountContentProbeCause::Unsupported,
+                    ..published_file_guard_error()
+                })
+            })
+        }
+    }
+
     /// Reads one item's comment thread through the community service.
     fn published_file_comments<'a>(
         &'a self,
@@ -6863,6 +6932,29 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
                 page,
                 num_per_page,
                 user_files_type,
+            )
+            .await
+        })
+    }
+
+    fn published_file_user_files_sorted<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+    ) -> BoxFuture<'a, Result<ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>>
+    {
+        Box::pin(async move {
+            self.read_published_file_user_files_sorted(
+                steam_id,
+                app_id,
+                page,
+                num_per_page,
+                user_files_type,
+                sort,
             )
             .await
         })

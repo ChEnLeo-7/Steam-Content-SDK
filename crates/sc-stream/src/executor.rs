@@ -16,6 +16,7 @@ struct Job {
 struct Queue {
     streams: HashMap<u64, VecDeque<Job>>,
     ready: VecDeque<u64>,
+    minimum_generation: HashMap<u64, u64>,
     closed: HashSet<u64>,
 }
 
@@ -79,7 +80,12 @@ impl Executor {
 
     fn submit(&self, stream_id: u64, job: Job) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        if queue.closed.contains(&stream_id) {
+        if queue.closed.contains(&stream_id)
+            || queue
+                .minimum_generation
+                .get(&stream_id)
+                .is_some_and(|minimum| job.generation < *minimum)
+        {
             drop(queue);
             (job.cancel)();
             return;
@@ -96,6 +102,11 @@ impl Executor {
     fn cancel_before_generation(&self, stream_id: u64, generation: u64) {
         let cancelled = {
             let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+            queue
+                .minimum_generation
+                .entry(stream_id)
+                .and_modify(|minimum| *minimum = (*minimum).max(generation))
+                .or_insert(generation);
             let mut cancelled = VecDeque::new();
             if let Some(jobs) = queue.streams.get_mut(&stream_id) {
                 let mut retained = VecDeque::new();
@@ -178,6 +189,21 @@ mod tests {
         let cancelled = Arc::new(AtomicUsize::new(0));
         executor.close_stream(7);
         executor.submit(7, job(0, Arc::clone(&ran), Arc::clone(&cancelled)));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert!(executor.queue.lock().unwrap().streams.is_empty());
+    }
+
+    #[test]
+    fn generation_tombstone_rejects_a_late_old_submission() {
+        let executor = Executor {
+            queue: Mutex::new(Queue::default()),
+            available: Condvar::new(),
+        };
+        let ran = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        executor.cancel_before_generation(9, 2);
+        executor.submit(9, job(1, Arc::clone(&ran), Arc::clone(&cancelled)));
         assert_eq!(ran.load(Ordering::SeqCst), 0);
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
         assert!(executor.queue.lock().unwrap().streams.is_empty());

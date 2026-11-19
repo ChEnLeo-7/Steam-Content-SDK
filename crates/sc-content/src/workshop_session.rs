@@ -82,9 +82,35 @@ fn query_type_for(sort: WorkshopSort, searching: bool) -> Option<u32> {
         }
         WorkshopSort::FriendsCreated => QUERY_TYPE_CREATED_BY_FRIENDS_RANKED_BY_PUBLICATION_DATE,
         // No member names a favourites ranking, so this sort is reported rather than approximated.
-        WorkshopSort::MostFavorited => return None,
+        WorkshopSort::MostFavorited
+        | WorkshopSort::TitleAscending
+        | WorkshopSort::RelationshipDateDescending => return None,
     };
     u32::try_from(member).ok()
+}
+
+/// Maps personal intent to the official Workshop sort strings without changing default calls.
+fn personal_sort_for(
+    sort: WorkshopSort,
+    list: PersonalList,
+) -> WorkshopResult<Option<sc_protocol::ProtoPublishedFileUserFilesSort>> {
+    use sc_protocol::ProtoPublishedFileUserFilesSort as Sort;
+    Ok(match sort {
+        WorkshopSort::Relevance => None,
+        WorkshopSort::MostRecent => Some(Sort::CreationDateDescending),
+        WorkshopSort::LastUpdated => Some(Sort::LastUpdatedDescending),
+        WorkshopSort::TitleAscending => Some(Sort::TitleAscending),
+        WorkshopSort::RelationshipDateDescending if list == PersonalList::Subscribed => {
+            Some(Sort::RelationshipDateDescending)
+        }
+        _ => {
+            return Err(WorkshopError::new(
+                WorkshopErrorCode::Unsupported,
+                "personal ordering is not evidenced for this list",
+                RetryAdvice::Never,
+            ))
+        }
+    })
 }
 
 /// Whether a seam comment sort asks the community thread for the oldest-first ordering.
@@ -158,6 +184,11 @@ pub(crate) fn workshop_error(error: AccountContentProbeError) -> WorkshopError {
             RetryAdvice::Immediately,
         ),
         // The request never left this process: a caller that retries the same call repeats the same refusal.
+        AccountContentProbeCause::Unsupported => WorkshopError::new(
+            WorkshopErrorCode::Unsupported,
+            "source does not implement explicit personal ordering",
+            RetryAdvice::Never,
+        ),
         AccountContentProbeCause::Protocol => WorkshopError::new(
             WorkshopErrorCode::InvalidInput,
             "the request was refused before it was sent",
@@ -354,6 +385,44 @@ impl PublishedFileSource for SessionPublishedFileSource {
                 .published_file_user_files(steam_id, app_id, page, num_per_page, user_files_type)
                 .await
                 .map_err(probe_error)
+        })
+    }
+
+    fn published_file_user_files_sorted<'a>(
+        &'a self,
+        steam_id: u64,
+        app_id: u32,
+        page: u32,
+        num_per_page: u32,
+        user_files_type: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+    ) -> crate::BoxFuture<
+        'a,
+        Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
+    > {
+        Box::pin(async move {
+            self.session
+                .published_file_user_files_sorted(
+                    steam_id,
+                    app_id,
+                    page,
+                    num_per_page,
+                    user_files_type,
+                    sort,
+                )
+                .await
+                .map_err(|error| {
+                    if sort.is_some()
+                        && matches!(error, crate::SessionError::UnsupportedSchema { .. })
+                    {
+                        AccountContentProbeError {
+                            cause: AccountContentProbeCause::Unsupported,
+                            ..probe_error(error)
+                        }
+                    } else {
+                        probe_error(error)
+                    }
+                })
         })
     }
 
@@ -1005,6 +1074,7 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
                     RetryAdvice::Never,
                 ));
             }
+            let sort = personal_sort_for(query.sort, query.list)?;
             let selector = match query.list {
                 PersonalList::Published => PublishedFileUserFilesType::Published,
                 PersonalList::Subscribed => PublishedFileUserFilesType::Subscribed,
@@ -1014,12 +1084,13 @@ impl<S: PublishedFileSource + ?Sized + 'static> WorkshopProvider for SessionWork
             let (page_number, num_per_page) = user_page_numbers(query.page)?;
             let response = self
                 .source
-                .published_file_user_files(
+                .published_file_user_files_sorted(
                     query.account_id.get(),
                     app_id,
                     page_number,
                     num_per_page,
                     selector,
+                    sort,
                 )
                 .await
                 .map_err(workshop_error)?;
@@ -1197,6 +1268,7 @@ mod tests {
         page: u32,
         num_per_page: u32,
         selector: PublishedFileUserFilesType,
+        sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
     }
 
     /// A synthetic source: fixed items, pages and comments, and a recorded request log.
@@ -1415,6 +1487,7 @@ mod tests {
                         page,
                         num_per_page,
                         selector,
+                        sort: None,
                     });
                 match self.failure {
                     Some(cause) => Err(error(cause)),
@@ -1424,6 +1497,32 @@ mod tests {
                         published_file_details: self.details.clone(),
                     }),
                 }
+            })
+        }
+
+        fn published_file_user_files_sorted<'a>(
+            &'a self,
+            steam_id: u64,
+            app_id: u32,
+            page: u32,
+            num_per_page: u32,
+            selector: PublishedFileUserFilesType,
+            sort: Option<sc_protocol::ProtoPublishedFileUserFilesSort>,
+        ) -> crate::BoxFuture<
+            'a,
+            Result<sc_protocol::ProtoPublishedFileGetUserFilesResponse, AccountContentProbeError>,
+        > {
+            Box::pin(async move {
+                let result = self
+                    .published_file_user_files(steam_id, app_id, page, num_per_page, selector)
+                    .await;
+                self.user_file_requests
+                    .lock()
+                    .expect("lock")
+                    .last_mut()
+                    .expect("record")
+                    .sort = sort;
+                result
             })
         }
 
@@ -2368,6 +2467,71 @@ mod tests {
             source.favorites.lock().expect("lock").clone(),
             vec![(1_513_497_429, true)]
         );
+    }
+
+    #[test]
+    fn personal_ordering_reaches_source_and_unproven_relationships_are_refused() {
+        use sc_protocol::ProtoPublishedFileUserFilesSort as Sort;
+        let source = Arc::new(SyntheticSource::new(vec![item(1)], 5));
+        let provider = SessionWorkshopProvider::new(Arc::clone(&source));
+        let account = AccountId::new(11);
+        let authorization = Authorization {
+            account_id: account,
+        };
+        for list in [PersonalList::Subscribed, PersonalList::Favorited] {
+            for (sort, expected) in [
+                (WorkshopSort::Relevance, None),
+                (WorkshopSort::TitleAscending, Some(Sort::TitleAscending)),
+                (WorkshopSort::LastUpdated, Some(Sort::LastUpdatedDescending)),
+                (WorkshopSort::MostRecent, Some(Sort::CreationDateDescending)),
+                (
+                    WorkshopSort::RelationshipDateDescending,
+                    Some(Sort::RelationshipDateDescending),
+                ),
+            ] {
+                let before = source.user_file_requests.lock().expect("lock").len();
+                let result = block_on(provider.personal_items(
+                    authorization,
+                    PersonalQuery {
+                        account_id: account,
+                        list,
+                        sort,
+                        filter: sc_workshop::WorkshopFilter {
+                            app_id: Some(sc_types::AppId::new(431960)),
+                            ..Default::default()
+                        },
+                        page: PageRequest::new(8, 8).expect("page"),
+                    },
+                ));
+                if list == PersonalList::Favorited
+                    && sort == WorkshopSort::RelationshipDateDescending
+                {
+                    assert_eq!(
+                        result.expect_err("unproven favorite date").code,
+                        WorkshopErrorCode::Unsupported
+                    );
+                    assert_eq!(
+                        source.user_file_requests.lock().expect("lock").len(),
+                        before
+                    );
+                } else {
+                    result.expect("page");
+                    let records = source.user_file_requests.lock().expect("lock");
+                    let request = records.last().expect("record");
+                    assert_eq!(request.sort, expected);
+                    assert_eq!(
+                        (request.app_id, request.page, request.num_per_page),
+                        (431960, 2, 8)
+                    );
+                }
+            }
+        }
+        assert!(personal_sort_for(
+            WorkshopSort::RelationshipDateDescending,
+            PersonalList::Published
+        )
+        .is_err());
+        assert!(personal_sort_for(WorkshopSort::MostPopular, PersonalList::Subscribed).is_err());
     }
 
     #[test]

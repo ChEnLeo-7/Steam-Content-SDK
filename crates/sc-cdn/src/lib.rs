@@ -23,8 +23,6 @@ pub use sc_transport::{ProxyScheme, RetryFailure, TimeoutPolicy};
 use sc_types::{AppId, ChunkId, DepotId, ManifestChunk, ManifestId, RetryDisposition};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Maximum bytes accepted for one host-supplied proxy authorization value.
@@ -715,59 +713,11 @@ pub trait TrustProvider {
     fn profile_id(&self) -> &str;
 }
 
-/// A clonable, cooperative cancellation signal for one or more HTTP requests.
+/// Cooperative HTTP cancellation backed by the transport operation signal.
 ///
 /// Cancellation never weakens TLS verification or reuses a partly established connection. The concrete
 /// client observes the signal between bounded socket operations during establishment and response I/O.
-#[derive(Clone, Debug, Default)]
-pub struct HttpCancellation {
-    cancelled: Arc<AtomicBool>,
-    received_bytes: Arc<AtomicU64>,
-}
-
-impl HttpCancellation {
-    /// Creates a signal in the active state.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Requests cancellation. Calling this more than once is harmless.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    /// Returns whether cancellation has been requested.
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    /// Returns response body bytes received by requests sharing this run signal.
-    ///
-    /// Bytes remain cumulative across retries, including duplicate bytes from failed attempts.
-    pub fn received_bytes(&self) -> u64 {
-        self.received_bytes.load(Ordering::Acquire)
-    }
-
-    /// Records one nonempty response body read for this run.
-    ///
-    /// Concrete HTTP clients call this at their body-I/O boundary. Repeated attempts intentionally accumulate.
-    pub fn record_received_bytes(&self, bytes: usize) {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let _ = self
-            .received_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(current.saturating_add(bytes))
-            });
-    }
-}
-
-impl PartialEq for HttpCancellation {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cancelled, &other.cancelled)
-    }
-}
-
-impl Eq for HttpCancellation {}
+pub use sc_transport::OperationCancellation as HttpCancellation;
 
 /// A complete request passed to the host HTTP implementation.
 #[derive(Clone, Eq, PartialEq)]
@@ -1269,7 +1219,7 @@ impl<H, T, A> CdnClient<H, T, A> {
                 "manifest fetch requires a non-zero request code",
             ));
         }
-        self.fetch(CdnRequest::Manifest)
+        self.fetch(CdnRequest::Manifest, None)
     }
 
     /// Fetches one encoded chunk and validates its expected compressed length.
@@ -1279,13 +1229,41 @@ impl<H, T, A> CdnClient<H, T, A> {
         T: TrustProvider,
         A: AuthorizationRefresher,
     {
-        self.fetch(CdnRequest::Chunk {
-            id,
-            expected_length,
-        })
+        self.fetch(
+            CdnRequest::Chunk {
+                id,
+                expected_length,
+            },
+            None,
+        )
     }
 
-    fn fetch(&mut self, resource: CdnRequest) -> Result<Vec<u8>, CdnError>
+    /// Fetches one chunk under a caller-owned generation cancellation signal.
+    pub fn fetch_chunk_cancellable(
+        &mut self,
+        id: ChunkId,
+        expected_length: u64,
+        cancellation: &HttpCancellation,
+    ) -> Result<Vec<u8>, CdnError>
+    where
+        H: HttpClient,
+        T: TrustProvider,
+        A: AuthorizationRefresher,
+    {
+        self.fetch(
+            CdnRequest::Chunk {
+                id,
+                expected_length,
+            },
+            Some(cancellation),
+        )
+    }
+
+    fn fetch(
+        &mut self,
+        resource: CdnRequest,
+        cancellation: Option<&HttpCancellation>,
+    ) -> Result<Vec<u8>, CdnError>
     where
         H: HttpClient,
         T: TrustProvider,
@@ -1294,13 +1272,28 @@ impl<H, T, A> CdnClient<H, T, A> {
         // Authorization is candidate-bound, so each candidate owns one refresh allowance.
         let mut refreshed = vec![false; self.candidates.len()];
         let mut attempted = vec![false; self.candidates.len()];
+        let operation_total = resource
+            .expected_length()
+            .unwrap_or(self.config.body_limits.max_body_bytes);
+        let operation_deadline = Instant::now()
+            .checked_add(
+                self.config
+                    .timeouts
+                    .deadlines_for(
+                        operation_total,
+                        self.config.observed_throughput_bytes_per_second,
+                    )
+                    .ok_or(CdnError::ArithmeticOverflow)?
+                    .total,
+            )
+            .ok_or(CdnError::ArithmeticOverflow)?;
         let mut last_failure = None;
         loop {
             let Some(index) = self.select_candidate(&attempted, resource) else {
                 return Err(last_failure.unwrap_or(CdnError::NoCandidateAvailable));
             };
             attempted[index] = true;
-            match self.attempt(index, resource) {
+            match self.attempt(index, resource, cancellation, operation_deadline) {
                 Ok(bytes) => {
                     self.candidates[index].failures = 0;
                     self.telemetry.successes = checked_add(self.telemetry.successes, 1)?;
@@ -1470,7 +1463,13 @@ impl<H, T, A> CdnClient<H, T, A> {
         Ok(url)
     }
 
-    fn attempt(&mut self, index: usize, resource: CdnRequest) -> Result<Vec<u8>, CdnError>
+    fn attempt(
+        &mut self,
+        index: usize,
+        resource: CdnRequest,
+        cancellation: Option<&HttpCancellation>,
+        operation_deadline: Instant,
+    ) -> Result<Vec<u8>, CdnError>
     where
         H: HttpClient,
         T: TrustProvider,
@@ -1478,7 +1477,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         let url = build_url(&self.candidates[index].candidate, &self.access, resource)?;
         let expected = resource.expected_length();
         let deadline_size = expected.unwrap_or(self.config.body_limits.max_body_bytes);
-        let deadlines = self
+        let mut deadlines = self
             .config
             .timeouts
             .deadlines_for(
@@ -1486,6 +1485,18 @@ impl<H, T, A> CdnClient<H, T, A> {
                 self.config.observed_throughput_bytes_per_second,
             )
             .ok_or(CdnError::ArithmeticOverflow)?;
+        let remaining = operation_deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(CdnError::Transport {
+                candidate: self.candidates[index].candidate.id.clone(),
+                failure: RetryFailure::TotalDeadlineExceeded,
+                stage: TransportStage::Other,
+            })?;
+        deadlines.connect = deadlines.connect.min(remaining);
+        deadlines.headers = deadlines.headers.min(remaining);
+        deadlines.first_byte = deadlines.first_byte.min(remaining);
+        deadlines.no_progress = deadlines.no_progress.min(remaining);
+        deadlines.total = deadlines.total.min(remaining);
         let request = HttpRequest {
             url,
             request_authority: self.candidates[index]
@@ -1516,7 +1527,9 @@ impl<H, T, A> CdnClient<H, T, A> {
                 )?),
                 _ => None,
             },
-            cancellation: self.config.cancellation.clone(),
+            cancellation: cancellation
+                .cloned()
+                .or_else(|| self.config.cancellation.clone()),
         };
         let mut request = request;
         match self.config.auth_placement {
@@ -1585,6 +1598,8 @@ impl<H, T, A> CdnClient<H, T, A> {
                     current_request.deadlines.connect.min(remaining);
                 current_request.deadlines.headers =
                     current_request.deadlines.headers.min(remaining);
+                current_request.deadlines.first_byte =
+                    current_request.deadlines.first_byte.min(remaining);
                 current_request.deadlines.first_byte =
                     current_request.deadlines.first_byte.min(remaining);
                 current_request.deadlines.no_progress =

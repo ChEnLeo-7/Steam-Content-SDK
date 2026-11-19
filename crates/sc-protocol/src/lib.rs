@@ -81,6 +81,7 @@ pub use sc_proto::{
     PublishedFileSubscriptionListRequest as ProtoPublishedFileSubscriptionListRequest,
     PublishedFileSubscriptionListResponse as ProtoPublishedFileSubscriptionListResponse,
     PublishedFileTag as ProtoPublishedFileTag, PublishedFileTagGroup as ProtoPublishedFileTagGroup,
+    PublishedFileUserFilesSort as ProtoPublishedFileUserFilesSort,
     PublishedFileUserFilesType as ProtoPublishedFileUserFilesType,
     SecretString as ProtoSecretString, SecretU64 as ProtoSecretU64, SessionPersistence,
     TypedMessage, UpdateAuthSessionWithSteamGuardCodeRequest,

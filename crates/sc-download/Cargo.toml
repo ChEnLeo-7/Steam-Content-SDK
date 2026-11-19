@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 sc-depot.workspace = true
 sc-storage.workspace = true
+sc-transport.workspace = true
 sc-types.workspace = true
 sha1.workspace = true
 

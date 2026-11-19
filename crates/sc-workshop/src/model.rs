@@ -363,6 +363,10 @@ pub enum WorkshopSort {
     FriendsFavorited,
     /// The items the caller's friends created.
     FriendsCreated,
+    /// Personal-list title ordering; unsupported for general search.
+    TitleAscending,
+    /// Personal subscription date; favorite-date semantics require separate live evidence.
+    RelationshipDateDescending,
 }
 
 /// Tag matching mode for a query.
