@@ -89,11 +89,9 @@ impl Default for ContentOperationalPolicy {
             manifest_proxy_network_timeouts,
             chunk_network_timeouts,
             stream_network_timeouts: sc_cdn::TimeoutPolicy {
-                connect: Duration::from_secs(2),
-                headers: Duration::from_secs(2),
-                first_byte: Duration::from_secs(2),
-                no_progress: Duration::from_secs(4),
-                total_base: Duration::from_secs(8),
+                no_progress: Duration::from_secs(2),
+                total_base: Duration::from_secs(3),
+                minimum_throughput_bytes_per_second: 1024 * 1024,
                 total_slack: Duration::from_secs(2),
                 ..sc_cdn::TimeoutPolicy::default()
             },
@@ -258,6 +256,10 @@ mod tests {
         assert_eq!(policy.startup_cache_entries, 32);
         assert_eq!(policy.manifest_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(policy.manifest_cache_scan_entries, 1_000_000);
+        assert_eq!(policy.stream_network_timeouts.no_progress, Duration::from_secs(2));
+        assert_eq!(policy.stream_network_timeouts.total_base, Duration::from_secs(3));
+        assert_eq!(policy.stream_network_timeouts.minimum_throughput_bytes_per_second, 1024 * 1024);
+        assert_eq!(policy.stream_network_timeouts.total_slack, Duration::from_secs(2));
         assert_eq!(
             policy.manifest_proxy_network_timeouts.connect,
             Duration::from_secs(5)

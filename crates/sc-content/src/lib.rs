@@ -18,6 +18,7 @@ mod events;
 mod host_ports;
 mod manifest_files;
 mod operational_policy;
+mod playback_diag;
 mod player;
 mod product_info;
 mod published_file_model;

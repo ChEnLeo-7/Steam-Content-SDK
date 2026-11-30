@@ -9,6 +9,7 @@ mod cache;
 mod coordination;
 mod executor;
 mod playback;
+mod playback_diag;
 
 pub use cache::{
     CacheEntry, CacheStore, CachedChunkError, CachingChunkReader, ValidatedCacheEntry,
@@ -27,7 +28,7 @@ use sc_types::{ChunkId, ManifestChunk, ManifestFile};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -353,6 +354,8 @@ pub struct RangeStreamTelemetry {
     pub fetch_failed: u64,
     pub deduplicated: u64,
     pub foreground_waits: u64,
+    /// Foreground reads that consumed a completed in-flight speculative result.
+    pub foreground_reused: u64,
     pub stale_completions: u64,
     /// Requests that observed generation or stream cancellation before completion.
     pub cancelled_requests: u64,
@@ -394,6 +397,7 @@ struct TelemetryCounters {
     fetch_failed: AtomicU64,
     deduplicated: AtomicU64,
     foreground_waits: AtomicU64,
+    foreground_reused: AtomicU64,
     stale_completions: AtomicU64,
     cancelled_requests: AtomicU64,
     cancelled_bytes: AtomicU64,
@@ -408,10 +412,16 @@ struct TelemetryCounters {
     foreground_decode_micros: AtomicU64,
 }
 
+const FETCH_QUEUED: u8 = 0;
+const FETCH_RUNNING: u8 = 1;
+const FETCH_FINISHED: u8 = 2;
+const FETCH_CANCELLED_BEFORE_START: u8 = 3;
+
 struct FetchSlot {
     generation: u64,
     reserved_bytes: u64,
     reservation_active: AtomicBool,
+    lifecycle: AtomicU8,
     cancellation: ChunkReadCancellation,
     result: Mutex<Option<Option<LoadedChunk>>>,
     ready: Condvar,
@@ -423,6 +433,7 @@ impl FetchSlot {
             generation,
             reserved_bytes,
             reservation_active: AtomicBool::new(true),
+            lifecycle: AtomicU8::new(FETCH_QUEUED),
             cancellation: ChunkReadCancellation::new(),
             result: Mutex::new(None),
             ready: Condvar::new(),
@@ -434,6 +445,23 @@ impl FetchSlot {
             .swap(false, Ordering::AcqRel)
             .then_some(self.reserved_bytes)
     }
+
+    fn wait_for_result(&self, timeout: Duration) -> Option<LoadedChunk> {
+        let deadline = Instant::now() + timeout;
+        let mut result = self.result.lock().ok()?;
+        while result.is_none() {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, wait) = self.ready.wait_timeout(result, remaining).ok()?;
+            result = next;
+            if wait.timed_out() && result.is_none() {
+                return None;
+            }
+        }
+        result.as_ref()?.as_ref().cloned()
+    }
 }
 
 #[derive(Default)]
@@ -442,9 +470,23 @@ struct SpeculativeState {
     workers_by_generation: HashMap<u64, usize>,
 }
 
-const BASE_SPECULATIVE_WORKERS: usize = 4;
-const MAX_SPECULATIVE_WORKERS: usize = 8;
-const HIGH_THROUGHPUT_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
+// Keep healthy playback at eight speculative workers so completed chunks form a more contiguous
+// read-ahead chain. A rebuffer can temporarily use 32 workers; the shared process lease still caps
+// all download and playback sources at 48 active fetches.
+const BASE_SPECULATIVE_WORKERS: usize = 8;
+const MAX_SPECULATIVE_WORKERS: usize = 32;
+// Controlled comparison build: let a near-complete speculative decode finish before takeover.
+const FOREGROUND_SPECULATIVE_REUSE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Copy, Debug)]
+enum SpeculativeAdmission {
+    Started,
+    GenerationChanged,
+    CacheHit,
+    InFlight,
+    WorkerLimit,
+    MemoryBudget,
+}
 static NEXT_SPECULATIVE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Speculative<R> {
@@ -461,8 +503,43 @@ struct Speculative<R> {
 }
 
 impl<R: ChunkReader> Speculative<R> {
-    fn cancel_job(&self, chunk: &ManifestChunk, slot: &Arc<FetchSlot>) {
+    fn cancel_job(&self, chunk: &ManifestChunk, slot: &Arc<FetchSlot>, worker_finished: bool) {
         slot.cancellation.cancel();
+        // A queued job will never enter run_job, so its accounting can be released here. Once
+        // run_job starts, the reader may ignore cancellation and retain a decoded payload; keep
+        // both permits until run_job's completion path returns them. The executor also calls this
+        // after a worker panic, when the running job has physically exited.
+        let cancelled_before_start = slot
+            .lifecycle
+            .compare_exchange(
+                FETCH_QUEUED,
+                FETCH_CANCELLED_BEFORE_START,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        let exited_after_start = worker_finished
+            && slot
+                .lifecycle
+                .compare_exchange(
+                    FETCH_RUNNING,
+                    FETCH_FINISHED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+        if cancelled_before_start || exited_after_start {
+            self.release_job_accounting(chunk, slot);
+        }
+        if let Ok(mut result) = slot.result.lock() {
+            if result.is_none() {
+                *result = Some(None);
+                slot.ready.notify_all();
+            }
+        }
+    }
+
+    fn release_job_accounting(&self, chunk: &ManifestChunk, slot: &Arc<FetchSlot>) {
         if let Ok(mut state) = self.state.lock() {
             let key = (slot.generation, chunk.id);
             let owns_slot = state
@@ -484,12 +561,6 @@ impl<R: ChunkReader> Speculative<R> {
                     self.memory_available.notify_all();
                     self.drained.notify_all();
                 }
-            }
-        }
-        if let Ok(mut result) = slot.result.lock() {
-            if result.is_none() {
-                *result = Some(None);
-                slot.ready.notify_all();
             }
         }
     }
@@ -536,6 +607,18 @@ impl<R: ChunkReader> Speculative<R> {
         slot: Arc<FetchSlot>,
         queued: Instant,
     ) {
+        if slot
+            .lifecycle
+            .compare_exchange(
+                FETCH_QUEUED,
+                FETCH_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
         self.telemetry
             .queue_micros
             .fetch_add(elapsed_micros(queued), Ordering::Relaxed);
@@ -546,6 +629,7 @@ impl<R: ChunkReader> Speculative<R> {
                     .ok()
             })
             .flatten();
+        playback_diag::emit("worker_read_return", format_args!("chunk={} offset={} generation={} measured={}", chunk.id, chunk.offset, generation, measured.is_some()));
         let cancelled = slot.cancellation.is_cancelled();
         if cancelled {
             self.telemetry
@@ -609,11 +693,13 @@ impl<R: ChunkReader> Speculative<R> {
                 if let Some(reserved_bytes) = slot.take_reservation() {
                     if current {
                         if let Some(loaded) = result.as_ref() {
-                            let _ = cache.commit_reserved::<R::Error>(
+                            let commit_started = Instant::now();
+                            let committed = cache.commit_reserved::<R::Error>(
                                 chunk.id,
                                 Arc::clone(&loaded.bytes),
                                 reserved_bytes,
                             );
+                            playback_diag::emit("memory_commit", format_args!("chunk={} offset={} generation={} foreground=false commit_us={} bytes={} ok={} durable=false", chunk.id, chunk.offset, generation, elapsed_micros(commit_started), reserved_bytes, committed.is_ok()));
                         } else {
                             let _ = cache.release_reservation::<R::Error>(reserved_bytes);
                         }
@@ -653,6 +739,7 @@ impl<R: ChunkReader> Speculative<R> {
             *value = Some(result);
             slot.ready.notify_all();
         }
+        slot.lifecycle.store(FETCH_FINISHED, Ordering::Release);
     }
 }
 
@@ -706,7 +793,7 @@ impl<R: ChunkReader> RangeStream<R> {
         let min_playback_window = config.cache_capacity_bytes.clamp(1, 8 * 1024 * 1024);
         let max_playback_window = config
             .cache_capacity_bytes
-            .min(24 * 1024 * 1024)
+            .min(64 * 1024 * 1024)
             .max(min_playback_window);
         let playback_planner = AdaptiveBufferPlanner::new(BufferPlannerConfig {
             min_window_bytes: min_playback_window,
@@ -1079,17 +1166,35 @@ impl<R: ChunkReader> RangeStream<R> {
                 }
             })?;
         let plan = self.prefetch_plan(window.offset, window.length)?;
-        let worker_limit = if demand.throughput_bytes_per_second >= HIGH_THROUGHPUT_BYTES_PER_SECOND
-            && demand.buffered_bytes < window.target_bytes / 2
-        {
+        // The Android adapter's throughput hint is playback consumption rather than transport capacity. The
+        // stream now shares the complete-download active-fetch budget; decoded-memory admission remains the
+        // separate limiter that prevents the rolling playback cache from exceeding its capacity.
+        let worker_limit = if demand.rebuffered {
             MAX_SPECULATIVE_WORKERS
         } else {
             BASE_SPECULATIVE_WORKERS
         };
+        let planned_chunks = plan.chunks.len();
+        let memory_before = self.decoded_memory_snapshot();
+        let workers_before = self
+            .speculative
+            .state
+            .lock()
+            .map(|state| state.workers_by_generation.values().copied().sum::<usize>())
+            .unwrap_or_default();
         let mut started = 0_usize;
+        let mut skip_worker_limit = 0_usize;
+        let mut skip_foreground_chunk = 0_usize;
+        let mut skip_generation = 0_usize;
+        let mut skip_cache_hit = 0_usize;
+        let mut skip_inflight = 0_usize;
+        let mut skip_memory_budget = 0_usize;
         for request in plan.chunks {
+            let candidate = self.file.chunks[request.chunk_index].clone();
             if started >= worker_limit {
-                break;
+                skip_worker_limit += 1;
+                crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result=skip reason=worker_limit started={} worker_limit={}", generation, candidate.id, candidate.offset, candidate.uncompressed_size, started, worker_limit));
+                continue;
             }
             // The first unbuffered chunk is the foreground critical block. Let read_at fetch it directly instead
             // of making the foreground reader wait behind an ordinary speculative job for the same chunk.
@@ -1097,13 +1202,52 @@ impl<R: ChunkReader> RangeStream<R> {
                 && request.offset <= demand.position
                 && demand.position < request.offset.saturating_add(request.length)
             {
+                skip_foreground_chunk += 1;
+                crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result=skip reason=foreground_critical_chunk", generation, candidate.id, candidate.offset, candidate.uncompressed_size));
                 continue;
             }
-            let chunk = self.file.chunks[request.chunk_index].clone();
-            if self.start_speculative(chunk, generation, worker_limit)? {
-                started += 1;
+            let outcome = self.start_speculative(candidate.clone(), generation, worker_limit)?;
+            match outcome {
+                SpeculativeAdmission::Started => started += 1,
+                SpeculativeAdmission::GenerationChanged => skip_generation += 1,
+                SpeculativeAdmission::CacheHit => skip_cache_hit += 1,
+                SpeculativeAdmission::InFlight => skip_inflight += 1,
+                SpeculativeAdmission::WorkerLimit => skip_worker_limit += 1,
+                SpeculativeAdmission::MemoryBudget => skip_memory_budget += 1,
             }
+            crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result={:?}", generation, candidate.id, candidate.offset, candidate.uncompressed_size, outcome));
         }
+        let memory_after = self.decoded_memory_snapshot();
+        crate::playback_diag::emit(
+            "demand_plan",
+            format_args!(
+                "generation={} position={} buffered_bytes={} throughput_bps={} bitrate_bps={} rebuffered={} window_target={} window_offset={} window_length={} planned_chunks={} started={} worker_limit={} workers_before={} skip_worker_limit={} skip_foreground_chunk={} skip_generation={} skip_cache_hit={} skip_inflight={} skip_memory_budget={} memory_capacity={} memory_cached_before={} memory_reserved_before={} memory_cached_after={} memory_reserved_after={}",
+                generation,
+                demand.position,
+                demand.buffered_bytes,
+                demand.throughput_bytes_per_second,
+                demand.bitrate_bits_per_second,
+                demand.rebuffered,
+                window.target_bytes,
+                window.offset,
+                window.length,
+                planned_chunks,
+                started,
+                worker_limit,
+                workers_before,
+                skip_worker_limit,
+                skip_foreground_chunk,
+                skip_generation,
+                skip_cache_hit,
+                skip_inflight,
+                skip_memory_budget,
+                memory_after.capacity_bytes,
+                memory_before.cached_bytes,
+                memory_before.reserved_bytes,
+                memory_after.cached_bytes,
+                memory_after.reserved_bytes,
+            ),
+        );
         let cached_bytes = self.cache_stats().bytes;
         let contiguous_cached_bytes = self.contiguous_cached_bytes(demand.position);
         let snapshot = PlaybackBufferSnapshot {
@@ -1293,6 +1437,7 @@ impl<R: ChunkReader> RangeStream<R> {
             fetch_failed: t.fetch_failed.load(Ordering::Relaxed),
             deduplicated: t.deduplicated.load(Ordering::Relaxed),
             foreground_waits: t.foreground_waits.load(Ordering::Relaxed),
+            foreground_reused: t.foreground_reused.load(Ordering::Relaxed),
             stale_completions: t.stale_completions.load(Ordering::Relaxed),
             cancelled_requests: t.cancelled_requests.load(Ordering::Relaxed),
             cancelled_bytes: t.cancelled_bytes.load(Ordering::Relaxed),
@@ -1404,7 +1549,7 @@ impl<R: ChunkReader> RangeStream<R> {
         chunk: ManifestChunk,
         generation: u64,
         worker_limit: usize,
-    ) -> Result<bool, RangeStreamError<R::Error>> {
+    ) -> Result<SpeculativeAdmission, RangeStreamError<R::Error>> {
         let slot = Arc::new(FetchSlot::new(generation, chunk.uncompressed_size));
         {
             // Admission and completion always take state before cache. Keeping the cache check,
@@ -1417,14 +1562,14 @@ impl<R: ChunkReader> RangeStream<R> {
                 .lock()
                 .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
             if generation != self.generation.load(Ordering::Acquire) {
-                return Ok(false);
+                return Ok(SpeculativeAdmission::GenerationChanged);
             }
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
             if cache.entries.contains_key(&chunk.id) {
-                return Ok(false);
+                return Ok(SpeculativeAdmission::CacheHit);
             }
             let key = (generation, chunk.id);
             if state.in_flight.contains_key(&key) {
@@ -1432,7 +1577,7 @@ impl<R: ChunkReader> RangeStream<R> {
                     .telemetry
                     .deduplicated
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
+                return Ok(SpeculativeAdmission::InFlight);
             }
             if state
                 .workers_by_generation
@@ -1441,12 +1586,13 @@ impl<R: ChunkReader> RangeStream<R> {
                 .ok_or(RangeStreamError::ArithmeticOverflow)?
                 >= worker_limit
             {
-                return Ok(false);
+                return Ok(SpeculativeAdmission::WorkerLimit);
             }
             // Reserve the declared decoded allocation before starting work. Speculation is optional,
             // so insufficient budget simply skips this chunk rather than exceeding the hard cap.
             if !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
-                return Ok(false);
+                crate::playback_diag::emit("admission_skip", format_args!("reason=memory_budget chunk={} offset={} chunk_bytes={} capacity={} cached={} reserved={} workers={}", chunk.id, chunk.offset, chunk.uncompressed_size, cache.capacity_bytes, cache.bytes, cache.reserved_bytes, state.workers_by_generation.values().sum::<usize>()));
+                return Ok(SpeculativeAdmission::MemoryBudget);
             }
             *state.workers_by_generation.entry(generation).or_default() += 1;
             state
@@ -1467,9 +1613,9 @@ impl<R: ChunkReader> RangeStream<R> {
             stream_id,
             generation,
             Box::new(move || run_shared.run_job(run_chunk, generation, run_slot, queued)),
-            Box::new(move || cancel_shared.cancel_job(&chunk, &slot)),
+            Box::new(move || cancel_shared.cancel_job(&chunk, &slot, true)),
         );
-        Ok(true)
+        Ok(SpeculativeAdmission::Started)
     }
 
     fn load_chunk(
@@ -1516,20 +1662,61 @@ impl<R: ChunkReader> RangeStream<R> {
             .get(&(generation, chunk.id))
             .cloned();
         if let Some(slot) = slot {
-            // A foreground read must not inherit an optional prefetch's potentially slow CDN candidate. Cancel the
-            // speculative operation and retry directly with the foreground request budget.
-            self.speculative.cancel_job(chunk, &slot);
-            self.speculative
-                .telemetry
-                .deduplicated
-                .fetch_add(1, Ordering::Relaxed);
             self.speculative
                 .telemetry
                 .foreground_waits
                 .fetch_add(1, Ordering::Relaxed);
+            let wait_started = Instant::now();
+            let waited = slot.wait_for_result(FOREGROUND_SPECULATIVE_REUSE_TIMEOUT);
+            playback_diag::emit(
+                "foreground_slot_wait",
+                format_args!(
+                    "chunk={} offset={} generation={} wait_us={} reused={}",
+                    chunk.id,
+                    chunk.offset,
+                    generation,
+                    elapsed_micros(wait_started),
+                    waited.is_some()
+                ),
+            );
+            if let Some(loaded) = waited {
+                if generation != self.generation.load(Ordering::Acquire) {
+                    return Err(RangeStreamError::Cancelled);
+                }
+                self.speculative
+                    .telemetry
+                    .deduplicated
+                    .fetch_add(1, Ordering::Relaxed);
+                self.speculative
+                    .telemetry
+                    .foreground_reused
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(loaded);
+            }
+            // Do not let an optional slow fetch stall playback indefinitely. After the bounded reuse
+            // window, cancel it and continue with the foreground request's own read budget.
+            self.speculative.cancel_job(chunk, &slot, false);
+            self.speculative
+                .telemetry
+                .deduplicated
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(bytes) = self
+                .cache
+                .lock()
+                .map_err(|_| RangeStreamError::ArithmeticOverflow)?
+                .get(&chunk.id)?
+            {
+                return Ok(LoadedChunk {
+                    bytes,
+                    cache_hit: true,
+                    cdn_provider: 0,
+                    cdn_host: None,
+                });
+            }
         }
         // Foreground does not consume a speculative-worker permit. It does reserve the declared decoded
         // allocation, waiting for optional speculation to relinquish budget rather than exceeding the cap.
+        let memory_wait_started = Instant::now();
         let mut cache = self
             .cache
             .lock()
@@ -1549,6 +1736,16 @@ impl<R: ChunkReader> RangeStream<R> {
             self.ensure_open()?;
         }
         drop(cache);
+        playback_diag::emit(
+            "foreground_memory_wait",
+            format_args!(
+                "chunk={} offset={} generation={} wait_us={}",
+                chunk.id,
+                chunk.offset,
+                generation,
+                elapsed_micros(memory_wait_started)
+            ),
+        );
         self.speculative
             .telemetry
             .foreground_fetch_started
@@ -1680,10 +1877,14 @@ impl<R: ChunkReader> RangeStream<R> {
                     .fetch_add(cancellation.received_bytes(), Ordering::Relaxed);
                 return Err(RangeStreamError::Cancelled);
             }
-            self.cache
+            let commit_started = Instant::now();
+            let committed = self
+                .cache
                 .lock()
                 .map_err(|_| RangeStreamError::ArithmeticOverflow)?
-                .commit_reserved(chunk.id, Arc::clone(&bytes), chunk.uncompressed_size)?;
+                .commit_reserved(chunk.id, Arc::clone(&bytes), chunk.uncompressed_size);
+            playback_diag::emit("memory_commit", format_args!("chunk={} offset={} generation={} foreground=true commit_us={} bytes={} ok={} durable=false", chunk.id, chunk.offset, generation, elapsed_micros(commit_started), chunk.uncompressed_size, committed.is_ok()));
+            committed?;
         }
         self.speculative.memory_available.notify_all();
         if let Some(host) = cdn_host.as_ref() {

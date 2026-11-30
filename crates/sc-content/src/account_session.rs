@@ -5057,6 +5057,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             .connect_and_complete_token_logon(&mut client, &account_name, token)
             .await
         {
+            self.discard_rejected_session_credential(&cause).await;
             return Err(SessionError::ReconnectFailure {
                 cause: cause.reconnect_failure_cause(),
                 replayable_requests,
@@ -5067,6 +5068,23 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             replayable_requests,
             abandoned_requests,
         })
+    }
+
+    /// Only a definitive token rejection invalidates the retained account. CM routing, service load,
+    /// throttling, and protocol/transport failures do not establish that the credential is unusable.
+    async fn discard_rejected_session_credential(&self, error: &SessionError) {
+        if matches!(
+            error,
+            SessionError::AuthenticationFailure {
+                stage: AuthenticationFailureStage::AccessTokenLogon,
+                cause: AuthenticationFailureCause::RemoteResult,
+                // Steam EResult: InvalidPassword, Revoked, Expired.
+                result: Some(5 | 26 | 27),
+            }
+        ) {
+            *self.session_token.lock().await = None;
+            *self.identity.lock().await = None;
+        }
     }
 
     /// Sends `ClientHello` and completes an access-token logon on a connected client.
@@ -5495,9 +5513,25 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             if account_name.is_empty() || account_name.chars().any(char::is_control) {
                 return Err(SessionError::AdapterFailure);
             }
-            let _operation = self.begin_operation("restore_session").await;
+            let _operation = self.begin_operation("login").await;
             if self.state() == ConnectionState::Authenticated {
-                return Ok(());
+                let same_account = self
+                    .session_token
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|stored| stored.account_name.eq_ignore_ascii_case(&account_name));
+                return if same_account {
+                    Ok(())
+                } else {
+                    // Switching accounts requires explicit teardown; never report the old account's
+                    // authenticated state as a successful login of the newly requested account.
+                    Err(authentication_failure(
+                        AuthenticationFailureStage::AccessTokenLogon,
+                        AuthenticationFailureCause::InvalidInput,
+                        None,
+                    ))
+                };
             }
             // One host login command owns one password lease. Candidate failover must not ask the
             // one-shot FFI password slot again after the first CM consumed it.
@@ -5644,6 +5678,7 @@ impl<C: AsyncCmChannel + 'static, P: AccountPasswordProvider + ?Sized + 'static>
             let _operation = self.begin_operation("logout").await;
             // A logout must not leave a restorable token behind.
             *self.session_token.lock().await = None;
+            *self.identity.lock().await = None;
             let mut client = self.client.lock().await;
             let result = client.shutdown().await;
             client.close();
@@ -7258,6 +7293,141 @@ mod tests {
         .expect("provider")
     }
 
+    async fn seed_authenticated_account(provider: &OfflineAccountProvider) {
+        *provider.session_token.lock().await = Some(RestorableSession {
+            account_name: "synthetic-account".to_owned(),
+            token: SecretText::new("synthetic-token"),
+        });
+        *provider.identity.lock().await = Some(AccountIdentity {
+            steam_id: Some(76_561_197_999_999_998),
+            vanity_url: None,
+        });
+        provider.transition(ConnectionState::Authenticated);
+    }
+
+    #[tokio::test]
+    async fn authenticated_login_is_idempotent_only_for_the_retained_account() {
+        let provider = offline_provider();
+        seed_authenticated_account(&provider).await;
+        provider
+            .login(LoginRequest::Account {
+                account_name: "SYNTHETIC-ACCOUNT".to_owned(),
+            })
+            .await
+            .expect("same account is idempotent");
+        let error = provider
+            .login(LoginRequest::Account {
+                account_name: "different-account".to_owned(),
+            })
+            .await
+            .expect_err("another account must not inherit the existing login");
+        assert!(matches!(
+            error,
+            SessionError::AuthenticationFailure {
+                cause: AuthenticationFailureCause::InvalidInput,
+                ..
+            }
+        ));
+        assert_eq!(provider.state(), ConnectionState::Authenticated);
+        assert_eq!(provider.account_id().await, Some(76_561_197_999_999_998));
+        assert_eq!(
+            provider
+                .session_token
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .account_name,
+            "synthetic-account"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_clears_public_identity_and_retained_credential() {
+        let provider = offline_provider();
+        seed_authenticated_account(&provider).await;
+        assert!(provider.account_id().await.is_some());
+        // No live connection is needed: even a failed transport shutdown must clear local identity.
+        let _ = provider.logout().await;
+        assert_eq!(provider.account_id().await, None);
+        assert_eq!(provider.account_identity().await, None);
+        assert!(provider.retained_refresh_token().await.is_none());
+        assert_eq!(provider.state(), ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn reconnect_discards_only_definitively_rejected_token_credentials() {
+        for result in [5, 26, 27] {
+            let provider = offline_provider();
+            seed_authenticated_account(&provider).await;
+            provider
+                .discard_rejected_session_credential(&authentication_failure(
+                    AuthenticationFailureStage::AccessTokenLogon,
+                    AuthenticationFailureCause::RemoteResult,
+                    Some(result),
+                ))
+                .await;
+            assert!(
+                provider.retained_refresh_token().await.is_none(),
+                "result={result}"
+            );
+            assert_eq!(provider.account_id().await, None, "result={result}");
+        }
+        for (stage, cause, result) in [
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteResult,
+                Some(2),
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteResult,
+                Some(10),
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteResult,
+                Some(20),
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteResult,
+                Some(48),
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteResult,
+                Some(84),
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::RemoteClosed,
+                None,
+            ),
+            (
+                AuthenticationFailureStage::AccessTokenLogon,
+                AuthenticationFailureCause::CmRoute,
+                None,
+            ),
+            (
+                AuthenticationFailureStage::ClientHello,
+                AuthenticationFailureCause::RemoteResult,
+                Some(5),
+            ),
+        ] {
+            let provider = offline_provider();
+            seed_authenticated_account(&provider).await;
+            provider
+                .discard_rejected_session_credential(&authentication_failure(stage, cause, result))
+                .await;
+            assert!(
+                provider.retained_refresh_token().await.is_some(),
+                "stage={stage:?} cause={cause:?} result={result:?}"
+            );
+            assert!(provider.account_id().await.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn stale_reconnect_admission_does_not_report_a_failed_recovery_as_success() {
         let provider = offline_provider();
@@ -7304,9 +7474,22 @@ mod tests {
             account_name: "synthetic-account".to_owned(),
             token: SecretText::new("synthetic-token".to_owned()),
         });
+        *provider.identity.lock().await = Some(AccountIdentity {
+            steam_id: Some(76_561_197_999_999_998),
+            vanity_url: None,
+        });
 
         let _ = provider.reconnect().await;
 
+        assert_eq!(
+            provider
+                .retained_refresh_token()
+                .await
+                .unwrap()
+                .expose_secret(),
+            "synthetic-token"
+        );
+        assert_eq!(provider.account_id().await, Some(76_561_197_999_999_998));
         assert_eq!(
             provider
                 .discovery

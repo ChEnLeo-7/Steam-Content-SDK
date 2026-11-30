@@ -12,8 +12,73 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+/// Process-wide active-fetch limits shared by complete downloads and range playback.
+pub const MAX_PROCESS_ACTIVE_FETCHES: usize = 48;
+pub const MAX_PROCESS_IN_FLIGHT_FETCH_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug)]
+struct ActiveFetchState {
+    active_fetches: usize,
+    in_flight_bytes: u64,
+}
+
+/// A cancellable process-wide admission lease for one CDN fetch.
+pub struct ActiveFetchLease {
+    bytes: u64,
+}
+
+impl Drop for ActiveFetchLease {
+    fn drop(&mut self) {
+        let governor = active_fetch_governor();
+        let mut state = governor.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_fetches = state.active_fetches.saturating_sub(1);
+        state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
+        governor.changed.notify_all();
+    }
+}
+
+struct ActiveFetchGovernor {
+    state: Mutex<ActiveFetchState>,
+    changed: Condvar,
+}
+
+fn active_fetch_governor() -> &'static ActiveFetchGovernor {
+    static GOVERNOR: OnceLock<ActiveFetchGovernor> = OnceLock::new();
+    GOVERNOR.get_or_init(|| ActiveFetchGovernor {
+        state: Mutex::new(ActiveFetchState { active_fetches: 0, in_flight_bytes: 0 }),
+        changed: Condvar::new(),
+    })
+}
+
+/// Acquires shared process-wide active-fetch capacity, waiting cooperatively for cancellation.
+pub fn acquire_active_fetch(
+    estimated_bytes: u64,
+    cancellation: &OperationCancellation,
+) -> Option<ActiveFetchLease> {
+    let bytes = estimated_bytes.min(MAX_PROCESS_IN_FLIGHT_FETCH_BYTES);
+    let governor = active_fetch_governor();
+    let mut state = governor.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let available = state.active_fetches < MAX_PROCESS_ACTIVE_FETCHES
+            && state.in_flight_bytes.checked_add(bytes).is_some_and(|total| total <= MAX_PROCESS_IN_FLIGHT_FETCH_BYTES);
+        if available {
+            state.active_fetches += 1;
+            state.in_flight_bytes += bytes;
+            return Some(ActiveFetchLease { bytes });
+        }
+        let (next, _) = governor
+            .changed
+            .wait_timeout(state, Duration::from_millis(20))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = next;
+    }
+}
 
 /// Cloneable cooperative cancellation and byte accounting for one bounded transport operation.
 ///

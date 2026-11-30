@@ -88,7 +88,7 @@ const ABI_MAJOR: u16 = 0;
 // 44 appends the Workshop resolution stage that distinguishes an in-flight session-generation loss.
 // 47 adds explicit depot Range seek and appends cancellation request/byte telemetry.
 // ABI minor values remain monotonic when a preview surface is removed.
-const ABI_MINOR: u16 = 48;
+const ABI_MINOR: u16 = 49;
 const ABI_PATCH: u16 = 0;
 const PREVIEW_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 endpoint text accepted from engine settings before caller memory is read.
@@ -837,6 +837,8 @@ pub struct ScStreamTelemetry {
     pub cancelled_requests: u64,
     /// Body bytes received before cancelled request transport shutdown settled; appended in ABI minor 47.
     pub cancelled_bytes: u64,
+    /// Foreground reads that reused completed speculative fetches; appended in ABI minor 49.
+    pub foreground_reused: u64,
 }
 
 /// One coherent extended stream-read result.
@@ -883,8 +885,9 @@ pub mod cdn_provider {
 
 /// Default read-through cache for a host that does not size one.
 const DEFAULT_STREAM_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-/// Hard ceiling for one stream cache, including explicit host requests.
-const MAX_STREAM_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard ceiling for one stream cache, including explicit host requests. Keep room for two streams
+/// inside the process-wide 128 MiB reservation while allowing a 64 MiB playback window plus headroom.
+const MAX_STREAM_CACHE_BYTES: u64 = 96 * 1024 * 1024;
 /// Process-wide ceiling reserved by all open depot stream caches.
 const MAX_PROCESS_STREAM_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 /// Default per-chunk transport retry ceiling for a host that does not set one.
@@ -2609,6 +2612,7 @@ pub unsafe extern "C" fn sc_stream_get_telemetry(
             foreground_decode_micros: t.foreground_decode_micros,
             cancelled_requests: t.cancelled_requests,
             cancelled_bytes: t.cancelled_bytes,
+            foreground_reused: t.foreground_reused,
         };
         unsafe {
             std::ptr::copy_nonoverlapping(

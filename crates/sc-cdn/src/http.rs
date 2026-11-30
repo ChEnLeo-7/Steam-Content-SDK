@@ -15,8 +15,40 @@ use std::time::{Duration, Instant};
 
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_BUFFER_BYTES: usize = 16 * 1024;
-const DEFAULT_MAX_IDLE_PER_KEY: usize = 2;
-const DEFAULT_MAX_IDLE_GLOBAL: usize = 8;
+/// Grows the socket buffers so the advertised receive window can cover the path's BDP.
+fn tune_socket(stream: &TcpStream) {
+    #[cfg(unix)]
+    {
+        let socket = socket2::SockRef::from(stream);
+        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = socket.set_send_buffer_size(1 * 1024 * 1024);
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+}
+
+fn phase_log(message: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let path = std::env::temp_dir().join("sc_phase.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
+            .expect("a phase log sink");
+        Mutex::new(file)
+    });
+    if let Ok(mut sink) = file.lock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_micros())
+            .unwrap_or(0);
+        let _ = writeln!(sink, "{now} {message}");
+    }
+}
+
+const DEFAULT_MAX_IDLE_PER_KEY: usize = 8;
+const DEFAULT_MAX_IDLE_GLOBAL: usize = 32;
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
 
 /// Fixed safety ceiling for idle connections retained for one exact transport key.
@@ -1567,7 +1599,14 @@ fn connect_tcp(
         must_be_public,
     )?;
     let mut last_error = HttpError::ConnectFailure;
-    for (index, address) in addresses.iter().enumerate() {
+    let rotate_start = {
+        static ROTATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        ROTATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    let address_count = addresses.len().max(1);
+    for offset in 0..address_count {
+        let index = (rotate_start + offset) % address_count;
+        let address = &addresses[index];
         let Some(budget) = remaining(deadline) else {
             return Err(HttpError::ConnectTimeout);
         };
@@ -1578,6 +1617,7 @@ fn connect_tcp(
         match TcpStream::connect_timeout(address, timeout) {
             Ok(stream) => {
                 stream.set_nodelay(true).map_err(|_| HttpError::Other)?;
+                tune_socket(&stream);
                 return Ok(stream);
             }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
@@ -1886,6 +1926,7 @@ fn read_body(
         }
     }
     let mut buffer = vec![0_u8; usize::try_from(read_buffer_bytes).map_err(|_| HttpError::Other)?];
+    let mut first_byte_at: Option<Instant> = None;
     let limit = request.body_limits.max_body_bytes;
     if let Some(declared) = declared_length {
         if declared > limit {
@@ -1938,6 +1979,9 @@ fn read_body(
             }
             break;
         }
+        if first_byte_at.is_none() {
+            first_byte_at = Some(Instant::now());
+        }
         body.extend_from_slice(&buffer[..count]);
         if let Some(progress) = request.cancellation.as_ref() {
             progress.record_received_bytes(count);
@@ -1950,6 +1994,20 @@ fn read_body(
         if u64::try_from(body.len()).map_err(|_| HttpError::Other)? != expected {
             return Err(HttpError::ConnectionClosed);
         }
+    }
+    {
+        let total_us = started.elapsed().as_micros() as u64;
+        let first_us = first_byte_at
+            .map(|at| at.saturating_duration_since(started).as_micros() as u64)
+            .unwrap_or(total_us);
+        phase_log(&format!(
+            "req host={} total_us={} first_byte_us={} body_us={} bytes={}",
+            request.request_authority,
+            total_us,
+            first_us,
+            total_us.saturating_sub(first_us),
+            body.len()
+        ));
     }
     split_body(body, request.body_limits.max_chunk_bytes)
 }

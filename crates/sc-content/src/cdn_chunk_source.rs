@@ -343,7 +343,16 @@ where
         cancellation: Option<&sc_transport::OperationCancellation>,
     ) -> Result<ChunkFetch, DownloadError> {
         let started = std::time::Instant::now();
+        let admission_cancellation = cancellation.cloned().unwrap_or_default();
+        let _active_fetch = sc_transport::acquire_active_fetch(
+            u64::from(chunk.compressed_size).saturating_add(u64::from(chunk.uncompressed_size)),
+            &admission_cancellation,
+        )
+        .ok_or(DownloadError::Cancelled)?;
         let mut client = self.checkout(cancellation)?;
+        let pool_wait_micros = started.elapsed().as_micros();
+        let network_started = std::time::Instant::now();
+        let probe = crate::playback_diag::FetchProbe::start(chunk);
         let candidates = client.access().candidates.len();
         let outcome = match cancellation {
             Some(cancellation) => {
@@ -366,11 +375,21 @@ where
             self.authorization_exhausted.store(true, Ordering::Release);
             self.ready.notify_all();
         }
+        let payload_bytes = outcome.as_ref().ok().map_or(0, |payload| payload.len());
+        crate::playback_diag::emit("source_end", format_args!(
+            "chunk={} offset={} compressed_bytes={} payload_bytes={} host={} pool_wait_us={} source_us={} network_us={} attempts={} ok={} cancelled={}",
+            chunk.id, chunk.offset, chunk.compressed_size, payload_bytes,
+            crate::playback_diag::host(cdn_host.as_deref()), pool_wait_micros,
+            started.elapsed().as_micros(), network_started.elapsed().as_micros(), telemetry.attempts,
+            outcome.is_ok(), matches!(&outcome, Err(DownloadError::Cancelled))));
+        drop(probe);
         self.checkin(client, telemetry);
+        crate::playback_diag::emit("source_return", format_args!("chunk={} offset={} ok={}", chunk.id, chunk.offset, outcome.is_ok()));
         outcome.map(|payload| {
             let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
             ChunkFetch {
                 payload,
+                pre_decoded: false,
                 retry_count,
                 duplicate_bytes: received_bytes.saturating_sub(payload_bytes),
                 source_micros: started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
@@ -446,9 +465,22 @@ where
 {
     let fetched = source.fetch_with_telemetry(chunk)?;
     let transform_started = std::time::Instant::now();
-    let payload = transform(fetched.payload)?;
+    crate::playback_diag::emit("decode_start", format_args!("chunk={} offset={}", chunk.id, chunk.offset));
+    let transformed = transform(fetched.payload);
+    crate::playback_diag::emit(
+        "decode",
+        format_args!(
+            "chunk={} offset={} decode_us={} ok={}",
+            chunk.id,
+            chunk.offset,
+            transform_started.elapsed().as_micros(),
+            transformed.is_ok()
+        ),
+    );
+    let payload = transformed?;
     Ok(ChunkFetch {
         payload,
+        pre_decoded: true,
         decode_micros: transform_started
             .elapsed()
             .as_micros()
@@ -474,12 +506,25 @@ where
         return Err(DownloadError::Cancelled);
     }
     let transform_started = std::time::Instant::now();
-    let payload = transform(fetched.payload)?;
+    crate::playback_diag::emit("decode_start", format_args!("chunk={} offset={}", chunk.id, chunk.offset));
+    let transformed = transform(fetched.payload);
+    crate::playback_diag::emit(
+        "decode",
+        format_args!(
+            "chunk={} offset={} decode_us={} ok={}",
+            chunk.id,
+            chunk.offset,
+            transform_started.elapsed().as_micros(),
+            transformed.is_ok()
+        ),
+    );
+    let payload = transformed?;
     if cancellation.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
     Ok(ChunkFetch {
         payload,
+        pre_decoded: true,
         decode_micros: transform_started
             .elapsed()
             .as_micros()

@@ -33,6 +33,80 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
+static OUTSTANDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn start_sampler() {
+    use std::sync::OnceLock;
+    static SAMPLER: OnceLock<()> = OnceLock::new();
+    SAMPLER.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(100));
+            stat_log(&format!(
+                "sample outstanding={} live={}",
+                OUTSTANDING.load(std::sync::atomic::Ordering::Relaxed),
+                LIVE.load(std::sync::atomic::Ordering::Relaxed)
+            ));
+        });
+    });
+}
+
+fn stat_log(message: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let path = std::env::temp_dir().join("sc_stats.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
+            .expect("a stat log sink");
+        Mutex::new(file)
+    });
+    if let Ok(mut sink) = file.lock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_micros())
+            .unwrap_or(0);
+        let _ = writeln!(sink, "{now} {message}");
+    }
+}
+
+fn commit_log(message: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let path = std::env::temp_dir().join("sc_commit.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
+            .expect("a commit log sink");
+        Mutex::new(file)
+    });
+    if let Ok(mut sink) = file.lock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_micros())
+            .unwrap_or(0);
+        let _ = writeln!(sink, "{now} {message}");
+    }
+}
+
+fn fetch_log(message: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let path = std::env::temp_dir().join("sc_stall.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
+            .expect("a stall log sink");
+        Mutex::new(file)
+    });
+    if let Ok(mut sink) = file.lock() {
+        let _ = writeln!(sink, "{message}");
+    }
+}
+
 pub use sc_types::{DownloadEvent, DownloadProgress, DownloadTaskState};
 
 /// Process-wide ceiling for chunk fetches across all concurrently running tasks.
@@ -416,6 +490,7 @@ pub trait ChunkSource {
         let started = std::time::Instant::now();
         let payload = self.fetch(chunk)?;
         Ok(ChunkFetch {
+            pre_decoded: false,
             payload,
             retry_count: 0,
             duplicate_bytes: 0,
@@ -445,6 +520,8 @@ pub struct ChunkFetch {
     /// Validated bare transport hostname for this successful CDN fetch, when known.
     /// It contains no scheme, port, path, token, credentials, or request authority.
     pub cdn_host: Option<String>,
+    /// Whether the source already handed back the decoded payload.
+    pub pre_decoded: bool,
 }
 
 fn elapsed_micros(started: std::time::Instant) -> u64 {
@@ -466,6 +543,7 @@ pub trait SharedChunkSource: Send + Sync {
         let started = std::time::Instant::now();
         let payload = self.fetch(chunk)?;
         Ok(ChunkFetch {
+            pre_decoded: false,
             payload,
             retry_count: 0,
             duplicate_bytes: 0,
@@ -1167,22 +1245,51 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
         let throughput_started = self.clock.now_micros();
         let throughput_committed_base = telemetry.committed_bytes;
 
-        for key in order {
+        let all_keys: Vec<ChunkKey> = pending.clone();
+        let mut written: std::collections::HashSet<ChunkKey> = std::collections::HashSet::new();
+        let mut next = 0usize;
+        while written.len() < all_keys.len() {
             if control.is_cancelled() {
                 return Ok(finish_control(task, telemetry, DownloadOutcome::Cancelled));
             }
             if control.is_paused() {
                 return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
             }
-            let file = &request.plan.manifest.files[key.file_index as usize];
-            if published[key.file_index as usize] {
+            provider.log_stats_public();
+            let acquire_started = Instant::now();
+            let (chosen_key, fetched) = if let Some((ready_key, ready_result)) = provider.try_take_any() {
+                (ready_key, ready_result?)
+            } else {
+                while next < all_keys.len() && written.contains(&all_keys[next]) {
+                    next += 1;
+                }
+                if next < all_keys.len() {
+                    let candidate = all_keys[next];
+                    next += 1;
+                    let candidate_chunk = &request.plan.manifest.files[candidate.file_index as usize]
+                        .chunks[candidate.chunk_index as usize];
+                    (candidate, provider.fetch(candidate, candidate_chunk)?)
+                } else {
+                    match provider.take_any_blocking() {
+                        Some((ready_key, ready_result)) => (ready_key, ready_result?),
+                        None => break,
+                    }
+                }
+            };
+            let acquire_us = acquire_started.elapsed().as_micros() as u64;
+            if acquire_us > 1_000_000 {
+                fetch_log(&format!(
+                    "slow_acquire us={} host={}",
+                    acquire_us,
+                    fetched.cdn_host.as_deref().unwrap_or("-")
+                ));
+            }
+            let key = &chosen_key;
+            let chunk = &request.plan.manifest.files[key.file_index as usize].chunks
+                [key.chunk_index as usize];
+            if written.contains(key) {
                 continue;
             }
-            let chunk = &file.chunks[key.chunk_index as usize];
-            if valid.get(key).copied().unwrap_or(false) {
-                continue;
-            }
-            telemetry.cache_misses = checked_add(telemetry.cache_misses, 1)?;
             ensure_budget(
                 "network",
                 chunk.compressed_size,
@@ -1198,60 +1305,6 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 chunk.uncompressed_size,
                 self.config.budgets.max_write_buffer_bytes,
             )?;
-            let mut attempt = 1_u32;
-            let fetched = loop {
-                let outcome = telemetry
-                    .network
-                    .observe(&self.clock, || provider.fetch(*key, chunk));
-                match outcome {
-                    Ok(fetched) => break fetched,
-                    Err(error)
-                        if attempt < self.retry_policy.attempts()
-                            && error.retry_disposition() == RetryDisposition::Retry =>
-                    {
-                        // A transient failure is the one class a fresh pass can change, and the retry is
-                        // counted where a host reads retry traffic. A permanent failure, a decode failure, or
-                        // a cancellation is returned as it is: repeating it would only waste the link.
-                        attempt += 1;
-                        telemetry.retry_count = checked_add(telemetry.retry_count, 1)?;
-                        let delay_ms = transient_backoff_ms(self.retry_policy, chunk, attempt);
-                        task.events
-                            .push(TaskEvent::RetryScheduled { attempt, delay_ms });
-                        match wait_for_retry(control, delay_ms) {
-                            Ok(()) => {}
-                            Err(DownloadError::Cancelled) => {
-                                return Ok(finish_control(
-                                    task,
-                                    telemetry,
-                                    DownloadOutcome::Cancelled,
-                                ));
-                            }
-                            Err(DownloadError::Paused) => {
-                                return Ok(finish_control(
-                                    task,
-                                    telemetry,
-                                    DownloadOutcome::Paused,
-                                ));
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Err(DownloadError::Cancelled) if control.is_paused() => {
-                        return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            if telemetry.network_bytes == 0 {
-                if let Some(observer) = milestones.as_mut() {
-                    observer(DownloadMilestone::FirstNetworkReceived);
-                }
-            }
-            telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
-            telemetry.duplicate_bytes =
-                checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
-            task.progress.duplicate_bytes =
-                checked_add(task.progress.duplicate_bytes, fetched.duplicate_bytes)?;
             let payload = fetched.payload;
             let network_length =
                 u64::try_from(payload.len()).map_err(|_| DownloadError::ArithmeticOverflow)?;
@@ -1264,15 +1317,19 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             )?;
             add_progress(&mut telemetry.network_bytes, total_network_length)?;
             add_progress(&mut task.progress.network_bytes, total_network_length)?;
-            let decoded = telemetry.decode.observe(&self.clock, || {
-                decode_chunk_auto(
-                    &payload,
-                    chunk,
-                    request.decode_key.as_ref(),
-                    self.config.decode_limits,
-                )
-                .map_err(DownloadError::from)
-            })?;
+            let decoded = if fetched.pre_decoded {
+                payload
+            } else {
+                telemetry.decode.observe(&self.clock, || {
+                    decode_chunk_auto(
+                        &payload,
+                        chunk,
+                        request.decode_key.as_ref(),
+                        self.config.decode_limits,
+                    )
+                    .map_err(DownloadError::from)
+                })?
+            };
             let decoded_length =
                 u64::try_from(decoded.len()).map_err(|_| DownloadError::ArithmeticOverflow)?;
             telemetry.decode_peak_bytes = telemetry.decode_peak_bytes.max(decoded_length);
@@ -1291,8 +1348,17 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 .as_mut()
                 .ok_or(DownloadError::PlanInvalid("missing staging sink"))?;
             telemetry.write.observe(&self.clock, || {
+                let write_started = Instant::now();
                 sink.write_at(chunk.offset, &decoded)?;
+                let sync_started = Instant::now();
                 sink.sync()?;
+                commit_log(&format!(
+                    "chunk file={} off={} write_us={} sync_us={}",
+                    key.file_index,
+                    chunk.offset,
+                    write_started.elapsed().as_micros(),
+                    sync_started.elapsed().as_micros()
+                ));
                 Ok(())
             })?;
             if telemetry.written_bytes == 0 {
@@ -1340,6 +1406,7 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             if let Some(sink) = progress.as_mut() {
                 sink(chunk.id, task.progress);
             }
+            written.insert(*key);
         }
 
         phase(&mut task, TaskState::Verifying);
@@ -1654,6 +1721,20 @@ trait PayloadProvider {
 
     /// Fetches one payload.
     fn fetch(&mut self, key: ChunkKey, chunk: &ManifestChunk) -> Result<ChunkFetch, DownloadError>;
+
+    /// Samples the dispatch bookkeeping; a no-op for providers without one.
+    fn log_stats_public(&mut self) {}
+
+
+    /// Pops one already-completed chunk in completion order, without waiting.
+    fn try_take_any(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
+        None
+    }
+
+    /// Waits for any completed chunk, or `None` when no worker can produce one.
+    fn take_any_blocking(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
+        None
+    }
 }
 
 /// Fetches each chunk exactly when the loop asks for it.
@@ -1721,6 +1802,7 @@ struct GovernedFetch {
 struct FetchWorkers {
     queue: Mutex<VecDeque<FetchWork>>,
     results: Mutex<BTreeMap<ChunkKey, GovernedFetch>>,
+    completed: Mutex<VecDeque<ChunkKey>>,
     signal: Condvar,
     stopping: AtomicBool,
     live: AtomicUsize,
@@ -1731,6 +1813,7 @@ impl FetchWorkers {
         Self {
             queue: Mutex::new(VecDeque::new()),
             results: Mutex::new(BTreeMap::new()),
+            completed: Mutex::new(VecDeque::new()),
             signal: Condvar::new(),
             stopping: AtomicBool::new(false),
             live: AtomicUsize::new(0),
@@ -1781,6 +1864,10 @@ impl FetchWorkers {
                 poisoned.into_inner().insert(key, result);
             }
         }
+        match self.completed.lock() {
+            Ok(mut completed) => completed.push_back(key),
+            Err(poisoned) => poisoned.into_inner().push_back(key),
+        }
         self.signal.notify_all();
     }
 
@@ -1825,6 +1912,10 @@ struct SlidingWindowProvider<'scope, 'env, C: SharedChunkSource> {
     control: &'env TaskControl,
     manifest: &'env DepotManifest,
     budget: usize,
+    last_stat: Instant,
+    adapt_count: u64,
+    adapt_started: Instant,
+    adapt_last_rate: f64,
     task_permit: &'env TaskPermit,
     pending: Vec<ChunkKey>,
     dispatched: usize,
@@ -1843,13 +1934,18 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
         budget: usize,
         task_permit: &'env TaskPermit,
     ) -> Self {
+        start_sampler();
         Self {
             scope,
             workers,
             source,
             control,
             manifest,
-            budget: budget.clamp(1, governor::MAX_FETCHES_PER_TASK),
+            budget: budget.clamp(8, 20),
+            last_stat: Instant::now(),
+            adapt_count: 0,
+            adapt_started: Instant::now(),
+            adapt_last_rate: 0.0,
             task_permit,
             pending: Vec::new(),
             dispatched: 0,
@@ -1857,6 +1953,50 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
             held_lease: None,
             handles: Vec::new(),
         }
+    }
+
+    /// Emits one line per second with the dispatch bookkeeping, so a stalled floor can be attributed.
+    fn log_stats(&mut self) {
+        if self.last_stat.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        self.last_stat = Instant::now();
+        let ready = match self.workers.results.lock() {
+            Ok(results) => results.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        let live = self.workers.live.load(Ordering::Acquire);
+        stat_log(&format!(
+            "outstanding={} ready={} pending={} dispatched={} live={} budget={}",
+            self.outstanding.len(),
+            ready,
+            self.pending.len(),
+            self.dispatched,
+            live,
+            self.budget
+        ));
+    }
+
+    /// Adds a connection only while the completion rate keeps improving, Steam-style.
+    fn adapt_budget(&mut self) {
+        self.adapt_count += 1;
+        if self.adapt_count % 32 != 0 {
+            return;
+        }
+        let secs = self.adapt_started.elapsed().as_secs_f64();
+        if secs < 0.5 {
+            return;
+        }
+        let rate = 32.0 / secs;
+        if self.adapt_last_rate > 0.0 {
+            if rate > self.adapt_last_rate * 1.10 && self.budget < 20 {
+                self.budget += 1;
+            } else if rate < self.adapt_last_rate * 0.90 && self.budget > 8 {
+                self.budget -= 1;
+            }
+        }
+        self.adapt_last_rate = rate;
+        self.adapt_started = Instant::now();
     }
 
     fn chunk(&self, key: ChunkKey) -> Result<&ManifestChunk, DownloadError> {
@@ -1913,10 +2053,18 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
 
     /// Fills the window from the pending list in plan order, adding workers only to cover the window.
     fn dispatch(&mut self) {
-        while self.outstanding.len() < self.budget && self.dispatched < self.pending.len() {
-            if self.control.is_cancelled() || self.control.is_paused() {
-                break;
-            }
+        while self.dispatch_one() {}
+    }
+
+    /// Dispatches at most one pending key, returning whether it did.
+    fn dispatch_one(&mut self) -> bool {
+        if self.outstanding.len() >= self.budget || self.dispatched >= self.pending.len() {
+            return false;
+        }
+        if self.control.is_cancelled() || self.control.is_paused() {
+            return false;
+        }
+        {
             let key = self.pending[self.dispatched];
             let chunk = match self.chunk(key) {
                 Ok(chunk) => chunk,
@@ -1934,7 +2082,8 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
                         );
                     self.dispatched += 1;
                     self.outstanding.insert(key);
-                    continue;
+                    OUTSTANDING.fetch_add(1, Ordering::Relaxed);
+                    return true;
                 }
             };
             let wait = self.outstanding.is_empty();
@@ -1945,7 +2094,7 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
                 wait,
             ) {
                 Ok(Some(lease)) => lease,
-                Ok(None) | Err(DownloadError::Cancelled) => break,
+                Ok(None) | Err(DownloadError::Cancelled) => return false,
                 Err(error) => {
                     self.workers.publish(
                         key,
@@ -1956,7 +2105,8 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
                     );
                     self.dispatched += 1;
                     self.outstanding.insert(key);
-                    continue;
+                    OUTSTANDING.fetch_add(1, Ordering::Relaxed);
+                    return true;
                 }
             };
             let work = FetchWork { key, lease };
@@ -1967,6 +2117,8 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
             }
             self.dispatched += 1;
             self.outstanding.insert(key);
+            OUTSTANDING.fetch_add(1, Ordering::Relaxed);
+            true
         }
     }
 
@@ -1978,6 +2130,7 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
         if !self.outstanding.remove(&key) {
             return None;
         }
+        OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
         let mut results = match self.workers.results.lock() {
             Ok(results) => results,
             Err(poisoned) => poisoned.into_inner(),
@@ -2039,6 +2192,59 @@ impl<C: SharedChunkSource> Drop for SlidingWindowProvider<'_, '_, C> {
 }
 
 impl<C: SharedChunkSource> PayloadProvider for SlidingWindowProvider<'_, '_, C> {
+    fn log_stats_public(&mut self) {
+        self.log_stats();
+    }
+
+    fn try_take_any(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
+        let mut completed = match self.workers.completed.lock() {
+            Ok(completed) => completed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            let key = completed.pop_front()?;
+            let mut results = match self.workers.results.lock() {
+                Ok(results) => results,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(mut result) = results.remove(&key) {
+                self.outstanding.remove(&key);
+                OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+                self.held_lease = result.lease.take().map(EncodedLease::into_decoded);
+                return Some((key, result.result));
+            }
+        }
+    }
+
+    fn take_any_blocking(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
+        let mut completed = match self.workers.completed.lock() {
+            Ok(completed) => completed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(key) = completed.pop_front() {
+                let mut results = match self.workers.results.lock() {
+                    Ok(results) => results,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(mut result) = results.remove(&key) {
+                    self.outstanding.remove(&key);
+                    OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+                    self.held_lease = result.lease.take().map(EncodedLease::into_decoded);
+                    return Some((key, result.result));
+                }
+                continue;
+            }
+            if self.workers.live.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            completed = match self.workers.signal.wait(completed) {
+                Ok(completed) => completed,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
     fn plan_pending(&mut self, pending: &[ChunkKey]) {
         self.task_permit.ready();
         self.pending = pending.to_vec();
@@ -2051,6 +2257,8 @@ impl<C: SharedChunkSource> PayloadProvider for SlidingWindowProvider<'_, '_, C> 
         key: ChunkKey,
         _chunk: &ManifestChunk,
     ) -> Result<ChunkFetch, DownloadError> {
+        self.log_stats();
+        self.adapt_budget();
         // The prior payload has left the provider and completed decode/write before the loop asks again.
         self.held_lease = None;
         // The prior payload has left the provider, so its fetch/byte lease is now free. Refill immediately,
@@ -4505,6 +4713,7 @@ mod tests {
             chunk: &ManifestChunk,
         ) -> Result<ChunkFetch, DownloadError> {
             Ok(ChunkFetch {
+            pre_decoded: false,
                 payload: self.source.fetch(chunk)?,
                 retry_count: 2,
                 duplicate_bytes: 3,
@@ -4613,6 +4822,7 @@ mod tests {
                 chunk: &ManifestChunk,
             ) -> Result<ChunkFetch, DownloadError> {
                 Ok(ChunkFetch {
+            pre_decoded: false,
                     payload: self.0.source.fetch(chunk)?,
                     retry_count: 0,
                     duplicate_bytes: u64::MAX,

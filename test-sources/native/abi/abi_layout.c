@@ -393,13 +393,15 @@ _Static_assert(offsetof(sc_stream_buffer_snapshot, cached_bytes) == 48,
                "sc_stream_buffer_snapshot.cached_bytes offset changed");
 _Static_assert(offsetof(sc_stream_buffer_snapshot, contiguous_cached_bytes) == 56,
                "sc_stream_buffer_snapshot.contiguous_cached_bytes must append");
-_Static_assert(sizeof(sc_stream_telemetry) == 168, "sc_stream_telemetry append-only layout changed");
+_Static_assert(sizeof(sc_stream_telemetry) == 176, "sc_stream_telemetry append-only layout changed");
 _Static_assert(offsetof(sc_stream_telemetry, cache_evictions) == 104,
                "sc_stream_telemetry original prefix changed");
 _Static_assert(offsetof(sc_stream_telemetry, foreground_fetch_started) == 112,
                "sc_stream_telemetry foreground counters must append");
 _Static_assert(offsetof(sc_stream_telemetry, cancelled_requests) == 152,
                "sc_stream_telemetry cancellation counters must append");
+_Static_assert(offsetof(sc_stream_telemetry, foreground_reused) == 168,
+               "sc_stream_telemetry reuse counter must append");
 _Static_assert(sizeof(sc_stream_read_result) == 32, "sc_stream_read_result layout changed");
 _Static_assert(offsetof(sc_stream_read_result, failure) == 4,
                "sc_stream_read_result.failure offset changed");

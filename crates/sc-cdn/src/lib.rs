@@ -25,6 +25,100 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Instant;
 
+/// Per-host fetch health shared by every client in a download.
+#[derive(Debug, Default)]
+pub struct CandidateHealth {
+    inner: std::sync::Mutex<std::collections::BTreeMap<String, HealthEntry>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HealthEntry {
+    ema_us: u64,
+    degraded_until: Option<Instant>,
+    active: usize,
+}
+
+impl CandidateHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one completed fetch. A fetch slower than two seconds demotes the host for two minutes.
+    pub fn record(&self, host: &str, micros: u64) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let entry = map.entry(host.to_owned()).or_insert(HealthEntry {
+            ema_us: micros,
+            degraded_until: None,
+            active: 0,
+        });
+        entry.ema_us = entry.ema_us.saturating_mul(3).saturating_add(micros) / 4;
+        if micros > 2_000_000 {
+            entry.ema_us = micros;
+            entry.degraded_until = Some(Instant::now() + std::time::Duration::from_secs(120));
+        }
+    }
+
+    /// Penalizes a host after a failed fetch so later selections avoid it.
+    pub fn record_failure(&self, host: &str) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let entry = map.entry(host.to_owned()).or_insert(HealthEntry {
+            ema_us: 0,
+            degraded_until: None,
+            active: 0,
+        });
+        entry.degraded_until = Some(Instant::now() + std::time::Duration::from_secs(60));
+    }
+
+    pub fn active(&self, host: &str) -> usize {
+        let Ok(map) = self.inner.lock() else {
+            return 0;
+        };
+        map.get(host).map(|entry| entry.active).unwrap_or(0)
+    }
+
+    pub fn start(&self, host: &str) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let entry = map.entry(host.to_owned()).or_insert(HealthEntry {
+            ema_us: 0,
+            degraded_until: None,
+            active: 0,
+        });
+        entry.active = entry.active.saturating_add(1);
+    }
+
+    pub fn finish(&self, host: &str) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = map.get_mut(host) {
+            entry.active = entry.active.saturating_sub(1);
+        }
+    }
+
+    /// The host's measured latency (microseconds); zero means it has no sample yet.
+    pub fn score(&self, host: &str) -> u64 {
+        let Ok(map) = self.inner.lock() else {
+            return 0;
+        };
+        map.get(host).map(|entry| entry.ema_us).unwrap_or(0)
+    }
+
+    pub fn is_degraded(&self, host: &str) -> bool {
+        let Ok(map) = self.inner.lock() else {
+            return false;
+        };
+        map.get(host)
+            .and_then(|entry| entry.degraded_until)
+            .is_some_and(|until| until > Instant::now())
+    }
+}
+
 /// Maximum bytes accepted for one host-supplied proxy authorization value.
 pub const MAX_PROXY_AUTHORIZATION_BYTES: usize = 16 * 1024;
 /// Maximum redirect responses one manifest or chunk request may follow.
@@ -1118,6 +1212,7 @@ pub struct CdnClient<H, T, A> {
     plaintext_excluded: std::collections::BTreeSet<String>,
     config: CdnConfig,
     telemetry: CdnTelemetry,
+    health: Option<std::sync::Arc<CandidateHealth>>,
 }
 
 impl<H, T, A> CdnClient<H, T, A> {
@@ -1177,6 +1272,7 @@ impl<H, T, A> CdnClient<H, T, A> {
             plaintext_excluded: std::collections::BTreeSet::new(),
             config,
             telemetry: CdnTelemetry::default(),
+            health: None,
         })
     }
 
@@ -1275,17 +1371,22 @@ impl<H, T, A> CdnClient<H, T, A> {
         let operation_total = resource
             .expected_length()
             .unwrap_or(self.config.body_limits.max_body_bytes);
-        let operation_deadline = Instant::now()
-            .checked_add(
-                self.config
-                    .timeouts
-                    .deadlines_for(
-                        operation_total,
-                        self.config.observed_throughput_bytes_per_second,
-                    )
-                    .ok_or(CdnError::ArithmeticOverflow)?
-                    .total,
+        let operation_budget = self
+            .config
+            .timeouts
+            .deadlines_for(
+                operation_total,
+                self.config.observed_throughput_bytes_per_second,
             )
+            .ok_or(CdnError::ArithmeticOverflow)?
+            .total;
+        let operation_budget = if matches!(resource, CdnRequest::Chunk { .. }) {
+            operation_budget.min(std::time::Duration::from_secs(10))
+        } else {
+            operation_budget
+        };
+        let operation_deadline = Instant::now()
+            .checked_add(operation_budget)
             .ok_or(CdnError::ArithmeticOverflow)?;
         let mut last_failure = None;
         loop {
@@ -1293,8 +1394,21 @@ impl<H, T, A> CdnClient<H, T, A> {
                 return Err(last_failure.unwrap_or(CdnError::NoCandidateAvailable));
             };
             attempted[index] = true;
-            match self.attempt(index, resource, cancellation, operation_deadline) {
+            let attempt_started = Instant::now();
+            let attempt_outcome = self.attempt(index, resource, cancellation, operation_deadline);
+            if attempt_outcome.is_err() {
+                if let Some(health) = &self.health {
+                    health.record_failure(self.candidates[index].candidate.host());
+                }
+            }
+            match attempt_outcome {
                 Ok(bytes) => {
+                    if let Some(health) = &self.health {
+                        health.record(
+                            self.candidates[index].candidate.host(),
+                            attempt_started.elapsed().as_micros() as u64,
+                        );
+                    }
                     self.candidates[index].failures = 0;
                     self.telemetry.successes = checked_add(self.telemetry.successes, 1)?;
                     self.telemetry.received_bytes = checked_add(
@@ -1412,9 +1526,28 @@ impl<H, T, A> CdnClient<H, T, A> {
         Ok(())
     }
 
+    pub fn with_health(mut self, health: std::sync::Arc<CandidateHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
     fn select_candidate(&self, attempted: &[bool], resource: CdnRequest) -> Option<usize> {
         (0..self.candidates.len())
             .filter(|index| !attempted[*index])
+            .filter(|index| {
+                let Some(health) = &self.health else {
+                    return true;
+                };
+                let host = self.candidates[*index].candidate.host();
+                if !health.is_degraded(host) {
+                    return true;
+                }
+                !(0..self.candidates.len()).any(|other| {
+                    other != *index
+                        && !attempted[other]
+                        && !health.is_degraded(self.candidates[other].candidate.host())
+                })
+            })
             .filter(|index| {
                 let state = &self.candidates[*index];
                 if state.candidate.scheme != CandidateScheme::Http {
@@ -1497,6 +1630,15 @@ impl<H, T, A> CdnClient<H, T, A> {
         deadlines.first_byte = deadlines.first_byte.min(remaining);
         deadlines.no_progress = deadlines.no_progress.min(remaining);
         deadlines.total = deadlines.total.min(remaining);
+        // A chunk is one megabyte: any fetch that needs longer than this is a stalled tail, not a
+        // slow link. Failing it early hands the chunk to the retry policy, which selects another
+        // candidate, instead of blocking ordered consumption for the whole window.
+        if matches!(resource, CdnRequest::Chunk { .. }) {
+            deadlines.no_progress = deadlines
+                .no_progress
+                .min(std::time::Duration::from_secs(2));
+            deadlines.total = deadlines.total.min(std::time::Duration::from_secs(5));
+        }
         let request = HttpRequest {
             url,
             request_authority: self.candidates[index]
@@ -2268,6 +2410,8 @@ impl CdnError {
     pub const fn retry_disposition(&self) -> RetryDisposition {
         match self {
             Self::Cancelled { .. } => RetryDisposition::Cancelled,
+            // Every candidate was momentarily unusable: a bounded retry can succeed once a host recovers.
+            Self::NoCandidateAvailable => RetryDisposition::Retry,
             error if error.is_transient() => RetryDisposition::Retry,
             _ => RetryDisposition::Permanent,
         }
@@ -2657,6 +2801,39 @@ mod tests {
         )
         .unwrap()
         .ends_with(&format!("/chunk/{}", ChunkId::from_bytes([1; 20]))));
+    }
+
+    #[test]
+    fn chunk_timeout_fails_over_and_degrades_the_slow_host() {
+        let http = FakeClient::new([
+            Err(HttpError::NoProgressTimeout),
+            Ok((200, Some(2), vec![b"ok".to_vec()])),
+        ]);
+        let health = std::sync::Arc::new(CandidateHealth::new());
+        let mut client = CdnClient::new(
+            http,
+            Trust,
+            Refresher::default(),
+            access(vec![
+                candidate("slow", "slow.example", 0),
+                candidate("fast", "fast.example", 1),
+            ]),
+            config(8),
+        )
+        .unwrap()
+        .with_health(health.clone());
+
+        assert_eq!(
+            client.fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2).unwrap(),
+            b"ok",
+        );
+        assert_eq!(client.http.requests.len(), 2);
+        assert!(client.http.requests[0].url.starts_with("https://slow.example/"));
+        assert!(client.http.requests[1].url.starts_with("https://fast.example/"));
+        assert!(client.http.requests[0].deadlines.no_progress <= Duration::from_secs(2));
+        assert!(client.http.requests[0].deadlines.total <= Duration::from_secs(5));
+        assert!(health.is_degraded("slow.example"));
+        assert_eq!(client.telemetry.failovers, 1);
     }
 
     #[test]

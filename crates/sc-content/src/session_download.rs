@@ -1237,7 +1237,7 @@ impl CdnContentSourceFactory {
         let transport =
             sc_cdn::HttpTransportContext::from_pem_bundle(trust_roots_pem.as_slice()).map(Arc::new);
         (
-            Self::from_transport(transport.clone(), false),
+            Self::from_transport(transport.clone(), true),
             Self::from_transport(transport, true),
         )
     }
@@ -1247,7 +1247,7 @@ impl CdnContentSourceFactory {
     ) -> (Self, Self) {
         let transport = Ok(transport);
         (
-            Self::from_transport(transport.clone(), false),
+            Self::from_transport(transport.clone(), true),
             Self::from_transport(transport, true),
         )
     }
@@ -1339,7 +1339,7 @@ impl CdnContentSourceFactory {
             },
             auth_placement: sc_cdn::AuthPlacement::Query,
             omit_connection_close: true,
-            prefer_ipv4: true,
+            prefer_ipv4: false,
             cancellation: Some(cancellation),
             ..sc_cdn::CdnConfig::default()
         }
@@ -1390,6 +1390,7 @@ fn build_cdn_client_set(
             )
         })
     };
+    let health = std::sync::Arc::new(sc_cdn::CandidateHealth::new());
     let first = sc_cdn::CdnClient::new(
         make_http(&transport)?,
         crate::account_session::OperatorTrustProfile,
@@ -1397,8 +1398,10 @@ fn build_cdn_client_set(
         access.clone(),
         config.clone(),
     )
-    .map_err(|_| DownloadError::SourcePermanent("the CDN client could not be built".to_owned()))?;
+    .map_err(|_| DownloadError::SourcePermanent("the CDN client could not be built".to_owned()))?
+    .with_health(health.clone());
     let builder = Box::new(move |rotation: usize| {
+        let health = health.clone();
         let mut access = access.clone();
         access.rotate(rotation);
         sc_cdn::CdnClient::new(
@@ -1409,6 +1412,7 @@ fn build_cdn_client_set(
             config.clone(),
         )
         .map_err(|_| DownloadError::SourcePermanent("the CDN client could not be built".to_owned()))
+        .map(|client| client.with_health(health))
     });
     Ok((first, builder))
 }

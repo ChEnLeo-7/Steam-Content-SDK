@@ -569,6 +569,7 @@ dependencies = [
  "aes",
  "base64",
  "flate2",
+ "libc",
  "lzma-rs",
  "ring",
  "ruzstd",

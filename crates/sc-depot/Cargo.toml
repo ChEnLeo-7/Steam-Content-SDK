@@ -13,6 +13,7 @@ aes.workspace = true
 base64.workspace = true
 flate2.workspace = true
 lzma-rs.workspace = true
+libc.workspace = true
 ruzstd.workspace = true
 ring.workspace = true
 sc-types.workspace = true

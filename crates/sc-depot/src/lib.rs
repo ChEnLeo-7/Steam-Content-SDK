@@ -3503,7 +3503,8 @@ impl Write for CancellableWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if (self.is_cancelled)() {
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                // write_all retries Interrupted indefinitely; cancellation is terminal.
+                io::ErrorKind::Other,
                 "chunk decode cancelled",
             ));
         }
@@ -5164,6 +5165,41 @@ mod tests {
             let key = (case % 2 == 0).then_some(&key);
             assert_chunk_corpus_case(&payload, &metadata, key);
         }
+    }
+
+    #[test]
+    fn vzip_cancellation_during_lzma_output_returns_without_retrying() {
+        let plaintext = b"cancel at the final LZMA output flush";
+        let mut compressed = Vec::new();
+        let options = lzma_rs::compress::Options {
+            unpacked_size: lzma_rs::compress::UnpackedSize::SkipWritingToHeader,
+        };
+        lzma_rs::lzma_compress_with_options(&mut Cursor::new(plaintext), &mut compressed, &options)
+            .unwrap();
+        let mut payload = b"VZa".to_vec();
+        payload.extend_from_slice(&[0; 4]);
+        payload.extend_from_slice(&compressed);
+        payload.extend_from_slice(&[0; 4]);
+        payload.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        payload.extend_from_slice(b"zv");
+
+        let polls = std::cell::Cell::new(0);
+        let result = decode_vzip_cancellable(
+            &payload,
+            plaintext.len() as u64,
+            DecodeLimits::default(),
+            &|| {
+                let poll = polls.get();
+                polls.set(poll + 1);
+                // Admit decode, then cancel at the writer. Bound retries so a regression fails
+                // promptly instead of hanging inside write_all's Interrupted retry loop.
+                assert!(poll < 3, "LZMA output retried terminal cancellation");
+                poll != 0
+            },
+        );
+
+        assert_eq!(result, Err(DepotError::Cancelled));
+        assert_eq!(polls.get(), 3);
     }
 
     #[test]

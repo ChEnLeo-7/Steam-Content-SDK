@@ -9,9 +9,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 pub(crate) const MAX_ACTIVE_TASKS: usize = 8;
-pub(crate) const MAX_ACTIVE_FETCHES: usize = 12;
-pub(crate) const MAX_FETCHES_PER_TASK: usize = 6;
-pub(crate) const MAX_IN_FLIGHT_ESTIMATED_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_ACTIVE_FETCHES: usize = sc_transport::MAX_PROCESS_ACTIVE_FETCHES;
+pub(crate) const MAX_FETCHES_PER_TASK: usize = 16;
+pub(crate) const MAX_IN_FLIGHT_ESTIMATED_BYTES: u64 = sc_transport::MAX_PROCESS_IN_FLIGHT_FETCH_BYTES;
 
 #[derive(Default)]
 struct State {

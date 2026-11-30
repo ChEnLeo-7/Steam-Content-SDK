@@ -1352,7 +1352,7 @@ Java_io_steamcontent_sdk_NativeBindings_streamTelemetry(JNIEnv* env, jobject ins
   sc_stream_telemetry telemetry = {0}; telemetry.struct_size = (uint32_t)sizeof(telemetry);
   sc_status status = sc_stream_get_telemetry((sc_stream_handle)handle, &telemetry);
   if (status != SC_STATUS_OK) { throw_status(env, status); return NULL; }
-  jlong values[20] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
+  jlong values[21] = {(jlong)telemetry.fetch_started, (jlong)telemetry.fetch_completed,
     (jlong)telemetry.fetch_failed, (jlong)telemetry.deduplicated, (jlong)telemetry.foreground_waits,
     (jlong)telemetry.stale_completions, (jlong)telemetry.fetch_micros, (jlong)telemetry.queue_micros,
     (jlong)telemetry.lock_micros, (jlong)telemetry.decode_micros, (jlong)telemetry.cache_hits,
@@ -1360,9 +1360,9 @@ Java_io_steamcontent_sdk_NativeBindings_streamTelemetry(JNIEnv* env, jobject ins
     (jlong)telemetry.foreground_fetch_started, (jlong)telemetry.foreground_fetch_completed,
     (jlong)telemetry.foreground_fetch_failed, (jlong)telemetry.foreground_fetch_micros,
     (jlong)telemetry.foreground_decode_micros, (jlong)telemetry.cancelled_requests,
-    (jlong)telemetry.cancelled_bytes};
-  jlongArray result = (*env)->NewLongArray(env, 20); if (result == NULL) return NULL;
-  (*env)->SetLongArrayRegion(env, result, 0, 20, values); return result;
+    (jlong)telemetry.cancelled_bytes, (jlong)telemetry.foreground_reused};
+  jlongArray result = (*env)->NewLongArray(env, 21); if (result == NULL) return NULL;
+  (*env)->SetLongArrayRegion(env, result, 0, 21, values); return result;
 }
 
 JNIEXPORT void JNICALL

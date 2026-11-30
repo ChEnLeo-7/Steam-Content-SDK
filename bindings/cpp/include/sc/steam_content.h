@@ -27,7 +27,7 @@ typedef int32_t sc_status;
 /* Compile-time constants for callers that negotiate with sc_abi_version. */
 enum {
   SC_ABI_MAJOR = 0,
-  SC_ABI_MINOR = 48,
+  SC_ABI_MINOR = 49,
 };
 enum {
   SC_STATUS_OK = 0,
@@ -1108,6 +1108,8 @@ typedef struct sc_stream_telemetry {
   uint64_t foreground_fetch_micros, foreground_decode_micros;
   /* Real generation-cancellation outcomes, appended in ABI minor 47. */
   uint64_t cancelled_requests, cancelled_bytes;
+  /* Foreground reads reusing completed speculative fetches, appended in ABI minor 49. */
+  uint64_t foreground_reused;
 } sc_stream_telemetry;
 
 /* Typed read failures. Append-only: existing ordinals must never be renumbered. */

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-// Fixed process-wide bound; per-stream admission remains capped separately at four jobs.
-const WORKER_COUNT: usize = 8;
+// Shared CDN activity budget is 48; stream admission and decoded-memory reservations remain separate.
+const WORKER_COUNT: usize = sc_transport::MAX_PROCESS_ACTIVE_FETCHES;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
