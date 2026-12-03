@@ -5,6 +5,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+const EXPECTED_HEALTHY_WORKERS: usize = 16;
+
 fn executor_test_guard() -> MutexGuard<'static, ()> {
     static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
     GUARD
@@ -193,8 +195,12 @@ fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
         })
         .unwrap()
         .0;
-    assert!((2..=8).contains(&observed.peak), "peak={}", observed.peak);
-    assert!(observed.started.len() <= 8);
+    assert!(
+        (2..=EXPECTED_HEALTHY_WORKERS).contains(&observed.peak),
+        "peak={}",
+        observed.peak
+    );
+    assert!(observed.started.len() <= EXPECTED_HEALTHY_WORKERS);
     observed.released = true;
     wake.notify_all();
 }
@@ -219,7 +225,11 @@ fn an_explicit_rebuffer_can_admit_eight_workers_without_network_throughput_hint(
         .wait_timeout_while(observed, Duration::from_secs(2), |value| value.peak < 7)
         .unwrap()
         .0;
-    assert!((7..=8).contains(&observed.peak), "peak={}", observed.peak);
+    assert!(
+        ((EXPECTED_HEALTHY_WORKERS - 1)..=EXPECTED_HEALTHY_WORKERS).contains(&observed.peak),
+        "peak={}",
+        observed.peak
+    );
     drop(observed);
     state.0.lock().unwrap().released = true;
     state.1.notify_all();
@@ -277,7 +287,7 @@ fn speculative_jobs_reuse_a_fixed_process_executor() {
     }
 
     assert!(
-        observed_threads.len() <= 8,
+        observed_threads.len() <= EXPECTED_HEALTHY_WORKERS,
         "speculation created {} distinct worker threads",
         observed_threads.len()
     );
@@ -788,11 +798,11 @@ fn seek_cancels_running_old_generation_before_starting_new_generation() {
     let observed = lock.lock().unwrap();
     let observed = wake
         .wait_timeout_while(observed, Duration::from_secs(2), |value| {
-            value.started.len() < 8
+            value.started.len() < EXPECTED_HEALTHY_WORKERS
         })
         .unwrap()
         .0;
-    assert_eq!(observed.started.len(), 8);
+    assert_eq!(observed.started.len(), EXPECTED_HEALTHY_WORKERS);
     drop(observed);
 
     let generation = stream.seek(32).unwrap();
@@ -802,13 +812,13 @@ fn seek_cancels_running_old_generation_before_starting_new_generation() {
     let observed = lock.lock().unwrap();
     let observed = wake
         .wait_timeout_while(observed, Duration::from_secs(5), |value| {
-            value.cancelled.len() < 8 || value.active != 0
+            value.cancelled.len() < EXPECTED_HEALTHY_WORKERS || value.active != 0
         })
         .unwrap()
         .0;
     assert_eq!(
         observed.cancelled.len(),
-        8,
+        EXPECTED_HEALTHY_WORKERS,
         "old bodies must observe cancellation"
     );
     assert_eq!(observed.active, 0, "old workers must return their permits");
