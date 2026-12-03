@@ -470,10 +470,10 @@ struct SpeculativeState {
     workers_by_generation: HashMap<u64, usize>,
 }
 
-// Healthy playback runs sixteen speculative workers: on a 1080 Mbps link eight plateaued near 41 MB/s,
+// Filling the buffer should use the whole link: eight workers plateaued near 41 MB/s and sixteen near
 // and the peak scales with in-flight fetches until the per-task cap. A rebuffer may use 32; the shared
-// process lease still caps download and playback sources at 48 active fetches.
-const BASE_SPECULATIVE_WORKERS: usize = 16;
+// also runs 32 workers; the shared process lease still caps all sources at 48 active fetches.
+const BASE_SPECULATIVE_WORKERS: usize = 32;
 const MAX_SPECULATIVE_WORKERS: usize = 32;
 // Compatibility comparison: foreground reads cancel speculative overlap immediately.
 const FOREGROUND_SPECULATIVE_REUSE_TIMEOUT: Duration = Duration::ZERO;

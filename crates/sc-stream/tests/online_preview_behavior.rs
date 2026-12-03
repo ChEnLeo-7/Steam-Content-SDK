@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-const EXPECTED_HEALTHY_WORKERS: usize = 16;
+const EXPECTED_HEALTHY_WORKERS: usize = 32;
 
 fn executor_test_guard() -> MutexGuard<'static, ()> {
     static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
@@ -208,8 +208,8 @@ fn playback_demand_returns_without_waiting_and_speculation_is_bounded() {
 #[test]
 fn an_explicit_rebuffer_can_admit_eight_workers_without_network_throughput_hint() {
     let _guard = executor_test_guard();
-    let (file, reader, state) = fixture(24);
-    let stream = RangeStream::new(file, reader, 192).unwrap();
+    let (file, reader, state) = fixture(64);
+    let stream = RangeStream::new(file, reader, 1024).unwrap();
     stream
         .update_playback_demand(PlaybackDemand {
             position: 0,
