@@ -3502,9 +3502,8 @@ impl<'a> CancellableWriter<'a> {
 impl Write for CancellableWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if (self.is_cancelled)() {
-            return Err(io::Error::new(
+            return Err(io::Error::other(
                 // write_all retries Interrupted indefinitely; cancellation is terminal.
-                io::ErrorKind::Other,
                 "chunk decode cancelled",
             ));
         }

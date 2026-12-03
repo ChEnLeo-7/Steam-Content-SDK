@@ -25,7 +25,7 @@ pub use playback::{
 pub use sc_storage::{RandomAccessSource, StorageError};
 pub use sc_transport::OperationCancellation as ChunkReadCancellation;
 use sc_types::{ChunkId, ManifestChunk, ManifestFile};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -475,8 +475,8 @@ struct SpeculativeState {
 // all download and playback sources at 48 active fetches.
 const BASE_SPECULATIVE_WORKERS: usize = 8;
 const MAX_SPECULATIVE_WORKERS: usize = 32;
-// Controlled comparison build: let a near-complete speculative decode finish before takeover.
-const FOREGROUND_SPECULATIVE_REUSE_TIMEOUT: Duration = Duration::from_millis(1000);
+// Compatibility comparison: foreground reads cancel speculative overlap immediately.
+const FOREGROUND_SPECULATIVE_REUSE_TIMEOUT: Duration = Duration::ZERO;
 
 #[derive(Clone, Copy, Debug)]
 enum SpeculativeAdmission {
@@ -629,7 +629,16 @@ impl<R: ChunkReader> Speculative<R> {
                     .ok()
             })
             .flatten();
-        playback_diag::emit("worker_read_return", format_args!("chunk={} offset={} generation={} measured={}", chunk.id, chunk.offset, generation, measured.is_some()));
+        playback_diag::emit(
+            "worker_read_return",
+            format_args!(
+                "chunk={} offset={} generation={} measured={}",
+                chunk.id,
+                chunk.offset,
+                generation,
+                measured.is_some()
+            ),
+        );
         let cancelled = slot.cancellation.is_cancelled();
         if cancelled {
             self.telemetry
@@ -1183,6 +1192,11 @@ impl<R: ChunkReader> RangeStream<R> {
             .map(|state| state.workers_by_generation.values().copied().sum::<usize>())
             .unwrap_or_default();
         let mut started = 0_usize;
+        // Preserve the plan prefix while admitting farther speculative chunks. If the window spans one
+        // more chunk than the cache can hold because the cursor is unaligned, the tail must skip admission
+        // rather than evicting an unread chunk at the cursor. The prefix advances with the plan, so a later
+        // cursor naturally makes the old prefix evictable again.
+        let mut protected_prefix = HashSet::new();
         let mut skip_worker_limit = 0_usize;
         let mut skip_foreground_chunk = 0_usize;
         let mut skip_generation = 0_usize;
@@ -1191,6 +1205,7 @@ impl<R: ChunkReader> RangeStream<R> {
         let mut skip_memory_budget = 0_usize;
         for request in plan.chunks {
             let candidate = self.file.chunks[request.chunk_index].clone();
+            protected_prefix.insert(candidate.id);
             if started >= worker_limit {
                 skip_worker_limit += 1;
                 crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result=skip reason=worker_limit started={} worker_limit={}", generation, candidate.id, candidate.offset, candidate.uncompressed_size, started, worker_limit));
@@ -1206,7 +1221,12 @@ impl<R: ChunkReader> RangeStream<R> {
                 crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result=skip reason=foreground_critical_chunk", generation, candidate.id, candidate.offset, candidate.uncompressed_size));
                 continue;
             }
-            let outcome = self.start_speculative(candidate.clone(), generation, worker_limit)?;
+            let outcome = self.start_speculative(
+                candidate.clone(),
+                generation,
+                worker_limit,
+                &protected_prefix,
+            )?;
             match outcome {
                 SpeculativeAdmission::Started => started += 1,
                 SpeculativeAdmission::GenerationChanged => skip_generation += 1,
@@ -1215,7 +1235,17 @@ impl<R: ChunkReader> RangeStream<R> {
                 SpeculativeAdmission::WorkerLimit => skip_worker_limit += 1,
                 SpeculativeAdmission::MemoryBudget => skip_memory_budget += 1,
             }
-            crate::playback_diag::emit("plan_candidate", format_args!("generation={} chunk={} offset={} bytes={} result={:?}", generation, candidate.id, candidate.offset, candidate.uncompressed_size, outcome));
+            crate::playback_diag::emit(
+                "plan_candidate",
+                format_args!(
+                    "generation={} chunk={} offset={} bytes={} result={:?}",
+                    generation,
+                    candidate.id,
+                    candidate.offset,
+                    candidate.uncompressed_size,
+                    outcome
+                ),
+            );
         }
         let memory_after = self.decoded_memory_snapshot();
         crate::playback_diag::emit(
@@ -1549,6 +1579,7 @@ impl<R: ChunkReader> RangeStream<R> {
         chunk: ManifestChunk,
         generation: u64,
         worker_limit: usize,
+        protected_prefix: &HashSet<ChunkId>,
     ) -> Result<SpeculativeAdmission, RangeStreamError<R::Error>> {
         let slot = Arc::new(FetchSlot::new(generation, chunk.uncompressed_size));
         {
@@ -1590,7 +1621,9 @@ impl<R: ChunkReader> RangeStream<R> {
             }
             // Reserve the declared decoded allocation before starting work. Speculation is optional,
             // so insufficient budget simply skips this chunk rather than exceeding the hard cap.
-            if !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
+            if !cache
+                .try_reserve_preserving::<R::Error>(chunk.uncompressed_size, protected_prefix)?
+            {
                 crate::playback_diag::emit("admission_skip", format_args!("reason=memory_budget chunk={} offset={} chunk_bytes={} capacity={} cached={} reserved={} workers={}", chunk.id, chunk.offset, chunk.uncompressed_size, cache.capacity_bytes, cache.bytes, cache.reserved_bytes, state.workers_by_generation.values().sum::<usize>()));
                 return Ok(SpeculativeAdmission::MemoryBudget);
             }
@@ -1662,10 +1695,12 @@ impl<R: ChunkReader> RangeStream<R> {
             .get(&(generation, chunk.id))
             .cloned();
         if let Some(slot) = slot {
-            self.speculative
-                .telemetry
-                .foreground_waits
-                .fetch_add(1, Ordering::Relaxed);
+            if !FOREGROUND_SPECULATIVE_REUSE_TIMEOUT.is_zero() {
+                self.speculative
+                    .telemetry
+                    .foreground_waits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let wait_started = Instant::now();
             let waited = slot.wait_for_result(FOREGROUND_SPECULATIVE_REUSE_TIMEOUT);
             playback_diag::emit(
@@ -1721,7 +1756,28 @@ impl<R: ChunkReader> RangeStream<R> {
             .cache
             .lock()
             .map_err(|_| RangeStreamError::ArithmeticOverflow)?;
-        while !cache.try_reserve::<R::Error>(chunk.uncompressed_size)? {
+        // A foreground miss must not evict the immediately following unread chunk. Keep the
+        // nearest whole-chunk prefix that fits beside this allocation; consumed chunks and the
+        // far tail remain evictable. This also covers a cache filled before the current demand.
+        let mut protected_prefix = HashSet::new();
+        let mut protected_bytes = chunk.uncompressed_size;
+        let next = self
+            .file
+            .chunks
+            .partition_point(|candidate| candidate.offset <= chunk.offset);
+        for candidate in &self.file.chunks[next..] {
+            let Some(total) = protected_bytes.checked_add(candidate.uncompressed_size) else {
+                break;
+            };
+            if total > cache.capacity_bytes {
+                break;
+            }
+            protected_bytes = total;
+            protected_prefix.insert(candidate.id);
+        }
+        while !cache
+            .try_reserve_preserving::<R::Error>(chunk.uncompressed_size, &protected_prefix)?
+        {
             if chunk.uncompressed_size > cache.capacity_bytes || cache.capacity_bytes == 0 {
                 return Err(RangeStreamError::InvalidPrefetch(
                     "decoded chunk exceeds the stream memory budget",
@@ -1994,28 +2050,58 @@ impl LruCache {
         }
     }
 
-    fn try_reserve<E>(&mut self, length: u64) -> Result<bool, RangeStreamError<E>> {
+    fn try_reserve_preserving<E>(
+        &mut self,
+        length: u64,
+        protected: &HashSet<ChunkId>,
+    ) -> Result<bool, RangeStreamError<E>> {
         if self.capacity_bytes == 0 || length > self.capacity_bytes {
             return Ok(false);
         }
-        while self
+        let used = self
             .bytes
             .checked_add(self.reserved_bytes)
             .and_then(|used| used.checked_add(length))
-            .ok_or(RangeStreamError::ArithmeticOverflow)?
-            > self.capacity_bytes
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                // An Arc held by a foreground copy or completed fetch slot is still decoded memory.
-                // Keep it charged to the LRU until the cache is its sole owner.
-                .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(id, _)| *id)
-            else {
-                return Ok(false);
-            };
+            .ok_or(RangeStreamError::ArithmeticOverflow)?;
+        if used <= self.capacity_bytes {
+            self.reserved_bytes = self
+                .reserved_bytes
+                .checked_add(length)
+                .ok_or(RangeStreamError::ArithmeticOverflow)?;
+            return Ok(true);
+        }
+
+        let needed = used - self.capacity_bytes;
+        let mut reclaimable = 0_u64;
+        let mut candidates: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| !protected.contains(id) && Arc::strong_count(&entry.bytes) == 1)
+            .map(|(id, entry)| (*id, entry.last_used, entry.bytes.len()))
+            .collect();
+        candidates.sort_by_key(|(_, last_used, _)| *last_used);
+        for (_, _, bytes) in &candidates {
+            reclaimable = reclaimable
+                .checked_add(
+                    u64::try_from(*bytes).map_err(|_| RangeStreamError::ArithmeticOverflow)?,
+                )
+                .ok_or(RangeStreamError::ArithmeticOverflow)?;
+            if reclaimable >= needed {
+                break;
+            }
+        }
+        if reclaimable < needed {
+            return Ok(false);
+        }
+
+        let mut remaining = needed;
+        for (oldest, _, entry_bytes) in candidates {
+            if remaining == 0 {
+                break;
+            }
+            let entry_bytes =
+                u64::try_from(entry_bytes).map_err(|_| RangeStreamError::ArithmeticOverflow)?;
+            remaining = remaining.saturating_sub(entry_bytes);
             let removed = self
                 .entries
                 .remove(&oldest)
@@ -2429,6 +2515,42 @@ mod tests {
             RangeStream::new(file, reader, 16),
             Err(RangeStreamError::InvalidManifest(_))
         ));
+    }
+
+    #[test]
+    fn failed_preserving_reservation_does_not_evict_any_entries() {
+        let mut cache = LruCache::new(10);
+        let protected_id = ChunkId::from_bytes([1; 20]);
+        let reclaimable_id = ChunkId::from_bytes([2; 20]);
+        cache.entries.insert(
+            protected_id,
+            LruCacheEntry {
+                bytes: Arc::from([0_u8; 7]),
+                last_used: 1,
+            },
+        );
+        cache.entries.insert(
+            reclaimable_id,
+            LruCacheEntry {
+                bytes: Arc::from([1_u8; 1]),
+                last_used: 2,
+            },
+        );
+        cache.bytes = 8;
+        cache.reserved_bytes = 2;
+        let protected = HashSet::from([protected_id]);
+
+        let reserved = cache
+            .try_reserve_preserving::<std::convert::Infallible>(2, &protected)
+            .unwrap();
+
+        assert!(!reserved);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&protected_id));
+        assert!(cache.entries.contains_key(&reclaimable_id));
+        assert_eq!(cache.bytes, 8);
+        assert_eq!(cache.reserved_bytes, 2);
+        assert_eq!(cache.evictions, 0);
     }
 
     #[test]

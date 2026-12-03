@@ -70,7 +70,7 @@ SC_ANDROID_AAR_VERSION=<version> ./scripts/check-android-aar.sh
 
 ## 许可与安全
 
-自研代码的许可意向是 Apache-2.0，但当前仓库尚未包含最终的 `LICENSE`/`NOTICE` 文件，`LICENSE-INTENT.md` 说明的只是发布前意向，不构成授权。
+自研代码按 GNU Affero 通用公共许可证第 3 版（AGPL-3.0-only）授权，详见 [`LICENSE`](LICENSE)。该许可不扩展到采用其他许可证的第三方材料；发布任何包前仍须完成 `LICENSE-INTENT.md` 所列的依赖、协议、夹具、生成内容与来源审查。
 
 请勿在聊天、源码、夹具、日志或报告中写入密码、Guard 码、QR URI、刷新令牌、Depot Key、CDN 令牌、签名 URL、代理凭据或原始账户抓包。漏洞与密钥处理流程见 `SECURITY.md`。
 

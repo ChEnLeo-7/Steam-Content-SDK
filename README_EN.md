@@ -70,7 +70,7 @@ This project is not affiliated with or endorsed by Valve. It must not bypass ent
 
 ## License and security
 
-The intended license for self-authored code is Apache-2.0, but this repository does not yet contain the final `LICENSE`/`NOTICE` set; `LICENSE-INTENT.md` records an intent, not a grant.
+Self-authored code is licensed under the GNU Affero General Public License version 3.0 only (AGPL-3.0-only); see [`LICENSE`](LICENSE). This license does not extend to third-party materials under other licenses. Before publishing any package, complete the dependency, protocol, fixture, generated-output, and provenance review described in `LICENSE-INTENT.md`.
 
 Never place passwords, Guard codes, QR URIs, refresh tokens, Depot Keys, CDN tokens, signed URLs, proxy authorization, or raw account captures in chat, source control, fixtures, logs, or reports. See `SECURITY.md` for vulnerability and secret handling.
 

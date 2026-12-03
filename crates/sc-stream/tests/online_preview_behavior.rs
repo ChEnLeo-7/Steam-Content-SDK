@@ -424,7 +424,7 @@ fn close_is_bounded_and_fences_late_workers_from_cache_admission() {
 }
 
 #[test]
-fn foreground_reuses_a_successful_inflight_speculative_chunk() {
+fn foreground_cancels_inflight_speculation_without_waiting() {
     let _guard = executor_test_guard();
     let (file, reader, state) = fixture(8);
     let stream = Arc::new(RangeStream::new(file, reader, 32).unwrap());
@@ -453,20 +453,31 @@ fn foreground_reuses_a_successful_inflight_speculative_chunk() {
         let mut byte = [0_u8; 1];
         foreground.read_at(0, &mut byte).map(|_| byte)
     });
-    std::thread::sleep(Duration::from_millis(30));
     {
         let observed = lock.lock().unwrap();
+        let observed = wake
+            .wait_timeout_while(observed, Duration::from_secs(2), |value| {
+                value.started.iter().filter(|marker| **marker == 1).count() < 2
+                    || !value.cancelled.contains(&1)
+            })
+            .unwrap()
+            .0;
+        assert!(
+            observed.cancelled.contains(&1),
+            "overlapping speculation is cancelled"
+        );
         assert_eq!(
             observed
                 .started
                 .iter()
                 .filter(|marker| **marker == 1)
                 .count(),
-            1,
-            "foreground must wait on the existing chunk request"
+            2,
+            "the speculative and foreground attempts both start"
         );
     }
-    assert!(stream.telemetry().foreground_waits >= 1);
+    assert_eq!(stream.telemetry().foreground_waits, 0);
+
     let mut observed = lock.lock().unwrap();
     observed.released = true;
     wake.notify_all();
@@ -480,9 +491,10 @@ fn foreground_reuses_a_successful_inflight_speculative_chunk() {
         std::thread::yield_now();
     }
     let telemetry = stream.telemetry();
+    assert_eq!(telemetry.foreground_waits, 0);
+    assert_eq!(telemetry.foreground_reused, 0);
+    assert!(telemetry.cancelled_requests >= 1);
     assert!(telemetry.fetch_completed <= telemetry.fetch_started);
-    assert!(telemetry.deduplicated >= 1);
-    assert_eq!(telemetry.foreground_reused, 1);
     assert_eq!(
         lock.lock()
             .unwrap()
@@ -490,8 +502,8 @@ fn foreground_reuses_a_successful_inflight_speculative_chunk() {
             .iter()
             .filter(|marker| **marker == 1)
             .count(),
-        1,
-        "same chunk must be fetched only once"
+        2,
+        "speculative overlap is cancelled and the foreground result is cached"
     );
 }
 
@@ -527,12 +539,8 @@ fn foreground_takeover_keeps_running_speculation_reserved_until_reader_returns()
         let mut byte = [0_u8; 1];
         foreground.read_at(4, &mut byte).map(|_| byte)
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while stream.telemetry().foreground_waits == 0 && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
-    assert!(stream.telemetry().foreground_waits > 0);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(stream.telemetry().foreground_waits, 0);
     {
         let observed = lock.lock().unwrap();
         assert!(

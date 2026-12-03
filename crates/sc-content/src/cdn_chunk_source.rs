@@ -345,7 +345,9 @@ where
         let started = std::time::Instant::now();
         let admission_cancellation = cancellation.cloned().unwrap_or_default();
         let _active_fetch = sc_transport::acquire_active_fetch(
-            u64::from(chunk.compressed_size).saturating_add(u64::from(chunk.uncompressed_size)),
+            chunk
+                .compressed_size
+                .saturating_add(chunk.uncompressed_size),
             &admission_cancellation,
         )
         .ok_or(DownloadError::Cancelled)?;
@@ -384,7 +386,15 @@ where
             outcome.is_ok(), matches!(&outcome, Err(DownloadError::Cancelled))));
         drop(probe);
         self.checkin(client, telemetry);
-        crate::playback_diag::emit("source_return", format_args!("chunk={} offset={} ok={}", chunk.id, chunk.offset, outcome.is_ok()));
+        crate::playback_diag::emit(
+            "source_return",
+            format_args!(
+                "chunk={} offset={} ok={}",
+                chunk.id,
+                chunk.offset,
+                outcome.is_ok()
+            ),
+        );
         outcome.map(|payload| {
             let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
             ChunkFetch {
@@ -465,7 +475,10 @@ where
 {
     let fetched = source.fetch_with_telemetry(chunk)?;
     let transform_started = std::time::Instant::now();
-    crate::playback_diag::emit("decode_start", format_args!("chunk={} offset={}", chunk.id, chunk.offset));
+    crate::playback_diag::emit(
+        "decode_start",
+        format_args!("chunk={} offset={}", chunk.id, chunk.offset),
+    );
     let transformed = transform(fetched.payload);
     crate::playback_diag::emit(
         "decode",
@@ -506,7 +519,10 @@ where
         return Err(DownloadError::Cancelled);
     }
     let transform_started = std::time::Instant::now();
-    crate::playback_diag::emit("decode_start", format_args!("chunk={} offset={}", chunk.id, chunk.offset));
+    crate::playback_diag::emit(
+        "decode_start",
+        format_args!("chunk={} offset={}", chunk.id, chunk.offset),
+    );
     let transformed = transform(fetched.payload);
     crate::playback_diag::emit(
         "decode",

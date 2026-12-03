@@ -256,10 +256,24 @@ mod tests {
         assert_eq!(policy.startup_cache_entries, 32);
         assert_eq!(policy.manifest_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(policy.manifest_cache_scan_entries, 1_000_000);
-        assert_eq!(policy.stream_network_timeouts.no_progress, Duration::from_secs(2));
-        assert_eq!(policy.stream_network_timeouts.total_base, Duration::from_secs(3));
-        assert_eq!(policy.stream_network_timeouts.minimum_throughput_bytes_per_second, 1024 * 1024);
-        assert_eq!(policy.stream_network_timeouts.total_slack, Duration::from_secs(2));
+        assert_eq!(
+            policy.stream_network_timeouts.no_progress,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            policy.stream_network_timeouts.total_base,
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            policy
+                .stream_network_timeouts
+                .minimum_throughput_bytes_per_second,
+            1024 * 1024
+        );
+        assert_eq!(
+            policy.stream_network_timeouts.total_slack,
+            Duration::from_secs(2)
+        );
         assert_eq!(
             policy.manifest_proxy_network_timeouts.connect,
             Duration::from_secs(5)

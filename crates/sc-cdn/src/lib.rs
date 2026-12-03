@@ -1634,9 +1634,7 @@ impl<H, T, A> CdnClient<H, T, A> {
         // slow link. Failing it early hands the chunk to the retry policy, which selects another
         // candidate, instead of blocking ordered consumption for the whole window.
         if matches!(resource, CdnRequest::Chunk { .. }) {
-            deadlines.no_progress = deadlines
-                .no_progress
-                .min(std::time::Duration::from_secs(2));
+            deadlines.no_progress = deadlines.no_progress.min(std::time::Duration::from_secs(2));
             deadlines.total = deadlines.total.min(std::time::Duration::from_secs(5));
         }
         let request = HttpRequest {
@@ -2824,12 +2822,18 @@ mod tests {
         .with_health(health.clone());
 
         assert_eq!(
-            client.fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2).unwrap(),
+            client
+                .fetch_chunk(ChunkId::from_bytes([0xAB; 20]), 2)
+                .unwrap(),
             b"ok",
         );
         assert_eq!(client.http.requests.len(), 2);
-        assert!(client.http.requests[0].url.starts_with("https://slow.example/"));
-        assert!(client.http.requests[1].url.starts_with("https://fast.example/"));
+        assert!(client.http.requests[0]
+            .url
+            .starts_with("https://slow.example/"));
+        assert!(client.http.requests[1]
+            .url
+            .starts_with("https://fast.example/"));
         assert!(client.http.requests[0].deadlines.no_progress <= Duration::from_secs(2));
         assert!(client.http.requests[0].deadlines.total <= Duration::from_secs(5));
         assert!(health.is_degraded("slow.example"));

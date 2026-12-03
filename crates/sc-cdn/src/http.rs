@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const MAX_WIRE_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_BUFFER_BYTES: usize = 16 * 1024;
 /// Grows the socket buffers so the advertised receive window can cover the path's BDP.
+#[cfg(unix)]
 fn tune_socket(stream: &TcpStream) {
     #[cfg(unix)]
     {
@@ -33,7 +34,10 @@ fn phase_log(message: &str) {
     static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
     let file = LOG.get_or_init(|| {
         let path = std::env::temp_dir().join("sc_phase.log");
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
             .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
             .expect("a phase log sink");
         Mutex::new(file)
@@ -1617,6 +1621,7 @@ fn connect_tcp(
         match TcpStream::connect_timeout(address, timeout) {
             Ok(stream) => {
                 stream.set_nodelay(true).map_err(|_| HttpError::Other)?;
+                #[cfg(unix)]
                 tune_socket(&stream);
                 return Ok(stream);
             }
@@ -3605,9 +3610,9 @@ mod tests {
         assert_eq!(
             HttpTransportPoolConfig::default(),
             HttpTransportPoolConfig {
-                max_idle_per_key: 2,
-                max_idle_global: 8,
-                idle_ttl: Duration::from_secs(30),
+                max_idle_per_key: DEFAULT_MAX_IDLE_PER_KEY,
+                max_idle_global: DEFAULT_MAX_IDLE_GLOBAL,
+                idle_ttl: DEFAULT_IDLE_TTL,
             }
         );
         for config in [

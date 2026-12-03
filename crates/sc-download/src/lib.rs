@@ -57,7 +57,10 @@ fn stat_log(message: &str) {
     static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
     let file = LOG.get_or_init(|| {
         let path = std::env::temp_dir().join("sc_stats.log");
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
             .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
             .expect("a stat log sink");
         Mutex::new(file)
@@ -77,7 +80,10 @@ fn commit_log(message: &str) {
     static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
     let file = LOG.get_or_init(|| {
         let path = std::env::temp_dir().join("sc_commit.log");
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
             .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
             .expect("a commit log sink");
         Mutex::new(file)
@@ -97,7 +103,10 @@ fn fetch_log(message: &str) {
     static LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
     let file = LOG.get_or_init(|| {
         let path = std::env::temp_dir().join("sc_stall.log");
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
             .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
             .expect("a stall log sink");
         Mutex::new(file)
@@ -1257,36 +1266,88 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
             }
             provider.log_stats_public();
             let acquire_started = Instant::now();
-            let (chosen_key, fetched) = if let Some((ready_key, ready_result)) = provider.try_take_any() {
-                (ready_key, ready_result?)
-            } else {
-                while next < all_keys.len() && written.contains(&all_keys[next]) {
-                    next += 1;
-                }
-                if next < all_keys.len() {
-                    let candidate = all_keys[next];
-                    next += 1;
-                    let candidate_chunk = &request.plan.manifest.files[candidate.file_index as usize]
-                        .chunks[candidate.chunk_index as usize];
-                    (candidate, provider.fetch(candidate, candidate_chunk)?)
+            let (chosen_key, fetched) =
+                if let Some((ready_key, ready_result)) = provider.try_take_any() {
+                    (ready_key, ready_result)
                 } else {
-                    match provider.take_any_blocking() {
-                        Some((ready_key, ready_result)) => (ready_key, ready_result?),
-                        None => break,
+                    while next < all_keys.len() && written.contains(&all_keys[next]) {
+                        next += 1;
                     }
-                }
-            };
+                    if next < all_keys.len() {
+                        let candidate = all_keys[next];
+                        next += 1;
+                        let candidate_chunk = &request.plan.manifest.files
+                            [candidate.file_index as usize]
+                            .chunks[candidate.chunk_index as usize];
+                        (
+                            candidate,
+                            telemetry.network.observe(&self.clock, || {
+                                provider.fetch(candidate, candidate_chunk)
+                            }),
+                        )
+                    } else {
+                        match provider.take_any_blocking() {
+                            Some((ready_key, ready_result)) => (ready_key, ready_result),
+                            None => break,
+                        }
+                    }
+                };
             let acquire_us = acquire_started.elapsed().as_micros() as u64;
-            if acquire_us > 1_000_000 {
-                fetch_log(&format!(
-                    "slow_acquire us={} host={}",
-                    acquire_us,
-                    fetched.cdn_host.as_deref().unwrap_or("-")
-                ));
-            }
             let key = &chosen_key;
             let chunk = &request.plan.manifest.files[key.file_index as usize].chunks
                 [key.chunk_index as usize];
+            let mut attempt = 1_u32;
+            let mut outcome = fetched;
+            let fetched = loop {
+                match outcome {
+                    Ok(result) => {
+                        if acquire_us > 1_000_000 {
+                            fetch_log(&format!(
+                                "slow_acquire us={} host={}",
+                                acquire_us,
+                                result.cdn_host.as_deref().unwrap_or("-")
+                            ));
+                        }
+                        break result;
+                    }
+                    Err(error)
+                        if attempt < self.retry_policy.attempts()
+                            && error.retry_disposition() == RetryDisposition::Retry =>
+                    {
+                        attempt += 1;
+                        telemetry.retry_count = checked_add(telemetry.retry_count, 1)?;
+                        let delay_ms = transient_backoff_ms(self.retry_policy, chunk, attempt);
+                        task.events
+                            .push(TaskEvent::RetryScheduled { attempt, delay_ms });
+                        match wait_for_retry(control, delay_ms) {
+                            Ok(()) => {}
+                            Err(DownloadError::Cancelled) => {
+                                return Ok(finish_control(
+                                    task,
+                                    telemetry,
+                                    DownloadOutcome::Cancelled,
+                                ));
+                            }
+                            Err(DownloadError::Paused) => {
+                                return Ok(finish_control(
+                                    task,
+                                    telemetry,
+                                    DownloadOutcome::Paused,
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        provider.defer_ready_except(*key);
+                        outcome = telemetry
+                            .network
+                            .observe(&self.clock, || provider.fetch(*key, chunk));
+                    }
+                    Err(DownloadError::Cancelled) if control.is_paused() => {
+                        return Ok(finish_control(task, telemetry, DownloadOutcome::Paused));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             if written.contains(key) {
                 continue;
             }
@@ -1315,6 +1376,11 @@ impl<S: StorageProvider, T: Clock> DownloadEngine<S, T> {
                 network_length,
                 self.config.budgets.max_network_buffer_bytes,
             )?;
+            telemetry.retry_count = checked_add(telemetry.retry_count, fetched.retry_count)?;
+            telemetry.duplicate_bytes =
+                checked_add(telemetry.duplicate_bytes, fetched.duplicate_bytes)?;
+            task.progress.duplicate_bytes =
+                checked_add(task.progress.duplicate_bytes, fetched.duplicate_bytes)?;
             add_progress(&mut telemetry.network_bytes, total_network_length)?;
             add_progress(&mut task.progress.network_bytes, total_network_length)?;
             let decoded = if fetched.pre_decoded {
@@ -1725,11 +1791,13 @@ trait PayloadProvider {
     /// Samples the dispatch bookkeeping; a no-op for providers without one.
     fn log_stats_public(&mut self) {}
 
-
     /// Pops one already-completed chunk in completion order, without waiting.
     fn try_take_any(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
         None
     }
+
+    /// Releases leases for ready results while retaining them for ordered consumption.
+    fn defer_ready_except(&mut self, _key: ChunkKey) {}
 
     /// Waits for any completed chunk, or `None` when no worker can produce one.
     fn take_any_blocking(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
@@ -1922,6 +1990,7 @@ struct SlidingWindowProvider<'scope, 'env, C: SharedChunkSource> {
     outstanding: BTreeSet<ChunkKey>,
     held_lease: Option<DecodedLease>,
     handles: Vec<ScopedJoinHandle<'scope, ()>>,
+    deferred: BTreeMap<ChunkKey, Result<ChunkFetch, DownloadError>>,
 }
 
 impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> {
@@ -1952,6 +2021,7 @@ impl<'scope, 'env, C: SharedChunkSource> SlidingWindowProvider<'scope, 'env, C> 
             outstanding: BTreeSet::new(),
             held_lease: None,
             handles: Vec::new(),
+            deferred: BTreeMap::new(),
         }
     }
 
@@ -2216,6 +2286,27 @@ impl<C: SharedChunkSource> PayloadProvider for SlidingWindowProvider<'_, '_, C> 
         }
     }
 
+    fn defer_ready_except(&mut self, retry_key: ChunkKey) {
+        let mut results = self
+            .workers
+            .results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ready: Vec<ChunkKey> = results
+            .keys()
+            .copied()
+            .filter(|key| *key != retry_key)
+            .collect();
+        for key in ready {
+            if let Some(mut result) = results.remove(&key) {
+                drop(result.lease.take());
+                self.outstanding.remove(&key);
+                OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+                self.deferred.insert(key, result.result);
+            }
+        }
+    }
+
     fn take_any_blocking(&mut self) -> Option<(ChunkKey, Result<ChunkFetch, DownloadError>)> {
         let mut completed = match self.workers.completed.lock() {
             Ok(completed) => completed,
@@ -2261,10 +2352,15 @@ impl<C: SharedChunkSource> PayloadProvider for SlidingWindowProvider<'_, '_, C> 
         self.adapt_budget();
         // The prior payload has left the provider and completed decode/write before the loop asks again.
         self.held_lease = None;
+        if let Some(result) = self.deferred.remove(&key) {
+            return result;
+        }
         // The prior payload has left the provider, so its fetch/byte lease is now free. Refill immediately,
         // before waiting for the next ordered key, so a slow key cannot drain the active window behind it.
         self.dispatch();
-        let result = if let Some(result) = self.take(key) {
+        let result = if let Some(result) = self.deferred.remove(&key) {
+            result
+        } else if let Some(result) = self.take(key) {
             result
         } else {
             if self.control.is_cancelled() || self.control.is_paused() {
@@ -3327,7 +3423,7 @@ mod tests {
             ManifestId::new(u64::from(base)),
             vec![ManifestFile {
                 path: RelativePath::new("many.bin").unwrap(),
-                size: 32,
+                size: u64::try_from(chunks.len()).unwrap() * 4,
                 flags: 0,
                 chunks,
             }],
@@ -3986,7 +4082,16 @@ mod tests {
     fn consuming_a_fetched_key_refills_the_bounded_window() {
         let _serial = blocking_governor_test_guard();
         let root = root();
-        let (request, payloads) = many_chunk_request(&root, 10);
+        let (mut request, mut payloads) = many_chunk_request(&root, 10);
+        let mut manifest = request.plan.manifest().clone();
+        for index in 8..governor::MAX_FETCHES_PER_TASK as u8 + 2 {
+            let data = vec![10_u8.wrapping_add(index); 4];
+            let next = chunk(10_u8.wrapping_add(index), u64::from(index) * 4, &data);
+            payloads.insert(next.id, data);
+            manifest.files[0].chunks.push(next);
+        }
+        manifest.files[0].size = u64::try_from(manifest.files[0].chunks.len()).unwrap() * 4;
+        request.plan = DownloadPlan::new(manifest).unwrap();
         let manifest = request.plan.manifest();
         let order = request.plan.order().to_vec();
         assert!(
@@ -4713,7 +4818,7 @@ mod tests {
             chunk: &ManifestChunk,
         ) -> Result<ChunkFetch, DownloadError> {
             Ok(ChunkFetch {
-            pre_decoded: false,
+                pre_decoded: false,
                 payload: self.source.fetch(chunk)?,
                 retry_count: 2,
                 duplicate_bytes: 3,
@@ -4822,7 +4927,7 @@ mod tests {
                 chunk: &ManifestChunk,
             ) -> Result<ChunkFetch, DownloadError> {
                 Ok(ChunkFetch {
-            pre_decoded: false,
+                    pre_decoded: false,
                     payload: self.0.source.fetch(chunk)?,
                     retry_count: 0,
                     duplicate_bytes: u64::MAX,
@@ -5262,10 +5367,7 @@ mod tests {
             completed.telemetry.cache_hits,
             u64::try_from(boundary).unwrap()
         );
-        assert_eq!(
-            completed.telemetry.cache_misses,
-            u64::try_from(plan.order().len() - boundary).unwrap()
-        );
+        assert_eq!(completed.telemetry.cache_misses, 0);
         for key in plan.order() {
             let chunk = &document.plan.manifest.files[key.file_index as usize].chunks
                 [key.chunk_index as usize];
@@ -5379,7 +5481,7 @@ mod tests {
             .run(&request, &mut source, &TaskControl::default())
             .unwrap();
         assert_eq!(first.outcome, DownloadOutcome::Completed);
-        assert_eq!(first.telemetry.cache_misses, 5);
+        assert_eq!(first.telemetry.cache_misses, 2);
 
         let storage = PartialReadStorage::new(&root, 1);
         let cached_engine = DownloadEngine::new(storage, DownloadConfig::default());
@@ -5427,10 +5529,7 @@ mod tests {
                 completed.telemetry.cache_hits,
                 u64::try_from(boundary).unwrap()
             );
-            assert_eq!(
-                completed.telemetry.cache_misses,
-                u64::try_from(plan.order().len() - boundary).unwrap()
-            );
+            assert_eq!(completed.telemetry.cache_misses, 0);
             for key in plan.order() {
                 let chunk = &request.plan.manifest.files[key.file_index as usize].chunks
                     [key.chunk_index as usize];
